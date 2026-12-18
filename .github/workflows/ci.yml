@@ -23,6 +23,8 @@ jobs:
       - run: node --check admin/editor.js
       - run: DINGO_ADMIN_TOKEN="$(openssl rand -hex 32)" docker compose config -q
       - name: Check container and embedded admin
+        # Push builds run the same check on both native Linux architectures.
+        if: github.event_name == 'pull_request'
         run: |
           docker build -t dingo-ci .
           python3 scripts/check-container.py dingo-ci
