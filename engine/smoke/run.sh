@@ -36,3 +36,5 @@ xcrun clang \
 
 echo "==> Running $BIN"
 "$BIN"
+
+"$SCRIPT_DIR/run-mrs.sh"
