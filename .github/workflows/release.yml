@@ -1,0 +1,175 @@
+name: Publish Dingo
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-dingo-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      image: ${{ steps.read.outputs.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: read
+        run: |
+          python3 - <<'PY'
+          import json, os, re, tomllib
+          version = json.load(open("nsh.json"))["version"]
+          assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              assert os.environ["GITHUB_REF_NAME"] == "v" + version
+          assert tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"] == version
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"version={version}", file=out)
+              print("image=ghcr.io/" + os.environ["GITHUB_REPOSITORY_OWNER"].lower() + "/dingo-server", file=out)
+          PY
+
+  checks:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    needs: [version, checks]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      IMAGE: ${{ needs.version.outputs.image }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and verify the native image and binary
+        run: |
+          tag="$IMAGE:sha-$GITHUB_SHA-$ARCH"
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" -t "$tag" .
+          test "$(docker image inspect "$tag" --format '{{.Architecture}}')" = "$ARCH"
+          python3 scripts/check-container.py "$tag"
+          ./scripts/archive-server.sh "$tag" .
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.ref_type == 'tag'
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dingo-server-*.tar.gz
+          if-no-files-found: error
+      - name: Push architecture-specific image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:sha-$GITHUB_SHA-$ARCH"
+
+  macos:
+    needs: [version, checks]
+    if: github.ref_type == 'tag' && vars.DINGO_SIGN_MACOS == 'true'
+    runs-on: macos-26
+    environment: macos-release
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
+        with:
+          version: "0.10.0"
+          cache: false
+      - name: Build client and local control service
+        env:
+          DINGO_API_URL: ${{ vars.DINGO_API_URL }}
+          DINGO_CONFIG_KEY: ${{ vars.DINGO_CONFIG_KEY }}
+          DINGO_UPDATE_URL: ${{ vars.DINGO_UPDATE_URL }}
+          DINGO_UPDATE_KEY: ${{ vars.DINGO_UPDATE_KEY }}
+        run: |
+          rustup update stable --no-self-update
+          python3 scripts/release-config.py
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder"
+          cargo build --locked --release --manifest-path server/Cargo.toml
+          ./scripts/package-macos.sh --unsigned
+          python3 scripts/notices.py macos > "$RUNNER_TEMP/notices.txt"
+      - name: Sign, notarize, staple and archive
+        env:
+          DINGO_RUST_NOTICES: ${{ runner.temp }}/notices.txt
+          DINGO_CERT_P12: ${{ secrets.DINGO_CERT_P12 }}
+          DINGO_CERT_PASSWORD: ${{ secrets.DINGO_CERT_PASSWORD }}
+          DINGO_APP_PROFILE: ${{ secrets.DINGO_APP_PROFILE }}
+          DINGO_EXT_PROFILE: ${{ secrets.DINGO_EXT_PROFILE }}
+          DINGO_NOTARY_KEY: ${{ secrets.DINGO_NOTARY_KEY }}
+          DINGO_NOTARY_KEY_ID: ${{ secrets.DINGO_NOTARY_KEY_ID }}
+          DINGO_NOTARY_ISSUER: ${{ secrets.DINGO_NOTARY_ISSUER }}
+          DINGO_UPDATE_SECRET: ${{ secrets.DINGO_UPDATE_SECRET }}
+        run: ./scripts/release-macos.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos
+          path: target/release-feed/
+          if-no-files-found: error
+
+  edge:
+    needs: [version, linux]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Publish main as a multi-platform preview
+        env:
+          IMAGE: ${{ needs.version.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:edge" -t "$IMAGE:sha-$GITHUB_SHA" \
+            "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
+
+  publish:
+    needs: [version, linux, macos]
+    if: >-
+      always() && !cancelled() && github.ref_type == 'tag' && needs.linux.result == 'success' &&
+      (needs.macos.result == 'success' || (needs.macos.result == 'skipped' && vars.DINGO_SIGN_MACOS != 'true'))
+    permissions:
+      contents: write
+      packages: write
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: ${{ needs.version.outputs.image }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Publish multi-architecture image and release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum ./* > SHA256SUMS
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create \
+            -t "$IMAGE:$VERSION" -t "$IMAGE:${VERSION%.*}" -t "$IMAGE:${VERSION%%.*}" \
+            -t "$IMAGE:sha-$GITHUB_SHA" -t "$IMAGE:latest" \
+            "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*
+
