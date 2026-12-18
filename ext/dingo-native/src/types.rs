@@ -1,0 +1,730 @@
+use serde::{Deserialize, Serialize};
+
+/// Tunnel lifecycle state exposed to the frontend and returned by the Apple host bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Disconnecting,
+    Error,
+}
+
+/// Aggregated traffic bytes for one UTC hour starting at `at` (UTC epoch milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hour {
+    pub at: u64,
+    pub uploaded: u64,
+    pub downloaded: u64,
+}
+
+fn default_flow_count() -> u64 {
+    1
+}
+
+/// One live (`ended_at == 0`) or closed (`ended_at > 0`) flow row, or a compacted group
+/// of identical closed flows (`count > 1`). Local-only UI telemetry (and bounded live active
+/// snapshot when watched by admin), never written to disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRow {
+    pub id: String,
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default)]
+    pub ended_at: u64,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub outbound: String,
+    #[serde(default)]
+    pub uploaded: u64,
+    #[serde(default)]
+    pub downloaded: u64,
+    #[serde(default = "default_flow_count")]
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+impl Default for FlowRow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            started_at: 0,
+            ended_at: 0,
+            domain: String::new(),
+            rule: String::new(),
+            policy: String::new(),
+            outbound: String::new(),
+            uploaded: 0,
+            downloaded: 0,
+            count: 1,
+            network: None,
+            status: None,
+            latency_ms: None,
+        }
+    }
+}
+
+/// Maximum character length permitted for flow labels (`rule`, `policy`, `outbound`, `id`).
+pub const MAX_FLOW_LABEL_CHARS: usize = 128;
+
+impl FlowRow {
+    /// Sanitize a `FlowRow` received from the host bridge so secrets, URLs, IP literals,
+    /// control characters, or invalid timestamps never enter local flow history or the UI.
+    /// Returns `None` if the row lacks a valid non-empty `id`.
+    pub fn sanitize(&self) -> Option<Self> {
+        let id = sanitize_flow_id(&self.id)?;
+        let started_at = self.started_at;
+        let ended_at = if self.ended_at > 0 {
+            self.ended_at.max(started_at)
+        } else {
+            0
+        };
+        let domain = sanitize_flow_domain(&self.domain);
+        let rule = sanitize_flow_label(&self.rule);
+        let raw_policy = sanitize_flow_label(&self.policy);
+        let policy = if raw_policy.is_empty() {
+            rule.clone()
+        } else {
+            raw_policy
+        };
+        let outbound = sanitize_flow_label(&self.outbound);
+        let network = self.network.as_deref().and_then(sanitize_flow_network);
+        let status = self
+            .status
+            .as_deref()
+            .and_then(|s| sanitize_flow_status(s, ended_at == 0));
+        let latency_ms = self.latency_ms.filter(|&ms| i64::try_from(ms).is_ok());
+
+        Some(Self {
+            id,
+            started_at,
+            ended_at,
+            domain,
+            rule,
+            policy,
+            outbound,
+            uploaded: self.uploaded,
+            downloaded: self.downloaded,
+            count: self.count.max(1),
+            network,
+            status,
+            latency_ms,
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.ended_at == 0
+    }
+
+    /// Ordering timestamp used for recency sorting and windowing.
+    pub fn recency_ts(&self) -> u64 {
+        if self.ended_at > 0 {
+            self.ended_at
+        } else {
+            self.started_at
+        }
+    }
+}
+
+fn sanitize_flow_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().count() > MAX_FLOW_LABEL_CHARS
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_flow_domain(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Prefer strict hostname validation; blank out IPs, URLs, ports, credentials, or control chars.
+    sanitize_diagnostic_domain(trimmed).unwrap_or_default()
+}
+
+fn is_ip_or_socket_literal(raw: &str) -> bool {
+    use std::net::{IpAddr, SocketAddr};
+
+    if raw.parse::<IpAddr>().is_ok() || raw.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    raw.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|inner| inner.parse::<IpAddr>().is_ok())
+}
+
+fn sanitize_flow_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains('@')
+        || is_ip_or_socket_literal(trimmed)
+    {
+        return String::new();
+    }
+    trimmed
+        .chars()
+        .take(MAX_FLOW_LABEL_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn sanitize_flow_network(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tcp" => Some("tcp".to_owned()),
+        "udp" => Some("udp".to_owned()),
+        _ => None,
+    }
+}
+
+fn sanitize_flow_status(raw: &str, allow_active: bool) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "active" if allow_active => Some("active".to_owned()),
+        "closed" => Some("closed".to_owned()),
+        "blocked" => Some("blocked".to_owned()),
+        "failed" => Some("failed".to_owned()),
+        "timeout" => Some("timeout".to_owned()),
+        _ => None,
+    }
+}
+
+fn sanitize_diagnostic_label(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) || raw.contains("://") || raw.contains('@') {
+        return None;
+    }
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || is_ip_or_socket_literal(cleaned) {
+        return None;
+    }
+    let capped: String = cleaned.chars().take(MAX_FLOW_LABEL_CHARS).collect();
+    let final_str = capped.trim();
+    if final_str.is_empty() || is_ip_or_socket_literal(final_str) {
+        return None;
+    }
+    Some(final_str.to_owned())
+}
+
+/// Read-only snapshot returned from `Dingo.request(...)` to the TSX layer.
+///
+/// Never contains secrets, tokens, passwords, or raw YAML configs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub configured: bool,
+    pub account: Option<String>,
+    pub state: TunnelState,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub connected_at: Option<u64>,
+    pub revision: u64,
+    pub reporting: bool,
+    pub diagnostics: bool,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub active_tcp: u64,
+    #[serde(default)]
+    pub hours: Vec<Hour>,
+    #[serde(default)]
+    pub flows: Vec<FlowRow>,
+    #[serde(default)]
+    pub partial: bool,
+}
+
+impl Snapshot {
+    pub fn disconnected(configured: bool) -> Self {
+        Self {
+            configured,
+            account: None,
+            state: TunnelState::Disconnected,
+            uploaded: 0,
+            downloaded: 0,
+            connected_at: None,
+            revision: 0,
+            reporting: false,
+            diagnostics: false,
+            error: None,
+            active_tcp: 0,
+            hours: Vec::new(),
+            flows: Vec::new(),
+            partial: false,
+        }
+    }
+
+    pub fn error_snapshot(configured: bool, message: impl Into<String>) -> Self {
+        let mut s = Self::disconnected(configured);
+        s.error = Some(message.into());
+        s
+    }
+
+    /// Translate only the user-facing `error` field for `locale` at the display boundary.
+    pub fn localize_error(&mut self, locale: crate::i18n::Locale) {
+        if let Some(err) = self.error.as_deref() {
+            self.error = Some(crate::i18n::localize_error(err, locale));
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            r#"{"configured":false,"account":null,"state":"error","uploaded":0,"downloaded":0,"connectedAt":null,"revision":0,"reporting":false,"diagnostics":false,"error":"Failed to serialize Dingo snapshot.","activeTcp":0,"hours":[],"flows":[],"partial":false}"#
+                .to_owned()
+        })
+    }
+}
+
+/// Request payload passed from JS (`Dingo.request(json)`).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum ClientRequest {
+    Status,
+    Login { email: String, password: String },
+    Connect,
+    Disconnect,
+    Sync,
+    Logout,
+    Reporting { enabled: bool },
+    Diagnostics { enabled: bool },
+}
+
+/// One ended diagnostic connection sample passed from Apple host bridge
+/// to `POST /v1/diagnostics`. Never returned to JavaScript or written to disk.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticConnection {
+    pub id: String,
+    pub started_at: u64,
+    pub ended_at: u64,
+    pub domain: String,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    #[serde(default)]
+    pub route: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+/// Wire request body for `POST /v1/diagnostics`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsApiRequest<'a> {
+    pub connections: &'a [DiagnosticConnection],
+}
+
+/// Maximum number of route hops permitted per diagnostic sample.
+pub const MAX_DIAGNOSTIC_ROUTE_HOPS: usize = 16;
+/// Maximum character length permitted per diagnostic route hop label.
+pub const MAX_DIAGNOSTIC_ROUTE_LABEL_CHARS: usize = 64;
+
+impl DiagnosticConnection {
+    /// Validate and normalize a single ended diagnostic entry to ensure only the allowed fields
+    /// (valid UUID, positive monotonic timestamps, bare ASCII hostname without IP/port/URL/path,
+    /// byte counts, clean route labels, and allowlisted optional metadata) are ever transmitted
+    /// to `/v1/diagnostics`. Returns `None` if the entry is unended or contains disallowed values.
+    pub fn sanitize(&self) -> Option<Self> {
+        let parsed_id = uuid::Uuid::parse_str(self.id.trim()).ok()?;
+        if self.ended_at == 0 || self.ended_at < self.started_at {
+            return None;
+        }
+        // Server enforces i64 range on timestamps and byte counts.
+        if i64::try_from(self.started_at).is_err()
+            || i64::try_from(self.ended_at).is_err()
+            || i64::try_from(self.uploaded).is_err()
+            || i64::try_from(self.downloaded).is_err()
+        {
+            return None;
+        }
+
+        // `/v1/diagnostics` strictly accepts ended samples only.
+        if let Some(raw_status) = self.status.as_deref()
+            && !raw_status.chars().any(char::is_control)
+            && raw_status.trim().eq_ignore_ascii_case("active")
+        {
+            return None;
+        }
+
+        let domain = sanitize_diagnostic_domain(&self.domain)?;
+        let route = sanitize_diagnostic_route(&self.route)?;
+        let rule = self.rule.as_deref().and_then(sanitize_diagnostic_label);
+        let policy = self.policy.as_deref().and_then(sanitize_diagnostic_label);
+        let outbound = self.outbound.as_deref().and_then(sanitize_diagnostic_label);
+        let network = self.network.as_deref().and_then(sanitize_flow_network);
+        let status = self
+            .status
+            .as_deref()
+            .and_then(|s| sanitize_flow_status(s, false));
+        let latency_ms = self.latency_ms.filter(|&ms| i64::try_from(ms).is_ok());
+
+        Some(Self {
+            id: parsed_id.hyphenated().to_string(),
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+            domain,
+            uploaded: self.uploaded,
+            downloaded: self.downloaded,
+            route,
+            rule,
+            policy,
+            outbound,
+            network,
+            status,
+            latency_ms,
+        })
+    }
+}
+
+fn sanitize_diagnostic_domain(raw: &str) -> Option<String> {
+    use std::net::IpAddr;
+
+    if raw.is_empty() || !raw.is_ascii() {
+        return None;
+    }
+    if raw.bytes().any(|b| {
+        b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b':' | b'/' | b'?' | b'#' | b'@' | b'%' | b'\\' | b'[' | b']'
+            )
+    }) {
+        return None;
+    }
+
+    let lowered = raw.to_ascii_lowercase();
+    let trimmed = lowered.strip_suffix('.').unwrap_or(&lowered);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+
+    let mut has_alpha = false;
+    let mut all_numeric_or_hex = true;
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return None;
+        }
+        let is_hex_num = label
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let is_dec_num = label.bytes().all(|b| b.is_ascii_digit());
+        if !is_hex_num && !is_dec_num {
+            all_numeric_or_hex = false;
+        }
+        for b in label.bytes() {
+            if b.is_ascii_lowercase() {
+                has_alpha = true;
+            } else if !b.is_ascii_digit() && b != b'-' {
+                return None;
+            }
+        }
+    }
+
+    if !has_alpha || all_numeric_or_hex {
+        return None;
+    }
+
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_diagnostic_route(raw: &[String]) -> Option<Vec<String>> {
+    if raw.len() > MAX_DIAGNOSTIC_ROUTE_HOPS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for label in raw {
+        if label.chars().any(char::is_control) || label.contains("://") || label.contains('@') {
+            return None;
+        }
+        let cleaned = label.trim();
+        if cleaned.is_empty() || cleaned.chars().count() > MAX_DIAGNOSTIC_ROUTE_LABEL_CHARS {
+            return None;
+        }
+        if is_ip_or_socket_literal(cleaned) {
+            return None;
+        }
+        out.push(cleaned.to_owned());
+    }
+    Some(out)
+}
+
+/// Request sent to `dingo_host_request` (ObjC host bridge).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRequest {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yaml: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+impl HostRequest {
+    pub fn status(diagnostics: bool) -> Self {
+        Self {
+            action: "status".to_owned(),
+            yaml: None,
+            revision: None,
+            diagnostics: Some(diagnostics),
+            expires_at: None,
+        }
+    }
+
+    pub fn status_with_renewal(
+        diagnostics: bool,
+        revision: Option<u64>,
+        expires_at: Option<u64>,
+    ) -> Self {
+        let (rev, exp) = match (revision, expires_at) {
+            (Some(r), Some(e)) if r > 0 && e > 0 => (Some(r), Some(e)),
+            _ => (None, None),
+        };
+        Self {
+            action: "status".to_owned(),
+            yaml: None,
+            revision: rev,
+            diagnostics: Some(diagnostics),
+            expires_at: exp,
+        }
+    }
+
+    pub fn connect(yaml: String, revision: u64, diagnostics: bool, expires_at: u64) -> Self {
+        Self {
+            action: "connect".to_owned(),
+            yaml: Some(yaml),
+            revision: Some(revision),
+            diagnostics: Some(diagnostics),
+            expires_at: (expires_at > 0).then_some(expires_at),
+        }
+    }
+
+    pub fn disconnect() -> Self {
+        Self {
+            action: "disconnect".to_owned(),
+            yaml: None,
+            revision: None,
+            diagnostics: None,
+            expires_at: None,
+        }
+    }
+
+    pub fn reload(yaml: String, revision: u64, diagnostics: bool, expires_at: u64) -> Self {
+        Self {
+            action: "reload".to_owned(),
+            yaml: Some(yaml),
+            revision: Some(revision),
+            diagnostics: Some(diagnostics),
+            expires_at: (expires_at > 0).then_some(expires_at),
+        }
+    }
+}
+
+fn deserialize_diagnostic_connections<'de, D>(
+    deserializer: D,
+) -> Result<Vec<DiagnosticConnection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_items: Vec<serde_json::Value> = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        if let Ok(parsed) = serde_json::from_value::<DiagnosticConnection>(item)
+            && let Some(clean) = parsed.sanitize()
+        {
+            out.push(clean);
+        }
+    }
+    Ok(out)
+}
+
+fn deserialize_flow_rows<'de, D>(deserializer: D) -> Result<Vec<FlowRow>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_items: Vec<serde_json::Value> =
+        Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let mut out = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        if let Ok(parsed) = serde_json::from_value::<FlowRow>(item)
+            && let Some(clean) = parsed.sanitize()
+        {
+            out.push(clean);
+        }
+    }
+    Ok(out)
+}
+
+/// Response returned by `dingo_host_request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResponse {
+    pub state: TunnelState,
+    #[serde(default)]
+    pub uploaded: u64,
+    #[serde(default)]
+    pub downloaded: u64,
+    #[serde(default)]
+    pub connected_at: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, deserialize_with = "deserialize_diagnostic_connections")]
+    pub connections: Vec<DiagnosticConnection>,
+    #[serde(default)]
+    pub active_tcp: u64,
+    #[serde(default, deserialize_with = "deserialize_flow_rows")]
+    pub flows: Vec<FlowRow>,
+    #[serde(default)]
+    pub partial: bool,
+}
+
+impl Default for HostResponse {
+    fn default() -> Self {
+        Self {
+            state: TunnelState::Disconnected,
+            uploaded: 0,
+            downloaded: 0,
+            connected_at: None,
+            error: None,
+            revision: 0,
+            connections: Vec::new(),
+            active_tcp: 0,
+            flows: Vec::new(),
+            partial: false,
+        }
+    }
+}
+
+impl HostResponse {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            state: TunnelState::Error,
+            uploaded: 0,
+            downloaded: 0,
+            connected_at: None,
+            error: Some(message.into()),
+            revision: 0,
+            connections: Vec::new(),
+            active_tcp: 0,
+            flows: Vec::new(),
+            partial: false,
+        }
+    }
+}
+
+/// Verified cloud-managed tunnel profile kept in memory / secure storage.
+///
+/// Intentionally does not print `yaml` in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedConfig {
+    pub revision: u64,
+    pub expires_at: u64,
+    pub device_id: String,
+    pub yaml: String,
+    pub signature: String,
+}
+
+impl std::fmt::Debug for VerifiedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedConfig")
+            .field("revision", &self.revision)
+            .field("expires_at", &self.expires_at)
+            .field("device_id", &self.device_id)
+            .field("yaml_bytes", &self.yaml.len())
+            .finish()
+    }
+}
+
+/// Aggregate interval report queued and posted to `POST /v1/reports` when opt-in reporting is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficReport {
+    pub id: String,
+    pub revision: u64,
+    pub started_at: u64,
+    pub ended_at: u64,
+    pub uploaded: u64,
+    pub downloaded: u64,
+}
+
+/// Wire request for `POST /v1/login`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginApiRequest {
+    pub email: String,
+    pub password: String,
+    pub device_id: String,
+}
+
+/// Wire response for `POST /v1/login`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginApiResponse {
+    pub token: String,
+    pub account: String,
+}
+
+/// Wire response for `GET /v1/config`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigApiResponse {
+    pub revision: u64,
+    pub expires_at: i64,
+    pub device_id: String,
+    pub yaml: String,
+    pub signature: String,
+}
+
+/// Wire error body returned by the server (`{"error": "..."}`).
+#[derive(Debug, Deserialize)]
+pub struct ApiErrorBody {
+    pub error: Option<String>,
+}
