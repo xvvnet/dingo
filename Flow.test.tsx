@@ -866,11 +866,12 @@ const SEL = {
   metric: (id: string) => `id:flow-metric-${id}`,
 } as const;
 
-async function mount(rows: Row[], opts: { partial?: boolean; width?: number; height?: number; colorScheme?: "light" | "dark"; locale?: string } = {}) {
+async function mount(rows: Row[], opts: { partial?: boolean; width?: number; height?: number; colorScheme?: "light" | "dark"; locale?: string; time?: number } = {}) {
   const store = new Map<string, string>([["flow-test", JSON.stringify({ flows: rows, partial: opts.partial === true })]]);
   const app = await open("./src/flow/harness.tsx", {
     platform: "macos",
     locale: opts.locale ?? "zh-CN",
+    clock: opts.time === undefined ? null : { time: opts.time },
     width: opts.width ?? 800,
     height: opts.height ?? 580,
     colorScheme: opts.colorScheme ?? "light",
@@ -1092,17 +1093,16 @@ describe("app", () => {
   });
 
   test("ranges and the dimension chooser", async () => {
-    const now = Date.now();
-    const rows = synthetic(now, { rows: 800, maxAge: 3 * 3600_000 });
+    const rows = synthetic(NOW, { rows: 800, maxAge: 3 * 3600_000 });
     expect(RANGES.length).toBe(3);
     const items = normalize(rows);
-    const { app } = await mount(rows);
+    const { app } = await mount(rows, { time: NOW });
     expect(app.count("id:flow-range-24h")).toBe(0);
     expect(app.count("id:flow-range-1h")).toBe(0);
     expect(app.count("id:flow-range-all")).toBe(0);
     for (const r of RANGES) {
       await app.press(SEL.range(r.id));
-      const ps = pool(items, Date.now(), r.ms, "");
+      const ps = pool(items, NOW, r.ms, "");
       expect(app.texts()).toContain(summaryOf(sum(ps.map((i) => i.bytes)), sum(ps.map((i) => i.count))));
       expect(app.accessibility(SEL.range(r.id))?.selected).toBe(true);
     }
