@@ -18,7 +18,8 @@ export type SetupProblem = "setup.badLink" | "setup.badUrl" | "setup.insecureUrl
 export type Pending = ({ kind: "set" } & Server) | { kind: "reset" };
 
 const MAX_URL = 2048;
-const LINK_PREFIX = "dingo://setup?";
+// Windows' Shell may hand the link over as `dingo://setup/?...`; both forms are the same link.
+const LINK_PREFIXES = ["dingo://setup?", "dingo://setup/?"];
 
 function loopback(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, "");
@@ -51,9 +52,10 @@ export function checkKey(input: string): string | null {
 /** Reads a whole setup link, or null when it is anything else (extra or repeated fields included). */
 export function parseLink(input: string): { server: Server } | { problem: SetupProblem } {
   const text = input.trim();
-  if (text.slice(0, LINK_PREFIX.length).toLowerCase() !== LINK_PREFIX || text.length > MAX_URL * 2) return { problem: "setup.badLink" };
+  const prefix = LINK_PREFIXES.find((p) => text.slice(0, p.length).toLowerCase() === p);
+  if (prefix === undefined || text.length > MAX_URL * 2) return { problem: "setup.badLink" };
   const fields = new Map<string, string>();
-  for (const part of text.slice(LINK_PREFIX.length).split("&")) {
+  for (const part of text.slice(prefix.length).split("&")) {
     const at = part.indexOf("=");
     if (at <= 0) return { problem: "setup.badLink" };
     const name = part.slice(0, at);

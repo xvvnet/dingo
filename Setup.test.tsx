@@ -110,6 +110,24 @@ describe("checking what the user gives", () => {
     });
   });
 
+  test("a link with the trailing slash Windows' Shell adds is the same link", () => {
+    const slashed = `dingo://setup/?url=${encodeURIComponent("https://a.example")}&key=${encodeURIComponent(KEY_A)}`;
+    expect(parseLink(slashed)).toEqual({ server: { url: "https://a.example", key: KEY_A } });
+    expect(parseLink(slashed.replace("dingo://setup/", "DINGO://SETUP/"))).toEqual({ server: { url: "https://a.example", key: KEY_A } });
+    for (const text of [
+      `${slashed}&token=secret`,
+      `${slashed}&url=https%3A%2F%2Fb.example`,
+      `dingo://setup//?url=${encodeURIComponent("https://a.example")}&key=${encodeURIComponent(KEY_A)}`,
+      `dingo://setup/x?url=${encodeURIComponent("https://a.example")}&key=${encodeURIComponent(KEY_A)}`,
+      `dingo://setup/?url=${encodeURIComponent("https://a.example")}`,
+    ]) {
+      expect(parseLink(text)).toEqual({ problem: "setup.badLink" });
+    }
+    expect(parseLink(`dingo://setup/?url=${encodeURIComponent("http://vpn.example.net")}&key=${encodeURIComponent(KEY_A)}`)).toEqual({
+      problem: "setup.insecureUrl",
+    });
+  });
+
   test("anything else in a link is refused", () => {
     const bad = [
       `${link("https://a.example", KEY_A)}&token=secret`,
