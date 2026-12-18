@@ -3,8 +3,8 @@
   "nsh": "^0.10.0",
   "icon": "assets/dingo.svg",
   "id": "net.xvv.dingo",
-  "version": "1.4.3",
-  "build": 10,
+  "version": "1.5.0",
+  "build": 11,
   "schemes": ["dingo"],
   "dependencies": {
     "dingo-native": {
