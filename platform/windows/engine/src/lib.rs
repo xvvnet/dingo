@@ -370,15 +370,15 @@ impl Engine {
 
         // Re-check physical uplink in case the host switched Ethernet <-> Wi-Fi.
         let mut candidate_binding = None;
-        if let Ok(detected) = win_net::detect_physical_default_interface() {
-            if detected != running.outbound_guard.interface() {
-                match meow_common::install_outbound_interface(&detected) {
-                    Ok(guard) => candidate_binding = Some(guard),
-                    Err(e) => {
-                        tracing::warn!(
-                            "failed to pre-install updated uplink '{detected}' during reload: {e}"
-                        );
-                    }
+        if let Ok(detected) = win_net::detect_physical_default_interface()
+            && detected != running.outbound_guard.interface()
+        {
+            match meow_common::install_outbound_interface(&detected) {
+                Ok(guard) => candidate_binding = Some(guard),
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to pre-install updated uplink '{detected}' during reload: {e}"
+                    );
                 }
             }
         }
@@ -386,14 +386,18 @@ impl Engine {
         let old_ipv6 = running.core.ipv6;
         let new_ipv6 = sanitized.ipv6;
 
-        running
-            .runtime
-            .block_on(running.core.reload(sanitized, diagnostics))?;
-
         if old_ipv6 != new_ipv6 {
-            if let Err(err) = running.tun.reconfigure_ipv6(new_ipv6) {
-                return Err(err);
+            running.tun.reconfigure_ipv6(new_ipv6)?;
+        }
+
+        if let Err(err) = running
+            .runtime
+            .block_on(running.core.reload(sanitized, diagnostics))
+        {
+            if old_ipv6 != new_ipv6 {
+                let _ = running.tun.reconfigure_ipv6(old_ipv6);
             }
+            return Err(err);
         }
 
         if let Some(new_guard) = candidate_binding {

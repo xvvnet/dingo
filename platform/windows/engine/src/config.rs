@@ -347,12 +347,12 @@ fn sanitize_proxies(
         // Reject control characters in any top-level string scalar except we
         // avoid printing values to prevent secret leakage.
         for (k, v) in &map {
-            if let Some(s) = v.as_str() {
-                if s.len() > MAX_URL_BYTES || s.chars().any(char::is_control) {
-                    return Err(format!(
-                        "proxies[{idx}].{k} exceeds length limit or contains control characters"
-                    ));
-                }
+            if let Some(s) = v.as_str()
+                && (s.len() > MAX_URL_BYTES || s.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "proxies[{idx}].{k} exceeds length limit or contains control characters"
+                ));
             }
         }
 
@@ -636,14 +636,14 @@ fn sanitize_rules(
 
         // Ensure RULE-SET references an inline/http provider declared in this config.
         let mut parts = trimmed.split(',');
-        if let (Some(rtype), Some(payload)) = (parts.next(), parts.next()) {
-            if rtype.trim().eq_ignore_ascii_case("RULE-SET") {
-                let set_name = payload.trim();
-                if !provider_names.contains(set_name) {
-                    return Err(format!(
-                        "rules[{idx}] references undeclared RULE-SET '{set_name}'"
-                    ));
-                }
+        if let (Some(rtype), Some(payload)) = (parts.next(), parts.next())
+            && rtype.trim().eq_ignore_ascii_case("RULE-SET")
+        {
+            let set_name = payload.trim();
+            if !provider_names.contains(set_name) {
+                return Err(format!(
+                    "rules[{idx}] references undeclared RULE-SET '{set_name}'"
+                ));
             }
         }
         out.push(trimmed.to_string());

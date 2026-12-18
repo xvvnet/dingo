@@ -101,7 +101,7 @@ mod windows_impl {
     const PROTECTED_ADMIN_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
     fn to_wide(s: &OsStr) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+        s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
     fn is_non_reparse_regular_file(path: &Path) -> bool {
@@ -378,11 +378,11 @@ mod windows_impl {
                 guard.clear_all();
                 return Err(e);
             }
-            if ipv6 {
-                if let Err(e) = guard.install_nets(&ipv6_split_routes(), true) {
-                    guard.clear_all();
-                    return Err(e);
-                }
+            if ipv6
+                && let Err(e) = guard.install_nets(&ipv6_split_routes(), true)
+            {
+                guard.clear_all();
+                return Err(e);
             }
             Ok(guard)
         }
@@ -535,23 +535,23 @@ mod windows_impl {
 
     fn rollback(index: u32, undo: &[FamilyUndo]) {
         for entry in undo {
-            if let Some(ip) = entry.added {
-                if let Err(e) = delete_added(index, ip) {
-                    warn!("rollback failed removing {ip} on interface {index}: {e}");
-                }
+            if let Some(ip) = entry.added
+                && let Err(e) = delete_added(index, ip)
+            {
+                warn!("rollback failed removing {ip} on interface {index}: {e}");
             }
             for row in &entry.previous {
                 let Some(ip) = row_ip(row) else { continue };
-                if let Err(e) = restore_row(row) {
-                    if e.raw_os_error() != Some(ERROR_OBJECT_ALREADY_EXISTS as i32) {
-                        warn!("rollback failed restoring {ip} on interface {index}: {e}");
-                    }
+                if let Err(e) = restore_row(row)
+                    && e.raw_os_error() != Some(ERROR_OBJECT_ALREADY_EXISTS as i32)
+                {
+                    warn!("rollback failed restoring {ip} on interface {index}: {e}");
                 }
             }
-            if let Some(transmits) = entry.old_transmits {
-                if let Err(e) = set_dad_transmits(index, entry.family, transmits) {
-                    warn!("rollback failed restoring DAD on interface {index}: {e}");
-                }
+            if let Some(transmits) = entry.old_transmits
+                && let Err(e) = set_dad_transmits(index, entry.family, transmits)
+            {
+                warn!("rollback failed restoring DAD on interface {index}: {e}");
             }
         }
     }
@@ -605,8 +605,8 @@ mod windows_impl {
                 row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
             }
             IpAddr::V6(ip) => {
-                row.Address.Ipv6.sin_family = AF_INET6;
-                row.Address.Ipv6.sin_addr.u.Byte = ip.octets();
+                row.Address.Ipv6.sin6_family = AF_INET6;
+                row.Address.Ipv6.sin6_addr.u.Byte = ip.octets();
             }
         }
         // SAFETY: `row` carries InterfaceIndex and Address.
@@ -632,8 +632,8 @@ mod windows_impl {
                 row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
             }
             IpAddr::V6(ip) => {
-                row.Address.Ipv6.sin_family = AF_INET6;
-                row.Address.Ipv6.sin_addr.u.Byte = ip.octets();
+                row.Address.Ipv6.sin6_family = AF_INET6;
+                row.Address.Ipv6.sin6_addr.u.Byte = ip.octets();
             }
         }
         // SAFETY: `row` is initialized above.
@@ -740,7 +740,7 @@ mod windows_impl {
                 AF_INET => Some(IpAddr::from(
                     row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
                 )),
-                AF_INET6 => Some(IpAddr::from(row.Address.Ipv6.sin_addr.u.Byte)),
+                AF_INET6 => Some(IpAddr::from(row.Address.Ipv6.sin6_addr.u.Byte)),
                 _ => None,
             }
         }

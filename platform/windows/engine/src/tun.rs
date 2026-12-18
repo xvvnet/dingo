@@ -365,14 +365,13 @@ pub(crate) async fn run_udp_loop(
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn evict_udp_lru(flows: &mut HashMap<UdpFlowKey, UdpFlowEntry>) {
     flows.retain(|_, e| !e.tx.is_closed());
-    if flows.len() >= MAX_UDP_FLOWS {
-        if let Some(victim) = flows
+    if flows.len() >= MAX_UDP_FLOWS
+        && let Some(victim) = flows
             .iter()
             .min_by_key(|(_, e)| e.last_activity.load(Ordering::Relaxed))
             .map(|(k, _)| *k)
-        {
-            flows.remove(&victim);
-        }
+    {
+        flows.remove(&victim);
     }
 }
 
@@ -563,7 +562,7 @@ mod windows_tun {
     use tokio::sync::{Semaphore, oneshot, watch};
     use tokio::task::{AbortHandle, JoinHandle};
     use tokio::time::timeout;
-    use tracing::{error, info, warn};
+    use tracing::{debug, error, info, warn};
 
     use super::{
         CORE_TEARDOWN_TIMEOUT, MAX_TUN_TCP_CONNECTIONS, PREVIOUS_CORE, dispatch_tcp_flow,
@@ -571,7 +570,7 @@ mod windows_tun {
     };
     use crate::dns_hijack::TCP_HIJACK_IN_FLIGHT;
     use crate::routing::{
-        DINGO_ADAPTER_NAME, DINGO_TUN_IPV4, DINGO_TUN_IPV6, DINGO_TUN_MTU, TunNets,
+        DINGO_ADAPTER_NAME, DINGO_TUN_IPV4, DINGO_TUN_IPV6, DINGO_TUN_MTU, TunNets, is_looping_dst,
     };
     use crate::stats::TelemetryHub;
     use crate::win_net::{self, RouteGuard};
@@ -595,12 +594,21 @@ mod windows_tun {
         /// during `Engine::reload` without dropping the Wintun adapter.
         pub fn reconfigure_ipv6(&self, enable_ipv6: bool) -> Result<(), String> {
             let v6_addr = enable_ipv6.then_some(DINGO_TUN_IPV6);
-            win_net::configure_addresses(self.if_index, DINGO_TUN_IPV4, v6_addr)
-                .map_err(|e| format!("failed to reconfigure Dingo IPv6 address: {e}"))?;
-            self.routes
-                .lock()
-                .set_ipv6_routes(enable_ipv6)
-                .map_err(|e| format!("failed to update Dingo IPv6 split routes: {e}"))?;
+            if enable_ipv6 {
+                win_net::configure_addresses(self.if_index, DINGO_TUN_IPV4, v6_addr)
+                    .map_err(|e| format!("failed to reconfigure Dingo IPv6 address: {e}"))?;
+                if let Err(e) = self.routes.lock().set_ipv6_routes(true) {
+                    let _ = win_net::configure_addresses(self.if_index, DINGO_TUN_IPV4, None);
+                    return Err(format!("failed to update Dingo IPv6 split routes: {e}"));
+                }
+            } else {
+                self.routes
+                    .lock()
+                    .set_ipv6_routes(false)
+                    .map_err(|e| format!("failed to remove Dingo IPv6 split routes: {e}"))?;
+                win_net::configure_addresses(self.if_index, DINGO_TUN_IPV4, None)
+                    .map_err(|e| format!("failed to clear Dingo IPv6 address: {e}"))?;
+            }
             *self.tun_nets.write() = TunNets::new(enable_ipv6);
             Ok(())
         }
@@ -774,16 +782,15 @@ mod windows_tun {
 
         // Gate lwIP NetStack construction on any previous generation's teardown.
         let mut prev_slot = PREVIOUS_CORE.lock().await;
-        if let Some(mut prev_done) = prev_slot.clone() {
-            if timeout(CORE_TEARDOWN_TIMEOUT, prev_done.wait_for(|done| *done))
+        if let Some(mut prev_done) = prev_slot.clone()
+            && timeout(CORE_TEARDOWN_TIMEOUT, prev_done.wait_for(|done| *done))
                 .await
                 .is_err()
-            {
-                return Err(format!(
-                    "previous lwIP core did not finish teardown within {}s",
-                    CORE_TEARDOWN_TIMEOUT.as_secs()
-                ));
-            }
+        {
+            return Err(format!(
+                "previous lwIP core did not finish teardown within {}s",
+                CORE_TEARDOWN_TIMEOUT.as_secs()
+            ));
         }
         let (stack, mut tcp_listener, udp_socket) =
             NetStack::new().map_err(|e| format!("failed to initialize lwIP netstack: {e}"))?;
@@ -842,6 +849,14 @@ mod windows_tun {
             tokio::select! {
                 accepted = tcp_listener.next() => match accepted {
                     Some((mut stream, src, dst)) => {
+                        if dst.port() != 53 {
+                            let current_nets = *tun_nets.read();
+                            if is_looping_dst(dst.ip(), current_nets) {
+                                debug!("tun TCP: dropping non-routable/looping dst {dst} (from {src})");
+                                drop(stream);
+                                continue;
+                            }
+                        }
                         let tunnel = tunnel.clone();
                         let tcp_limit = Arc::clone(&tcp_limit);
                         let tcp_dns_permits = Arc::clone(&tcp_dns_permits);
@@ -1093,5 +1108,231 @@ mod tests {
         evict_udp_lru(&mut flows);
         assert_eq!(flows.len(), MAX_UDP_FLOWS - 1);
         assert!(!flows.contains_key(&oldest));
+    }
+
+    fn internet_checksum(data: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let mut i = 0;
+        while i + 1 < data.len() {
+            sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+            i += 2;
+        }
+        if i < data.len() {
+            sum += u32::from(data[i]) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn build_ipv4_udp_packet(
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let total_len = 20 + udp_len;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64; // TTL
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&src_ip);
+        pkt[16..20].copy_from_slice(&dst_ip);
+        let ip_csum = internet_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(payload);
+
+        let mut pseudo = Vec::with_capacity(12 + udp_len as usize);
+        pseudo.extend_from_slice(&src_ip);
+        pseudo.extend_from_slice(&dst_ip);
+        pseudo.push(0);
+        pseudo.push(17);
+        pseudo.extend_from_slice(&udp_len.to_be_bytes());
+        pseudo.extend_from_slice(&pkt[20..]);
+        let udp_csum = match internet_checksum(&pseudo) {
+            0 => 0xffff,
+            c => c,
+        };
+        pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
+        pkt
+    }
+
+    fn build_ipv6_udp_packet(
+        src_ip: [u8; 16],
+        src_port: u16,
+        dst_ip: [u8; 16],
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let mut pkt = vec![0u8; 40 + udp_len as usize];
+        pkt[0] = 0x60; // IPv6
+        pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[6] = 17; // Next Header = UDP
+        pkt[7] = 64; // Hop Limit
+        pkt[8..24].copy_from_slice(&src_ip);
+        pkt[24..40].copy_from_slice(&dst_ip);
+
+        pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[48..].copy_from_slice(payload);
+
+        let mut pseudo = Vec::with_capacity(40 + udp_len as usize);
+        pseudo.extend_from_slice(&src_ip);
+        pseudo.extend_from_slice(&dst_ip);
+        pseudo.extend_from_slice(&u32::from(udp_len).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(&pkt[40..]);
+        let udp_csum = match internet_checksum(&pseudo) {
+            0 => 0xffff,
+            c => c,
+        };
+        pkt[46..48].copy_from_slice(&udp_csum.to_be_bytes());
+        pkt
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lwip_in_memory_hijacks_ipv4_and_ipv6_in_tun_dns_queries() {
+        use futures::SinkExt;
+        use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+        use hickory_proto::rr::{Name, RData, RecordType};
+        use std::net::Ipv4Addr;
+        use std::str::FromStr;
+
+        use crate::routing::{
+            DINGO_TUN_DNS_V4, DINGO_TUN_DNS_V6, DINGO_TUN_IPV4, DINGO_TUN_IPV6,
+        };
+
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::FakeIp,
+            DomainTrie::new(),
+            false,
+            true,
+        );
+        let pool = meow_dns::fakeip::Pool::new(
+            "28.0.0.0/8".parse().unwrap(),
+            Arc::new(meow_dns::fakeip::MemoryStore::new(1024)),
+        )
+        .unwrap();
+        resolver.set_fakeip_v4(Arc::new(pool));
+        resolver.set_fakeip_skipper(meow_dns::fakeip::Skipper::new(
+            &[],
+            meow_dns::fakeip::SkipperMode::BlackList,
+        ));
+        let tunnel = Tunnel::new(Arc::new(resolver));
+        let telemetry = TelemetryHub::new();
+
+        let (stack, _tcp_listener, udp_socket) =
+            lwip::NetStack::new().expect("create in-memory lwIP NetStack");
+        let mut core_done = stack.core_done();
+        let (mut stack_sink, mut stack_stream) = stack.split();
+
+        let tun_nets = Arc::new(RwLock::new(TunNets::new(true)));
+        let udp_task = tokio::spawn(run_udp_loop(
+            tunnel.clone(),
+            udp_socket,
+            tun_nets,
+            telemetry,
+        ));
+
+        // 1. Inject raw IPv4+UDP DNS A query to in-TUN peer DNS 198.18.0.2:53.
+        let mut q4 = Message::new(0x1122, MessageType::Query, OpCode::Query);
+        q4.metadata.recursion_desired = true;
+        q4.add_query(Query::query(
+            Name::from_str("v4-lwip.example.").unwrap(),
+            RecordType::A,
+        ));
+        let pkt4 = build_ipv4_udp_packet(
+            DINGO_TUN_IPV4.addr().octets(),
+            53001,
+            DINGO_TUN_DNS_V4.octets(),
+            53,
+            &q4.to_vec().unwrap(),
+        );
+        stack_sink.send(pkt4).await.expect("inject IPv4 DNS query");
+
+        let egress4 = timeout(Duration::from_secs(5), stack_stream.next())
+            .await
+            .expect("IPv4 DNS reply timed out")
+            .expect("lwIP stream open")
+            .expect("IPv4 packet bytes");
+        assert_eq!(egress4[0] >> 4, 4, "expected IPv4 reply packet");
+        let ihl = ((egress4[0] & 0x0f) as usize) * 4;
+        assert_eq!(egress4[9], 17, "expected UDP protocol");
+        assert_eq!(&egress4[12..16], &DINGO_TUN_DNS_V4.octets());
+        assert_eq!(&egress4[16..20], &DINGO_TUN_IPV4.addr().octets());
+        assert_eq!(u16::from_be_bytes([egress4[ihl], egress4[ihl + 1]]), 53);
+        assert_eq!(
+            u16::from_be_bytes([egress4[ihl + 2], egress4[ihl + 3]]),
+            53001
+        );
+        let resp4 = Message::from_vec(&egress4[ihl + 8..]).expect("valid DNS reply");
+        assert_eq!(resp4.metadata.id, 0x1122);
+        assert_eq!(resp4.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(resp4.answers.len(), 1);
+        let assigned4 = match &resp4.answers[0].data {
+            RData::A(ip) => Ipv4Addr::from(*ip),
+            other => panic!("expected Fake-IP A answer, got {other:?}"),
+        };
+        assert_eq!(assigned4.octets()[0], 28);
+
+        // 2. Inject raw IPv6+UDP DNS A query to in-TUN peer DNS [fd6d:6577::2]:53.
+        let mut q6 = Message::new(0x3344, MessageType::Query, OpCode::Query);
+        q6.metadata.recursion_desired = true;
+        q6.add_query(Query::query(
+            Name::from_str("v6-lwip.example.").unwrap(),
+            RecordType::A,
+        ));
+        let pkt6 = build_ipv6_udp_packet(
+            DINGO_TUN_IPV6.addr().octets(),
+            53002,
+            DINGO_TUN_DNS_V6.octets(),
+            53,
+            &q6.to_vec().unwrap(),
+        );
+        stack_sink.send(pkt6).await.expect("inject IPv6 DNS query");
+
+        let egress6 = timeout(Duration::from_secs(5), stack_stream.next())
+            .await
+            .expect("IPv6 DNS reply timed out")
+            .expect("lwIP stream open")
+            .expect("IPv6 packet bytes");
+        assert_eq!(egress6[0] >> 4, 6, "expected IPv6 reply packet");
+        assert_eq!(egress6[6], 17, "expected UDP next header");
+        assert_eq!(&egress6[8..24], &DINGO_TUN_DNS_V6.octets());
+        assert_eq!(&egress6[24..40], &DINGO_TUN_IPV6.addr().octets());
+        assert_eq!(u16::from_be_bytes([egress6[40], egress6[41]]), 53);
+        assert_eq!(u16::from_be_bytes([egress6[42], egress6[43]]), 53002);
+        let resp6 = Message::from_vec(&egress6[48..]).expect("valid IPv6 DNS reply");
+        assert_eq!(resp6.metadata.id, 0x3344);
+        assert_eq!(resp6.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(resp6.answers.len(), 1);
+        let assigned6 = match &resp6.answers[0].data {
+            RData::A(ip) => Ipv4Addr::from(*ip),
+            other => panic!("expected Fake-IP A answer over IPv6, got {other:?}"),
+        };
+        assert_eq!(assigned6.octets()[0], 28);
+
+        // Clean teardown: drop stack halves + TCP listener + UDP loop, verify core_done.
+        drop(stack_sink);
+        drop(stack_stream);
+        drop(_tcp_listener);
+        udp_task.abort();
+        let _ = udp_task.await;
+        timeout(Duration::from_secs(5), core_done.wait_for(|done| *done))
+            .await
+            .expect("lwIP core_done must signal cleanly after teardown")
+            .expect("watch channel");
     }
 }

@@ -311,6 +311,7 @@ impl TelemetryHub {
     }
 
     /// Record an immediately ended TUN UDP flow (e.g. REJECT rule or failed `dial_udp`).
+    #[allow(clippy::too_many_arguments)]
     pub fn record_immediate_udp_outcome(
         &self,
         tunnel: &Tunnel,
@@ -365,10 +366,10 @@ pub fn is_blocked_proxy(proxy: &dyn ProxyAdapter, metadata: &Metadata) -> bool {
 /// Classify a `meow_common::MeowError` from `dial_udp` or packet I/O into
 /// `FlowStatus::Timeout` or `FlowStatus::Failed`.
 pub fn classify_meow_error(err: &MeowError) -> FlowStatus {
-    if let MeowError::Io(io_err) = err {
-        if io_err.kind() == io::ErrorKind::TimedOut {
-            return FlowStatus::Timeout;
-        }
+    if let MeowError::Io(io_err) = err
+        && io_err.kind() == io::ErrorKind::TimedOut
+    {
+        return FlowStatus::Timeout;
     }
     if is_timeout_error_text(&err.to_string()) {
         FlowStatus::Timeout
@@ -805,11 +806,11 @@ impl DiagnosticsCollector {
             };
             let ended_at = raw_ended_at.max(started_at);
 
-            if let Some(boundary) = self.enabled_since_ms {
-                if started_at < boundary || ended_at < boundary {
-                    self.seen_ids.insert(id);
-                    continue;
-                }
+            if let Some(boundary) = self.enabled_since_ms
+                && (started_at < boundary || ended_at < boundary)
+            {
+                self.seen_ids.insert(id);
+                continue;
             }
 
             let Some(domain) = sanitize_domain(&detail.info.metadata.host)
@@ -862,11 +863,11 @@ impl DiagnosticsCollector {
             };
             let ended_at = raw_ended_at.max(started_at);
 
-            if let Some(boundary) = self.enabled_since_ms {
-                if started_at < boundary || ended_at < boundary {
-                    self.seen_ids.insert(closed.id_str.clone());
-                    continue;
-                }
+            if let Some(boundary) = self.enabled_since_ms
+                && (started_at < boundary || ended_at < boundary)
+            {
+                self.seen_ids.insert(closed.id_str.clone());
+                continue;
             }
 
             let Some(domain) = sanitize_domain(&closed.domain) else {
@@ -1139,10 +1140,10 @@ impl FlowCollector {
         }
 
         for row in udp_active_rows {
-            if let Ok(uuid) = Uuid::parse_str(&row.id) {
-                if self.seen_closed.contains(&uuid.as_u128()) {
-                    continue;
-                }
+            if let Ok(uuid) = Uuid::parse_str(&row.id)
+                && self.seen_closed.contains(&uuid.as_u128())
+            {
+                continue;
             }
             active_rows.push(row.clone());
         }
