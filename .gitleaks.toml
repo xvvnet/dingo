@@ -1,0 +1,23 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fixed, synthetic tunnel controller fixture"
+condition = "AND"
+paths = ['''(^|/)platform/macos/Tests/Dingo(MacOS|Provider)Tests\.m$''']
+regexTarget = "line"
+regexes = ['''"secret: (0123456789abcdef){4}\\n"''']
+
+[[allowlists]]
+description = "CLI stdin redaction test fixture"
+condition = "AND"
+paths = ['''(^|/)server/tests/integration\.rs$''']
+regexTarget = "line"
+regexes = ['''let secret_pw = "ultra-secret-operator-pw-99";''']
+
+[[allowlists]]
+description = "Setup test public key made from sequential bytes 0 through 31"
+condition = "AND"
+paths = ['''(^|/)Setup\.test\.tsx$''']
+regexTarget = "line"
+regexes = ['''const KEY_A = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";''']
