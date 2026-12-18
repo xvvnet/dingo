@@ -153,6 +153,36 @@ fn macos_main_bundle_id() -> Option<String> {
     }
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_path_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -165,6 +195,8 @@ fn sanitize_path_component(raw: &str) -> String {
     let trimmed = out.trim_matches('.');
     if trimmed.is_empty() {
         DEFAULT_BUNDLE_ID.to_owned()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_owned()
     }
@@ -261,22 +293,19 @@ impl FileStateStore {
 
     /// Resolve the base app data directory, preferring `DINGO_DATA_DIR`, then an engine-thread
     /// `nsh_data_dir` captured before offloading work, then platform data dir + bundle ID.
+    ///
+    /// On Windows, uses `%LOCALAPPDATA%` (`dirs::data_local_dir`) rather than roaming `%APPDATA%`
+    /// so machine-bound device IDs and DPAPI-protected secrets stay local to the user profile.
     pub fn default_app_dir_with_nsh(nsh_data_dir: Option<PathBuf>) -> PathBuf {
-        if let Ok(override_dir) = std::env::var("DINGO_DATA_DIR")
-            && !override_dir.trim().is_empty()
-        {
-            return PathBuf::from(override_dir);
-        }
-
-        if let Some(nsh_dir) = nsh_data_dir {
-            return nsh_dir;
-        }
-
-        if let Some(base) = dirs::data_dir() {
-            return base.join(sanitize_path_component(&resolve_bundle_id()));
-        }
-
-        std::env::temp_dir().join("dingo-native")
+        let override_dir = std::env::var("DINGO_DATA_DIR").ok();
+        resolve_app_dir(
+            override_dir.as_deref(),
+            nsh_data_dir,
+            dirs::data_local_dir(),
+            dirs::data_dir(),
+            &resolve_bundle_id(),
+            cfg!(target_os = "windows"),
+        )
     }
 
     pub fn default_app_dir() -> PathBuf {
@@ -487,8 +516,337 @@ impl SecretStore for KeychainSecretStore {
     }
 }
 
-/// File-backed private secret store for non-macOS platforms or isolated test directories
-/// (`DINGO_DATA_DIR` / `FileSecretStore`) so tests never touch the user's macOS Keychain.
+/// Windows DPAPI user-protected secret store.
+///
+/// Encrypts both the device bearer token (`token.dpapi`) and the full signed `VerifiedConfig`
+/// (`verified-config.dpapi`) with `CryptProtectData` scoped to the current Windows user
+/// (`CRYPTPROTECT_UI_FORBIDDEN`, no machine-wide flag and no plaintext fallback) and bound with
+/// per-scope, per-item domain-separation entropy.
+#[cfg(target_os = "windows")]
+pub struct DpapiSecretStore {
+    inner: dpapi::SealedSecretStore<dpapi::DpapiProtector>,
+}
+
+#[cfg(target_os = "windows")]
+impl DpapiSecretStore {
+    pub fn new(dir: PathBuf, scope: &StorageScope) -> Self {
+        Self {
+            inner: dpapi::SealedSecretStore::new(dir, scope, dpapi::DpapiProtector),
+        }
+    }
+
+    pub fn new_scoped(base_dir: PathBuf, scope: &StorageScope) -> Self {
+        Self::new(scope.scoped_dir(&base_dir), scope)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl SecretStore for DpapiSecretStore {
+    fn get_token(&self) -> Result<Option<String>, String> {
+        self.inner.get_token()
+    }
+
+    fn set_token(&self, token: &str) -> Result<(), String> {
+        self.inner.set_token(token)
+    }
+
+    fn delete_token(&self) -> Result<(), String> {
+        self.inner.delete_token()
+    }
+
+    fn get_config(&self) -> Result<Option<VerifiedConfig>, String> {
+        self.inner.get_config()
+    }
+
+    fn set_config(&self, config: &VerifiedConfig) -> Result<(), String> {
+        self.inner.set_config(config)
+    }
+
+    fn delete_config(&self) -> Result<(), String> {
+        self.inner.delete_config()
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+mod dpapi {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use zeroize::Zeroize;
+
+    use super::{
+        CONFIG_KEY, SecretStore, StorageScope, TOKEN_KEY, VerifiedConfig, atomic_write_private,
+        remove_file_if_exists,
+    };
+
+    const MAX_SEALED_TOKEN_BYTES: u64 = 64 * 1024;
+    // Allow 4 MiB YAML + JSON escaping + signature + DPAPI envelope overhead.
+    const MAX_SEALED_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+
+    pub(super) trait SecretProtector: Send + Sync {
+        fn protect(&self, plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String>;
+        fn unprotect(&self, ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String>;
+    }
+
+    pub(super) fn item_entropy(scope: &StorageScope, kind: &str) -> Vec<u8> {
+        format!("dingo-dpapi-v1:{}:{}:{kind}", scope.bundle_id(), scope.scope_tag()).into_bytes()
+    }
+
+    pub(super) struct SealedSecretStore<P> {
+        dir: PathBuf,
+        token_entropy: Vec<u8>,
+        config_entropy: Vec<u8>,
+        protector: P,
+    }
+
+    impl<P: SecretProtector> SealedSecretStore<P> {
+        pub(super) fn new(dir: PathBuf, scope: &StorageScope, protector: P) -> Self {
+            Self {
+                dir,
+                token_entropy: item_entropy(scope, TOKEN_KEY),
+                config_entropy: item_entropy(scope, CONFIG_KEY),
+                protector,
+            }
+        }
+
+        pub(super) fn token_path(&self) -> PathBuf {
+            self.dir.join("token.dpapi")
+        }
+
+        pub(super) fn config_path(&self) -> PathBuf {
+            self.dir.join("verified-config.dpapi")
+        }
+
+        fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("Failed to inspect stored secret: {e}")),
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err("Stored secret must be a regular file.".to_owned());
+            }
+            if meta.len() > max_bytes {
+                return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+            }
+            fs::read(path)
+                .map(Some)
+                .map_err(|e| format!("Failed to read stored secret: {e}"))
+        }
+    }
+
+    impl<P: SecretProtector> SecretStore for SealedSecretStore<P> {
+        fn get_token(&self) -> Result<Option<String>, String> {
+            let Some(ciphertext) = Self::read_bounded(&self.token_path(), MAX_SEALED_TOKEN_BYTES)?
+            else {
+                return Ok(None);
+            };
+            let mut plaintext = self.protector.unprotect(&ciphertext, &self.token_entropy)?;
+            let parsed = String::from_utf8(plaintext.clone())
+                .map_err(|_| "Stored device token is not valid UTF-8.".to_owned());
+            plaintext.zeroize();
+            parsed.map(|t| if t.trim().is_empty() { None } else { Some(t) })
+        }
+
+        fn set_token(&self, token: &str) -> Result<(), String> {
+            if token.len() as u64 > MAX_SEALED_TOKEN_BYTES {
+                return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+            }
+            let ciphertext = self
+                .protector
+                .protect(token.as_bytes(), &self.token_entropy)?;
+            atomic_write_private(&self.token_path(), &ciphertext)
+        }
+
+        fn delete_token(&self) -> Result<(), String> {
+            remove_file_if_exists(&self.token_path())
+        }
+
+        fn get_config(&self) -> Result<Option<VerifiedConfig>, String> {
+            let Some(ciphertext) =
+                Self::read_bounded(&self.config_path(), MAX_SEALED_CONFIG_BYTES)?
+            else {
+                return Ok(None);
+            };
+            let mut plaintext = self.protector.unprotect(&ciphertext, &self.config_entropy)?;
+            let parsed = serde_json::from_slice::<VerifiedConfig>(&plaintext).map_err(|e| {
+                format!("Failed to parse cached configuration from secure storage: {e}")
+            });
+            plaintext.zeroize();
+            parsed.map(Some)
+        }
+
+        fn set_config(&self, config: &VerifiedConfig) -> Result<(), String> {
+            let mut plaintext = serde_json::to_vec(config)
+                .map_err(|e| format!("Failed to serialize verified configuration: {e}"))?;
+            if plaintext.len() as u64 > MAX_SEALED_CONFIG_BYTES {
+                plaintext.zeroize();
+                return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+            }
+            let protected = self.protector.protect(&plaintext, &self.config_entropy);
+            plaintext.zeroize();
+            let ciphertext = protected?;
+            atomic_write_private(&self.config_path(), &ciphertext)
+        }
+
+        fn delete_config(&self) -> Result<(), String> {
+            remove_file_if_exists(&self.config_path())
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) struct DpapiProtector;
+
+    #[cfg(target_os = "windows")]
+    impl SecretProtector for DpapiProtector {
+        fn protect(&self, plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+            use std::ptr::{null, null_mut};
+
+            use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+            use windows_sys::Win32::Security::Cryptography::{
+                CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+            };
+
+            let in_len = u32::try_from(plaintext.len())
+                .map_err(|_| "Stored secret is too large to encrypt with Windows DPAPI.")?;
+            let entropy_len = u32::try_from(entropy.len())
+                .map_err(|_| "Stored secret is too large to encrypt with Windows DPAPI.")?;
+
+            let in_blob = CRYPT_INTEGER_BLOB {
+                cbData: in_len,
+                pbData: plaintext.as_ptr().cast_mut(),
+            };
+            let entropy_blob = CRYPT_INTEGER_BLOB {
+                cbData: entropy_len,
+                pbData: entropy.as_ptr().cast_mut(),
+            };
+            let mut out_blob = CRYPT_INTEGER_BLOB {
+                cbData: 0,
+                pbData: null_mut(),
+            };
+
+            // SAFETY: Input/entropy blobs are read-only for the duration of the call; flags omit
+            // `CRYPTPROTECT_LOCAL_MACHINE` so data is bound to the current Windows user.
+            let ok = unsafe {
+                CryptProtectData(
+                    &in_blob,
+                    null(),
+                    &entropy_blob,
+                    null(),
+                    null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+            };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                let detail = std::io::Error::from_raw_os_error(code as i32);
+                return Err(format!(
+                    "Failed to protect secret with Windows DPAPI (error {code}): {detail}"
+                ));
+            }
+            if out_blob.cbData > 0 && out_blob.pbData.is_null() {
+                return Err(
+                    "Failed to protect secret with Windows DPAPI (error 0): empty output buffer"
+                        .to_owned(),
+                );
+            }
+
+            let result = if out_blob.cbData == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes allocated by DPAPI.
+                unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
+                    .to_vec()
+            };
+            if !out_blob.pbData.is_null() {
+                // SAFETY: `out_blob.pbData` was allocated by `CryptProtectData` and freed via `LocalFree`.
+                unsafe {
+                    let _ = LocalFree(out_blob.pbData.cast());
+                }
+            }
+            Ok(result)
+        }
+
+        fn unprotect(&self, ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+            use std::ptr::{null, null_mut};
+
+            use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+            use windows_sys::Win32::Security::Cryptography::{
+                CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+            };
+
+            let in_len = u32::try_from(ciphertext.len())
+                .map_err(|_| "Stored secret exceeds the maximum allowed size.")?;
+            let entropy_len = u32::try_from(entropy.len())
+                .map_err(|_| "Stored secret exceeds the maximum allowed size.")?;
+
+            let in_blob = CRYPT_INTEGER_BLOB {
+                cbData: in_len,
+                pbData: ciphertext.as_ptr().cast_mut(),
+            };
+            let entropy_blob = CRYPT_INTEGER_BLOB {
+                cbData: entropy_len,
+                pbData: entropy.as_ptr().cast_mut(),
+            };
+            let mut out_blob = CRYPT_INTEGER_BLOB {
+                cbData: 0,
+                pbData: null_mut(),
+            };
+
+            // SAFETY: Input/entropy blobs are read-only for the duration of the call;
+            // `ppszDataDescr` is NULL so no description string is allocated.
+            let ok = unsafe {
+                CryptUnprotectData(
+                    &in_blob,
+                    null_mut(),
+                    &entropy_blob,
+                    null(),
+                    null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+            };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                let detail = std::io::Error::from_raw_os_error(code as i32);
+                return Err(format!(
+                    "Failed to decrypt secret with Windows DPAPI (error {code}): {detail}"
+                ));
+            }
+            if out_blob.cbData > 0 && out_blob.pbData.is_null() {
+                return Err(
+                    "Failed to decrypt secret with Windows DPAPI (error 0): empty output buffer"
+                        .to_owned(),
+                );
+            }
+
+            let result = if out_blob.cbData == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes; scrub before freeing.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize)
+                }
+                .to_vec();
+                unsafe {
+                    std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+                }
+                bytes
+            };
+            if !out_blob.pbData.is_null() {
+                // SAFETY: `out_blob.pbData` was allocated by `CryptUnprotectData` and freed via `LocalFree`.
+                unsafe {
+                    let _ = LocalFree(out_blob.pbData.cast());
+                }
+            }
+            Ok(result)
+        }
+    }
+}
+
+/// File-backed private secret store for non-macOS/non-Windows platforms or isolated macOS test
+/// directories (`DINGO_DATA_DIR` / `FileSecretStore`) so tests never touch the user's macOS Keychain.
 pub struct FileSecretStore {
     dir: PathBuf,
 }
@@ -853,26 +1211,69 @@ impl OperatorOverrideStore for MemoryOperatorOverrideStore {
 /// Build the default platform secret store, isolated by bundle ID and operator
 /// `(endpoint + Ed25519 public key)`.
 ///
-/// Uses macOS Keychain by default on macOS. If `DINGO_DATA_DIR` is explicitly set (for example,
-/// during automated local integration tests), uses a scoped private 0600 file inside
-/// `DINGO_DATA_DIR` so local test harnesses never touch the user's real Keychain.
+/// - On macOS, uses Keychain by default; if `DINGO_DATA_DIR` is explicitly set (for example,
+///   during automated local integration tests), uses a scoped private 0600 file inside
+///   `DINGO_DATA_DIR` so local test harnesses never touch the user's real Keychain.
+/// - On Windows, always uses `DpapiSecretStore` inside the scoped `data_dir` (current-user
+///   DPAPI with `CRYPTPROTECT_UI_FORBIDDEN`, no global credential store or UI prompts).
+/// - On other platforms (e.g. Linux), uses a scoped private 0600 file store.
 pub fn default_secret_store(data_dir: PathBuf, scope: StorageScope) -> Box<dyn SecretStore> {
-    if std::env::var("DINGO_DATA_DIR")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
+    #[cfg(target_os = "windows")]
     {
-        return Box::new(FileSecretStore::new_scoped(data_dir, &scope));
+        Box::new(DpapiSecretStore::new_scoped(data_dir, &scope))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     {
-        Box::new(KeychainSecretStore::new(data_dir, scope))
+        if std::env::var("DINGO_DATA_DIR")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Box::new(FileSecretStore::new_scoped(data_dir, &scope));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            Box::new(KeychainSecretStore::new(data_dir, scope))
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            Box::new(FileSecretStore::new_scoped(data_dir, &scope))
+        }
+    }
+}
+
+fn resolve_app_dir(
+    override_dir: Option<&str>,
+    nsh_data_dir: Option<PathBuf>,
+    local_data_dir: Option<PathBuf>,
+    roaming_data_dir: Option<PathBuf>,
+    bundle_id: &str,
+    prefer_local: bool,
+) -> PathBuf {
+    if let Some(dir) = override_dir
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    if let Some(nsh_dir) = nsh_data_dir
+        && !nsh_dir.as_os_str().is_empty()
     {
-        Box::new(FileSecretStore::new_scoped(data_dir, &scope))
+        return nsh_dir;
     }
+
+    let base = if prefer_local {
+        local_data_dir.or(roaming_data_dir)
+    } else {
+        roaming_data_dir
+    };
+    if let Some(base) = base {
+        return base.join(sanitize_path_component(bundle_id));
+    }
+
+    std::env::temp_dir().join("dingo-native")
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -930,5 +1331,161 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("Failed to remove {}: {e}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dpapi::{SecretProtector, SealedSecretStore, item_entropy};
+    use super::*;
+    use crate::config::OperatorConfig;
+
+    struct XorTagProtector;
+
+    impl SecretProtector for XorTagProtector {
+        fn protect(&self, plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+            let mut out = Vec::with_capacity(4 + entropy.len() + plaintext.len());
+            out.extend_from_slice(&(entropy.len() as u32).to_le_bytes());
+            out.extend_from_slice(entropy);
+            for (i, &b) in plaintext.iter().enumerate() {
+                let k = entropy[i % entropy.len()];
+                out.push(b ^ k ^ 0xA5);
+            }
+            Ok(out)
+        }
+
+        fn unprotect(&self, ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+            if ciphertext.len() < 4 {
+                return Err("Failed to decrypt secret with Windows DPAPI (error 13): truncated".to_owned());
+            }
+            let elen = u32::from_le_bytes(ciphertext[..4].try_into().unwrap()) as usize;
+            if ciphertext.len() < 4 + elen || &ciphertext[4..4 + elen] != entropy {
+                return Err("Failed to decrypt secret with Windows DPAPI (error 13): invalid data".to_owned());
+            }
+            let body = &ciphertext[4 + elen..];
+            let mut out = Vec::with_capacity(body.len());
+            for (i, &b) in body.iter().enumerate() {
+                let k = entropy[i % entropy.len()];
+                out.push(b ^ k ^ 0xA5);
+            }
+            Ok(out)
+        }
+    }
+
+    fn test_scope(bundle: &str, url: &str) -> StorageScope {
+        let op = OperatorConfigState::Configured(OperatorConfig {
+            api_url: url.to_owned(),
+            config_key: [7u8; 32],
+        });
+        StorageScope::new(bundle, &op)
+    }
+
+    #[test]
+    fn resolve_app_dir_prefers_local_app_data_on_windows_and_preserves_unix() {
+        let local = Some(PathBuf::from("/users/u/AppData/Local"));
+        let roaming = Some(PathBuf::from("/users/u/AppData/Roaming"));
+
+        assert_eq!(
+            resolve_app_dir(Some(" /custom/dir "), None, local.clone(), roaming.clone(), "net.xvv.dingo", true),
+            PathBuf::from(" /custom/dir ")
+        );
+        assert_eq!(
+            resolve_app_dir(Some("   "), Some(PathBuf::from("/nsh/data")), local.clone(), roaming.clone(), "net.xvv.dingo", true),
+            PathBuf::from("/nsh/data")
+        );
+        assert_eq!(
+            resolve_app_dir(None, None, local.clone(), roaming.clone(), "net.xvv.dingo", true),
+            PathBuf::from("/users/u/AppData/Local/net.xvv.dingo")
+        );
+        assert_eq!(
+            resolve_app_dir(None, None, None, roaming.clone(), "net.xvv.dingo", true),
+            PathBuf::from("/users/u/AppData/Roaming/net.xvv.dingo")
+        );
+        assert_eq!(
+            resolve_app_dir(None, None, local, roaming, "net.xvv.dingo", false),
+            PathBuf::from("/users/u/AppData/Roaming/net.xvv.dingo")
+        );
+    }
+
+    #[test]
+    fn sanitize_path_component_guards_windows_reserved_names() {
+        assert_eq!(sanitize_path_component("net.xvv.dingo"), "net.xvv.dingo");
+        assert_eq!(sanitize_path_component("con"), "_con");
+        assert_eq!(sanitize_path_component("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize_path_component("COM1"), "_COM1");
+        assert_eq!(sanitize_path_component("lpt9.cfg"), "_lpt9.cfg");
+        assert_eq!(sanitize_path_component("..."), DEFAULT_BUNDLE_ID);
+    }
+
+    #[test]
+    fn sealed_secret_store_round_trips_and_enforces_domain_separation() {
+        let root = std::env::temp_dir().join(format!("dingo-dpapi-test-{}", Uuid::new_v4()));
+        let scope_a = test_scope("net.xvv.dingo", "https://a.example");
+        let scope_b = test_scope("net.xvv.dingo", "https://b.example");
+        let store_a = SealedSecretStore::new(root.clone(), &scope_a, XorTagProtector);
+        let store_b = SealedSecretStore::new(root.clone(), &scope_b, XorTagProtector);
+
+        assert_eq!(store_a.get_token().unwrap(), None);
+        assert_eq!(store_a.get_config().unwrap(), None);
+
+        store_a.set_token("tok-secret-123").unwrap();
+        let raw_token = fs::read(store_a.token_path()).unwrap();
+        assert!(!raw_token.windows(b"tok-secret-123".len()).any(|w| w == b"tok-secret-123"));
+        assert_eq!(store_a.get_token().unwrap().as_deref(), Some("tok-secret-123"));
+
+        // Large config (>16 KiB) stays sealed on disk with no plaintext fallback.
+        let big_yaml = format!("secret-marker: {}\n", "x".repeat(32 * 1024));
+        let cfg = VerifiedConfig {
+            revision: 7,
+            expires_at: 1_900_000_000,
+            device_id: Uuid::new_v4().to_string(),
+            yaml: big_yaml.clone(),
+            signature: "sig==".to_owned(),
+        };
+        store_a.set_config(&cfg).unwrap();
+        let raw_cfg = fs::read(store_a.config_path()).unwrap();
+        assert!(!raw_cfg.windows(b"secret-marker".len()).any(|w| w == b"secret-marker"));
+        assert!(!root.join("verified-config.json").exists());
+        assert_eq!(store_a.get_config().unwrap(), Some(cfg));
+
+        // Different scope cannot decrypt the same ciphertext.
+        assert_ne!(item_entropy(&scope_a, TOKEN_KEY), item_entropy(&scope_b, TOKEN_KEY));
+        assert!(store_b.get_token().is_err());
+        assert!(store_b.get_config().is_err());
+
+        // Swapping token.dpapi into verified-config.dpapi fails due to item-kind entropy.
+        fs::copy(store_a.token_path(), store_a.config_path()).unwrap();
+        assert!(store_a.get_config().is_err());
+
+        // Delete is idempotent and removes files.
+        store_a.delete_token().unwrap();
+        store_a.delete_token().unwrap();
+        store_a.delete_config().unwrap();
+        assert_eq!(store_a.get_token().unwrap(), None);
+        assert_eq!(store_a.get_config().unwrap(), None);
+
+        // Oversized token file is rejected before reading.
+        fs::write(store_a.token_path(), vec![0u8; 64 * 1024 + 1]).unwrap();
+        assert!(store_a.get_token().is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_secret_store_rejects_symlinks() {
+        let root = std::env::temp_dir().join(format!("dingo-dpapi-sym-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("target.txt");
+        fs::write(&target, b"hello").unwrap();
+        let scope = test_scope("net.xvv.dingo", "https://a.example");
+        let store = SealedSecretStore::new(root.clone(), &scope, XorTagProtector);
+        std::os::unix::fs::symlink(&target, store.token_path()).unwrap();
+
+        assert_eq!(
+            store.get_token().unwrap_err(),
+            "Stored secret must be a regular file."
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

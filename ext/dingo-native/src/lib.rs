@@ -15,6 +15,7 @@ pub mod service;
 pub mod storage;
 pub mod telemetry;
 pub mod types;
+pub mod windows_update;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -30,8 +31,9 @@ const MAX_SHORT_VERSION_BYTES: usize = 256;
 static USER_AGENT: OnceLock<String> = OnceLock::new();
 static MANAGER: OnceLock<OperatorManager> = OnceLock::new();
 
-/// Shared HTTP / WebSocket `User-Agent` resolved once at runtime from the Apple main bundle's
-/// `CFBundleShortVersionString`, falling back to `Dingo/dev` when unbundled, unsupported, or
+/// Shared HTTP / WebSocket `User-Agent` resolved once at runtime from the platform app metadata
+/// (Apple main bundle `CFBundleShortVersionString` or Windows executable `VS_VERSION_INFO`
+/// `ProductVersion`/`FileVersion`), falling back to `Dingo/dev` when unbundled, unsupported, or
 /// invalid.
 ///
 /// The returned string is guaranteed to contain only printable ASCII characters without whitespace,
@@ -42,14 +44,19 @@ pub fn user_agent() -> &'static str {
         .as_str()
 }
 
-fn format_user_agent(raw_version: Option<&str>) -> String {
-    let Some(version) = raw_version.map(str::trim).filter(|v| !v.is_empty()) else {
-        return DEFAULT_USER_AGENT.to_owned();
-    };
+fn sanitize_short_version(raw_version: Option<&str>) -> Option<String> {
+    let version = raw_version.map(str::trim).filter(|v| !v.is_empty())?;
     if version.len() > MAX_SHORT_VERSION_BYTES || !version.bytes().all(|b| b.is_ascii_graphic()) {
-        return DEFAULT_USER_AGENT.to_owned();
+        return None;
     }
-    format!("Dingo/{version}")
+    Some(version.to_owned())
+}
+
+fn format_user_agent(raw_version: Option<&str>) -> String {
+    match sanitize_short_version(raw_version) {
+        Some(version) => format!("Dingo/{version}"),
+        None => DEFAULT_USER_AGENT.to_owned(),
+    }
 }
 
 pub(crate) fn runtime_bundle_short_version() -> Option<String> {
@@ -57,7 +64,11 @@ pub(crate) fn runtime_bundle_short_version() -> Option<String> {
     {
         apple_bundle::main_bundle_short_version()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_version::executable_version()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
     {
         None
     }
@@ -117,6 +128,187 @@ mod apple_bundle {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+mod windows_version {
+    use super::{MAX_SHORT_VERSION_BYTES, sanitize_short_version};
+
+    #[cfg(target_os = "windows")]
+    const MAX_VERSION_INFO_BYTES: usize = 16 * 1024 * 1024;
+    #[cfg(target_os = "windows")]
+    const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD;
+
+    pub(super) fn parse_translation_pairs(bytes: &[u8]) -> Vec<(u16, u16)> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| {
+                let lang = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let codepage = u16::from_le_bytes([chunk[2], chunk[3]]);
+                (lang, codepage)
+            })
+            .collect()
+    }
+
+    pub(super) fn decode_utf16_version(units: &[u16]) -> Option<String> {
+        let mut end = units.len();
+        while end > 0 && units[end - 1] == 0 {
+            end -= 1;
+        }
+        let trimmed = &units[..end];
+        if trimmed.is_empty() || trimmed.len() > MAX_SHORT_VERSION_BYTES || trimmed.contains(&0) {
+            return None;
+        }
+        let text = String::from_utf16(trimmed).ok()?;
+        sanitize_short_version(Some(&text))
+    }
+
+    pub(super) fn format_fixed_version(ms: u32, ls: u32) -> Option<String> {
+        let major = (ms >> 16) as u16;
+        let minor = (ms & 0xFFFF) as u16;
+        let patch = (ls >> 16) as u16;
+        let build = (ls & 0xFFFF) as u16;
+        if major == 0 && minor == 0 && patch == 0 && build == 0 {
+            return None;
+        }
+        if build == 0 {
+            Some(format!("{major}.{minor}.{patch}"))
+        } else {
+            Some(format!("{major}.{minor}.{patch}.{build}"))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn executable_version() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        file_version(&exe)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn file_version(path: &std::path::Path) -> Option<String> {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::{null_mut, read_unaligned};
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+        };
+
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut handle: u32 = 0;
+        // SAFETY: `path_w` is NUL-terminated UTF-16.
+        let size = unsafe { GetFileVersionInfoSizeW(path_w.as_ptr(), &mut handle) };
+        if size == 0 || (size as usize) > MAX_VERSION_INFO_BYTES {
+            return None;
+        }
+
+        let mut block = vec![0u8; size as usize];
+        // SAFETY: `block` is writable for `size` bytes.
+        let ok = unsafe {
+            GetFileVersionInfoW(
+                path_w.as_ptr(),
+                handle,
+                size,
+                block.as_mut_ptr().cast::<c_void>(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+
+        let mut translations = Vec::new();
+        let trans_query = to_wide_null(r"\VarFileInfo\Translation");
+        let mut trans_ptr: *mut c_void = null_mut();
+        let mut trans_bytes: u32 = 0;
+        // SAFETY: `block` holds valid version info returned by `GetFileVersionInfoW`.
+        if unsafe {
+            VerQueryValueW(
+                block.as_ptr().cast::<c_void>(),
+                trans_query.as_ptr(),
+                &mut trans_ptr,
+                &mut trans_bytes,
+            )
+        } != 0
+            && !trans_ptr.is_null()
+            && (trans_bytes as usize) <= block.len()
+        {
+            // SAFETY: `VerQueryValueW` returns a byte length for `\VarFileInfo\Translation`.
+            let slice =
+                unsafe { std::slice::from_raw_parts(trans_ptr.cast::<u8>(), trans_bytes as usize) };
+            translations = parse_translation_pairs(slice);
+        }
+        // Append common Unicode fallbacks when no translation entry is declared.
+        for fallback in [(0x0409u16, 0x04B0u16), (0x0000u16, 0x04B0u16)] {
+            if !translations.contains(&fallback) {
+                translations.push(fallback);
+            }
+        }
+
+        for field in ["ProductVersion", "FileVersion"] {
+            for &(lang, codepage) in &translations {
+                let query = to_wide_null(&format!(
+                    r"\StringFileInfo\{lang:04x}{codepage:04x}\{field}"
+                ));
+                let mut val_ptr: *mut c_void = null_mut();
+                let mut val_units: u32 = 0;
+                // SAFETY: `block` stays alive for the lifetime of `val_ptr`.
+                let found = unsafe {
+                    VerQueryValueW(
+                        block.as_ptr().cast::<c_void>(),
+                        query.as_ptr(),
+                        &mut val_ptr,
+                        &mut val_units,
+                    )
+                };
+                if found != 0 && !val_ptr.is_null() && val_units > 0 {
+                    let units = (val_units as usize).min(block.len() / 2);
+                    // SAFETY: `VerQueryValueW` returns UTF-16 code unit count for `StringFileInfo`.
+                    let mut copy = Vec::with_capacity(units);
+                    for i in 0..units {
+                        // SAFETY: Reads within the `units`-element UTF-16 buffer returned by Win32.
+                        copy.push(unsafe { read_unaligned(val_ptr.cast::<u16>().add(i)) });
+                    }
+                    if let Some(version) = decode_utf16_version(&copy) {
+                        return Some(version);
+                    }
+                }
+            }
+        }
+
+        let root_query = to_wide_null(r"\");
+        let mut fixed_ptr: *mut c_void = null_mut();
+        let mut fixed_bytes: u32 = 0;
+        // SAFETY: Querying root `VS_FIXEDFILEINFO` from `block`.
+        if unsafe {
+            VerQueryValueW(
+                block.as_ptr().cast::<c_void>(),
+                root_query.as_ptr(),
+                &mut fixed_ptr,
+                &mut fixed_bytes,
+            )
+        } != 0
+            && !fixed_ptr.is_null()
+            && (fixed_bytes as usize) >= std::mem::size_of::<VS_FIXEDFILEINFO>()
+        {
+            // SAFETY: Buffer size verified to cover `VS_FIXEDFILEINFO`.
+            let fixed = unsafe { read_unaligned(fixed_ptr.cast::<VS_FIXEDFILEINFO>()) };
+            if fixed.dwSignature == VS_FFI_SIGNATURE {
+                return format_fixed_version(fixed.dwProductVersionMS, fixed.dwProductVersionLS)
+                    .or_else(|| format_fixed_version(fixed.dwFileVersionMS, fixed.dwFileVersionLS));
+            }
+        }
+
+        None
+    }
+}
+
 /// Initialize or retrieve the global `OperatorManager` on a background worker thread.
 ///
 /// Must NOT be called on the UI/engine thread because initialization performs disk I/O and
@@ -138,6 +330,20 @@ pub struct Dingo;
 
 #[module]
 impl Dingo {
+    /// Download a verified update or request installation after confirmation.
+    pub async fn windows_update(action: String) -> String {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            blocking(move || crate::windows_update::request(&action))
+                .await
+                .unwrap_or_else(|_| r#"{"ok":false,"error":"Update worker stopped."}"#.to_owned())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::windows_update::request(&action)
+        }
+    }
+
     /// Execute a JSON request (`{"action": ...}`) and resolve with a JSON `Snapshot`.
     ///
     /// Captures `nsh_core::data_dir()` cheaply on the engine thread and defers service
@@ -219,6 +425,32 @@ mod tests {
             assert_eq!(ua, DEFAULT_USER_AGENT, "case={case:?}");
             assert!(HeaderValue::from_str(&ua).is_ok());
         }
+    }
+
+    #[test]
+    fn windows_version_helpers_parse_translations_utf16_and_fixed_info() {
+        let pairs = windows_version::parse_translation_pairs(&[0x09, 0x04, 0xB0, 0x04, 0x00, 0x00]);
+        assert_eq!(pairs, vec![(0x0409, 0x04B0)]);
+
+        let ok_units: Vec<u16> = "1.5.0-rc.1\0".encode_utf16().collect();
+        assert_eq!(
+            windows_version::decode_utf16_version(&ok_units).as_deref(),
+            Some("1.5.0-rc.1")
+        );
+        let embedded_nul: Vec<u16> = "1.5\0.0\0".encode_utf16().collect();
+        assert_eq!(windows_version::decode_utf16_version(&embedded_nul), None);
+        let whitespace: Vec<u16> = "1.5 0\0".encode_utf16().collect();
+        assert_eq!(windows_version::decode_utf16_version(&whitespace), None);
+
+        assert_eq!(windows_version::format_fixed_version(0, 0), None);
+        assert_eq!(
+            windows_version::format_fixed_version((1 << 16) | 5, 0).as_deref(),
+            Some("1.5.0")
+        );
+        assert_eq!(
+            windows_version::format_fixed_version((1 << 16) | 5, (2 << 16) | 11).as_deref(),
+            Some("1.5.2.11")
+        );
     }
 
     #[test]

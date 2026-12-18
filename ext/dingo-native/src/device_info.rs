@@ -2,9 +2,9 @@
 //! authenticated `/v1/events` `heartbeat` on each connection/reconnect.
 //!
 //! Only non-identifying display/platform attributes are collected (never serial numbers,
-//! hardware UUIDs, usernames, or logs). Collection uses fast native macOS APIs with no
+//! hardware UUIDs, usernames, or logs). Collection uses fast native macOS/Windows APIs with no
 //! external commands and is cached once per process in a `OnceLock` so heartbeats never
-//! repeat system calls. Non-macOS targets return `None`.
+//! repeat system calls. Other targets return `None`.
 
 use std::sync::OnceLock;
 
@@ -56,13 +56,17 @@ fn collect_platform_device_info() -> Option<DeviceInfo> {
     {
         macos::collect()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         None
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn build_device_info(
     name: Option<String>,
     model: Option<String>,
@@ -84,7 +88,7 @@ fn build_device_info(
     .sanitize()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn normalize_arch(raw: &str) -> &str {
     match raw {
         "aarch64" => "arm64",
@@ -92,7 +96,7 @@ fn normalize_arch(raw: &str) -> &str {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn strip_local_suffix(host: &str) -> &str {
     let bytes = host.as_bytes();
     if bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".local") {
@@ -320,6 +324,228 @@ mod macos {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_placeholder_hardware_value(raw: &str) -> bool {
+    let normalized = raw.trim().to_ascii_lowercase();
+    normalized.is_empty()
+        || matches!(
+            normalized.as_str(),
+            "to be filled by o.e.m."
+                | "to be filled by oem"
+                | "system product name"
+                | "system manufacturer"
+                | "base board product name"
+                | "default string"
+                | "not specified"
+                | "not available"
+                | "n/a"
+                | "none"
+                | "unknown"
+                | "invalid"
+                | "o.e.m."
+                | "oem"
+        )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn combine_windows_model(manufacturer: Option<&str>, product: Option<&str>) -> Option<String> {
+    let prod = product
+        .map(str::trim)
+        .filter(|s| !is_placeholder_hardware_value(s))?;
+    let mfg = manufacturer
+        .map(str::trim)
+        .filter(|s| !is_placeholder_hardware_value(s));
+    match mfg {
+        Some(m) if !prod.to_ascii_lowercase().contains(&m.to_ascii_lowercase()) => {
+            Some(format!("{m} {prod}"))
+        }
+        _ => Some(prod.to_owned()),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_os_version(
+    major: Option<u32>,
+    minor: Option<u32>,
+    build: Option<u32>,
+    ubr: Option<u32>,
+    display_version: Option<&str>,
+) -> Option<String> {
+    let build = build?;
+    let release = if build >= 22_000 {
+        "11".to_owned()
+    } else if major.unwrap_or(10) == 10 {
+        "10".to_owned()
+    } else {
+        format!("{}.{}", major.unwrap_or(0), minor.unwrap_or(0))
+    };
+    let build_str = match ubr {
+        Some(rev) => format!("{build}.{rev}"),
+        None => build.to_string(),
+    };
+    match display_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dv) => Some(format!("{release} {dv} ({build_str})")),
+        None => Some(format!("{release} ({build_str})")),
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        COMPUTER_NAME_FORMAT, ComputerNameDnsHostname, ComputerNamePhysicalDnsHostname,
+        GetComputerNameExW,
+    };
+
+    use super::{
+        build_device_info, combine_windows_model, format_windows_os_version, normalize_arch,
+        strip_local_suffix,
+    };
+    use crate::types::DeviceInfo;
+
+    const MAX_COMPUTER_NAME_UNITS: usize = 512;
+    const MAX_REG_STRING_BYTES: usize = 1024;
+
+    pub(super) fn collect() -> Option<DeviceInfo> {
+        let name = computer_name(ComputerNamePhysicalDnsHostname)
+            .or_else(|| computer_name(ComputerNameDnsHostname));
+
+        let bios_subkey = r"HARDWARE\DESCRIPTION\System\BIOS";
+        let manufacturer = reg_sz(bios_subkey, "SystemManufacturer");
+        let product = reg_sz(bios_subkey, "SystemProductName");
+        let model = combine_windows_model(manufacturer.as_deref(), product.as_deref());
+
+        let cv_subkey = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        let major = reg_dword(cv_subkey, "CurrentMajorVersionNumber");
+        let minor = reg_dword(cv_subkey, "CurrentMinorVersionNumber");
+        let build = reg_sz(cv_subkey, "CurrentBuildNumber")
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let ubr = reg_dword(cv_subkey, "UBR");
+        let display_version = reg_sz(cv_subkey, "DisplayVersion");
+        let os_version =
+            format_windows_os_version(major, minor, build, ubr, display_version.as_deref());
+
+        let os = Some("Windows".to_owned());
+        let arch = Some(normalize_arch(std::env::consts::ARCH).to_owned());
+        let app_version = crate::runtime_bundle_short_version();
+
+        // Intentionally omit `model_id` (and never read serial numbers, UUIDs, MachineGuid,
+        // ProductId, or usernames).
+        build_device_info(name, model, None, os, os_version, arch, app_version)
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn computer_name(format: COMPUTER_NAME_FORMAT) -> Option<String> {
+        let mut len: u32 = 0;
+        // SAFETY: Querying required UTF-16 buffer length with NULL buffer.
+        let _ = unsafe { GetComputerNameExW(format, null_mut(), &mut len) };
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if err != ERROR_MORE_DATA || len == 0 || (len as usize) > MAX_COMPUTER_NAME_UNITS {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        // SAFETY: `buf` has capacity `len` UTF-16 code units.
+        let ok = unsafe { GetComputerNameExW(format, buf.as_mut_ptr(), &mut len) };
+        if ok == 0 {
+            return None;
+        }
+        let used = (len as usize).min(buf.len());
+        let end = buf[..used].iter().position(|&c| c == 0).unwrap_or(used);
+        let text = String::from_utf16(&buf[..end]).ok()?;
+        let stripped = strip_local_suffix(text.trim());
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped.to_owned())
+        }
+    }
+
+    fn reg_sz(subkey: &str, value: &str) -> Option<String> {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = to_wide_null(value);
+        let mut byte_len: u32 = 0;
+        // SAFETY: Querying required byte length from HKLM with NUL-terminated UTF-16 names.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || byte_len == 0 || (byte_len as usize) > MAX_REG_STRING_BYTES {
+            return None;
+        }
+        let units = (byte_len as usize).div_ceil(2);
+        let mut buf = vec![0u16; units];
+        let mut cap_bytes = (buf.len() * 2) as u32;
+        // SAFETY: `buf` is writable for `cap_bytes` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut cap_bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let used_units = ((cap_bytes as usize) / 2).min(buf.len());
+        let end = buf[..used_units]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(used_units);
+        let text = String::from_utf16(&buf[..end]).ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    fn reg_dword(subkey: &str, value: &str) -> Option<u32> {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = to_wide_null(value);
+        let mut data: u32 = 0;
+        let mut byte_len: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `data` is writable for `size_of::<u32>()` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut data as *mut u32).cast::<c_void>(),
+                &mut byte_len,
+            )
+        };
+        if status == ERROR_SUCCESS && byte_len == std::mem::size_of::<u32>() as u32 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -489,10 +715,50 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[test]
     fn non_macos_runtime_device_info_is_none() {
         assert_eq!(current(), None);
         assert_eq!(cached_if_initialized(), Some(None));
+    }
+
+    #[test]
+    fn windows_device_info_helpers_format_and_filter_placeholders() {
+        assert_eq!(
+            combine_windows_model(Some("Dell Inc."), Some("XPS 13 9320")).as_deref(),
+            Some("Dell Inc. XPS 13 9320")
+        );
+        assert_eq!(
+            combine_windows_model(Some("Lenovo"), Some("Lenovo ThinkPad X1")).as_deref(),
+            Some("Lenovo ThinkPad X1")
+        );
+        assert_eq!(
+            combine_windows_model(Some("To Be Filled By O.E.M."), Some("Custom PC")).as_deref(),
+            Some("Custom PC")
+        );
+        assert_eq!(
+            combine_windows_model(Some("ASUS"), Some("System Product Name")),
+            None
+        );
+        assert_eq!(combine_windows_model(None, Some("Default string")), None);
+
+        assert_eq!(
+            format_windows_os_version(Some(10), Some(0), Some(26100), Some(2605), Some("24H2"))
+                .as_deref(),
+            Some("11 24H2 (26100.2605)")
+        );
+        assert_eq!(
+            format_windows_os_version(Some(10), Some(0), Some(22000), None, None).as_deref(),
+            Some("11 (22000)")
+        );
+        assert_eq!(
+            format_windows_os_version(Some(10), Some(0), Some(19045), Some(5011), Some("22H2"))
+                .as_deref(),
+            Some("10 22H2 (19045.5011)")
+        );
+        assert_eq!(
+            format_windows_os_version(Some(10), Some(0), None, Some(1), Some("24H2")),
+            None
+        );
     }
 }

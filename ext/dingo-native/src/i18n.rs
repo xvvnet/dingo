@@ -171,6 +171,11 @@ fn match_exact_zh(msg: &str) -> Option<&'static str> {
             "钥匙串中保存的设备令牌不是有效的 UTF-8。"
         }
         "Stored device token is not valid UTF-8." => "保存的设备令牌不是有效的 UTF-8。",
+        "Stored secret is too large to encrypt with Windows DPAPI." => {
+            "待保存的凭据过大，无法使用 Windows DPAPI 加密。"
+        }
+        "Stored secret must be a regular file." => "保存的凭据必须是普通文件。",
+        "Stored secret exceeds the maximum allowed size." => "保存的凭据超过允许的最大大小。",
         "State store lock poisoned." => "状态存储锁异常。",
         "State store hours lock poisoned." => "流量统计存储锁异常。",
         "Secret store lock poisoned." => "凭据存储锁异常。",
@@ -183,6 +188,42 @@ fn match_exact_zh(msg: &str) -> Option<&'static str> {
         "macOS host bridge returned a null response." => "macOS 主机桥接返回空响应。",
         "Dingo Network Extension tunnel is only supported on macOS." => {
             "Dingo 网络扩展隧道仅支持 macOS。"
+        }
+        "Dingo tunnel is only supported on macOS and Windows." => {
+            "Dingo 隧道仅支持 macOS 和 Windows。"
+        }
+        "Dingo background service is not installed. Please install or repair Dingo." => {
+            "尚未安装 Dingo 后台服务，请重新安装或修复 Dingo。"
+        }
+        "Dingo background service is not running. Please start DingoService and try again." => {
+            "Dingo 后台服务未运行，请启动 DingoService 后重试。"
+        }
+        "Access denied while connecting to the Dingo background service." => {
+            "连接 Dingo 后台服务时被拒绝访问。"
+        }
+        "Refused to connect to the Dingo background service: server process verification failed." => {
+            "已拒绝连接 Dingo 后台服务：服务进程身份校验失败。"
+        }
+        "Timed out waiting for the Dingo background service to accept the connection." => {
+            "等待 Dingo 后台服务接受连接超时。"
+        }
+        "Timed out communicating with the Dingo background service." => {
+            "与 Dingo 后台服务通信超时。"
+        }
+        "Host bridge request exceeds the maximum allowed message size." => {
+            "主机桥接请求超过允许的最大消息大小。"
+        }
+        "Dingo background service returned an empty response." => {
+            "Dingo 后台服务返回空响应。"
+        }
+        "Dingo background service returned an oversized response." => {
+            "Dingo 后台服务返回了过大的响应。"
+        }
+        "Connection to the Dingo background service closed unexpectedly." => {
+            "与 Dingo 后台服务的连接意外中断。"
+        }
+        "Dingo background service returned a non-UTF-8 response." => {
+            "Dingo 后台服务返回了非 UTF-8 响应。"
         }
 
         // platform/macos/DingoHost.m (system extension)
@@ -434,6 +475,35 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
     if let Some(detail) = msg.strip_prefix("macOS host bridge returned invalid JSON response: ") {
         return Some(format!("macOS 主机桥接返回了无效的 JSON 响应：{detail}"));
     }
+    if let Some(detail) =
+        msg.strip_prefix("Dingo background service returned invalid JSON response: ")
+    {
+        return Some(format!("Dingo 后台服务返回了无效的 JSON 响应：{detail}"));
+    }
+    for (en_prefix, zh_prefix) in [
+        (
+            "Failed to query the Dingo background service status (error ",
+            "查询 Dingo 后台服务状态失败（错误 ",
+        ),
+        (
+            "Failed to connect to the Dingo background service (error ",
+            "连接 Dingo 后台服务失败（错误 ",
+        ),
+        (
+            "Failed to verify the Dingo background service process (error ",
+            "校验 Dingo 后台服务进程失败（错误 ",
+        ),
+        (
+            "Failed to communicate with the Dingo background service (error ",
+            "与 Dingo 后台服务通信失败（错误 ",
+        ),
+    ] {
+        if let Some(rest) = msg.strip_prefix(en_prefix)
+            && let Some((code, detail)) = rest.split_once("): ")
+        {
+            return Some(format!("{zh_prefix}{code}）：{detail}"));
+        }
+    }
 
     // DingoHost.m parameterized errors
     if let Some(ext_id) = msg
@@ -486,6 +556,14 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
         ("Keychain read failed (OSStatus ", "读取钥匙串失败（OSStatus "),
         ("Keychain write failed (OSStatus ", "写入钥匙串失败（OSStatus "),
         ("Keychain delete failed (OSStatus ", "删除钥匙串失败（OSStatus "),
+        (
+            "Failed to protect secret with Windows DPAPI (error ",
+            "使用 Windows DPAPI 加密凭据失败（错误 ",
+        ),
+        (
+            "Failed to decrypt secret with Windows DPAPI (error ",
+            "使用 Windows DPAPI 解密凭据失败（错误 ",
+        ),
     ] {
         if let Some(rest) = msg.strip_prefix(en_prefix)
             && let Some((code, detail)) = rest.split_once("): ")
@@ -514,6 +592,12 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
             "序列化已验证的配置失败：",
         ),
         ("Failed to read token file: ", "读取令牌文件失败："),
+        ("Failed to inspect stored secret: ", "检查保存的凭据失败："),
+        ("Failed to read stored secret: ", "读取保存的凭据失败："),
+        (
+            "Failed to parse cached configuration from secure storage: ",
+            "从安全存储解析缓存配置失败：",
+        ),
         ("Failed to read config file: ", "读取配置文件失败："),
         ("Failed to parse cached config: ", "解析缓存配置失败："),
         ("Invalid cached config in memory store: ", "内存存储中的缓存配置无效："),
@@ -710,6 +794,13 @@ mod tests {
         assert_eq!(
             localize_error("profile not configured for account (HTTP 404)", Locale::Zh),
             "当前账号尚未配置档案（HTTP 404）"
+        );
+        assert_eq!(
+            localize_error(
+                "Failed to decrypt secret with Windows DPAPI (error 13): invalid data",
+                Locale::Zh
+            ),
+            "使用 Windows DPAPI 解密凭据失败（错误 13）：invalid data"
         );
     }
 }
