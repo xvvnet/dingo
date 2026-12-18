@@ -6,8 +6,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{
-    params, Connection, Error as SqliteError, ErrorCode, OptionalExtension, TransactionBehavior,
+    params, Connection, Error as SqliteError, ErrorCode, OptionalExtension, Transaction,
+    TransactionBehavior,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -31,7 +33,10 @@ pub const MAX_DIAGNOSTIC_ROUTE_HOPS: usize = 16;
 pub const MAX_DIAGNOSTIC_ROUTE_LABEL_CHARS: usize = 128;
 pub const MAX_DIAGNOSTIC_LABEL_CHARS: usize = MAX_DIAGNOSTIC_ROUTE_LABEL_CHARS;
 pub const DIAGNOSTICS_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-const SCHEMA_VERSION: i64 = 2;
+pub const MAX_DEVICE_INFO_NAME_CHARS: usize = 128;
+pub const MAX_DEVICE_INFO_MODEL_CHARS: usize = 128;
+pub const MAX_DEVICE_INFO_FIELD_CHARS: usize = 64;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -177,6 +182,80 @@ pub struct DiagnosticConnectionRecord {
     pub received_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+}
+
+impl DeviceInfo {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.model.is_none()
+            && self.model_id.is_none()
+            && self.os.is_none()
+            && self.os_version.is_none()
+            && self.arch.is_none()
+            && self.app_version.is_none()
+    }
+
+    pub fn into_non_empty(self) -> Option<Self> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    pub fn merged_with(&self, incoming: &Self) -> Self {
+        Self {
+            name: incoming.name.clone().or_else(|| self.name.clone()),
+            model: incoming.model.clone().or_else(|| self.model.clone()),
+            model_id: incoming.model_id.clone().or_else(|| self.model_id.clone()),
+            os: incoming.os.clone().or_else(|| self.os.clone()),
+            os_version: incoming
+                .os_version
+                .clone()
+                .or_else(|| self.os_version.clone()),
+            arch: incoming.arch.clone().or_else(|| self.arch.clone()),
+            app_version: incoming
+                .app_version
+                .clone()
+                .or_else(|| self.app_version.clone()),
+        }
+    }
+
+    pub fn covers(&self, incoming: &Self) -> bool {
+        (incoming.name.is_none() || incoming.name == self.name)
+            && (incoming.model.is_none() || incoming.model == self.model)
+            && (incoming.model_id.is_none() || incoming.model_id == self.model_id)
+            && (incoming.os.is_none() || incoming.os == self.os)
+            && (incoming.os_version.is_none() || incoming.os_version == self.os_version)
+            && (incoming.arch.is_none() || incoming.arch == self.arch)
+            && (incoming.app_version.is_none() || incoming.app_version == self.app_version)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceInfoWriteOutcome {
+    Updated(DeviceInfo),
+    Unchanged(DeviceInfo),
+    SessionInactive,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdminDeviceRow {
     pub email: String,
@@ -184,6 +263,7 @@ pub struct AdminDeviceRow {
     pub created_at_ms: i64,
     pub last_seen_at_ms: Option<i64>,
     pub revoked: bool,
+    pub device_info: Option<DeviceInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -672,6 +752,19 @@ impl Store {
         device_id: &str,
         token_hash: &str,
     ) -> Result<i64, StoreError> {
+        self.create_device_session_with_info(user_id, device_id, token_hash, None)
+    }
+
+    /// Create a new device-bound session, revoking any previously active sessions
+    /// for the same `(user_id, device_id)` pair, and optionally persisting sanitized
+    /// device metadata within the same transaction.
+    pub fn create_device_session_with_info(
+        &self,
+        user_id: i64,
+        device_id: &str,
+        token_hash: &str,
+        device_info: Option<&DeviceInfo>,
+    ) -> Result<i64, StoreError> {
         validate_device_id(device_id)?;
         let now = now_ms();
         let mut conn = self.lock_conn()?;
@@ -695,8 +788,59 @@ impl Store {
         .map_err(|e| StoreError::Database(e.into()))?;
 
         let session_id = tx.last_insert_rowid();
+
+        if let Some(info) = device_info.filter(|i| !i.is_empty()) {
+            upsert_device_info_tx(&tx, user_id, device_id, info, now)?;
+        }
+
         tx.commit().map_err(|e| StoreError::Database(e.into()))?;
         Ok(session_id)
+    }
+
+    /// Persist sanitized device metadata for `(user_id, device_id)` only if `session_id`
+    /// is still active (not revoked) and belongs to a non-disabled user.
+    /// Skips writing when all incoming fields are already covered by stored metadata.
+    pub fn upsert_device_info_for_session(
+        &self,
+        session_id: i64,
+        user_id: i64,
+        device_id: &str,
+        incoming: &DeviceInfo,
+    ) -> Result<DeviceInfoWriteOutcome, StoreError> {
+        if incoming.is_empty() {
+            return Ok(DeviceInfoWriteOutcome::Unchanged(DeviceInfo::default()));
+        }
+        let now = now_ms();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Database(e.into()))?;
+
+        let active: Option<i64> = tx
+            .query_row(
+                "SELECT 1
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.id = ?1
+                   AND s.user_id = ?2
+                   AND s.device_id = ?3
+                   AND s.revoked_at_ms IS NULL
+                   AND u.disabled = 0",
+                params![session_id, user_id, device_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Database(e.into()))?;
+
+        if active.is_none() {
+            return Ok(DeviceInfoWriteOutcome::SessionInactive);
+        }
+
+        let outcome = upsert_device_info_tx(&tx, user_id, device_id, incoming, now)?;
+        if matches!(outcome, DeviceInfoWriteOutcome::Updated(_)) {
+            tx.commit().map_err(|e| StoreError::Database(e.into()))?;
+        }
+        Ok(outcome)
     }
 
     /// Look up an active, non-revoked session for a non-disabled user and update `last_seen_at_ms`.
@@ -1355,23 +1499,27 @@ impl Store {
                         MIN(s.created_at_ms) AS created_at_ms,
                         MAX(s.last_seen_at_ms) AS last_seen_at_ms,
                         CASE WHEN SUM(CASE WHEN s.revoked_at_ms IS NULL THEN 1 ELSE 0 END) > 0
-                             THEN 0 ELSE 1 END AS revoked
+                             THEN 0 ELSE 1 END AS revoked,
+                        di.info_json
                  FROM sessions s
                  JOIN users u ON u.id = s.user_id
+                 LEFT JOIN device_info di ON di.user_id = s.user_id AND di.device_id = s.device_id
                  WHERE (?1 IS NULL OR u.email = ?1)
-                 GROUP BY u.email, s.device_id
+                 GROUP BY s.user_id, u.email, s.device_id, di.info_json
                  ORDER BY revoked ASC, last_seen_at_ms DESC, u.email ASC, s.device_id ASC",
             )
             .map_err(|e| StoreError::Database(e.into()))?;
 
         let rows = stmt
             .query_map(params![email], |row| {
+                let info_json: Option<String> = row.get(5)?;
                 Ok(AdminDeviceRow {
                     email: row.get(0)?,
                     device_id: row.get(1)?,
                     created_at_ms: row.get(2)?,
                     last_seen_at_ms: row.get(3)?,
                     revoked: row.get::<_, i64>(4)? != 0,
+                    device_info: info_json.as_deref().and_then(deserialize_device_info),
                 })
             })
             .map_err(|e| StoreError::Database(e.into()))?;
@@ -2416,6 +2564,14 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             version INTEGER NOT NULL CHECK (version >= 1),
             draft_json TEXT NOT NULL,
             updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS device_info (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            device_id TEXT NOT NULL,
+            info_json TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (user_id, device_id)
         );",
     )
     .context("failed to initialize SQLite schema")?;
@@ -2488,6 +2644,105 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
     tx.commit()
         .context("failed to commit SQLite schema migration")?;
     Ok(())
+}
+
+fn read_device_info_tx(
+    tx: &Transaction<'_>,
+    user_id: i64,
+    device_id: &str,
+) -> Result<Option<DeviceInfo>, StoreError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT info_json FROM device_info WHERE user_id = ?1 AND device_id = ?2",
+            params![user_id, device_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Database(e.into()))?;
+    Ok(raw.as_deref().and_then(deserialize_device_info))
+}
+
+fn upsert_device_info_tx(
+    tx: &Transaction<'_>,
+    user_id: i64,
+    device_id: &str,
+    incoming: &DeviceInfo,
+    now: i64,
+) -> Result<DeviceInfoWriteOutcome, StoreError> {
+    let existing = read_device_info_tx(tx, user_id, device_id)?;
+    let merged = match &existing {
+        Some(prev) => {
+            if prev.covers(incoming) {
+                return Ok(DeviceInfoWriteOutcome::Unchanged(prev.clone()));
+            }
+            prev.merged_with(incoming)
+        }
+        None => incoming.clone(),
+    };
+    let Some(merged) = merged.into_non_empty() else {
+        return Ok(DeviceInfoWriteOutcome::Unchanged(DeviceInfo::default()));
+    };
+    let info_json =
+        serde_json::to_string(&merged).map_err(|e| StoreError::Database(e.into()))?;
+    tx.execute(
+        "INSERT INTO device_info (user_id, device_id, info_json, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(user_id, device_id) DO UPDATE SET
+           info_json = excluded.info_json,
+           updated_at_ms = excluded.updated_at_ms",
+        params![user_id, device_id, info_json, now],
+    )
+    .map_err(|e| StoreError::Database(e.into()))?;
+    Ok(DeviceInfoWriteOutcome::Updated(merged))
+}
+
+fn deserialize_device_info(raw: &str) -> Option<DeviceInfo> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    sanitize_device_info(&val)
+}
+
+/// Extract and sanitize optional client-reported device metadata from an untrusted JSON value.
+/// Invalid types, unknown keys, disallowed control/bidi characters, empty strings, and overlong
+/// fields are silently ignored so they never fail authentication or heartbeats.
+pub fn sanitize_device_info(raw: &serde_json::Value) -> Option<DeviceInfo> {
+    let obj = raw.as_object()?;
+    let info = DeviceInfo {
+        name: sanitize_device_info_field(obj.get("name"), MAX_DEVICE_INFO_NAME_CHARS),
+        model: sanitize_device_info_field(obj.get("model"), MAX_DEVICE_INFO_MODEL_CHARS),
+        model_id: sanitize_device_info_field(obj.get("modelId"), MAX_DEVICE_INFO_FIELD_CHARS),
+        os: sanitize_device_info_field(obj.get("os"), MAX_DEVICE_INFO_FIELD_CHARS),
+        os_version: sanitize_device_info_field(obj.get("osVersion"), MAX_DEVICE_INFO_FIELD_CHARS),
+        arch: sanitize_device_info_field(obj.get("arch"), MAX_DEVICE_INFO_FIELD_CHARS),
+        app_version: sanitize_device_info_field(obj.get("appVersion"), MAX_DEVICE_INFO_FIELD_CHARS),
+    };
+    info.into_non_empty()
+}
+
+fn sanitize_device_info_field(
+    raw: Option<&serde_json::Value>,
+    max_chars: usize,
+) -> Option<String> {
+    let s = raw?.as_str()?;
+    if s.chars().any(is_disallowed_device_info_char) {
+        return None;
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > max_chars {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_disallowed_device_info_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 fn resolve_user_id(conn: &Connection, email: &str) -> Result<Option<i64>, StoreError> {

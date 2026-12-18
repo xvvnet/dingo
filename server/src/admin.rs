@@ -23,7 +23,8 @@ use crate::crypto::{hash_password, sha256_base64};
 use crate::i18n::ApiMessage;
 use crate::realtime::LiveDeviceDto;
 use crate::store::{
-    normalize_email, now_ms, validate_device_id, ConnectionsQuery, StatsQuery, StoreError,
+    normalize_email, now_ms, validate_device_id, ConnectionsQuery, DeviceInfo, StatsQuery,
+    StoreError,
 };
 
 const MAX_ADMIN_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -456,6 +457,8 @@ struct AdminDeviceDto {
     created_at: i64,
     last_seen_at: Option<i64>,
     revoked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_info: Option<DeviceInfo>,
 }
 
 #[derive(Debug, Serialize)]
@@ -814,6 +817,7 @@ async fn list_devices(
             created_at: d.created_at_ms,
             last_seen_at: d.last_seen_at_ms,
             revoked: d.revoked,
+            device_info: d.device_info,
         })
         .collect();
 

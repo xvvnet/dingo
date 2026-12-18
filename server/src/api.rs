@@ -27,8 +27,9 @@ use crate::crypto::{
 use crate::i18n::{ApiMessage, Locale};
 use crate::realtime::{handle_ws_connection, RealtimeHub, MAX_WS_MESSAGE_BYTES};
 use crate::store::{
-    normalize_email, now_secs, validate_device_id, AuthenticatedSession, DiagnosticConnectionInput,
-    ReportInput, ReportInsertOutcome, Store, StoreError, MAX_DIAGNOSTIC_BATCH,
+    normalize_email, now_secs, sanitize_device_info, validate_device_id, AuthenticatedSession,
+    DiagnosticConnectionInput, ReportInput, ReportInsertOutcome, Store, StoreError,
+    MAX_DIAGNOSTIC_BATCH,
 };
 
 pub const DEFAULT_CONFIG_TTL_SECS: i64 = 86_400;
@@ -272,6 +273,8 @@ pub struct LoginRequest {
     pub email: String,
     pub password: String,
     pub device_id: String,
+    #[serde(default)]
+    pub device_info: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -642,6 +645,7 @@ async fn login(
     let store = state.store.clone();
     let password = req.password;
     let device_id = req.device_id;
+    let device_info = req.device_info.as_ref().and_then(sanitize_device_info);
     let email_for_db = normalized_email.clone();
     let device_id_for_db = device_id.clone();
 
@@ -665,7 +669,12 @@ async fn login(
         let token_hash = hash_session_token(&token);
 
         let session_id = store
-            .create_device_session(user.id, &device_id_for_db, &token_hash)
+            .create_device_session_with_info(
+                user.id,
+                &device_id_for_db,
+                &token_hash,
+                device_info.as_ref(),
+            )
             .map_err(|e| match e {
                 StoreError::InvalidInput(msg) => ApiError::bad_request_store_input(msg),
                 _ => ApiError::internal(),

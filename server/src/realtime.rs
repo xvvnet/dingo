@@ -22,8 +22,9 @@ use tokio::task;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::store::{
-    now_ms, sanitize_diagnostic_domain, sanitize_diagnostic_label, sanitize_diagnostic_network,
-    sanitize_diagnostic_status, AuthenticatedSession, Store, StoreError, MAX_DIAGNOSTIC_LABEL_CHARS,
+    now_ms, sanitize_device_info, sanitize_diagnostic_domain, sanitize_diagnostic_label,
+    sanitize_diagnostic_network, sanitize_diagnostic_status, AuthenticatedSession, DeviceInfo,
+    DeviceInfoWriteOutcome, Store, StoreError, MAX_DIAGNOSTIC_LABEL_CHARS,
 };
 
 pub const MAX_WS_MESSAGE_BYTES: usize = 192 * 1024;
@@ -117,6 +118,8 @@ enum ClientEvent {
         downloaded: u64,
         #[serde(default, rename = "activeTcp")]
         active_tcp: u64,
+        #[serde(default, rename = "deviceInfo")]
+        device_info: Option<serde_json::Value>,
     },
     #[serde(rename = "connections")]
     Connections {
@@ -190,6 +193,14 @@ struct ActiveConnection {
     tx: mpsc::Sender<HubCommand>,
 }
 
+struct RegisteredConnection {
+    conn_id: u64,
+    cmd_rx: mpsc::Receiver<HubCommand>,
+    prev_confirmed_rev: Option<u64>,
+    last_device_info: Option<DeviceInfo>,
+    watch_active: bool,
+}
+
 #[derive(Debug, Clone)]
 struct DeviceRuntime {
     session_id: i64,
@@ -202,6 +213,7 @@ struct DeviceRuntime {
     active_tcp: u64,
     partial: bool,
     flows: Vec<LiveFlowRow>,
+    last_device_info: Option<DeviceInfo>,
 }
 
 struct HubInner {
@@ -428,10 +440,7 @@ impl RealtimeHub {
         }
     }
 
-    fn register_connection(
-        &self,
-        session: &AuthenticatedSession,
-    ) -> Option<(u64, mpsc::Receiver<HubCommand>, Option<u64>, bool)> {
+    fn register_connection(&self, session: &AuthenticatedSession) -> Option<RegisteredConnection> {
         self.check_watch_expiry();
         let Ok(mut inner) = self.inner.lock() else {
             return None;
@@ -460,16 +469,17 @@ impl RealtimeHub {
         );
 
         let now = now_ms();
-        let prev_confirmed_revision = match inner.devices.get_mut(&key) {
+        let (prev_confirmed_revision, last_device_info) = match inner.devices.get_mut(&key) {
             Some(rt) if rt.session_id == session.session_id => {
                 rt.last_seen_at_ms = now;
                 rt.flows.clear();
                 rt.partial = false;
-                if rt.revision > 0 && rt.failed_revision.is_none() {
+                let rev = if rt.revision > 0 && rt.failed_revision.is_none() {
                     Some(rt.revision)
                 } else {
                     None
-                }
+                };
+                (rev, rt.last_device_info.clone())
             }
             _ => {
                 inner.devices.insert(
@@ -485,13 +495,20 @@ impl RealtimeHub {
                         active_tcp: 0,
                         partial: false,
                         flows: Vec::new(),
+                        last_device_info: None,
                     },
                 );
-                None
+                (None, None)
             }
         };
 
-        Some((conn_id, rx, prev_confirmed_revision, inner.watch_enabled))
+        Some(RegisteredConnection {
+            conn_id,
+            cmd_rx: rx,
+            prev_confirmed_rev: prev_confirmed_revision,
+            last_device_info,
+            watch_active: inner.watch_enabled,
+        })
     }
 
     fn unregister_connection(&self, user_id: i64, device_id: &str, conn_id: u64) {
@@ -559,6 +576,55 @@ impl RealtimeHub {
         uploaded: u64,
         downloaded: u64,
         active_tcp: u64,
+    ) -> bool {
+        let key = DeviceKey {
+            user_id,
+            device_id: device_id.to_string(),
+        };
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if !inner
+            .active
+            .get(&key)
+            .is_some_and(|conn| conn.conn_id == conn_id)
+        {
+            return false;
+        }
+        let now = now_ms();
+        let entry = inner.devices.entry(key).or_insert_with(|| DeviceRuntime {
+            session_id,
+            last_seen_at_ms: now,
+            revision: 0,
+            failed_revision: None,
+            state: "disconnected",
+            uploaded: 0,
+            downloaded: 0,
+            active_tcp: 0,
+            partial: false,
+            flows: Vec::new(),
+            last_device_info: None,
+        });
+        entry.session_id = session_id;
+        entry.last_seen_at_ms = now;
+        entry.revision = revision;
+        if entry.failed_revision.is_some_and(|f| revision >= f) {
+            entry.failed_revision = None;
+        }
+        entry.state = state;
+        entry.uploaded = uploaded;
+        entry.downloaded = downloaded;
+        entry.active_tcp = active_tcp;
+        true
+    }
+
+    fn record_device_info(
+        &self,
+        user_id: i64,
+        device_id: &str,
+        session_id: i64,
+        conn_id: u64,
+        info: DeviceInfo,
     ) {
         let key = DeviceKey {
             user_id,
@@ -574,29 +640,11 @@ impl RealtimeHub {
         {
             return;
         }
-        let now = now_ms();
-        let entry = inner.devices.entry(key).or_insert_with(|| DeviceRuntime {
-            session_id,
-            last_seen_at_ms: now,
-            revision: 0,
-            failed_revision: None,
-            state: "disconnected",
-            uploaded: 0,
-            downloaded: 0,
-            active_tcp: 0,
-            partial: false,
-            flows: Vec::new(),
-        });
-        entry.session_id = session_id;
-        entry.last_seen_at_ms = now;
-        entry.revision = revision;
-        if entry.failed_revision.is_some_and(|f| revision >= f) {
-            entry.failed_revision = None;
+        if let Some(rt) = inner.devices.get_mut(&key) {
+            if rt.session_id == session_id {
+                rt.last_device_info = Some(info);
+            }
         }
-        entry.state = state;
-        entry.uploaded = uploaded;
-        entry.downloaded = downloaded;
-        entry.active_tcp = active_tcp;
     }
 
     fn record_connections(
@@ -634,6 +682,7 @@ impl RealtimeHub {
             active_tcp: 0,
             partial: false,
             flows: Vec::new(),
+            last_device_info: None,
         });
         entry.session_id = session_id;
         entry.last_seen_at_ms = now;
@@ -675,6 +724,7 @@ impl RealtimeHub {
             active_tcp: 0,
             partial: false,
             flows: Vec::new(),
+            last_device_info: None,
         });
         entry.session_id = session_id;
         entry.last_seen_at_ms = now;
@@ -718,6 +768,7 @@ impl RealtimeHub {
             active_tcp: 0,
             partial: false,
             flows: Vec::new(),
+            last_device_info: None,
         });
         entry.session_id = session_id;
         entry.last_seen_at_ms = now;
@@ -878,8 +929,13 @@ pub async fn handle_ws_connection(
             .unwrap_or(0)
     };
 
-    let Some((conn_id, mut cmd_rx, prev_confirmed_rev, watch_active)) =
-        hub.register_connection(&session)
+    let Some(RegisteredConnection {
+        conn_id,
+        mut cmd_rx,
+        prev_confirmed_rev,
+        last_device_info: mut last_persisted_device_info,
+        watch_active,
+    }) = hub.register_connection(&session)
     else {
         let _ = socket.close().await;
         return;
@@ -975,6 +1031,7 @@ pub async fn handle_ws_connection(
                                 uploaded,
                                 downloaded,
                                 active_tcp,
+                                device_info,
                             }) => {
                                 let Some(valid_state) = sanitize_tunnel_state(&state) else {
                                     invalid_messages += 1;
@@ -984,7 +1041,7 @@ pub async fn handle_ws_connection(
                                     }
                                     continue;
                                 };
-                                hub.record_heartbeat(
+                                let recorded = hub.record_heartbeat(
                                     session.user_id,
                                     &session.device_id,
                                     session.session_id,
@@ -995,6 +1052,40 @@ pub async fn handle_ws_connection(
                                     downloaded,
                                     active_tcp,
                                 );
+                                if recorded {
+                                    if let Some(info) =
+                                        device_info.as_ref().and_then(sanitize_device_info)
+                                    {
+                                        if !last_persisted_device_info
+                                            .as_ref()
+                                            .is_some_and(|cached| cached.covers(&info))
+                                        {
+                                            let store_clone = store.clone();
+                                            let session_id = session.session_id;
+                                            let user_id = session.user_id;
+                                            let device_id = session.device_id.clone();
+                                            if let Ok(Ok(
+                                                DeviceInfoWriteOutcome::Updated(merged)
+                                                | DeviceInfoWriteOutcome::Unchanged(merged),
+                                            )) = task::spawn_blocking(move || {
+                                                store_clone.upsert_device_info_for_session(
+                                                    session_id, user_id, &device_id, &info,
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                last_persisted_device_info = Some(merged.clone());
+                                                hub.record_device_info(
+                                                    session.user_id,
+                                                    &session.device_id,
+                                                    session.session_id,
+                                                    conn_id,
+                                                    merged,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 // If client reports an older revision than the current target and
                                 // we haven't pushed that target on this connection yet, reconcile now.
                                 if last_known_target_rev > 0
