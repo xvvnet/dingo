@@ -18,7 +18,7 @@ use crate::service::realtime::{
 use crate::storage::{PersistedState, SecretStore, StateStore};
 use crate::telemetry::{FlowTracker, HourlyTracker, TrafficDeltaTracker};
 use crate::types::{
-    ClientRequest, DiagnosticConnection, FlowRow, HostRequest, HostResponse, Snapshot,
+    ClientRequest, DeviceInfo, DiagnosticConnection, FlowRow, HostRequest, HostResponse, Snapshot,
     TrafficReport, TunnelState, VerifiedConfig,
 };
 
@@ -2288,7 +2288,11 @@ impl DingoService {
         })
     }
 
-    pub(crate) fn realtime_heartbeat_event(&self, expected_gen: u64) -> Option<ClientEvent> {
+    pub(crate) fn realtime_heartbeat_event(
+        &self,
+        expected_gen: u64,
+        device_info: Option<DeviceInfo>,
+    ) -> Option<ClientEvent> {
         let st = self.state.lock().ok()?;
         if st.session_generation != expected_gen
             || st.auth_transition
@@ -2311,6 +2315,7 @@ impl DingoService {
             uploaded: st.last_host.uploaded,
             downloaded: st.last_host.downloaded,
             active_tcp,
+            device_info,
         })
     }
 

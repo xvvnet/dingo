@@ -695,6 +695,57 @@ pub struct TrafficReport {
     pub downloaded: u64,
 }
 
+/// Optional, privacy-minimal device metadata sent on `POST /v1/login` and the first
+/// authenticated `/v1/events` `heartbeat` of each connection/reconnect.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+}
+
+impl DeviceInfo {
+    /// Strip control characters, trim whitespace, enforce per-field character limits
+    /// (`name`/`model` <= 128, others <= 64), and return `None` when no field remains.
+    pub fn sanitize(self) -> Option<Self> {
+        use crate::device_info::{MAX_DEVICE_FIELD_CHARS, MAX_DEVICE_LABEL_CHARS, sanitize_field};
+
+        let clean = Self {
+            name: sanitize_field(self.name.as_deref(), MAX_DEVICE_LABEL_CHARS),
+            model: sanitize_field(self.model.as_deref(), MAX_DEVICE_LABEL_CHARS),
+            model_id: sanitize_field(self.model_id.as_deref(), MAX_DEVICE_FIELD_CHARS),
+            os: sanitize_field(self.os.as_deref(), MAX_DEVICE_FIELD_CHARS),
+            os_version: sanitize_field(self.os_version.as_deref(), MAX_DEVICE_FIELD_CHARS),
+            arch: sanitize_field(self.arch.as_deref(), MAX_DEVICE_FIELD_CHARS),
+            app_version: sanitize_field(self.app_version.as_deref(), MAX_DEVICE_FIELD_CHARS),
+        };
+        if clean.name.is_none()
+            && clean.model.is_none()
+            && clean.model_id.is_none()
+            && clean.os.is_none()
+            && clean.os_version.is_none()
+            && clean.arch.is_none()
+            && clean.app_version.is_none()
+        {
+            None
+        } else {
+            Some(clean)
+        }
+    }
+}
+
 /// Wire request for `POST /v1/login`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -702,6 +753,8 @@ pub struct LoginApiRequest {
     pub email: String,
     pub password: String,
     pub device_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_info: Option<DeviceInfo>,
 }
 
 /// Wire response for `POST /v1/login`.

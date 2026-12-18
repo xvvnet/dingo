@@ -5,8 +5,8 @@ use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::types::{
-    ApiErrorBody, ConfigApiResponse, DiagnosticConnection, DiagnosticsApiRequest, LoginApiRequest,
-    LoginApiResponse, TrafficReport,
+    ApiErrorBody, ConfigApiResponse, DeviceInfo, DiagnosticConnection, DiagnosticsApiRequest,
+    LoginApiRequest, LoginApiResponse, TrafficReport,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -78,10 +78,22 @@ pub trait ControlApi: Send + Sync {
 /// bearer tokens, passwords, or YAML bodies.
 pub struct UreqApiClient {
     agent: Agent,
+    /// Optional `deviceInfo` override for deterministic tests; production uses `None` and reads
+    /// the lazily cached runtime `crate::device_info::current()`.
+    device_info_override: Option<Option<DeviceInfo>>,
 }
 
 impl UreqApiClient {
     pub fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    /// Construct a client with an explicit `deviceInfo` payload (sanitized) for automated tests.
+    pub fn with_device_info(device_info: Option<DeviceInfo>) -> Self {
+        Self::new_inner(Some(device_info.and_then(DeviceInfo::sanitize)))
+    }
+
+    fn new_inner(device_info_override: Option<Option<DeviceInfo>>) -> Self {
         let tls = TlsConfig::builder()
             .root_certs(RootCerts::PlatformVerifier)
             .build();
@@ -97,6 +109,14 @@ impl UreqApiClient {
 
         Self {
             agent: Agent::new_with_config(config),
+            device_info_override,
+        }
+    }
+
+    fn resolve_device_info(&self) -> Option<DeviceInfo> {
+        match &self.device_info_override {
+            Some(override_info) => override_info.clone(),
+            None => crate::device_info::current().cloned(),
         }
     }
 
@@ -190,6 +210,7 @@ impl ControlApi for UreqApiClient {
             email: email.to_owned(),
             password: password.to_owned(),
             device_id: device_id.to_owned(),
+            device_info: self.resolve_device_info(),
         };
         let resp = self
             .agent

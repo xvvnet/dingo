@@ -24,9 +24,9 @@ use dingo_native::storage::{
 };
 use dingo_native::telemetry::{HOUR_MS, HOURS_RETENTION_DAYS, MAX_SNAPSHOT_FLOWS, hour_start};
 use dingo_native::types::{
-    ClientRequest, ConfigApiResponse, DiagnosticConnection, DiagnosticsApiRequest, FlowRow,
-    HostRequest, HostResponse, Hour, LoginApiResponse, Snapshot, TrafficReport, TunnelState,
-    VerifiedConfig,
+    ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, DiagnosticsApiRequest,
+    FlowRow, HostRequest, HostResponse, Hour, LoginApiResponse, Snapshot, TrafficReport,
+    TunnelState, VerifiedConfig,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -3610,4 +3610,98 @@ fn request_json_localizes_errors_at_display_boundary_and_preserves_compatibility
         revoked_en.error.as_deref(),
         Some("Session expired or was revoked. Tunnel disconnected; please sign in again.")
     );
+}
+
+#[test]
+fn login_includes_sanitized_device_info_and_omits_when_absent_or_empty() {
+    fn capture_login_body(device_info: Option<DeviceInfo>) -> serde_json::Value {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let api_url = format!("http://{addr}");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = stream.read(&mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    for line in headers.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let body = r#"{"token":"tok-1","account":"alice@example.test"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+            let end = header_end.expect("HTTP headers");
+            serde_json::from_slice(&raw[end..]).expect("valid login JSON")
+        });
+
+        let client = UreqApiClient::with_device_info(device_info);
+        let resp = client
+            .login(&api_url, "alice@example.test", "secret", "dev-123")
+            .expect("login ok");
+        assert_eq!(resp.account, "alice@example.test");
+        server.join().unwrap()
+    }
+
+    // Populated & unsanitized deviceInfo -> sanitized top-level `deviceInfo` object.
+    let with_info = capture_login_body(Some(DeviceInfo {
+        name: Some(format!("  Studio\n{}\x00  ", "A".repeat(140))),
+        model: Some("MacBook Pro\t\x7f".to_owned()),
+        model_id: Some("Mac15,7".to_owned()),
+        os: Some("macOS".to_owned()),
+        os_version: Some("15.3.1".to_owned()),
+        arch: Some("arm64".to_owned()),
+        app_version: Some("1.4.3".to_owned()),
+    }));
+    assert_eq!(with_info["email"], "alice@example.test");
+    assert_eq!(with_info["deviceId"], "dev-123");
+    let info = with_info["deviceInfo"].as_object().expect("deviceInfo object");
+    assert_eq!(info["name"].as_str().unwrap().chars().count(), 128);
+    assert!(info["name"].as_str().unwrap().starts_with("StudioA"));
+    assert_eq!(info["model"], "MacBook Pro");
+    assert_eq!(info["modelId"], "Mac15,7");
+    assert_eq!(info["os"], "macOS");
+    assert_eq!(info["osVersion"], "15.3.1");
+    assert_eq!(info["arch"], "arm64");
+    assert_eq!(info["appVersion"], "1.4.3");
+
+    // Explicit None -> `deviceInfo` key omitted completely (old-server & Linux compatible).
+    let without_info = capture_login_body(None);
+    assert!(without_info.get("deviceInfo").is_none());
+
+    // All-empty / control-only fields -> collapses to None and omits `deviceInfo`.
+    let empty_info = capture_login_body(Some(DeviceInfo {
+        name: Some("  \r\n\t  ".to_owned()),
+        model: Some("\0\x1f".to_owned()),
+        ..DeviceInfo::default()
+    }));
+    assert!(empty_info.get("deviceInfo").is_none());
 }

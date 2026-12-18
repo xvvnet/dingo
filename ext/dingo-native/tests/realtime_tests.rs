@@ -22,8 +22,8 @@ use dingo_native::service::realtime::{
 use dingo_native::service::{Clock, DingoService, REPORT_INTERVAL_MS};
 use dingo_native::storage::{MemorySecretStore, MemoryStateStore, PersistedState, SecretStore};
 use dingo_native::types::{
-    ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostRequest, HostResponse,
-    LoginApiResponse, TunnelState,
+    ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, FlowRow, HostRequest,
+    HostResponse, LoginApiResponse, TunnelState,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
@@ -727,6 +727,7 @@ fn fast_realtime_config() -> RealtimeConfig {
         legacy_backoff: Duration::from_millis(150),
         stable_reset_duration: Duration::from_millis(50),
         tls_config_override: None,
+        device_info_override: None,
     }
 }
 
@@ -1837,4 +1838,133 @@ fn real_wss_tls_rejects_untrusted_cert_by_default_and_connects_with_trusted_root
         m["type"] == "config.applied" && m["revision"] == 2
     });
     assert_eq!(svc_trusted.handle_request(ClientRequest::Status).revision, 2);
+}
+
+#[test]
+fn real_ws_sends_device_info_only_on_first_heartbeat_per_connection_and_for_existing_login() {
+    let server = TestWsServer::start_plain();
+    let signer = TestSigner::from_seed([41; 32]);
+    let pub_key = signer.public_key_bytes();
+    let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+    let api = Arc::new(MockControlApi::new(signer, Arc::clone(&clock)));
+    let host = Arc::new(FakeHostBridge::new());
+    let device_id = "11111111-2222-4333-8444-000000000041";
+    *api.valid_token.lock().unwrap() = Some("existing-tok-41".to_owned());
+    *api.last_device_id.lock().unwrap() = Some(device_id.to_owned());
+    // Pre-seed an already-logged-in session (simulates upgrading an existing client without
+    // performing a new POST /v1/login).
+    let state_store = Arc::new(MemoryStateStore::new(PersistedState {
+        device_id: device_id.to_owned(),
+        account: Some("upgraded@example.test".to_owned()),
+        ..PersistedState::default()
+    }));
+    let secret_store = Arc::new(MemorySecretStore::new());
+    secret_store.set_token("existing-tok-41").unwrap();
+
+    let svc = Arc::new(DingoService::new(
+        OperatorConfigState::Configured(OperatorConfig {
+            api_url: server.http_url(),
+            config_key: pub_key,
+        }),
+        Arc::clone(&api) as Arc<dyn ControlApi>,
+        Arc::clone(&host) as Arc<dyn HostBridge>,
+        state_store,
+        Arc::clone(&secret_store) as Arc<dyn SecretStore>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+
+    let mut cfg = fast_realtime_config();
+    cfg.device_info_override = Some(Some(DeviceInfo {
+        name: Some("  Studio\x00Mac  ".to_owned()),
+        model: Some("MacBook Pro".to_owned()),
+        model_id: Some("Mac15,7".to_owned()),
+        os: Some("macOS".to_owned()),
+        os_version: Some("15.3.1".to_owned()),
+        arch: Some("arm64".to_owned()),
+        app_version: None,
+    }));
+    svc.start_realtime_with_config(cfg);
+
+    let expected_info = serde_json::json!({
+        "name": "StudioMac",
+        "model": "MacBook Pro",
+        "modelId": "Mac15,7",
+        "os": "macOS",
+        "osVersion": "15.3.1",
+        "arch": "arm64",
+    });
+
+    // Connection 0: initial heartbeat carries deviceInfo; subsequent heartbeats omit it.
+    let conn0 = server.wait_for_conn(0, Duration::from_secs(3));
+    let _ = conn0.wait_for_text(Duration::from_secs(2), |m| m["type"] == "heartbeat");
+    wait_until(
+        Duration::from_secs(2),
+        || {
+            conn0
+                .text_messages()
+                .iter()
+                .filter(|m| m["type"] == "heartbeat")
+                .count()
+                >= 2
+        },
+        "expected at least 2 heartbeats on initial connection",
+    );
+    let hbs0: Vec<Value> = conn0
+        .text_messages()
+        .into_iter()
+        .filter(|m| m["type"] == "heartbeat")
+        .collect();
+    assert_eq!(hbs0[0]["deviceInfo"], expected_info);
+    assert!(
+        hbs0[1..].iter().all(|m| m.get("deviceInfo").is_none()),
+        "subsequent heartbeats on conn0 must omit deviceInfo: {hbs0:?}"
+    );
+
+    // Drop connection 0 and verify reconnect sends deviceInfo on its first heartbeat only.
+    conn0.close();
+    let conn1 = server.wait_for_conn(1, Duration::from_secs(3));
+    let _ = conn1.wait_for_text(Duration::from_secs(2), |m| m["type"] == "heartbeat");
+    wait_until(
+        Duration::from_secs(2),
+        || {
+            conn1
+                .text_messages()
+                .iter()
+                .filter(|m| m["type"] == "heartbeat")
+                .count()
+                >= 2
+        },
+        "expected at least 2 heartbeats on reconnected connection",
+    );
+    let hbs1: Vec<Value> = conn1
+        .text_messages()
+        .into_iter()
+        .filter(|m| m["type"] == "heartbeat")
+        .collect();
+    assert_eq!(hbs1[0]["deviceInfo"], expected_info);
+    assert!(
+        hbs1[1..].iter().all(|m| m.get("deviceInfo").is_none()),
+        "subsequent heartbeats on conn1 must omit deviceInfo: {hbs1:?}"
+    );
+    assert_eq!(
+        api.login_seq.load(Ordering::SeqCst),
+        0,
+        "existing-login startup must not invoke POST /v1/login"
+    );
+    drop(svc);
+
+    // When deviceInfo is None, even the initial heartbeat omits the key.
+    let server_none = TestWsServer::start_plain();
+    let (svc_none, _api2, _host2, _secrets2, _clock2) =
+        build_service_for_url(&server_none.http_url(), 42);
+    let mut cfg_none = fast_realtime_config();
+    cfg_none.device_info_override = Some(None);
+    svc_none.start_realtime_with_config(cfg_none);
+    let _ = svc_none.handle_request(ClientRequest::Login {
+        email: "alice@example.test".to_owned(),
+        password: "pw".to_owned(),
+    });
+    let conn_none = server_none.wait_for_conn(0, Duration::from_secs(3));
+    let hb_none = conn_none.wait_for_text(Duration::from_secs(2), |m| m["type"] == "heartbeat");
+    assert!(hb_none.get("deviceInfo").is_none());
 }

@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod config;
+pub mod device_info;
 pub mod host;
 pub mod i18n;
 pub mod operator;
@@ -51,7 +52,7 @@ fn format_user_agent(raw_version: Option<&str>) -> String {
     format!("Dingo/{version}")
 }
 
-fn runtime_bundle_short_version() -> Option<String> {
+pub(crate) fn runtime_bundle_short_version() -> Option<String> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         apple_bundle::main_bundle_short_version()

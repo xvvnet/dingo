@@ -76,6 +76,8 @@ fn main() {
         .compile("dingo_host");
 
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=IOKit");
     println!("cargo:rustc-link-lib=framework=NetworkExtension");
+    println!("cargo:rustc-link-lib=framework=SystemConfiguration");
     println!("cargo:rustc-link-lib=framework=SystemExtensions");
 }

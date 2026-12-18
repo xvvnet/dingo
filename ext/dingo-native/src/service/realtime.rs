@@ -36,7 +36,7 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use url::{Host, Url};
 
 use crate::service::DingoService;
-use crate::types::{FlowRow, TunnelState};
+use crate::types::{DeviceInfo, FlowRow, TunnelState};
 
 /// Maximum active flow rows included in one `connections` WebSocket message.
 pub const MAX_LIVE_CONNECTIONS_ROWS: usize = 128;
@@ -79,6 +79,9 @@ pub struct RealtimeConfig {
     /// Optional TLS configuration override for automated local `wss://` tests.
     /// Production always leaves this `None` and uses `rustls-platform-verifier`.
     pub tls_config_override: Option<Arc<ClientConfig>>,
+    /// Optional `deviceInfo` override for automated tests.
+    /// Production always leaves this `None` and uses the lazily cached runtime `DeviceInfo`.
+    pub device_info_override: Option<Option<DeviceInfo>>,
 }
 
 impl Default for RealtimeConfig {
@@ -94,6 +97,7 @@ impl Default for RealtimeConfig {
             legacy_backoff: DEFAULT_LEGACY_BACKOFF,
             stable_reset_duration: DEFAULT_STABLE_RESET_DURATION,
             tls_config_override: None,
+            device_info_override: None,
         }
     }
 }
@@ -111,6 +115,10 @@ impl std::fmt::Debug for RealtimeConfig {
             .field("legacy_backoff", &self.legacy_backoff)
             .field("stable_reset_duration", &self.stable_reset_duration)
             .field("has_tls_override", &self.tls_config_override.is_some())
+            .field(
+                "has_device_info_override",
+                &self.device_info_override.is_some(),
+            )
             .finish()
     }
 }
@@ -159,6 +167,8 @@ pub enum ClientEvent {
         downloaded: u64,
         #[serde(rename = "activeTcp")]
         active_tcp: u64,
+        #[serde(rename = "deviceInfo", skip_serializing_if = "Option::is_none")]
+        device_info: Option<DeviceInfo>,
     },
     #[serde(rename = "connections")]
     Connections {
@@ -766,8 +776,11 @@ async fn run_connected_session(
 
     let write_timeout = cfg.connect_timeout;
 
-    // 1. Send immediate initial heartbeat on connect.
-    if let Some((hb_json, _state)) = collect_heartbeat_json(weak, control, ws_gen) {
+    // 1. Send immediate initial heartbeat on connect (carrying optional cached deviceInfo).
+    let initial_device_info = resolve_initial_device_info(cfg).await;
+    if let Some((hb_json, _state)) =
+        collect_heartbeat_json(weak, control, ws_gen, initial_device_info)
+    {
         if !control.is_session_current(ws_gen) {
             close_ws_best_effort(ws).await;
             return SessionExit::SessionChanged;
@@ -853,7 +866,7 @@ async fn run_connected_session(
                     return SessionExit::SessionChanged;
                 }
                 // State/revision changed within the same active session -> send immediate heartbeat.
-                if let Some((hb_json, state)) = collect_heartbeat_json(weak, control, ws_gen) {
+                if let Some((hb_json, state)) = collect_heartbeat_json(weak, control, ws_gen, None) {
                     if !control.is_session_current(ws_gen) {
                         close_ws_best_effort(ws).await;
                         return SessionExit::SessionChanged;
@@ -982,7 +995,7 @@ async fn run_connected_session(
                                 return SessionExit::Disconnected;
                             }
                         }
-                        if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen) {
+                        if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen, None) {
                             if !control.is_session_current(ws_gen) {
                                 close_ws_best_effort(ws).await;
                                 return SessionExit::SessionChanged;
@@ -1004,7 +1017,7 @@ async fn run_connected_session(
                                 return SessionExit::Disconnected;
                             }
                         }
-                        if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen) {
+                        if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen, None) {
                             if !control.is_session_current(ws_gen) {
                                 close_ws_best_effort(ws).await;
                                 return SessionExit::SessionChanged;
@@ -1015,7 +1028,7 @@ async fn run_connected_session(
                         }
                     }
                     Ok(ConfigSyncOutcome::PendingApply) => {
-                        if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen) {
+                        if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen, None) {
                             if !control.is_session_current(ws_gen) {
                                 close_ws_best_effort(ws).await;
                                 return SessionExit::SessionChanged;
@@ -1061,7 +1074,7 @@ async fn run_connected_session(
                 }
                 if send_heartbeat_after_refresh {
                     send_heartbeat_after_refresh = false;
-                    if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen) {
+                    if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen, None) {
                         if !control.is_session_current(ws_gen) {
                             close_ws_best_effort(ws).await;
                             return SessionExit::SessionChanged;
@@ -1096,7 +1109,7 @@ async fn run_connected_session(
                 if stale_host && refresh_task.is_none() {
                     send_heartbeat_after_refresh = true;
                     refresh_task = Some(spawn_host_refresh_task(weak.clone(), ws_gen));
-                } else if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen) {
+                } else if let Some((hb_json, _)) = collect_heartbeat_json(weak, control, ws_gen, None) {
                     if !control.is_session_current(ws_gen) {
                         close_ws_best_effort(ws).await;
                         return SessionExit::SessionChanged;
@@ -1179,17 +1192,31 @@ fn host_observation_stale(weak: &Weak<DingoService>, ws_gen: u64, max_age: Durat
     svc.realtime_host_stale(ws_gen, max_age)
 }
 
+async fn resolve_initial_device_info(cfg: &RealtimeConfig) -> Option<DeviceInfo> {
+    if let Some(override_info) = &cfg.device_info_override {
+        return override_info.clone().and_then(DeviceInfo::sanitize);
+    }
+    if let Some(cached) = crate::device_info::cached_if_initialized() {
+        return cached.cloned();
+    }
+    tokio::task::spawn_blocking(|| crate::device_info::current().cloned())
+        .await
+        .ok()
+        .flatten()
+}
+
 fn collect_heartbeat_json(
     weak: &Weak<DingoService>,
     control: &RealtimeControl,
     ws_gen: u64,
+    device_info: Option<DeviceInfo>,
 ) -> Option<(String, TunnelState)> {
     if !control.is_session_current(ws_gen) {
         return None;
     }
     let event = {
         let svc = weak.upgrade()?;
-        svc.realtime_heartbeat_event(ws_gen)?
+        svc.realtime_heartbeat_event(ws_gen, device_info)?
     };
     let state = match event {
         ClientEvent::Heartbeat { state, .. } => state,
