@@ -372,6 +372,44 @@ describe("updates in English", () => {
     expect(app.texts()).toContain("重启并更新");
   });
 
+  test("the restart prompt of a quietly downloaded update reads in the language shown, signed out", async () => {
+    const calls: string[] = [];
+    const native = fakeNative();
+    const app = await open("./App.tsx", {
+      ...WINDOW,
+      locale: "en-US",
+      clock: {},
+      modules: {
+        ...native.modules,
+        "nsh/updater": {
+          shellInfo: version,
+          checkForUpdate: (options?: { locale?: string }) => {
+            calls.push(`check:${options?.locale}`);
+            return found;
+          },
+          downloadUpdate: () => {
+            calls.push("download");
+          },
+          installAndRestart: () => {
+            calls.push("install");
+          },
+        } as unknown as Record<string, never>,
+      },
+    });
+    await app.waitFor(SEL.email);
+    await app.wait(15_000);
+    await app.waitFor("id:update-notice");
+    expect(app.texts()).toContain("Version 1.1.0 is ready. Restart to update.");
+    expect(app.texts()).toContain("Later");
+    expect(app.texts()).toContain("Restart to update");
+    expect(calls).toEqual(["check:en", "download"]);
+
+    await app.press(SEL.zh);
+    await app.waitUntil(() => has(app.texts(), "新版本 1.1.0 已下载，重启即可更新。"));
+    expect(app.texts()).toContain("稍后");
+    expect(calls).not.toContain("install");
+  });
+
   test("the update check asks for notes in the language shown", async () => {
     const locales: unknown[] = [];
     const app = await settingsWith(

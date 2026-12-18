@@ -34,6 +34,10 @@ const SEL = {
   logoutConfirm: "id:settings-logout-confirm",
   logoutCancel: "id:settings-logout-cancel",
   update: "id:update-action",
+  updateNotice: "id:update-notice",
+  noticeRestart: "id:update-notice-restart",
+  noticeLater: "id:update-notice-later",
+  noticeRetry: "id:update-notice-retry",
   settingsError: "id:settings-error",
   settingsErrorDismiss: "id:settings-error-dismiss",
 } as const;
@@ -572,6 +576,214 @@ describe("updates", () => {
     await app.press(SEL.update);
     await app.waitUntil(() => app.openedUrls().length === 1);
     expect(app.openedUrls()).toEqual(["https://example.com/Dingo.zip"]);
+  });
+});
+
+describe("automatic updates", () => {
+  const version = { version: "1.0.0", build: 1, nshVersion: "0.10.0", packages: false };
+  const found = { version: "1.1.0", notes: "修复若干问题", url: "https://example.com/Dingo.zip", canInstall: true, shell: false };
+  const FIRST_CHECK = 15_000;
+  const EVERY = 6 * 60 * 60 * 1000;
+
+  /** The app on a manual clock; `wire` is native's state (signed out by default: updates do not wait for a login). */
+  async function launch(updater: Record<string, unknown>, wire: Partial<Wire> = {}) {
+    const native = fakeNative(wire);
+    const app = await open("./App.tsx", {
+      ...WINDOW,
+      clock: {},
+      modules: { ...native.modules, "nsh/updater": updater as Record<string, never> },
+    });
+    return { app, native };
+  }
+
+  function recorder(overrides: Record<string, unknown> = {}) {
+    const calls: string[] = [];
+    const updater = {
+      shellInfo: version,
+      checkForUpdate: () => {
+        calls.push("check");
+        return found;
+      },
+      downloadUpdate: () => {
+        calls.push("download");
+      },
+      installAndRestart: () => {
+        calls.push("install");
+      },
+      ...overrides,
+    };
+    return { calls, updater };
+  }
+
+  test("a signed-out app finds and downloads a release quietly, then asks before restarting", async () => {
+    const { calls, updater } = recorder();
+    const { app } = await launch(updater);
+    await app.waitFor(SEL.email);
+    // Nothing happens at once: a launch settles first.
+    expect(calls).toEqual([]);
+    expect(app.shows(SEL.updateNotice)).toBe(false);
+
+    await app.wait(FIRST_CHECK);
+    await app.waitFor(SEL.updateNotice);
+    expect(calls).toEqual(["check", "download"]);
+    expect(has(app.texts(), "新版本 1.1.0 已下载，重启即可更新。")).toBe(true);
+    // The login form is still there, untouched by the prompt.
+    expect(app.shows(SEL.email)).toBe(true);
+
+    await app.press(SEL.noticeRestart);
+    await app.waitUntil(() => calls.includes("install"));
+    expect(calls).toEqual(["check", "download", "install"]);
+  });
+
+  test("with the VPN connected the prompt says a restart interrupts it, and never restarts by itself", async () => {
+    const { calls, updater } = recorder();
+    const { app } = await launch(updater, { account: "me@example.com", state: "connected", connectedAt: Date.now() });
+    await app.waitFor(SEL.power);
+    await app.wait(FIRST_CHECK);
+    await app.waitFor(SEL.updateNotice);
+    expect(has(app.texts(), "重启会暂时中断 VPN 连接")).toBe(true);
+    await app.clock!.fastForward(EVERY * 2);
+    expect(calls).not.toContain("install");
+  });
+
+  test("Later puts the prompt off for this launch; Settings still offers the restart", async () => {
+    const { calls, updater } = recorder();
+    const { app } = await launch(updater, { account: "me@example.com", revision: 3 });
+    await app.waitFor(SEL.power);
+    await app.wait(FIRST_CHECK);
+    await app.waitFor(SEL.updateNotice);
+    await app.press(SEL.noticeLater);
+    await app.waitFor(SEL.updateNotice, { state: "gone" });
+
+    await app.press(SEL.openSettings);
+    await app.waitUntil(() => has(app.texts(), "1.1.0 已下载"));
+    await app.press(SEL.update);
+    await app.waitUntil(() => calls.includes("install"));
+  });
+
+  test("a build without an update source asks for nothing", async () => {
+    const { calls, updater } = recorder({ shellInfo: { nshVersion: "0.10.0", packages: false } });
+    const { app } = await launch(updater);
+    await app.waitFor(SEL.email);
+    await app.clock!.fastForward(EVERY * 2);
+    expect(calls).toEqual([]);
+    expect(app.shows(SEL.updateNotice)).toBe(false);
+  });
+
+  test("a pre-release, or an update that cannot install itself, is not downloaded on its own", async () => {
+    for (const offered of [{ ...found, version: "1.2.0-beta.1" }, { ...found, canInstall: false }]) {
+      const { calls, updater } = recorder({
+        checkForUpdate: () => {
+          calls.push("check");
+          return offered;
+        },
+      });
+      const { app } = await launch(updater, { account: "me@example.com", revision: 3 });
+      await app.waitFor(SEL.power);
+      await app.wait(FIRST_CHECK);
+      await app.waitUntil(() => calls.includes("check"));
+      await app.press(SEL.openSettings);
+      await app.waitUntil(() => has(app.texts(), "发现新版本"));
+      expect(calls).toEqual(["check"]);
+      expect(app.shows(SEL.updateNotice)).toBe(false);
+      expect(app.openedUrls()).toEqual([]);
+    }
+  });
+
+  test("a failed quiet check says nothing and is tried again later", async () => {
+    let n = 0;
+    const { calls, updater } = recorder({
+      checkForUpdate: () => {
+        n += 1;
+        calls.push("check");
+        if (n === 1) throw new Error("offline");
+        return found;
+      },
+    });
+    const { app } = await launch(updater);
+    await app.waitFor(SEL.email);
+    await app.wait(FIRST_CHECK);
+    await app.waitUntil(() => n === 1);
+    await app.wait(1000);
+    expect(has(app.texts(), "offline")).toBe(false);
+    expect(has(app.texts(), "检查更新失败")).toBe(false);
+    expect(app.shows(SEL.updateNotice)).toBe(false);
+
+    await app.clock!.fastForward(EVERY);
+    await app.waitFor(SEL.updateNotice);
+    expect(calls).toEqual(["check", "check", "download"]);
+  });
+
+  test("a failed quiet download is told in Settings only, and the next check tries again", async () => {
+    let tries = 0;
+    const { calls, updater } = recorder({
+      downloadUpdate: () => {
+        tries += 1;
+        calls.push("download");
+        if (tries === 1) throw new Error("disk full");
+      },
+    });
+    const { app } = await launch(updater, { account: "me@example.com", revision: 3 });
+    await app.waitFor(SEL.power);
+    await app.wait(FIRST_CHECK);
+    await app.waitUntil(() => tries === 1);
+    await app.wait(1000);
+    expect(app.shows(SEL.updateNotice)).toBe(false);
+    await app.press(SEL.openSettings);
+    await app.waitUntil(() => has(app.texts(), "disk full"));
+    await app.press(SEL.back);
+
+    await app.clock!.fastForward(EVERY);
+    await app.waitFor(SEL.updateNotice);
+    expect(calls).toEqual(["check", "download", "check", "download"]);
+  });
+
+  test("waking with both timers due runs one check and holds the download for restart", async () => {
+    const { calls, updater } = recorder();
+    const { app } = await launch(updater, { account: "me@example.com", revision: 3 });
+    await app.waitFor(SEL.power);
+    // Simulate sleep through startup and the first periodic check.
+    await app.clock!.fastForward(EVERY);
+    await app.waitFor(SEL.updateNotice);
+    expect(calls).toEqual(["check", "download"]);
+    await app.clock!.fastForward(EVERY * 2);
+    expect(calls).toEqual(["check", "download"]);
+  });
+
+  test("a restart that fails is told in the prompt and can be retried", async () => {
+    let installs = 0;
+    const { calls, updater } = recorder({
+      installAndRestart: () => {
+        installs += 1;
+        calls.push("install");
+        if (installs === 1) throw new Error("app is read-only");
+      },
+    });
+    const { app } = await launch(updater);
+    await app.waitFor(SEL.email);
+    await app.wait(FIRST_CHECK);
+    await app.waitFor(SEL.noticeRestart);
+    await app.press(SEL.noticeRestart);
+    await app.waitUntil(() => has(app.texts(), "app is read-only"));
+    await app.waitFor(SEL.noticeRetry);
+
+    await app.press(SEL.noticeRetry);
+    await app.waitFor(SEL.noticeRestart);
+    expect(calls).toEqual(["check", "download", "install", "check", "download"]);
+    await app.press(SEL.noticeRestart);
+    await app.waitUntil(() => installs === 2);
+  });
+
+  test("manual updates are unchanged: a found update waits for the button", async () => {
+    const { calls, updater } = recorder();
+    const { app } = await launch(updater, { account: "me@example.com", revision: 3 });
+    await app.waitFor(SEL.power);
+    await app.press(SEL.openSettings);
+    await app.waitFor(SEL.update);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "发现新版本 1.1.0"));
+    expect(calls).toEqual(["check"]);
+    expect(app.shows(SEL.updateNotice)).toBe(false);
   });
 });
 

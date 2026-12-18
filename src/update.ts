@@ -3,6 +3,13 @@
 // The update source (`"updater"` in nsh.json) and its signature check belong to
 // NSH: a manifest with a bad signature rejects `checkForUpdate`. Nothing here
 // invents a source: without one configured, the UI says so.
+//
+// An update is the whole signed app (native shell and UI together), so there is one
+// path for everything. Settings can check by hand. Besides that `startAutoUpdate`
+// checks quietly after launch and then every few hours, and downloads a release it
+// finds in the background; only the restart that installs it waits for the user's
+// yes, because restarting stops the VPN. Every step goes through the one `state`,
+// and nothing starts while another step is running.
 
 import { appInfo, openUrl, signal, untracked } from "nsh";
 import { t } from "nsh/i18n";
@@ -25,6 +32,16 @@ export type UpdateState =
 export type UpdateFailure = "check" | "download" | "install" | "open";
 
 const state = signal<UpdateState>({ kind: "idle" });
+
+/** The first quiet check waits, so a launch settles (and the tunnel comes up) before the network is used for it. */
+const FIRST_CHECK_MS = 15_000;
+/** Then the app asks again this often while it stays open. */
+const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
+
+/** The version whose restart prompt the user put off ("Later"): it stays out of the way until the next launch. */
+const postponed = signal<string | null>(null);
+/** The restart prompt itself ran the last step, so what fails there is told there too. */
+const fromNotice = signal(false);
 
 /** The update flow's state (reactive). */
 export function updateState(): UpdateState {
@@ -68,6 +85,7 @@ function busyNow(): boolean {
 /** Asks the configured source for a newer, signed version. */
 export async function checkUpdate(): Promise<void> {
   if (busyNow()) return;
+  fromNotice.set(false);
   if (!updatesConfigured()) {
     state.set({ kind: "unconfigured" });
     return;
@@ -112,4 +130,98 @@ export async function installDownloadedUpdate(): Promise<void> {
   } catch (error) {
     state.set(failed("install", error));
   }
+}
+
+/** A final release: what the app downloads on its own. A pre-release waits for the user to ask in Settings. */
+function isRelease(version: string): boolean {
+  return !version.includes("-");
+}
+
+/**
+ * Check, and download what can be installed here, with no one asking.
+ *
+ * - `quiet`: a failed check leaves the state as it was (the user never asked, so nothing is reported), and nothing runs
+ *   without an update source. A failed download is kept as `error` so Settings can say it and offer a retry.
+ * - not quiet (the restart prompt's retry): failures are reported as for a manual check.
+ *
+ * An update that cannot install itself, or a pre-release, stops at `available` for the user to decide.
+ */
+async function fetchUpdate(quiet: boolean): Promise<void> {
+  if (busyNow()) return;
+  if (!updatesConfigured()) {
+    if (!quiet) state.set({ kind: "unconfigured" });
+    return;
+  }
+  const before = state();
+  fromNotice.set(!quiet);
+  state.set({ kind: "checking" });
+  let update: AppUpdate | null;
+  try {
+    update = await checkForUpdate({ locale: untracked(currentLanguage) === "zh" ? "zh-CN" : "en" });
+  } catch (error) {
+    state.set(quiet ? before : failed("check", error));
+    return;
+  }
+  if (!update) {
+    state.set({ kind: "latest", version: currentVersion() });
+    return;
+  }
+  state.set({ kind: "available", update });
+  if (update.canInstall && isRelease(update.version)) await downloadFoundUpdate();
+}
+
+/** Asks again for the update the restart prompt could not install: the same quiet pipeline, but its failures are told. */
+export function retryUpdate(): Promise<void> {
+  return fetchUpdate(false);
+}
+
+/** Puts the restart prompt off until the next launch; Settings still offers the restart. */
+export function postponeInstall(): void {
+  const now = state();
+  if (now.kind === "downloaded") postponed.set(now.update.version);
+}
+
+/** What the restart prompt shows (reactive): nothing, the update to install, its installation, or a failure. */
+export type NoticeState =
+  | { kind: "ready"; version: string }
+  | { kind: "installing"; version: string }
+  | { kind: "error"; text: string };
+
+export function updateNotice(): NoticeState | null {
+  const now = state();
+  switch (now.kind) {
+    case "downloaded":
+      return postponed() === now.update.version ? null : { kind: "ready", version: now.update.version };
+    case "installing":
+      return { kind: "installing", version: now.update.version };
+    case "error":
+      return now.reason === "install" || fromNotice() ? { kind: "error", text: updateErrorText(now) } : null;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Starts the quiet updates for the app's lifetime and returns what stops them.
+ *
+ * It does nothing in a build without an update source (a development run). A tick leaves alone whatever is under way
+ * or waiting on the user (an update found, downloaded or installing, a restart that failed), so checks never overlap
+ * and never take a step away from the user.
+ */
+export function startAutoUpdate(): () => void {
+  if (!updatesConfigured()) return () => {};
+  const tick = () => {
+    const now = state();
+    const idle =
+      now.kind === "idle" ||
+      now.kind === "latest" ||
+      (now.kind === "error" && (now.reason === "check" || now.reason === "download"));
+    if (idle) void fetchUpdate(true);
+  };
+  const first = setTimeout(tick, FIRST_CHECK_MS);
+  const every = setInterval(tick, CHECK_EVERY_MS);
+  return () => {
+    clearTimeout(first);
+    clearInterval(every);
+  };
 }

@@ -12,8 +12,10 @@ import { Overview } from "./src/ui/Overview";
 import { closeSetup, listenForLinks, setupOpen } from "./src/setup";
 import { Setup } from "./src/ui/Setup";
 import { Loading } from "./src/ui/Status";
+import { UpdateNotice } from "./src/ui/UpdateNotice";
 import { applyTheme, GLASS, PAPER } from "./src/ui/theme";
 import { Toolbar, TOOLBAR_HEIGHT, type Page } from "./src/ui/Toolbar";
+import { startAutoUpdate } from "./src/update";
 
 applyTheme();
 // The saved language, or the system's: read before the window shows any text.
@@ -99,6 +101,13 @@ function Root() {
   // Setup links, at launch or while the app runs: they open the setup page to be confirmed, never applied as they come.
   effect(() => untracked(() => listenForLinks(showWindow)));
 
+  // Updates are found and downloaded in the background, signed in or not; only the restart waits for the user.
+  // It starts once the saved language is known, so that release notes come in the language the window shows.
+  effect(() => {
+    if (!languageReady()) return;
+    return untracked(() => startAutoUpdate());
+  });
+
   // Dock icon clicked while the window is hidden.
   cleanup(Application.on("reopen", showWindow));
 
@@ -151,6 +160,7 @@ function Root() {
         title={view() === "settings" ? t("settings.title") : setupBack() ? t("setup.title") : undefined}
         trailing={wide() ? <FlowStatus /> : undefined}
       />
+      <UpdateNotice surface={wide() ? "paper" : "glass"} />
       <View class="flex-1">
         <If when={view() === "overview"}>
           <Overview />

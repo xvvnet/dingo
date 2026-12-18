@@ -413,6 +413,17 @@ update.openFailed:
   zh: "无法打开下载页面：%{url}"
   en: "Can't open the download page: %{url}"
 
+# The restart prompt of a downloaded update (shown on every page; "Restart to update" is update.restart)
+notice.ready:
+  zh: "新版本 %{version} 已下载，重启即可更新。"
+  en: "Version %{version} is ready. Restart to update."
+notice.readyConnected:
+  zh: "新版本 %{version} 已下载。重启会暂时中断 VPN 连接。"
+  en: "Version %{version} is ready. Restarting briefly interrupts the VPN."
+notice.later:
+  zh: "稍后"
+  en: "Later"
+
 # Errors of the client's own (native writes its own, in the language the client sends)
 err.invalid:
   zh: "Dingo 返回了无法识别的数据。"
