@@ -37,12 +37,20 @@ jobs:
           version: "0.10.0"
       - name: Set up Windows tools
         id: tools
+        env:
+          KIND: release
+          RECIPE: ${{ hashFiles('.github/workflows/windows.yml', '.github/actions/rust-cache/keys.py') }}
+          NATIVE: ${{ hashFiles('ext/dingo-native/src/**', 'ext/dingo-native/build.rs') }}
+          CLIENT_LOCK: ${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.*') }}
         run: |
           rustup update stable --no-self-update
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "rust=$(rustc --version)" >> $env:GITHUB_OUTPUT
+          "image=$env:ImageVersion" >> $env:GITHUB_OUTPUT
           if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw "LLVM with libclang is required" }
           python scripts/release-config.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python .github/actions/rust-cache/keys.py
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           key: windows-x64-${{ steps.tools.outputs.rust }}-${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.lock') }}
@@ -54,6 +62,13 @@ jobs:
             target/windows
             !target/windows/**/*.pdb
             !target/windows/**/incremental
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: windows-runner-${{ steps.tools.outputs.toolchain }}-${{ steps.tools.outputs.runner }}-${{ steps.tools.outputs.image }}
+          path: |
+            target/windows/*/nsh-app-*.exe
+            .nsh/rust/.built
+            .nsh/rust-describe/.built
       - name: Test the Windows native bridge
         run: cargo test --locked --manifest-path ext/dingo-native/Cargo.toml --lib
       - name: Build the Windows GUI
