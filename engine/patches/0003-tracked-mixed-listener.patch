@@ -1,0 +1,40 @@
+diff --git a/core/rust/meow-ios-ffi/src/engine.rs b/core/rust/meow-ios-ffi/src/engine.rs
+--- a/core/rust/meow-ios-ffi/src/engine.rs
++++ b/core/rust/meow-ios-ffi/src/engine.rs
+@@ -25,7 +25,7 @@
+ use meow_config::rule_provider_refresh::RefreshSupervisor;
+ use meow_config::{load_config, load_config_from_str, Config, RebuildResult};
+ use meow_dns::DnsServer;
+-use meow_listener::{MixedListener, SnifferRuntime};
++use meow_listener::SnifferRuntime;
+ use meow_proxy::dialer::ProxyRegistry;
+ use meow_tunnel::{Statistics, Tunnel};
+ use parking_lot::{Mutex, RwLock};
+@@ -518,12 +518,22 @@
+             meow_config::ListenerSpec::Mixed
+             | meow_config::ListenerSpec::Http
+             | meow_config::ListenerSpec::Socks5 => {
+-                let listener = MixedListener::new(tunnel.clone(), addr, nl.name.clone())
+-                    .with_sniffer(sniffer_runtime.clone())
+-                    .with_auth(auth.clone())
+-                    .with_max_connections(nl.max_connections);
++                let listener_tunnel = tunnel.clone();
++                let listener_name = nl.name.clone();
++                let listener_sniffer = sniffer_runtime.clone();
++                let listener_auth = auth.clone();
++                let max_connections = nl.max_connections;
+                 listener_tasks.push(crate::get_engine_runtime().spawn(async move {
+-                    if let Err(e) = listener.run().await {
++                    if let Err(e) = crate::dingo_diagnostics::run_mixed_listener(
++                        listener_tunnel,
++                        addr,
++                        listener_name,
++                        listener_sniffer,
++                        listener_auth,
++                        max_connections,
++                    )
++                    .await
++                    {
+                         error!("Mixed listener error: {}", e);
+                     }
+                 }));

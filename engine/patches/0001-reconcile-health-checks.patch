@@ -1,0 +1,41 @@
+diff --git a/core/rust/meow-ios-ffi/src/engine.rs b/core/rust/meow-ios-ffi/src/engine.rs
+index 05601f7..6dbc90b 100644
+--- a/core/rust/meow-ios-ffi/src/engine.rs
++++ b/core/rust/meow-ios-ffi/src/engine.rs
+@@ -559,6 +559,12 @@ pub fn start(config_path: &str) -> Result<()> {
+         rule_provider_refresh.reconcile(&rule_providers);
+         proxy_provider_refresh.reconcile(&proxy_providers, cfg.raw.proxy_providers.as_ref());
+         meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
++        // Spawn periodic health checks for fallback / url-test / load-balance
++        // proxy groups, matching meow-app (meow-rs #514). Runs inside the
++        // engine runtime guard because `reconcile_health_checks` spawns tasks.
++        tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
++            cfg.raw.proxy_groups.as_deref().unwrap_or(&[]),
++        ));
+     }
+     // The providers the load left out, recorded once it is the running config.
+     cfg.dropped_providers.record();
+@@ -777,6 +783,12 @@ pub fn reload(config_path: &str) -> Result<()> {
+             raw.proxy_providers.as_ref(),
+             &live.proxy_provider_refresh,
+         );
++        // Reconcile periodic group health checks with the reloaded config,
++        // matching meow-api's PUT /configs commit path (meow-rs #514).
++        let health_specs = meow_config::extract_health_check_specs(
++            raw.proxy_groups.as_deref().unwrap_or(&[]),
++        );
++        live.tunnel.reconcile_health_checks(&health_specs);
+         dropped_providers.record();
+         meow_common::logbook::reconfigure(meow_config::raw::RawLogbook::enabled(
+             raw.logbook.as_ref(),
+@@ -797,6 +809,10 @@ pub fn stop() {
+         return;
+     };
+ 
++    // Abort periodic group health-check tasks immediately on stop rather than
++    // waiting for each task's next interval tick to observe TunnelInner drop.
++    state.live.tunnel.reconcile_health_checks(&[]);
++
+     // Aborting the task drops its future, which drops the TcpListener /
+     // UdpSocket and releases the port. `block_on` waits for that drop to
+     // actually happen before `stop()` returns — without it, a rapid

@@ -1,0 +1,44 @@
+diff --git a/core/rust/meow-ios-ffi/src/engine.rs b/core/rust/meow-ios-ffi/src/engine.rs
+index 6dbc90b..4a2f79c 100644
+--- a/core/rust/meow-ios-ffi/src/engine.rs
++++ b/core/rust/meow-ios-ffi/src/engine.rs
+@@ -419,7 +419,9 @@ pub fn start(config_path: &str) -> Result<()> {
+     let tunnel = Tunnel::new_with_slot(Arc::clone(&cfg.dns.resolver_slot));
+     tunnel.set_dialer_registry(cfg.provider_dialer_registry.clone());
+     tunnel.set_mode(cfg.general.mode);
+-    tunnel.set_connection_notes(cfg.general.connection_notes);
++    // Keep meow's bounded recently_closed ring populated for Dingo's local TCP
++    // flow statistics independent of reporting/diagnostics opt-in.
++    tunnel.set_connection_notes(true);
+     // The profile's `tcp-idle-timeout` (off unless set): ends relays silent
+     // in both directions, which tun2socks flows need since TCP keepalive
+     // never reaches them.
+@@ -472,6 +474,7 @@ pub fn start(config_path: &str) -> Result<()> {
+                 stats.sample_traffic();
+             }
+         });
++        crate::dingo_diagnostics::spawn_flow_sampler(&tunnel);
+     }
+ 
+     let stats = tunnel.statistics().clone();
+@@ -768,7 +771,11 @@ pub fn reload(config_path: &str) -> Result<()> {
+         } = rebuilt?;
+ 
+         live.tunnel.set_mode(mode);
+-        live.tunnel.set_connection_notes(connection_notes);
++        // Keep meow's bounded recently_closed ring populated for Dingo's local
++        // TCP flow statistics across hot reloads; opt-in diagnostics export is
++        // gated separately in dingo_diagnostics.
++        let _ = connection_notes;
++        live.tunnel.set_connection_notes(true);
+         live.tunnel.set_tcp_idle_timeout(tcp_idle_timeout);
+         live.tunnel.update_routing(proxies, rules, dialer_registry);
+         // Commit point: the routed groups and rules already reference these
+@@ -812,6 +819,7 @@ pub fn stop() {
+     // Abort periodic group health-check tasks immediately on stop rather than
+     // waiting for each task's next interval tick to observe TunnelInner drop.
+     state.live.tunnel.reconcile_health_checks(&[]);
++    crate::dingo_diagnostics::on_engine_stop();
+ 
+     // Aborting the task drops its future, which drops the TcpListener /
+     // UdpSocket and releases the port. `block_on` waits for that drop to
