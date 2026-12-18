@@ -265,10 +265,10 @@ impl Journal {
         if self.owner != JOURNAL_OWNER {
             return Err(format!("unexpected journal owner: {}", self.owner));
         }
-        if let Some(ref adapter) = self.dingo_adapter {
-            if canonical_guid(&adapter.guid).is_none() || adapter.alias.contains('\0') {
-                return Err("invalid dingo_adapter entry in journal".to_string());
-            }
+        if let Some(ref adapter) = self.dingo_adapter
+            && (canonical_guid(&adapter.guid).is_none() || adapter.alias.contains('\0'))
+        {
+            return Err("invalid dingo_adapter entry in journal".to_string());
         }
         if let Some(ref adapters) = self.baseline_adapters {
             for adapter in adapters {
@@ -286,10 +286,10 @@ impl Journal {
             }
             // Allow Dhcp or non-NUL strings in original so weird pre-existing
             // registry values cannot block recovery.
-            if let DnsConfig::Static { ref servers } = rec.original {
-                if servers.iter().any(|s| s.is_empty() || s.contains('\0')) {
-                    return Err("invalid original DNS server in journal".to_string());
-                }
+            if let DnsConfig::Static { ref servers } = rec.original
+                && servers.iter().any(|s| s.is_empty() || s.contains('\0'))
+            {
+                return Err("invalid original DNS server in journal".to_string());
             }
         }
         for rec in &self.metric_records {

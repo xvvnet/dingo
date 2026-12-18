@@ -360,7 +360,7 @@ pub fn read_protected_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let raw_for_file = handle.0;
     std::mem::forget(handle);
     // SAFETY: `raw_for_file` is a valid, exclusively owned file handle.
-    let mut file = unsafe { File::from_raw_handle(raw_for_file as *mut c_void) };
+    let mut file = unsafe { File::from_raw_handle(raw_for_file) };
     let mut buf = Vec::with_capacity(size as usize);
     file.read_to_end(&mut buf)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -391,7 +391,7 @@ pub fn write_protected_file_atomic(dir: &Path, dst: &Path, bytes: &[u8]) -> Resu
     let raw_for_file = handle.0;
     std::mem::forget(handle);
     // SAFETY: `raw_for_file` is a valid, exclusively owned file handle.
-    let mut file = unsafe { File::from_raw_handle(raw_for_file as *mut c_void) };
+    let mut file = unsafe { File::from_raw_handle(raw_for_file) };
     let write_res = (|| -> Result<(), String> {
         file.write_all(bytes)
             .map_err(|e| format!("write temp journal: {e}"))?;
@@ -805,8 +805,10 @@ impl NetworkBackend for WindowsNetworkBackend {
         }
 
         let wide: Vec<u16> = raw_bytes[..byte_len as usize]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .take_while(|&ch| ch != 0)
             .collect();
         let text = OsString::from_wide(&wide).to_string_lossy().into_owned();

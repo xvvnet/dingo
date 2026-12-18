@@ -161,6 +161,12 @@ mod tests {
         delete_route_calls: Vec<RouteRecord>,
     }
 
+    impl MockState {
+        fn new(adapters: Vec<AdapterInfo>, routes: Vec<RouteEntry>) -> Self {
+            Self { adapters, routes, ..Self::default() }
+        }
+    }
+
     struct MockBackend {
         state: RefCell<MockState>,
     }
@@ -497,13 +503,11 @@ mod tests {
 
     #[test]
     fn full_lifecycle_restores_dhcp_and_static_without_touching_unrelated() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(false, true);
-        st.routes = vec![
+        let mut st = MockState::new(sample_adapters(false, true), vec![
             route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20), // Wi-Fi default (best v4)
             route_v4(30, "0.0.0.0", 0, "10.0.0.1", 50),    // Ethernet higher metric
             route_v6(20, "::", 0, "fe80::1", 20),          // Wi-Fi default v6
-        ];
+        ]);
         // Wi-Fi: DHCP v4, static v6. Ethernet & Docker: static custom DNS (must stay untouched).
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv6),
@@ -598,10 +602,7 @@ mod tests {
             backend.read_dns(GUID_DINGO, AddressFamily::Ipv4).unwrap(),
             DnsConfig::Dhcp
         );
-        assert_eq!(
-            backend.read_metric(10, AddressFamily::Ipv4).unwrap().use_automatic,
-            true
-        );
+        assert!(backend.read_metric(10, AddressFamily::Ipv4).unwrap().use_automatic);
         // All 5 Dingo manual routes removed; physical defaults + on-link route remain.
         let remaining_routes = backend.list_routes().unwrap();
         assert_eq!(remaining_routes.len(), 4);
@@ -616,9 +617,7 @@ mod tests {
 
     #[test]
     fn ownership_guard_respects_external_dns_and_metric_changes() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let st = MockState::new(sample_adapters(true, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -654,9 +653,7 @@ mod tests {
 
     #[test]
     fn prepare_restores_stale_journal_before_starting_new_session() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let mut st = MockState::new(sample_adapters(true, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("8.8.4.4"),
@@ -688,9 +685,7 @@ mod tests {
 
     #[test]
     fn crash_between_prepare_and_connected_cleans_newly_created_dingo_tun_splits() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(false, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let st = MockState::new(sample_adapters(false, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -717,8 +712,11 @@ mod tests {
 
     #[test]
     fn restore_without_journal_is_complete_noop() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, true);
+        let mut st = MockState::new(sample_adapters(true, true), vec![
+            route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5),
+            route_v4(10, "128.0.0.0", 1, "0.0.0.0", 5),
+            route_v4(30, "0.0.0.0", 1, "10.0.0.1", 5),
+        ]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("127.0.0.1"),
@@ -727,11 +725,6 @@ mod tests {
             (GUID_DINGO.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("198.18.0.2"),
         );
-        st.routes = vec![
-            route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5),
-            route_v4(10, "128.0.0.0", 1, "0.0.0.0", 5),
-            route_v4(30, "0.0.0.0", 1, "10.0.0.1", 5),
-        ];
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -755,9 +748,7 @@ mod tests {
 
     #[test]
     fn reload_connected_twice_preserves_original_and_updates_applied() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let mut st = MockState::new(sample_adapters(true, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("8.8.8.8"),
@@ -793,12 +784,10 @@ mod tests {
 
     #[test]
     fn partial_restore_failure_retains_remaining_records_and_retries() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![
+        let mut st = MockState::new(sample_adapters(true, false), vec![
             route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
             route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5),
-        ];
+        ]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("1.1.1.1"),
@@ -830,9 +819,7 @@ mod tests {
 
     #[test]
     fn dingo_only_policy_and_loopback_mode_work() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, true);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let st = MockState::new(sample_adapters(true, true), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -862,12 +849,10 @@ mod tests {
 
     #[test]
     fn reload_ipv6_toggle_releases_and_reapplies_ipv6_dns() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, true);
-        st.routes = vec![
+        let mut st = MockState::new(sample_adapters(true, true), vec![
             route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
             route_v6(20, "::", 0, "fe80::1", 20),
-        ];
+        ]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("8.8.8.8"),
@@ -952,9 +937,7 @@ mod tests {
 
     #[test]
     fn connected_write_failure_drops_uncommitted_record_only() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let mut st = MockState::new(sample_adapters(true, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         st.fail_write_dns = Some((GUID_WIFI.to_string(), AddressFamily::Ipv4));
         let backend = MockBackend::new(st);
         let store = MemStore::default();
@@ -977,9 +960,7 @@ mod tests {
 
     #[test]
     fn preexisting_matching_dns_is_not_claimed_or_reverted() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let mut st = MockState::new(sample_adapters(true, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         st.dns.insert(
             (GUID_DINGO.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("198.18.0.2"),
@@ -1051,8 +1032,12 @@ mod tests {
 
     #[test]
     fn prepare_does_not_delete_baseline_routes_and_restore_preserves_them() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
+        let mut st = MockState::new(sample_adapters(true, false), vec![
+            route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
+            route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5),
+            route_v4(10, "10.99.0.0", 16, "0.0.0.0", 5),
+            route_v4(99, "0.0.0.0", 1, "10.20.0.254", 5),
+        ]);
         st.adapters.push(AdapterInfo {
             guid: GUID_OTHER.to_string(),
             luid: 99,
@@ -1062,12 +1047,6 @@ mod tests {
             ipv4_addrs: vec![(Ipv4Addr::new(10, 20, 0, 1), 24)],
             ipv6_addrs: vec![],
         });
-        st.routes = vec![
-            route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
-            route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5),
-            route_v4(10, "10.99.0.0", 16, "0.0.0.0", 5),
-            route_v4(99, "0.0.0.0", 1, "10.20.0.254", 5),
-        ];
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -1095,11 +1074,9 @@ mod tests {
 
     #[test]
     fn crash_window_ignores_preexisting_or_non_dingo_same_name_adapters() {
-        let mut st = MockState::default();
         // Pre-existing Dingo TUN (must NOT be swept in crash window since it was
         // already present before `prepare()`).
-        st.adapters = sample_adapters(true, false);
-        let backend = MockBackend::new(st);
+        let backend = MockBackend::new(MockState::new(sample_adapters(true, false), vec![]));
         let store = MemStore::default();
 
         prepare_with(&backend, &store, 1, 1).unwrap();
@@ -1144,9 +1121,7 @@ mod tests {
         ];
         for impostor in impostors {
             let luid = impostor.luid;
-            let mut st = MockState::default();
-            st.adapters = sample_adapters(false, false);
-            let backend = MockBackend::new(st);
+            let backend = MockBackend::new(MockState::new(sample_adapters(false, false), vec![]));
             let store = MemStore::default();
             prepare_with(&backend, &store, 1, 1).unwrap();
             {
@@ -1164,9 +1139,7 @@ mod tests {
 
     #[test]
     fn restore_verifies_guid_luid_binding_against_reuse() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(false, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let mut st = MockState::new(sample_adapters(false, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("8.8.8.8"),
@@ -1217,9 +1190,7 @@ mod tests {
 
     #[test]
     fn restore_matches_lowercase_guids_in_journal() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(false, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let st = MockState::new(sample_adapters(false, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -1261,8 +1232,7 @@ mod tests {
 
     #[test]
     fn connected_rejects_same_name_non_tun_or_wrong_address_adapter() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(false, false);
+        let mut st = MockState::new(sample_adapters(false, false), vec![]);
         st.adapters.push(AdapterInfo {
             guid: GUID_OTHER.to_string(),
             luid: 10,
@@ -1284,9 +1254,7 @@ mod tests {
 
     #[test]
     fn luid_reused_by_new_dingo_tun_does_not_inherit_old_baseline() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5)];
+        let st = MockState::new(sample_adapters(true, false), vec![route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5)]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -1308,9 +1276,7 @@ mod tests {
 
     #[test]
     fn reload_metric_release_checks_guid_luid_binding() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let st = MockState::new(sample_adapters(true, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -1357,12 +1323,10 @@ mod tests {
 
     #[test]
     fn restore_handles_persistent_ghost_dingo_missing_ipv4_interface_row_1168() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, false);
-        st.routes = vec![
+        let mut st = MockState::new(sample_adapters(true, false), vec![
             route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
             route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5),
-        ];
+        ]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("8.8.8.8"),
@@ -1427,12 +1391,10 @@ mod tests {
 
     #[test]
     fn restore_handles_bound_dingo_dns_metric_route_not_found_races_when_confirmed_gone() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(false, true);
-        st.routes = vec![
+        let mut st = MockState::new(sample_adapters(false, true), vec![
             route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
             route_v6(20, "::", 0, "fe80::1", 20),
-        ];
+        ]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("1.1.1.1"),
@@ -1501,9 +1463,7 @@ mod tests {
 
     #[test]
     fn restore_per_family_check_keeps_live_ipv4_when_only_ipv6_is_gone() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, true);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let st = MockState::new(sample_adapters(true, true), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -1536,19 +1496,12 @@ mod tests {
             .remove(&(10, AddressFamily::Ipv4));
         restore_with(&backend, &store).unwrap();
         assert!(store.load().unwrap().is_none());
-        assert!(
-            backend
-                .read_metric(10, AddressFamily::Ipv4)
-                .unwrap()
-                .use_automatic
-        );
+        assert!(backend.read_metric(10, AddressFamily::Ipv4).unwrap().use_automatic);
     }
 
     #[test]
     fn restore_never_swallows_non_not_found_on_dingo_or_not_found_on_non_dingo() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(false, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let mut st = MockState::new(sample_adapters(false, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         st.dns.insert(
             (GUID_WIFI.to_string(), AddressFamily::Ipv4),
             DnsConfig::parse_registry("9.9.9.9"),
@@ -1614,12 +1567,10 @@ mod tests {
 
     #[test]
     fn reload_releases_stale_dingo_ipv6_metric_when_ipv6_interface_gone_1168() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(true, true);
-        st.routes = vec![
+        let st = MockState::new(sample_adapters(true, true), vec![
             route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
             route_v6(20, "::", 0, "fe80::1", 20),
-        ];
+        ]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 
@@ -1646,9 +1597,7 @@ mod tests {
 
     #[test]
     fn restore_route_not_found_requires_confirmed_disappearance() {
-        let mut st = MockState::default();
-        st.adapters = sample_adapters(false, false);
-        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let st = MockState::new(sample_adapters(false, false), vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)]);
         let backend = MockBackend::new(st);
         let store = MemStore::default();
 

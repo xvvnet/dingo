@@ -221,33 +221,29 @@ pub fn connected_with<B: NetworkBackend, S: JournalStore>(
     }
 
     if policy.include_primary_default_adapter {
-        if let Some(ip) = dns_v4 {
-            if let Some(primary) =
+        if let Some(ip) = dns_v4
+            && let Some(primary) =
                 pick_primary_default_adapter(&adapters, &routes, AddressFamily::Ipv4, dingo.luid, |luid| {
                     backend
                         .read_metric(luid, AddressFamily::Ipv4)
                         .map(|m| m.metric)
                         .unwrap_or(0)
                 })
-            {
-                if seen_targets.insert((canonical_or_raw(&primary.guid), AddressFamily::Ipv4)) {
-                    targets.push((primary, AddressFamily::Ipv4, ip));
-                }
-            }
+            && seen_targets.insert((canonical_or_raw(&primary.guid), AddressFamily::Ipv4))
+        {
+            targets.push((primary, AddressFamily::Ipv4, ip));
         }
-        if let Some(ip) = dns_v6 {
-            if let Some(primary) =
+        if let Some(ip) = dns_v6
+            && let Some(primary) =
                 pick_primary_default_adapter(&adapters, &routes, AddressFamily::Ipv6, dingo.luid, |luid| {
                     backend
                         .read_metric(luid, AddressFamily::Ipv6)
                         .map(|m| m.metric)
                         .unwrap_or(0)
                 })
-            {
-                if seen_targets.insert((canonical_or_raw(&primary.guid), AddressFamily::Ipv6)) {
-                    targets.push((primary, AddressFamily::Ipv6, ip));
-                }
-            }
+            && seen_targets.insert((canonical_or_raw(&primary.guid), AddressFamily::Ipv6))
+        {
+            targets.push((primary, AddressFamily::Ipv6, ip));
         }
     }
 
@@ -352,11 +348,11 @@ pub fn connected_with<B: NetworkBackend, S: JournalStore>(
         if let Err(err) = backend.write_dns(&adapter.guid, family, &desired) {
             // If the OS setting is still unchanged, drop the uncommitted record
             // so the journal stays minimal.
-            if let Ok(after) = backend.read_dns(&adapter.guid, family) {
-                if dns_configs_equivalent(&after, &current) {
-                    journal.dns_records.remove(record_index);
-                    let _ = store.save(&journal);
-                }
+            if let Ok(after) = backend.read_dns(&adapter.guid, family)
+                && dns_configs_equivalent(&after, &current)
+            {
+                journal.dns_records.remove(record_index);
+                let _ = store.save(&journal);
             }
             return Err(format!(
                 "failed to set {} DNS on '{}' ({}): {err}",
@@ -404,8 +400,7 @@ pub fn connected_with<B: NetworkBackend, S: JournalStore>(
                         };
                         if let Err(err) =
                             backend.write_metric(rec.interface_luid, rec.family, restored)
-                        {
-                            if !(err.is_not_found()
+                            && !(err.is_not_found()
                                 && is_known_dingo_family_gone(
                                     backend,
                                     journal.dingo_adapter.as_ref(),
@@ -414,9 +409,8 @@ pub fn connected_with<B: NetworkBackend, S: JournalStore>(
                                     rec.interface_luid,
                                     rec.family,
                                 ))
-                            {
-                                kept_metrics.push(rec);
-                            }
+                        {
+                            kept_metrics.push(rec);
                         }
                     }
                 }
@@ -456,10 +450,11 @@ pub fn connected_with<B: NetworkBackend, S: JournalStore>(
         .filter_map(RouteRecord::key)
         .collect();
     for rec in collect_dingo_routes(&routes, &dingo_guid, dingo.luid) {
-        if let Some(key) = rec.key() {
-            if !baseline.contains(&key) && recorded.insert(key) {
-                journal.route_records.push(rec);
-            }
+        if let Some(key) = rec.key()
+            && !baseline.contains(&key)
+            && recorded.insert(key)
+        {
+            journal.route_records.push(rec);
         }
     }
     store.save(&journal)?;
@@ -789,11 +784,11 @@ fn apply_dingo_metric<B: NetworkBackend, S: JournalStore>(
     store.save(journal)?;
 
     if let Err(err) = backend.write_metric(dingo.luid, family, desired) {
-        if let Ok(after) = backend.read_metric(dingo.luid, family) {
-            if after == current {
-                journal.metric_records.remove(idx);
-                let _ = store.save(journal);
-            }
+        if let Ok(after) = backend.read_metric(dingo.luid, family)
+            && after == current
+        {
+            journal.metric_records.remove(idx);
+            let _ = store.save(journal);
         }
         return Err(format!(
             "failed to set {} metric on '{}': {err}",
@@ -847,13 +842,13 @@ fn is_known_dingo_family_gone<B: NetworkBackend>(
 }
 
 fn is_dingo_route_gone<B: NetworkBackend>(backend: &B, rec: &RouteRecord) -> bool {
-    if let Some(family) = rec.family() {
-        if matches!(
+    if let Some(family) = rec.family()
+        && matches!(
             backend.ip_interface_exists(&rec.interface_guid, rec.interface_luid, family),
             Ok(false)
-        ) {
-            return true;
-        }
+        )
+    {
+        return true;
     }
     matches!(
         backend.list_routes(),
@@ -866,13 +861,12 @@ fn find_dingo_tun<'a>(
     previous_dingo: Option<&AdapterRef>,
 ) -> Result<&'a AdapterInfo, String> {
     let matches: Vec<&AdapterInfo> = adapters.iter().filter(|a| a.is_dingo_tun()).collect();
-    if let Some(prev) = previous_dingo {
-        if let Some(exact) = matches
+    if let Some(prev) = previous_dingo
+        && let Some(exact) = matches
             .iter()
             .find(|a| matches_adapter(a, &prev.guid, prev.luid))
-        {
-            return Ok(*exact);
-        }
+    {
+        return Ok(*exact);
     }
     match matches.len() {
         0 => Err("Dingo TUN adapter not found".to_string()),
