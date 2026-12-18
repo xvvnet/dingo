@@ -42,7 +42,7 @@ def notices(package):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("component", choices=["server", "macos"])
+    parser.add_argument("component", choices=["server", "client", "engine", "macos"])
     component = parser.parse_args().component
     if component == "server":
         roots = ["server"]
@@ -51,7 +51,8 @@ def main():
         client = Path(".nsh/rust-describe/macos-app")
         if not (client / "Cargo.toml").is_file():
             client = Path(".nsh/rust/macos-app")
-        roots = [client, "target/engine/src/meow-ios/core/rust/meow-ios-ffi"]
+        engine = "target/engine/src/meow-ios/core/rust/meow-ios-ffi"
+        roots = {"client": [client], "engine": [engine], "macos": [client, engine]}[component]
     rust = subprocess.check_output(["rustc", "-vV"], text=True)
     target = next(line.split()[1] for line in rust.splitlines() if line.startswith("host:"))
     packages = {}

@@ -48,6 +48,7 @@ jobs:
 
   linux:
     needs: [version, checks]
+    if: needs.checks.outputs.server == 'true'
     permissions:
       contents: read
       packages: write
@@ -103,19 +104,19 @@ jobs:
         with:
           version: "0.10.0"
           cache: false
-      - name: Build client and local control service
-        env:
-          DINGO_API_URL: ${{ vars.DINGO_API_URL }}
-          DINGO_CONFIG_KEY: ${{ vars.DINGO_CONFIG_KEY }}
-          DINGO_UPDATE_URL: ${{ vars.DINGO_UPDATE_URL }}
-          DINGO_UPDATE_KEY: ${{ vars.DINGO_UPDATE_KEY }}
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: tested-engine
+          path: target/engine
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: unsigned-client
+      - name: Assemble tested inputs
         run: |
           rustup update stable --no-self-update
-          python3 scripts/release-config.py
-          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder"
-          cargo build --locked --release --manifest-path server/Cargo.toml
-          ./scripts/package-macos.sh --unsigned
-          python3 scripts/notices.py macos > "$RUNNER_TEMP/notices.txt"
+          tar -xf unsigned.tar
+          cat client-notices.txt target/engine/notices.txt > "$RUNNER_TEMP/notices.txt"
+          ./scripts/package-macos.sh --unsigned --app .nsh/out/Dingo.app --skip-engine-build
       - name: Sign, notarize, staple and archive
         env:
           DINGO_RUST_NOTICES: ${{ runner.temp }}/notices.txt
@@ -165,6 +166,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
+          pattern: '{linux-amd64,linux-arm64,macos}'
           merge-multiple: true
           path: dist
       - name: Publish multi-architecture image and release
@@ -172,6 +174,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          test -s "dingo-server-$VERSION-linux-amd64.tar.gz"
+          test -s "dingo-server-$VERSION-linux-arm64.tar.gz"
+          if [[ "${{ needs.macos.result }}" == success ]]; then
+            test -s "Dingo-$VERSION-macos-arm64.dmg"
+            test -s "Dingo-$VERSION-macos-aarch64.tar.gz"
+            test -s "dingo-server-$VERSION-darwin-arm64.tar.gz"
+          fi
           sha256sum ./* > SHA256SUMS
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           extra_tags=()
