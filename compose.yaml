@@ -1,0 +1,16 @@
+services:
+  dingo:
+    image: ${DINGO_IMAGE:-dingo-server:local}
+    build: .
+    restart: unless-stopped
+    environment:
+      DINGO_ADMIN_TOKEN: ${DINGO_ADMIN_TOKEN:?Set a random admin token with at least 32 bytes}
+      DINGO_PUBLIC_URL: ${DINGO_PUBLIC_URL:-http://127.0.0.1:8787}
+      DINGO_CONFIG_TTL_SECS: ${DINGO_CONFIG_TTL_SECS:-86400}
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - dingo-data:/data
+volumes:
+  dingo-data:
+

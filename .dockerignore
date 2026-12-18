@@ -1,0 +1,27 @@
+# Ignore everything by default so unrelated subprojects, build artifacts,
+# local data, and host secrets are excluded from the build context.
+*
+
+# Rust server manifest, lockfile, and source tree
+!server/Cargo.toml
+!server/Cargo.lock
+!server/src/
+!server/src/**
+
+# Embedded admin UI assets referenced by server/src/admin.rs via include_str!
+!admin/index.html
+!admin/editor.js
+!LICENSE
+!scripts/notices.py
+
+# Defense-in-depth exclusions inside allowed paths
+**/*.secret
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.provisionprofile
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/.DS_Store
