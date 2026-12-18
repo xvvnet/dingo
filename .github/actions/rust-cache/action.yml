@@ -1,0 +1,56 @@
+name: Cache Rust builds
+description: Keep server artifacts, NSH dependencies and exact native runners separate.
+inputs:
+  kind:
+    description: tests, release or server
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: keys
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        NATIVE: ${{ hashFiles('ext/dingo-native/src/**', 'ext/dingo-native/build.rs', 'platform/macos/DingoHost.*', 'platform/macos/DingoIPC.h') }}
+        CLIENT_LOCK: ${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.*') }}
+        RECIPE: ${{ hashFiles('.github/actions/rust-cache/**', '.github/workflows/ci.yml') }}
+      run: python3 "$GITHUB_ACTION_PATH/keys.py"
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: cargo-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.server }}-${{ steps.keys.outputs.client }}
+        restore-keys: |
+          cargo-downloads-${{ runner.os }}-${{ runner.arch }}-
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+          ~/.cargo/git/db
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: server-${{ inputs.kind }}-${{ steps.keys.outputs.toolchain }}-${{ steps.keys.outputs.server }}
+        restore-keys: |
+          server-${{ inputs.kind }}-${{ steps.keys.outputs.toolchain }}-
+        path: |
+          server/target
+          !**/incremental
+          !**/*.dSYM
+    - if: inputs.kind != 'server'
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: nsh-deps-${{ inputs.kind }}-${{ steps.keys.outputs.toolchain }}-${{ steps.keys.outputs.client }}
+        restore-keys: |
+          nsh-deps-${{ inputs.kind }}-${{ steps.keys.outputs.toolchain }}-
+        path: |
+          target/nsh
+          !target/nsh/*/nsh-app-*
+          !**/incremental
+          !**/*.dSYM
+    # Only NSH may decide whether the cached executable still fits its generated
+    # workspace and features. Never restore a runner by a partial key.
+    - if: inputs.kind != 'server'
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: nsh-runner-${{ inputs.kind }}-${{ steps.keys.outputs.toolchain }}-${{ steps.keys.outputs.runner }}
+        path: |
+          target/nsh/*/nsh-app-*
+          .nsh/rust/.built
+          .nsh/rust-describe/.built

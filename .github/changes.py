@@ -33,8 +33,12 @@ def scope(paths):
             jobs.add("engine")
         elif path.startswith("platform/macos/"):
             jobs.update(("client", "engine"))
+            if path.startswith(("platform/macos/DingoHost.", "platform/macos/DingoIPC.h")):
+                jobs.add("warm")
         elif path.startswith("ext/") and not path.endswith(("Cargo.toml", "Cargo.lock")):
             jobs.add("client")
+            if not path.startswith("ext/dingo-native/tests/"):
+                jobs.add("warm")
         else:
             return {"client", "server", "engine", "warm"}
     return jobs
