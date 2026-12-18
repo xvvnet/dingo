@@ -122,6 +122,8 @@ pub enum ConfigErrorKind {
     TooManyTotalRuleSetPayload(usize),
     DraftRuleSetIntervalOutOfRange { ctx: String, max: i64 },
     UnsupportedRuleSetFormat { ctx: String, format: String },
+    RuleSetMrsUnsupportedBehavior { ctx: String, behavior: String },
+    RuleSetMrsOnlyHttp { idx: usize, name: String },
     UnsupportedRuleType { ctx: String, rule_type: String },
     DialerProxyOnlySocks5 { idx: usize, name: String },
     DuplicateAdapterName(String),
@@ -235,7 +237,13 @@ impl ConfigErrorKind {
                 format!("{ctx}.interval must be in 0..={max}")
             }
             Self::UnsupportedRuleSetFormat { ctx, format } => {
-                format!("{ctx}.format '{format}' is unsupported (expected yaml or text)")
+                format!("{ctx}.format '{format}' is unsupported (expected yaml, text, or mrs)")
+            }
+            Self::RuleSetMrsUnsupportedBehavior { ctx, behavior } => format!(
+                "{ctx}.format 'mrs' does not support behavior '{behavior}' (expected domain or ipcidr)"
+            ),
+            Self::RuleSetMrsOnlyHttp { idx, name } => {
+                format!("ruleSets[{idx}] '{name}': format 'mrs' is only supported on http ruleSets")
             }
             Self::UnsupportedRuleType { ctx, rule_type } => {
                 format!("{ctx}.type '{rule_type}' is unsupported")
@@ -480,7 +488,13 @@ impl ConfigErrorKind {
                 format!("{ctx}.interval 必须在 0..={max} 之间")
             }
             Self::UnsupportedRuleSetFormat { ctx, format } => {
-                format!("{ctx}.format 不支持格式 '{format}'（仅支持 yaml 或 text）")
+                format!("{ctx}.format 不支持格式 '{format}'（仅支持 yaml、text 或 mrs）")
+            }
+            Self::RuleSetMrsUnsupportedBehavior { ctx, behavior } => format!(
+                "{ctx}.format 'mrs' 不支持行为 '{behavior}'（仅支持 domain 或 ipcidr）"
+            ),
+            Self::RuleSetMrsOnlyHttp { idx, name } => {
+                format!("规则集 ruleSets[{idx}] '{name}'：format 'mrs' 仅支持 http 规则集")
             }
             Self::UnsupportedRuleType { ctx, rule_type } => {
                 format!("{ctx}.type 不支持规则类型 '{rule_type}'")
@@ -996,7 +1010,7 @@ pub fn sanitize_draft_structure(input: &ManagedConfig) -> Result<ManagedConfig, 
                 }
                 let format = match check_opt_trimmed(&rs.format, &format!("{ctx}.format"), 32)? {
                     None => None,
-                    Some(f) if matches!(f.as_str(), "yaml" | "text") => Some(f),
+                    Some(f) if matches!(f.as_str(), "yaml" | "text" | "mrs") => Some(f),
                     Some(other) => {
                         return Err(err(ConfigErrorKind::UnsupportedRuleSetFormat {
                             ctx,
@@ -1004,6 +1018,16 @@ pub fn sanitize_draft_structure(input: &ManagedConfig) -> Result<ManagedConfig, 
                         }));
                     }
                 };
+                // Upstream MetaCubeX/mihomo MRS (used by pinned meow-rs v0.29.0) only supports
+                // `domain` and `ipcidr` behaviors; reject `classical` and any other combination.
+                if format.as_deref() == Some("mrs")
+                    && !matches!(behavior.as_str(), "domain" | "ipcidr")
+                {
+                    return Err(err(ConfigErrorKind::RuleSetMrsUnsupportedBehavior {
+                        ctx,
+                        behavior,
+                    }));
+                }
                 rule_sets.push(ConfigRuleSet {
                     name: rs.name.trim().to_string(),
                     behavior,
@@ -1084,6 +1108,19 @@ fn validate_strict(input: &ManagedConfig) -> Result<ManagedConfig, ConfigError> 
             return Err(err(ConfigErrorKind::DialerProxyOnlySocks5 {
                 idx,
                 name: n.name.trim().to_string(),
+            }));
+        }
+    }
+
+    // Reject `format: mrs` on inline ruleSets explicitly before sanitization strips optional
+    // HTTP-only fields.
+    for (idx, rs) in input.rule_sets.iter().enumerate() {
+        if rs.set_type.trim() == "inline"
+            && rs.format.as_deref().is_some_and(|f| f.trim() == "mrs")
+        {
+            return Err(err(ConfigErrorKind::RuleSetMrsOnlyHttp {
+                idx,
+                name: rs.name.trim().to_string(),
             }));
         }
     }
@@ -2462,5 +2499,164 @@ mod tests {
         let mut bad_rs = sample_full_config();
         bad_rs.rules[6].value = "missing-set".into();
         assert!(validate_and_compile(&bad_rs).is_err());
+    }
+
+    #[test]
+    fn mrs_rule_sets_support_http_domain_and_ipcidr_and_reject_invalid_combos() {
+        let http_rs = |name: &str, behavior: &str, format: Option<&str>, interval: Option<i64>| {
+            ConfigRuleSet {
+                name: name.into(),
+                behavior: behavior.into(),
+                set_type: "http".into(),
+                payload: None,
+                url: Some(format!("https://rules.example.com/{name}.mrs")),
+                interval,
+                format: format.map(str::to_string),
+            }
+        };
+
+        // 1. Valid http + mrs (domain / ipcidr) plus legacy omitted/yaml/text formats.
+        let cfg = ManagedConfig {
+            rule_sets: vec![
+                http_rs("geo-domain", "domain", Some(" mrs "), Some(86_400)),
+                http_rs("geo-ip", "ipcidr", Some("mrs"), None),
+                http_rs("legacy-classic", "classical", None, Some(3_600)),
+                http_rs("blank-fmt-classic", "classical", Some("   "), None),
+                http_rs("yaml-classic", "classical", Some("yaml"), None),
+                http_rs("text-classic", "classical", Some("text"), None),
+            ],
+            rules: vec![
+                ConfigRule {
+                    rule_type: "RULE-SET".into(),
+                    value: "geo-domain".into(),
+                    target: "DIRECT".into(),
+                    no_resolve: None,
+                },
+                ConfigRule {
+                    rule_type: "RULE-SET".into(),
+                    value: "geo-ip".into(),
+                    target: "DIRECT".into(),
+                    no_resolve: Some(true),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let sanitized = sanitize_draft_structure(&cfg).expect("valid mrs draft allowed");
+        assert_eq!(sanitized.rule_sets[0].format.as_deref(), Some("mrs"));
+        assert_eq!(sanitized.rule_sets[1].format.as_deref(), Some("mrs"));
+        assert_eq!(sanitized.rule_sets[2].format, None);
+        assert_eq!(sanitized.rule_sets[3].format, None);
+
+        let yaml1 = validate_and_compile(&cfg).expect("valid mrs config must compile");
+        let yaml2 = validate_and_compile(&cfg).expect("deterministic recompile");
+        assert_eq!(yaml1, yaml2);
+        assert!(yaml1.contains(
+            "  geo-domain:\n    type: http\n    behavior: domain\n    format: mrs\n    url: \"https://rules.example.com/geo-domain.mrs\"\n    interval: 86400\n"
+        ));
+        assert!(yaml1.contains(
+            "  geo-ip:\n    type: http\n    behavior: ipcidr\n    format: mrs\n    url: \"https://rules.example.com/geo-ip.mrs\"\n"
+        ));
+        assert!(yaml1.contains(
+            "  legacy-classic:\n    type: http\n    behavior: classical\n    url: \"https://rules.example.com/legacy-classic.mrs\"\n    interval: 3600\n"
+        ));
+        assert!(yaml1.contains("  - RULE-SET,geo-ip,DIRECT,no-resolve\n"));
+
+        // 2. Incomplete WIP http + mrs draft is still allowed on save, rejected on strict compile.
+        let wip_mrs = ManagedConfig {
+            rule_sets: vec![ConfigRuleSet {
+                name: String::new(),
+                behavior: "domain".into(),
+                set_type: "http".into(),
+                payload: Some(vec!["ignored".into()]),
+                url: Some(String::new()),
+                interval: Some(0),
+                format: Some("mrs".into()),
+            }],
+            ..Default::default()
+        };
+        let sanitized_wip = sanitize_draft_structure(&wip_mrs).expect("wip mrs draft allowed");
+        assert_eq!(sanitized_wip.rule_sets[0].format.as_deref(), Some("mrs"));
+        assert!(sanitized_wip.rule_sets[0].payload.is_none());
+        assert!(validate_and_compile(&wip_mrs).is_err());
+
+        // 3. http + mrs + classical rejected in both draft sanitization and strict compile.
+        let bad_classical = ManagedConfig {
+            rule_sets: vec![http_rs("bad-classic", "classical", Some("mrs"), Some(3600))],
+            ..Default::default()
+        };
+        let err_draft = sanitize_draft_structure(&bad_classical).unwrap_err();
+        let err_strict = validate_and_compile(&bad_classical).unwrap_err();
+        assert_eq!(err_draft, err_strict);
+        assert_eq!(
+            err_draft.localize(Locale::En),
+            "ruleSets[0].format 'mrs' does not support behavior 'classical' (expected domain or ipcidr)"
+        );
+        assert_eq!(
+            err_draft.localize(Locale::Zh),
+            "ruleSets[0].format 'mrs' 不支持行为 'classical'（仅支持 domain 或 ipcidr）"
+        );
+
+        // 4. Unknown and non-lowercase formats rejected with updated localized message.
+        for bad_fmt in ["MRS", "json", "dat"] {
+            let bad = ManagedConfig {
+                rule_sets: vec![http_rs("bad-fmt", "domain", Some(bad_fmt), Some(3600))],
+                ..Default::default()
+            };
+            let e = sanitize_draft_structure(&bad).unwrap_err();
+            assert_eq!(
+                e.localize(Locale::En),
+                format!("ruleSets[0].format '{bad_fmt}' is unsupported (expected yaml, text, or mrs)")
+            );
+            assert_eq!(
+                e.localize(Locale::Zh),
+                format!("ruleSets[0].format 不支持格式 '{bad_fmt}'（仅支持 yaml、text 或 mrs）")
+            );
+        }
+
+        // 5. inline + mrs is stripped on draft sanitization (matching inline optional-field
+        // behavior), but explicitly rejected on strict compile.
+        let inline_mrs = ManagedConfig {
+            rule_sets: vec![ConfigRuleSet {
+                name: "inline-bad".into(),
+                behavior: "domain".into(),
+                set_type: "inline".into(),
+                payload: Some(vec!["example.com".into()]),
+                url: None,
+                interval: None,
+                format: Some("mrs".into()),
+            }],
+            ..Default::default()
+        };
+        let sanitized_inline = sanitize_draft_structure(&inline_mrs).expect("inline draft strips format");
+        assert!(sanitized_inline.rule_sets[0].format.is_none());
+        let err_inline = validate_and_compile(&inline_mrs).unwrap_err();
+        assert_eq!(
+            err_inline.localize(Locale::En),
+            "ruleSets[0] 'inline-bad': format 'mrs' is only supported on http ruleSets"
+        );
+        assert_eq!(
+            err_inline.localize(Locale::Zh),
+            "规则集 ruleSets[0] 'inline-bad'：format 'mrs' 仅支持 http 规则集"
+        );
+
+        // 6. Legacy JSON without `format` deserializes and compiles cleanly without emitting format.
+        let legacy_json = r#"{
+            "nodes": [],
+            "groups": [],
+            "ruleSets": [{
+                "name": "old-http",
+                "behavior": "domain",
+                "type": "http",
+                "url": "https://rules.example.com/old.yaml",
+                "interval": 3600
+            }],
+            "rules": [],
+            "fallback": "DIRECT"
+        }"#;
+        let legacy: ManagedConfig = serde_json::from_str(legacy_json).expect("legacy json parses");
+        assert_eq!(legacy.rule_sets[0].format, None);
+        let legacy_yaml = validate_and_compile(&legacy).expect("legacy json compiles");
+        assert!(!legacy_yaml.contains("format:"));
     }
 }

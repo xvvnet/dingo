@@ -1537,3 +1537,356 @@ async fn admin_api_localizes_errors_with_parameter_interpolation_and_preserves_i
     assert_eq!(val["error"], "请求体 JSON 语法无效");
     assert!(!val["error"].as_str().unwrap().contains("TOP-SECRET-VALUE"));
 }
+
+#[tokio::test]
+async fn admin_config_mrs_rule_sets_lifecycle_i18n_and_legacy_data() {
+    let (_dir, store, signer, app) = test_app_with_admin(Some(TEST_ADMIN_TOKEN));
+
+    let pw = hash_password("mrs-user-pw").unwrap();
+    store.create_user("alice@example.com", &pw).unwrap();
+
+    // 1. Save a config mixing valid mrs (domain/ipcidr) and legacy http formats (omitted/yaml/text).
+    let valid_cfg = json!({
+        "nodes": [],
+        "groups": [],
+        "ruleSets": [
+            {
+                "name": "legacy-omitted",
+                "behavior": "classical",
+                "type": "http",
+                "url": "https://rules.example.com/legacy.yaml",
+                "interval": 3600
+            },
+            {
+                "name": "legacy-yaml",
+                "behavior": "classical",
+                "type": "http",
+                "url": "https://rules.example.com/classic.yaml",
+                "interval": 3600,
+                "format": "yaml"
+            },
+            {
+                "name": "legacy-text",
+                "behavior": "domain",
+                "type": "http",
+                "url": "https://rules.example.com/domains.txt",
+                "interval": 3600,
+                "format": "text"
+            },
+            {
+                "name": "cn-domain",
+                "behavior": "domain",
+                "type": "http",
+                "url": "https://rules.example.com/cn-domain.mrs",
+                "interval": 86400,
+                "format": "mrs"
+            },
+            {
+                "name": "cn-ip",
+                "behavior": "ipcidr",
+                "type": "http",
+                "url": "https://rules.example.com/cn-ip.mrs",
+                "format": "mrs"
+            }
+        ],
+        "rules": [
+            {"type": "RULE-SET", "value": "cn-domain", "target": "DIRECT"},
+            {"type": "RULE-SET", "value": "cn-ip", "target": "DIRECT", "noResolve": true},
+            {"type": "RULE-SET", "value": "legacy-omitted", "target": "DIRECT"}
+        ],
+        "fallback": "DIRECT",
+        "ipv6": false
+    });
+
+    let (st_put, saved) = send_json(
+        &app,
+        Method::PUT,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 0, "config": valid_cfg})),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK);
+    assert_eq!(saved["version"], 1);
+    assert!(saved["config"]["ruleSets"][0].get("format").is_none());
+    assert_eq!(saved["config"]["ruleSets"][3]["format"], "mrs");
+    assert_eq!(saved["config"]["ruleSets"][4]["format"], "mrs");
+
+    // GET preserves mrs and does not fabricate format on omitted legacy entries.
+    let (st_get, fetched) = send_json(
+        &app,
+        Method::GET,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(fetched["version"], 1);
+    assert!(fetched["config"]["ruleSets"][0].get("format").is_none());
+    assert_eq!(fetched["config"]["ruleSets"][3]["format"], "mrs");
+    assert_eq!(fetched["config"]["ruleSets"][4]["format"], "mrs");
+
+    // Preview renders expected rule-providers YAML.
+    let (st_prev, prev) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/preview",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"config": valid_cfg})),
+    )
+    .await;
+    assert_eq!(st_prev, StatusCode::OK);
+    let preview_yaml = prev["yaml"].as_str().unwrap().to_string();
+    assert!(preview_yaml.contains(
+        "  legacy-omitted:\n    type: http\n    behavior: classical\n    url: \"https://rules.example.com/legacy.yaml\"\n    interval: 3600\n"
+    ));
+    assert!(preview_yaml.contains(
+        "  cn-domain:\n    type: http\n    behavior: domain\n    format: mrs\n    url: \"https://rules.example.com/cn-domain.mrs\"\n    interval: 86400\n"
+    ));
+    assert!(preview_yaml.contains(
+        "  cn-ip:\n    type: http\n    behavior: ipcidr\n    format: mrs\n    url: \"https://rules.example.com/cn-ip.mrs\"\n"
+    ));
+
+    // Publish and verify signed client /v1/config matches preview byte-for-byte.
+    let (st_pub, pub_resp) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/publish",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 1, "emails": ["alice@example.com"]})),
+    )
+    .await;
+    assert_eq!(st_pub, StatusCode::OK);
+    assert_eq!(pub_resp["published"], 1);
+
+    let (_, login_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/login",
+        None,
+        Some(json!({"email": "alice@example.com", "password": "mrs-user-pw", "deviceId": "alice-mac"})),
+    )
+    .await;
+    let alice_tok = serde_json::from_value::<LoginResponse>(login_body).unwrap().token;
+    let (st_cfg, cfg_body) = send_json(&app, Method::GET, "/v1/config", Some(&alice_tok), None).await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    let cfg: ConfigResponse = serde_json::from_value(cfg_body).unwrap();
+    assert_eq!(cfg.revision, 1);
+    assert_eq!(cfg.yaml, preview_yaml);
+    verify_config_signature(
+        &signer.public_key_base64(),
+        &cfg.device_id,
+        cfg.revision,
+        cfg.expires_at,
+        &cfg.yaml,
+        &cfg.signature,
+    )
+    .expect("published mrs config signature must verify");
+
+    // 2. Reject invalid combinations on PUT and preview with localized EN/ZH errors.
+    let bad_mrs_classical = json!({
+        "nodes": [],
+        "groups": [],
+        "ruleSets": [{
+            "name": "bad-classic",
+            "behavior": "classical",
+            "type": "http",
+            "url": "https://rules.example.com/classic.mrs",
+            "interval": 3600,
+            "format": "mrs"
+        }],
+        "rules": [],
+        "fallback": "DIRECT"
+    });
+    for (lang, expected) in [
+        ("en", "ruleSets[0].format 'mrs' does not support behavior 'classical' (expected domain or ipcidr)"),
+        ("zh", "ruleSets[0].format 'mrs' 不支持行为 'classical'（仅支持 domain 或 ipcidr）"),
+    ] {
+        let (st, body) = send_json_lang(
+            &app,
+            Method::PUT,
+            "/admin/api/config",
+            Some(TEST_ADMIN_TOKEN),
+            Some(lang),
+            Some(json!({"version": 1, "config": bad_mrs_classical})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], expected);
+
+        let (st_p, body_p) = send_json_lang(
+            &app,
+            Method::POST,
+            "/admin/api/config/preview",
+            Some(TEST_ADMIN_TOKEN),
+            Some(lang),
+            Some(json!({"config": bad_mrs_classical})),
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::BAD_REQUEST);
+        assert_eq!(body_p["error"], expected);
+    }
+
+    let bad_format = json!({
+        "nodes": [],
+        "groups": [],
+        "ruleSets": [{
+            "name": "bad-fmt",
+            "behavior": "domain",
+            "type": "http",
+            "url": "https://rules.example.com/rules.json",
+            "format": "json"
+        }],
+        "rules": [],
+        "fallback": "DIRECT"
+    });
+    for (lang, expected) in [
+        ("en", "ruleSets[0].format 'json' is unsupported (expected yaml, text, or mrs)"),
+        ("zh", "ruleSets[0].format 不支持格式 'json'（仅支持 yaml、text 或 mrs）"),
+    ] {
+        let (st, body) = send_json_lang(
+            &app,
+            Method::PUT,
+            "/admin/api/config",
+            Some(TEST_ADMIN_TOKEN),
+            Some(lang),
+            Some(json!({"version": 1, "config": bad_format})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], expected);
+    }
+
+    let bad_uppercase = json!({
+        "nodes": [],
+        "groups": [],
+        "ruleSets": [{
+            "name": "bad-upper",
+            "behavior": "domain",
+            "type": "http",
+            "url": "https://rules.example.com/rules.mrs",
+            "format": "MRS"
+        }],
+        "rules": [],
+        "fallback": "DIRECT"
+    });
+    let (st_up, body_up) = send_json_lang(
+        &app,
+        Method::POST,
+        "/admin/api/config/preview",
+        Some(TEST_ADMIN_TOKEN),
+        Some("en"),
+        Some(json!({"config": bad_uppercase})),
+    )
+    .await;
+    assert_eq!(st_up, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_up["error"],
+        "ruleSets[0].format 'MRS' is unsupported (expected yaml, text, or mrs)"
+    );
+
+    let bad_inline_mrs = json!({
+        "nodes": [],
+        "groups": [],
+        "ruleSets": [{
+            "name": "inline-mrs",
+            "behavior": "domain",
+            "type": "inline",
+            "payload": ["example.com"],
+            "format": "mrs"
+        }],
+        "rules": [],
+        "fallback": "DIRECT"
+    });
+    for (lang, expected) in [
+        ("en", "ruleSets[0] 'inline-mrs': format 'mrs' is only supported on http ruleSets"),
+        ("zh", "规则集 ruleSets[0] 'inline-mrs'：format 'mrs' 仅支持 http 规则集"),
+    ] {
+        let (st_p, body_p) = send_json_lang(
+            &app,
+            Method::POST,
+            "/admin/api/config/preview",
+            Some(TEST_ADMIN_TOKEN),
+            Some(lang),
+            Some(json!({"config": bad_inline_mrs})),
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::BAD_REQUEST);
+        assert_eq!(body_p["error"], expected);
+    }
+
+    // 3. A pre-existing invalid draft persisted directly in SQLite (bypassing HTTP validation)
+    // stays readable via GET so an operator can fix it, yet fails atomically on publish.
+    store
+        .save_config_draft(1, &bad_mrs_classical.to_string())
+        .expect("seed invalid legacy draft");
+
+    let (st_legacy_get, legacy_get) = send_json(
+        &app,
+        Method::GET,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_legacy_get, StatusCode::OK);
+    assert_eq!(legacy_get["version"], 2);
+
+    let (st_legacy_pub, legacy_pub) = send_json_lang(
+        &app,
+        Method::POST,
+        "/admin/api/config/publish",
+        Some(TEST_ADMIN_TOKEN),
+        Some("zh"),
+        Some(json!({"version": 2, "emails": ["alice@example.com"]})),
+    )
+    .await;
+    assert_eq!(st_legacy_pub, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        legacy_pub["error"],
+        "ruleSets[0].format 'mrs' 不支持行为 'classical'（仅支持 domain 或 ipcidr）"
+    );
+    let unchanged = store.get_profile_by_email("alice@example.com").unwrap().unwrap();
+    assert_eq!(unchanged.revision, 1);
+    assert_eq!(unchanged.yaml, preview_yaml);
+
+    // Operator repairs behavior to ipcidr, saves version 3, and publishes successfully.
+    let fixed_cfg = json!({
+        "nodes": [],
+        "groups": [],
+        "ruleSets": [{
+            "name": "bad-classic",
+            "behavior": "ipcidr",
+            "type": "http",
+            "url": "https://rules.example.com/classic.mrs",
+            "interval": 3600,
+            "format": "mrs"
+        }],
+        "rules": [],
+        "fallback": "DIRECT"
+    });
+    let (st_fix, fixed) = send_json(
+        &app,
+        Method::PUT,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 2, "config": fixed_cfg})),
+    )
+    .await;
+    assert_eq!(st_fix, StatusCode::OK);
+    assert_eq!(fixed["version"], 3);
+
+    let (st_fix_pub, _) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/publish",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 3, "emails": ["alice@example.com"]})),
+    )
+    .await;
+    assert_eq!(st_fix_pub, StatusCode::OK);
+    let updated = store.get_profile_by_email("alice@example.com").unwrap().unwrap();
+    assert_eq!(updated.revision, 2);
+    assert!(updated.yaml.contains("behavior: ipcidr\n    format: mrs\n"));
+}
