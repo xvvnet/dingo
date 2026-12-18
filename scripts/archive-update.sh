@@ -43,5 +43,10 @@ args=(--key "$key" --out "$staging")
 if [[ -n "${GITHUB_REPOSITORY:-}" && "${GITHUB_REF_TYPE:-}" == tag ]]; then
     args+=(--base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME")
 fi
-nsh update-manifest "${args[@]}" "$archive"
+archives=("$archive")
+if [[ -n "${DINGO_WINDOWS_ARCHIVE:-}" ]]; then
+    test -s "$DINGO_WINDOWS_ARCHIVE"
+    archives+=("$DINGO_WINDOWS_ARCHIVE")
+fi
+nsh update-manifest "${args[@]}" "${archives[@]}"
 mv "$archive" "$staging/latest.json.sig" "$staging/latest.json" "$out/"

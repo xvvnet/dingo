@@ -29,6 +29,7 @@ jobs:
       server: ${{ steps.changes.outputs.server }}
       apple: ${{ steps.changes.outputs.apple }}
       warm: ${{ steps.changes.outputs.warm }}
+      windows: ${{ steps.changes.outputs.windows }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -292,8 +293,13 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE:sha-$GITHUB_SHA-$ARCH"
 
+  windows:
+    needs: scope
+    if: needs.scope.outputs.windows == 'true'
+    uses: ./.github/workflows/windows.yml
+
   macos:
-    needs: [scope, client, engine, unsigned]
+    needs: [scope, client, engine, unsigned, windows]
     if: github.event_name == 'push' && github.ref_type == 'tag' && vars.DINGO_SIGN_MACOS == 'true'
     runs-on: ${{ needs.scope.outputs.mac_runner }}
     environment: macos-release
@@ -313,6 +319,10 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: unsigned-client
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows
+          path: target/windows-dist
       - name: Assemble tested inputs
         run: |
           tar -xf unsigned.tar
@@ -357,10 +367,11 @@ jobs:
             "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
 
   publish:
-    needs: [scope, linux, client, engine, macos]
+    needs: [scope, linux, client, engine, windows, macos]
     if: >-
       !cancelled() && github.event_name == 'push' &&
       needs.client.result == 'success' && needs.engine.result == 'success' &&
+      needs.windows.result == 'success' &&
       github.ref_type == 'tag' && needs.linux.result == 'success' &&
       (needs.macos.result == 'success' || (needs.macos.result == 'skipped' && vars.DINGO_SIGN_MACOS != 'true'))
     permissions:
@@ -373,7 +384,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: '{linux-amd64,linux-arm64,macos}'
+          pattern: '{linux-amd64,linux-arm64,macos,windows}'
           merge-multiple: true
           path: dist
       - name: Publish multi-architecture image and release
@@ -383,6 +394,8 @@ jobs:
         run: |
           test -s "dingo-server-$VERSION-linux-amd64.tar.gz"
           test -s "dingo-server-$VERSION-linux-arm64.tar.gz"
+          test -s "Dingo-$VERSION-windows-x64-setup.exe"
+          test -s "Dingo-$VERSION-windows-x86_64.zip"
           if [[ "${{ needs.macos.result }}" == success ]]; then
             test -s "Dingo-$VERSION-macos-arm64.dmg"
             test -s "Dingo-$VERSION-macos-aarch64.tar.gz"

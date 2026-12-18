@@ -65,6 +65,7 @@ xcrun stapler validate "$dmg"
 spctl --assess --type open --context context:primary-signature "$dmg"
 codesign --verify --strict "$dmg"
 if [[ -s "$work/update.secret" ]]; then
+    export DINGO_WINDOWS_ARCHIVE="target/windows-dist/Dingo-$version-windows-x86_64.zip"
     ./scripts/archive-update.sh "$app" "$work/update.secret" "$out"
 else
     COPYFILE_DISABLE=1 tar -czf "$out/Dingo-$version-macos-aarch64.tar.gz" -C target/macos Dingo.app

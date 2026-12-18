@@ -20,7 +20,7 @@ def changed_files():
     return os.fsdecode(diff).split("\0")[:-1]
 
 
-ALL = {"client", "server", "engine", "apple", "warm"}
+ALL = {"client", "server", "engine", "apple", "warm", "windows"}
 
 
 def app_inputs(contents):
@@ -58,6 +58,8 @@ def workflow_scope(before, after):
             affected.add("warm")
         elif job == "engine":
             affected.update(("engine", "apple"))
+        elif job == "windows":
+            affected.add("windows")
         else:
             return ALL
     return affected
@@ -75,8 +77,15 @@ def scope(paths):
             jobs.add("server")
         elif path.startswith(("src/", "assets/", "locales/")) or path.endswith(".tsx") or path == "tsconfig.json":
             jobs.add("client")
+        elif path.startswith("platform/windows/") or path in (
+            ".github/workflows/windows.yml", "scripts/build-windows.ps1",
+            "scripts/test-windows.ps1",
+        ):
+            jobs.add("windows")
         elif path.startswith("engine/") or path == "scripts/build-engine.sh":
             jobs.add("engine")
+            if path == "engine/pin.env":
+                jobs.add("windows")
         elif path.startswith("platform/macos/") or path in (
             "scripts/admin.command", "scripts/build-macos-extension.sh",
             "scripts/package-macos.sh", "scripts/test-macos.sh",
@@ -91,15 +100,18 @@ def scope(paths):
                 if path == "nsh.json":
                     jobs.add("client")
                     if app_inputs(before) != app_inputs(after):
-                        jobs.update(("apple", "warm"))
+                        jobs.update(("apple", "warm", "windows"))
                 else:
                     jobs.update(workflow_scope(before, after))
             except (OSError, subprocess.CalledProcessError, ValueError):
                 return ALL
         elif path in ("nsh.lock", "ext/dingo-native/Cargo.toml", "ext/dingo-native/Cargo.lock"):
-            jobs.update(("client", "apple", "warm"))
+            jobs.update(("client", "apple", "warm", "windows"))
         elif path.startswith("ext/dingo-native/"):
             jobs.add("client")
+            jobs.add("windows")
+            if path.startswith("ext/dingo-native/src/windows"):
+                continue
             if path.startswith("ext/dingo-native/src/") or path == "ext/dingo-native/build.rs":
                 jobs.add("warm")
             if path in (
@@ -111,7 +123,7 @@ def scope(paths):
         elif path == "scripts/local.py":
             jobs.add("client")
         elif path == "scripts/release-config.py":
-            jobs.add("warm")
+            jobs.update(("warm", "windows"))
         elif path.startswith("scripts/test-"):
             jobs.add("client")
         else:
