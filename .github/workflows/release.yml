@@ -21,6 +21,7 @@ jobs:
   scope:
     runs-on: ubuntu-24.04
     outputs:
+      mac_runner: ${{ steps.read.outputs.mac_runner }}
       version: ${{ steps.read.outputs.version }}
       image: ${{ steps.read.outputs.image }}
       client: ${{ steps.changes.outputs.client }}
@@ -34,6 +35,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - id: read
+        env:
+          USE_BLACKSMITH: ${{ vars.DINGO_USE_BLACKSMITH }}
         run: |
           python3 - <<'PY'
           import json, os, re, subprocess, tomllib
@@ -43,10 +46,18 @@ jobs:
           if push and os.environ["GITHUB_REF_TYPE"] == "tag":
               assert os.environ["GITHUB_REF_NAME"] == "v" + version
           assert tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"] == version
+          main = os.environ["GITHUB_REF"] == "refs/heads/main"
+          trusted = (push and (main or os.environ["GITHUB_REF_TYPE"] == "tag")) or (
+              main and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          )
+          runner = "macos-26"
+          if trusted and os.environ["GITHUB_REPOSITORY"] == "xvvnet/dingo" and os.environ["USE_BLACKSMITH"] == "true":
+              runner = "blacksmith-6vcpu-macos-26"
           # An atomic branch + release push has two events. The tag owns the build.
           tags = subprocess.check_output(["git", "tag", "--points-at", "HEAD"], text=True).splitlines()
           duplicate = push and os.environ["GITHUB_REF_TYPE"] == "branch" and "v" + version in tags
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"mac_runner={runner}", file=out)
               print("tagged=" + str(duplicate).lower(), file=out)
               print(f"version={version}", file=out)
               print("image=ghcr.io/" + os.environ["GITHUB_REPOSITORY_OWNER"].lower() + "/dingo-server", file=out)
@@ -136,7 +147,7 @@ jobs:
     name: Apple checks
     needs: scope
     if: needs.scope.outputs.engine == 'true' || needs.scope.outputs.apple == 'true'
-    runs-on: macos-26
+    runs-on: ${{ needs.scope.outputs.mac_runner }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/nsh
       CARGO_INCREMENTAL: "0"
@@ -195,9 +206,9 @@ jobs:
     needs: scope
     if: >-
       vars.DINGO_SIGN_MACOS == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && needs.scope.outputs.warm == 'true'))
-    runs-on: macos-26
+      needs.scope.outputs.warm == 'true' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ${{ needs.scope.outputs.mac_runner }}
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/nsh
@@ -284,7 +295,7 @@ jobs:
   macos:
     needs: [scope, client, engine, unsigned]
     if: github.event_name == 'push' && github.ref_type == 'tag' && vars.DINGO_SIGN_MACOS == 'true'
-    runs-on: macos-26
+    runs-on: ${{ needs.scope.outputs.mac_runner }}
     environment: macos-release
     timeout-minutes: 120
     steps:
