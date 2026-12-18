@@ -99,7 +99,7 @@ export function Login() {
         >
           <Text class="text-[13px] font-medium text-white">{working() ? t("login.submitting") : t("login.submit")}</Text>
         </Button>
-        <Text testID="login-notice" class="mt-2 text-[11px] leading-4 text-center text-[rgba(235,235,245,0.5)]">
+        <Text testID="login-notice" class="mt-2 w-full px-1 text-[11px] leading-4 text-center text-[rgba(235,235,245,0.5)]">
           {uploadNotice()}
         </Text>
         <LanguagePicker />

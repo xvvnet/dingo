@@ -185,8 +185,8 @@ login.submitting:
   zh: "正在登录…"
   en: "Signing in…"
 login.notice:
-  zh: "登录后，连接的时间、域名、线路和流量将上传至服务方。"
-  en: "Signing in uploads connection times, domains, routes and traffic to your service provider."
+  zh: "登录后，设备名称、设备信息及连接的时间、域名、线路和流量将上传至服务方。"
+  en: "Signing in uploads your device name and info, plus connection times, domains, routes and traffic, to your service provider."
 
 # The connect switch
 connect.label:

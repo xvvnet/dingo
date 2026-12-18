@@ -4,7 +4,7 @@
 
 import { describe, expect, open, test } from "nsh/test";
 
-const NOTICE = "登录后，连接的时间、域名、线路和流量将上传至服务方。";
+const NOTICE = "登录后，设备名称、设备信息及连接的时间、域名、线路和流量将上传至服务方。";
 
 function fakeNative(initial: Record<string, unknown> = {}) {
   const wire: Record<string, unknown> = {

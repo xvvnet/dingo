@@ -57,8 +57,8 @@ function fakeNative(initial: Record<string, unknown> = {}) {
 
 const WINDOW = { platform: "macos", width: 380, height: 520 } as const;
 
-const EN_NOTICE = "Signing in uploads connection times, domains, routes and traffic to your service provider.";
-const ZH_NOTICE = "登录后，连接的时间、域名、线路和流量将上传至服务方。";
+const EN_NOTICE = "Signing in uploads your device name and info, plus connection times, domains, routes and traffic, to your service provider.";
+const ZH_NOTICE = "登录后，设备名称、设备信息及连接的时间、域名、线路和流量将上传至服务方。";
 
 function has(texts: string[], part: string): boolean {
   return texts.some((t) => t.includes(part));

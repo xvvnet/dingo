@@ -198,9 +198,9 @@ describe("startup", () => {
     const app = await open("./App.tsx", { ...WINDOW, modules: native.modules });
     await app.waitFor(SEL.email);
     expect(app.texts()).toContain("Dingo");
-    // One line: time, domain, route and bytes go to the operator. No switch to hide it behind.
+    // One line: device name/info, time, domain, route and bytes go to the operator. No switch to hide it behind.
     const notice = app.texts().filter((t) => t.includes("上传"));
-    expect(notice).toEqual(["登录后，连接的时间、域名、线路和流量将上传至服务方。"]);
+    expect(notice).toEqual(["登录后，设备名称、设备信息及连接的时间、域名、线路和流量将上传至服务方。"]);
     expect(app.shows(SEL.notice)).toBe(true);
     expect(app.count("role:switch")).toBe(0);
     expect(app.shows(SEL.password)).toBe(true);
