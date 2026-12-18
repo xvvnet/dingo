@@ -40,7 +40,7 @@ notarize() {
     test "$(plutil -extract status raw "$work/result.json")" = Accepted
 }
 
-if plutil -extract updater json nsh.json >/dev/null 2>&1; then
+if plutil -extract updater json -o - nsh.json >/dev/null 2>&1; then
     decode "$DINGO_UPDATE_SECRET" "$work/update.secret"
 fi
 unset DINGO_UPDATE_SECRET
