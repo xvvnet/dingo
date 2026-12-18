@@ -39,5 +39,9 @@ staging=$(mktemp -d "$out/.update.XXXXXXXX")
 trap 'rm -rf "$staging"' EXIT
 archive="$staging/Dingo-$version-macos-$architecture.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$archive" -C "$(dirname "$app")" "$(basename "$app")"
-nsh update-manifest --key "$key" --out "$staging" "$archive"
+args=(--key "$key" --out "$staging")
+if [[ -n "${GITHUB_REPOSITORY:-}" && "${GITHUB_REF_TYPE:-}" == tag ]]; then
+    args+=(--base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME")
+fi
+nsh update-manifest "${args[@]}" "$archive"
 mv "$archive" "$staging/latest.json.sig" "$staging/latest.json" "$out/"
