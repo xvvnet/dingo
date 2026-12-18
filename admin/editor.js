@@ -21,7 +21,9 @@
   var GROUP_TYPES = ['fallback', 'url-test', 'load-balance'];
   var BEHAVIORS = ['domain', 'ipcidr', 'classical'];
   var SET_TYPES = ['inline', 'http'];
-  var FORMATS = ['yaml', 'text'];
+  var FORMATS = ['yaml', 'text', 'mrs'];
+  /* MRS 是二进制规则集,只有域名 / IP 段两种类型能用 */
+  var MRS_BEHAVIORS = { domain: 1, ipcidr: 1 };
   var RULE_TYPES = ['DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'IP-CIDR', 'IP-CIDR6', 'GEOIP', 'RULE-SET'];
   var NO_RESOLVE_TYPES = { 'IP-CIDR': 1, 'IP-CIDR6': 1, GEOIP: 1, 'RULE-SET': 1 };
   var TABS = ['nodes', 'groups', 'sets', 'rules', 'publish'];
@@ -55,7 +57,7 @@
     'gt.fallback': '故障转移', 'gt.url-test': '自动测速', 'gt.load-balance': '负载均衡',
     'bh.domain': '域名', 'bh.ipcidr': 'IP 段', 'bh.classical': '经典',
     'st.inline': '内联', 'st.http': '远程',
-    'fm.yaml': 'YAML', 'fm.text': '文本',
+    'fm.yaml': 'YAML', 'fm.text': '文本', 'fm.mrs': 'MRS',
     'rt.DOMAIN': '完整域名', 'rt.DOMAIN-SUFFIX': '域名后缀', 'rt.DOMAIN-KEYWORD': '域名关键词',
     'rt.IP-CIDR': 'IPv4 段', 'rt.IP-CIDR6': 'IPv6 段', 'rt.GEOIP': '国家地区', 'rt.RULE-SET': '规则组',
     'lb.node': '节点', 'lb.group': '代理组', 'lb.set': '规则组', 'lb.rule': '规则',
@@ -85,6 +87,7 @@
     'v.payload.format': '格式应为 类型,内容[,no-resolve]',
     'v.payload.line': '第 {i} 条「{ln}」{e}', 'v.payload.more': '(另有 {n} 条有误)',
     'v.payload.empty': '至少填写一条内容',
+    'v.format.mrs': 'MRS 格式仅支持「域名」或「IP 段」类型,不支持「经典」',
     /* 校验:名称 */
     'v.name.required': '请填写名称', 'v.name.long': '名称不能超过 64 个字符',
     'v.name.invisible': '名称含有不可见字符', 'v.name.reserved': '「{n}」是保留名称', 'v.name.dup': '名称重复',
@@ -143,6 +146,7 @@
     'sets.add': '添加规则组', 'sets.empty': '还没有规则组',
     's.behavior': '类型', 's.source': '来源', 's.url': '规则地址', 's.interval': '更新间隔(秒)',
     's.format': '格式', 's.payload': '内容',
+    's.mrsReject': 'MRS 格式不支持「经典」类型,请先把类型改为域名或 IP 段', 's.mrsReset': 'MRS 不支持「经典」类型,格式已改回 YAML',
     's.count': function (p) { return p.n + ' 条,每行一条'; },
     's.sub.count': function (p) { return p.n + ' 条'; },
     's.sub.used': '{n} 条规则引用',
@@ -226,7 +230,7 @@
     'gt.fallback': 'Fallback', 'gt.url-test': 'URL test', 'gt.load-balance': 'Load balance',
     'bh.domain': 'Domain', 'bh.ipcidr': 'IP range', 'bh.classical': 'Classical',
     'st.inline': 'Inline', 'st.http': 'Remote',
-    'fm.yaml': 'YAML', 'fm.text': 'Text',
+    'fm.yaml': 'YAML', 'fm.text': 'Text', 'fm.mrs': 'MRS',
     'rt.DOMAIN': 'Exact domain', 'rt.DOMAIN-SUFFIX': 'Domain suffix', 'rt.DOMAIN-KEYWORD': 'Domain keyword',
     'rt.IP-CIDR': 'IPv4 range', 'rt.IP-CIDR6': 'IPv6 range', 'rt.GEOIP': 'Country / region', 'rt.RULE-SET': 'Rule set',
     'lb.node': 'node', 'lb.group': 'proxy group', 'lb.set': 'rule set', 'lb.rule': 'rule',
@@ -254,6 +258,7 @@
     'v.geoip': 'Enter a two-letter country/region code, e.g. CN',
     'v.payload.cidr': 'Enter an IP range', 'v.payload.type': 'Unsupported type',
     'v.payload.format': 'Use the format TYPE,value[,no-resolve]',
+    'v.format.mrs': 'The MRS format only supports the Domain or IP range behavior, not Classical',
     'v.payload.line': 'Line {i} “{ln}”: {e}', 'v.payload.more': ' ({n} more invalid)',
     'v.payload.empty': 'Add at least one entry',
     'v.name.required': 'Enter a name', 'v.name.long': 'Name can’t exceed 64 characters',
@@ -309,6 +314,7 @@
     'sets.add': 'Add rule set', 'sets.empty': 'No rule sets yet',
     's.behavior': 'Behavior', 's.source': 'Source', 's.url': 'Rule URL', 's.interval': 'Update interval (s)',
     's.format': 'Format', 's.payload': 'Entries',
+    's.mrsReject': 'MRS can’t be used with the Classical behavior. Set the behavior to Domain or IP range first.', 's.mrsReset': 'MRS doesn’t support the Classical behavior; format switched back to YAML',
     's.count': function (p) { return p.n + pl(p.n, ' entry', ' entries') + ', one per line'; },
     's.sub.count': function (p) { return p.n + pl(p.n, ' entry', ' entries'); },
     's.sub.used': function (p) { return 'used by ' + p.n + pl(p.n, ' rule', ' rules'); },
@@ -891,6 +897,7 @@
         else if (!isHttpUrl(url)) bad('sets', s, 'url', t('v.setUrl.bad'));
         var iv = toInt(s.interval);
         if (!(iv >= 1 && Math.floor(iv) === iv)) bad('sets', s, 'interval', t('v.setInterval'));
+        if (s.format === 'mrs' && !MRS_BEHAVIORS[s.behavior]) bad('sets', s, 'format', t('v.format.mrs'));
       } else {
         var lines = arr(s.payload).map(trim).filter(Boolean);
         if (!lines.length) bad('sets', s, 'payload', t('v.payload.empty'));
@@ -1660,19 +1667,42 @@
       touch();
       renderPanel();
     }
+    function urlHint(fmt) { return fmt === 'mrs' ? 'https://example.com/rules.mrs' : 'https://example.com/rules.yaml'; }
     function setFill(body, r, s) {
       var grid = h('div', { class: 'dgx-grid' });
       grid.appendChild(nameField(r, s, 'set'));
-      grid.appendChild(enumField(r, s, 'behavior', t('s.behavior'), opts(BEHAVIORS, 'bh.')));
+      grid.appendChild(enumField(r, s, 'behavior', t('s.behavior'), opts(BEHAVIORS, 'bh.'), function () {
+        /* 联动:MRS 不支持经典,切到经典时格式退回 YAML */
+        if (s.type === 'http' && s.format === 'mrs' && !MRS_BEHAVIORS[s.behavior]) {
+          s.format = 'yaml';
+          toast(t('s.mrsReset'), 'error');
+          touch(); renderPanel(true);
+          return;
+        }
+        touch();
+      }));
       grid.appendChild(enumField(r, s, 'type', t('s.source'), opts(SET_TYPES, 'st.'), function (v) {
         if (v === 'http') { delete s.payload; s.url = s.url || ''; s.interval = s.interval || 86400; s.format = s.format || 'yaml'; }
         else { delete s.url; delete s.interval; delete s.format; s.payload = []; }
         touch(); renderPanel(true);
       }));
       if (s.type === 'http') {
-        grid.appendChild(textField(r, s, 'url', t('s.url'), { mono: true, ph: 'https://example.com/rules.yaml', wide: true }));
+        var urlField = textField(r, s, 'url', t('s.url'), { mono: true, ph: urlHint(s.format), wide: true });
+        grid.appendChild(urlField);
         grid.appendChild(numberField(r, s, 'interval', t('s.interval'), { min: 1, ph: '86400' }));
-        grid.appendChild(enumField(r, s, 'format', t('s.format'), opts(FORMATS, 'fm.')));
+        var prevFormat = s.format;
+        grid.appendChild(enumField(r, s, 'format', t('s.format'), opts(FORMATS, 'fm.'), function (v) {
+          if (v === 'mrs' && !MRS_BEHAVIORS[s.behavior]) {
+            /* 非法组合:退回原格式,下拉需重绘才能复位 */
+            s.format = prevFormat;
+            toast(t('s.mrsReject'), 'error');
+            touch(); renderPanel(true);
+            return;
+          }
+          prevFormat = v;
+          urlField.querySelector('input').placeholder = urlHint(v);
+          touch();
+        }));
       } else {
         var ta = h('textarea', {
           class: 'dgx-ta dgx-mono', rows: '6', spellcheck: 'false', autocomplete: 'off', autocapitalize: 'off',
