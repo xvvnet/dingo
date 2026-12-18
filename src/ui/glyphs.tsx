@@ -44,13 +44,34 @@ export function DingoMark(props: { size: number }) {
   );
 }
 
+/** A cog outline on the 24-point grid: eight trapezoid teeth joined along the root into one closed contour. */
+function gearOutline(): string {
+  const teeth = 8;
+  const outer = 9.8;
+  const root = 7.4;
+  const rad = Math.PI / 180;
+  const pt = (r: number, deg: number) => {
+    const a = (deg - 90) * rad;
+    return `${(12 + r * Math.cos(a)).toFixed(2)} ${(12 + r * Math.sin(a)).toFixed(2)}`;
+  };
+  const step = 360 / teeth;
+  let d = "";
+  for (let i = 0; i < teeth; i++) {
+    const c = i * step;
+    d += `${i === 0 ? "M" : "L"}${pt(root, c - 14)} L${pt(outer, c - 9)} L${pt(outer, c + 9)} L${pt(root, c + 14)} `;
+    // Root between teeth, approximated by short chords so the path needs only M/L.
+    for (const o of [18, 22.5, 27]) d += `L${pt(root, c + o)} `;
+  }
+  return `${d}Z`;
+}
+
 const ICONS = {
   /** Overview: a pulse. */
   wave: "M2 12 L6 12 L9 5 L14 19 L17 12 L22 12",
   /** Flow: two streams merging into one arrow. */
   flow: "M3 5 L8 5 C13 5 13 12 18 12 L21 12 M3 19 L8 19 C13 19 13 12 18 12 M18 9 L21 12 L18 15",
   back: "M15 5 L8 12 L15 19",
-  gear: "M12 2.8 L12 5.2 M12 18.8 L12 21.2 M21.2 12 L18.8 12 M5.2 12 L2.8 12 M18.5 5.5 L16.8 7.2 M7.2 16.8 L5.5 18.5 M18.5 18.5 L16.8 16.8 M7.2 7.2 L5.5 5.5",
+  gear: gearOutline(),
 } as const;
 
 /** A stroked line icon on a 24-point grid, in `color` (read reactively by the canvas). */
@@ -71,7 +92,7 @@ export function Glyph(props: { name: keyof typeof ICONS; size: number; color: ()
         cx.stroke(new Path2D(ICONS[props.name]));
         if (props.name === "gear") {
           cx.beginPath();
-          cx.arc(12, 12, 3.2, 0, Math.PI * 2);
+          cx.arc(12, 12, 3, 0, Math.PI * 2);
           cx.stroke();
         }
         cx.restore();
