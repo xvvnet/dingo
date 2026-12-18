@@ -28,7 +28,11 @@ codesign --force --options runtime --timestamp --sign "$identity" "$binary"
 codesign --verify --strict "$binary"
 install -m 0755 scripts/admin.command "$control/admin.command"
 install -m 0644 LICENSE "$control/LICENSE"
-python3 scripts/notices.py server > "$control/THIRD_PARTY_NOTICES.txt"
+if [[ -n "${DINGO_SERVER_NOTICES:-}" ]]; then
+    install -m 0644 "$DINGO_SERVER_NOTICES" "$control/THIRD_PARTY_NOTICES.txt"
+else
+    python3 scripts/notices.py server > "$control/THIRD_PARTY_NOTICES.txt"
+fi
 ditto "$app" "$root/Dingo.app"
 ln -s /Applications "$root/Applications"
 hdiutil create -format UDZO -volname "Dingo $version" -srcfolder "$root" "$work/image.dmg"

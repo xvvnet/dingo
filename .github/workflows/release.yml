@@ -113,13 +113,14 @@ jobs:
           name: unsigned-client
       - name: Assemble tested inputs
         run: |
-          rustup update stable --no-self-update
           tar -xf unsigned.tar
+          test -s server-notices.txt
           cat client-notices.txt target/engine/notices.txt > "$RUNNER_TEMP/notices.txt"
           ./scripts/package-macos.sh --unsigned --app .nsh/out/Dingo.app --skip-engine-build
       - name: Sign, notarize, staple and archive
         env:
           DINGO_RUST_NOTICES: ${{ runner.temp }}/notices.txt
+          DINGO_SERVER_NOTICES: server-notices.txt
           DINGO_CERT_P12: ${{ secrets.DINGO_CERT_P12 }}
           DINGO_CERT_PASSWORD: ${{ secrets.DINGO_CERT_PASSWORD }}
           DINGO_APP_PROFILE: ${{ secrets.DINGO_APP_PROFILE }}

@@ -94,7 +94,7 @@ jobs:
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: engine
         with:
-          key: engine-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('engine/**', 'scripts/build-engine.sh', 'scripts/notices.py', '.github/workflows/ci.yml') }}
+          key: engine-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('engine/pin.env', 'engine/patches/**', 'engine/diagnostics.rs', 'scripts/build-engine.sh', 'scripts/notices.py', '.github/workflows/ci.yml') }}
           path: |
             target/engine/libmeow_core.a
             target/engine/meow_core.h
@@ -151,7 +151,8 @@ jobs:
           cargo build --locked --release --manifest-path server/Cargo.toml --target-dir server/target
           nsh package --target macos
           python3 scripts/notices.py client > client-notices.txt
-          COPYFILE_DISABLE=1 tar -cf unsigned.tar .nsh/out/Dingo.app server/target/release/dingo-server nsh.json client-notices.txt
+          python3 scripts/notices.py server > server-notices.txt
+          COPYFILE_DISABLE=1 tar -cf unsigned.tar .nsh/out/Dingo.app server/target/release/dingo-server nsh.json client-notices.txt server-notices.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: github.ref_type == 'tag'
         with:
