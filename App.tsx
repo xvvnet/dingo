@@ -132,7 +132,9 @@ function Root() {
     if (!snapshot().account) return "login";
     return page();
   });
-  const wide = computed(() => view() === "flow");
+  // The flow page is the wide one. Read from its own inputs, not from `view`: the toolbar's classes read it while the
+  // window is still loading, and a `view` that moves on from there would be recomputed inside those reads.
+  const wide = computed(() => page() === "flow" && !setupOpen() && signedIn());
 
   const fit = fitter(currentWindow());
   effect(() => {
