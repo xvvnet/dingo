@@ -17,10 +17,13 @@ def changed_files():
     return os.fsdecode(diff).split("\0")[:-1]
 
 
+ALL = {"client", "server", "engine", "apple", "warm"}
+
+
 def scope(paths):
     jobs = set()
     for path in paths or [""]:
-        if path in ("README.md", ".gitignore"):
+        if path in ("README.md", ".gitignore", "LICENSE"):
             continue
         if path.startswith(("admin/", "server/")) or path in (
             ".dockerignore", "Dockerfile", "compose.yaml", ".env.example",
@@ -31,21 +34,31 @@ def scope(paths):
             jobs.add("client")
         elif path.startswith("engine/") or path == "scripts/build-engine.sh":
             jobs.add("engine")
-        elif path.startswith("platform/macos/"):
-            jobs.update(("client", "engine"))
+        elif path.startswith("platform/macos/") or path in (
+            "scripts/admin.command", "scripts/build-macos-extension.sh",
+            "scripts/package-macos.sh", "scripts/test-macos.sh",
+        ):
+            jobs.add("engine")
             if path.startswith(("platform/macos/DingoHost.", "platform/macos/DingoIPC.h")):
-                jobs.add("warm")
-        elif path.startswith("ext/") and not path.endswith(("Cargo.toml", "Cargo.lock")):
+                jobs.add("apple")
+        elif path in ("nsh.lock", "ext/dingo-native/Cargo.toml", "ext/dingo-native/Cargo.lock"):
+            jobs.update(("client", "apple", "warm"))
+        elif path.startswith("ext/dingo-native/"):
             jobs.add("client")
-            if not path.startswith("ext/dingo-native/tests/"):
-                jobs.add("warm")
+            if path in (
+                "ext/dingo-native/build.rs", "ext/dingo-native/src/host.rs",
+                "ext/dingo-native/src/lib.rs", "ext/dingo-native/src/storage.rs",
+            ):
+                jobs.add("apple")
+        elif path == "scripts/local.py":
+            jobs.add("client")
         else:
-            return {"client", "server", "engine", "warm"}
+            return ALL
     return jobs
 
 
 if __name__ == "__main__":
     selected = scope(changed_files())
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        for job in ("client", "server", "engine", "warm"):
+        for job in sorted(ALL):
             print(f"{job}={str(job in selected).lower()}", file=output)

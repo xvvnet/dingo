@@ -32,7 +32,7 @@ def keys(env):
         "server": digest(lock),
         "client": env["CLIENT_LOCK"],
     }
-    if env["KIND"] != "server":
+    if env["KIND"] in ("tests", "release"):
         app = json.loads(Path("nsh.json").read_text())
         for key in ("version", "build"):
             app.pop(key, None)
