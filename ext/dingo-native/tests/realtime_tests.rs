@@ -352,6 +352,7 @@ struct WsConnHandle {
     path: String,
     query: Option<String>,
     authorization: Option<String>,
+    user_agent: Option<String>,
     cmd_tx: mpsc::UnboundedSender<ServerCmd>,
     frames: Arc<Mutex<Vec<RecordedFrame>>>,
     closed: Arc<AtomicBool>,
@@ -614,10 +615,12 @@ async fn handle_ws_stream<S>(
     let captured_path = Arc::new(Mutex::new(String::new()));
     let captured_query = Arc::new(Mutex::new(None::<String>));
     let captured_auth = Arc::new(Mutex::new(None::<String>));
+    let captured_ua = Arc::new(Mutex::new(None::<String>));
 
     let path_c = Arc::clone(&captured_path);
     let query_c = Arc::clone(&captured_query);
     let auth_c = Arc::clone(&captured_auth);
+    let ua_c = Arc::clone(&captured_ua);
 
     let ws_res = tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp| {
         attempts.fetch_add(1, Ordering::SeqCst);
@@ -626,6 +629,11 @@ async fn handle_ws_stream<S>(
         *auth_c.lock().unwrap() = req
             .headers()
             .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        *ua_c.lock().unwrap() = req
+            .headers()
+            .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
 
@@ -654,6 +662,7 @@ async fn handle_ws_stream<S>(
         path: captured_path.lock().unwrap().clone(),
         query: captured_query.lock().unwrap().clone(),
         authorization: captured_auth.lock().unwrap().clone(),
+        user_agent: captured_ua.lock().unwrap().clone(),
         cmd_tx,
         frames: Arc::clone(&frames),
         closed: Arc::clone(&closed),
@@ -1136,6 +1145,11 @@ fn real_ws_auth_header_heartbeat_state_changes_watch_snapshots_ping_pong_and_htt
     assert_eq!(
         conn.authorization.as_deref(),
         Some("Bearer tok-1-alice@example.test")
+    );
+    assert_eq!(
+        conn.user_agent.as_deref(),
+        Some(dingo_native::user_agent()),
+        "WS upgrade must send shared runtime User-Agent"
     );
 
     // Initial heartbeat immediately reflects disconnected rev 1.

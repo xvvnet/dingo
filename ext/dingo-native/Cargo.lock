@@ -449,6 +449,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cc",
+ "core-foundation",
  "dirs",
  "ed25519-dalek",
  "futures-util",

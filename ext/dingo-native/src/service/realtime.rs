@@ -668,12 +668,10 @@ async fn connect_ws_with_timeout(
         request
             .headers_mut()
             .insert(http::header::AUTHORIZATION, auth_header);
-        request
-            .headers_mut()
-            .insert(
-                http::header::USER_AGENT,
-                HeaderValue::from_static(crate::USER_AGENT),
-            );
+        request.headers_mut().insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static(crate::user_agent()),
+        );
 
         let Ok(tcp) = TcpStream::connect((host.as_str(), port)).await else {
             return ConnectOutcome::Retryable;

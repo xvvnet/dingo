@@ -92,7 +92,7 @@ impl UreqApiClient {
             .max_redirects(0)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(REQUEST_TIMEOUT))
-            .user_agent(crate::USER_AGENT)
+            .user_agent(crate::user_agent())
             .build();
 
         Self {

@@ -15,9 +15,6 @@ pub mod storage;
 pub mod telemetry;
 pub mod types;
 
-/// Shared HTTP / WebSocket `User-Agent` derived at compile time from root `nsh.json`'s `version`.
-pub const USER_AGENT: &str = concat!("Dingo/", env!("DINGO_APP_VERSION"));
-
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -26,7 +23,98 @@ use nsh_core::prelude::*;
 use crate::operator::{OperatorManager, attach_server_meta};
 use crate::types::Snapshot;
 
+const DEFAULT_USER_AGENT: &str = "Dingo/dev";
+const MAX_SHORT_VERSION_BYTES: usize = 256;
+
+static USER_AGENT: OnceLock<String> = OnceLock::new();
 static MANAGER: OnceLock<OperatorManager> = OnceLock::new();
+
+/// Shared HTTP / WebSocket `User-Agent` resolved once at runtime from the Apple main bundle's
+/// `CFBundleShortVersionString`, falling back to `Dingo/dev` when unbundled, unsupported, or
+/// invalid.
+///
+/// The returned string is guaranteed to contain only printable ASCII characters without whitespace,
+/// so it is always a valid HTTP header value.
+pub fn user_agent() -> &'static str {
+    USER_AGENT
+        .get_or_init(|| format_user_agent(runtime_bundle_short_version().as_deref()))
+        .as_str()
+}
+
+fn format_user_agent(raw_version: Option<&str>) -> String {
+    let Some(version) = raw_version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DEFAULT_USER_AGENT.to_owned();
+    };
+    if version.len() > MAX_SHORT_VERSION_BYTES || !version.bytes().all(|b| b.is_ascii_graphic()) {
+        return DEFAULT_USER_AGENT.to_owned();
+    }
+    format!("Dingo/{version}")
+}
+
+fn runtime_bundle_short_version() -> Option<String> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        apple_bundle::main_bundle_short_version()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple_bundle {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::bundle::{
+        CFBundle, CFBundleGetInfoDictionary, CFBundleGetMainBundle, CFBundleRef,
+    };
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+
+    use super::MAX_SHORT_VERSION_BYTES;
+
+    pub(super) fn main_bundle_short_version() -> Option<String> {
+        // `CFBundle::main_bundle` in `core-foundation` 0.10.1 omits a null check and panics via
+        // `wrap_under_get_rule` when `CFBundleGetMainBundle` returns null.
+        // SAFETY: Returns a borrowed `CFBundleRef` (or null) valid for the process lifetime.
+        let bundle = unsafe { wrap_bundle_under_get_rule(CFBundleGetMainBundle()) }?;
+        bundle_short_version(&bundle)
+    }
+
+    /// Retain a borrowed `CFBundleRef`, returning `None` for null.
+    ///
+    /// # Safety
+    /// `raw` must be null or a valid borrowed `CFBundleRef`.
+    pub(super) unsafe fn wrap_bundle_under_get_rule(raw: CFBundleRef) -> Option<CFBundle> {
+        (!raw.is_null()).then(|| unsafe { CFBundle::wrap_under_get_rule(raw) })
+    }
+
+    /// Read `CFBundleShortVersionString` from a bundle's unlocalized `Info.plist`.
+    pub(super) fn bundle_short_version(bundle: &CFBundle) -> Option<String> {
+        // `CFBundle::info_dictionary` in `core-foundation` 0.10.1 also omits a null check.
+        // SAFETY: `bundle` is a valid `CFBundleRef`; returns a borrowed `CFDictionaryRef` or null.
+        let info_ref = unsafe { CFBundleGetInfoDictionary(bundle.as_concrete_TypeRef()) };
+        if info_ref.is_null() {
+            return None;
+        }
+        // SAFETY: `info_ref` is non-null and retained by `wrap_under_get_rule`.
+        let info: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(info_ref) };
+        let key = CFString::from_static_string("CFBundleShortVersionString");
+        let cf_str = info.find(key)?.downcast::<CFString>()?;
+        let utf16_len = usize::try_from(cf_str.char_len()).ok()?;
+        if utf16_len == 0 || utf16_len > MAX_SHORT_VERSION_BYTES {
+            return None;
+        }
+        let value = cf_str.to_string();
+        // Guard against embedded-NUL truncation when `CFStringGetCStringPtr` is taken (UTF-8
+        // byte length is always >= UTF-16 code unit length) and cap final byte length.
+        if value.len() < utf16_len || value.len() > MAX_SHORT_VERSION_BYTES {
+            return None;
+        }
+        Some(value)
+    }
+}
 
 /// Initialize or retrieve the global `OperatorManager` on a background worker thread.
 ///
@@ -87,6 +175,154 @@ impl Dingo {
         {
             let manager = global_manager_on_worker(nsh_data_dir);
             manager.handle_request_json(&payload)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn format_user_agent_accepts_valid_versions_and_trims() {
+        assert_eq!(format_user_agent(Some("1.4.2")), "Dingo/1.4.2");
+        assert_eq!(
+            format_user_agent(Some("  2.0.0-beta.1+build.9  ")),
+            "Dingo/2.0.0-beta.1+build.9"
+        );
+        let max_len = "a".repeat(MAX_SHORT_VERSION_BYTES);
+        assert_eq!(format_user_agent(Some(&max_len)), format!("Dingo/{max_len}"));
+        assert!(HeaderValue::from_str(&format_user_agent(Some("1.4.2"))).is_ok());
+    }
+
+    #[test]
+    fn format_user_agent_falls_back_on_missing_or_invalid_values() {
+        let too_long = "a".repeat(MAX_SHORT_VERSION_BYTES + 1);
+        let cases = [
+            None,
+            Some(""),
+            Some("   \t\r\n  "),
+            Some("1.0 2"),
+            Some("1.0\t2"),
+            Some("1.0\r\nX-Injected: 1"),
+            Some("1.0\n2"),
+            Some("1.0\0evil"),
+            Some("1.0\x7f"),
+            Some("1.0测试"),
+            Some(&too_long),
+        ];
+        for case in cases {
+            let ua = format_user_agent(case);
+            assert_eq!(ua, DEFAULT_USER_AGENT, "case={case:?}");
+            assert!(HeaderValue::from_str(&ua).is_ok());
+        }
+    }
+
+    #[test]
+    fn runtime_user_agent_falls_back_when_unbundled_and_caches() {
+        let first = user_agent();
+        let second = user_agent();
+        assert_eq!(first, DEFAULT_USER_AGENT);
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn apple_bundle_short_version_reads_plist_and_rejects_invalid_entries() {
+        use std::fs;
+
+        use core_foundation::bundle::CFBundle;
+        use core_foundation::url::CFURL;
+
+        fn read_temp_bundle(plist_body: Option<&str>) -> Option<String> {
+            let root = std::env::temp_dir()
+                .join(format!("dingo-ua-test-{}.bundle", uuid::Uuid::new_v4()));
+            let contents = root.join("Contents");
+            fs::create_dir_all(&contents).expect("create temp bundle");
+            if let Some(body) = plist_body {
+                let plist = format!(
+                    concat!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+                        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                        "<plist version=\"1.0\"><dict>\n",
+                        "<key>CFBundleIdentifier</key><string>net.xvv.dingo.test</string>\n",
+                        "{}\n",
+                        "</dict></plist>\n",
+                    ),
+                    body
+                );
+                fs::write(contents.join("Info.plist"), plist).expect("write Info.plist");
+            }
+
+            let url = CFURL::from_path(&root, true).expect("create temp bundle URL");
+            let result = CFBundle::new(url)
+                .as_ref()
+                .and_then(apple_bundle::bundle_short_version);
+            let _ = fs::remove_dir_all(&root);
+            result
+        }
+
+        // Null bundle pointer.
+        assert!(
+            unsafe { apple_bundle::wrap_bundle_under_get_rule(std::ptr::null_mut()) }.is_none()
+        );
+
+        // Missing Info.plist and missing key.
+        assert_eq!(read_temp_bundle(None), None);
+        assert_eq!(read_temp_bundle(Some("")), None);
+
+        // Valid and trimmed string values.
+        assert_eq!(
+            format_user_agent(
+                read_temp_bundle(Some(
+                    "<key>CFBundleShortVersionString</key><string>1.4.2</string>"
+                ))
+                .as_deref()
+            ),
+            "Dingo/1.4.2"
+        );
+        assert_eq!(
+            format_user_agent(
+                read_temp_bundle(Some(
+                    "<key>CFBundleShortVersionString</key><string>  3.1.0-rc.1  </string>"
+                ))
+                .as_deref()
+            ),
+            "Dingo/3.1.0-rc.1"
+        );
+
+        // Invalid string values.
+        for bad in ["", "   ", "1.0 2", "1.0\nX-Test: 1", "1.0测试"] {
+            let body = format!("<key>CFBundleShortVersionString</key><string>{bad}</string>");
+            assert_eq!(
+                format_user_agent(read_temp_bundle(Some(&body)).as_deref()),
+                DEFAULT_USER_AGENT,
+                "bad={bad:?}"
+            );
+        }
+
+        // Oversized string value (> MAX_SHORT_VERSION_BYTES).
+        let huge = "9".repeat(MAX_SHORT_VERSION_BYTES + 10);
+        let huge_body = format!("<key>CFBundleShortVersionString</key><string>{huge}</string>");
+        assert_eq!(read_temp_bundle(Some(&huge_body)), None);
+
+        // Non-string plist types must return None without crashing.
+        for non_string in [
+            "<integer>1</integer>",
+            "<real>1.5</real>",
+            "<true/>",
+            "<array><string>1.0</string></array>",
+            "<dict/>",
+        ] {
+            let body = format!("<key>CFBundleShortVersionString</key>{non_string}");
+            assert_eq!(
+                read_temp_bundle(Some(&body)),
+                None,
+                "non_string={non_string}"
+            );
         }
     }
 }

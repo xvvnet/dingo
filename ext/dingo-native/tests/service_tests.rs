@@ -741,6 +741,7 @@ fn ureq_client_roundtrip_against_loopback_http_server() {
             let mut header_end: Option<usize> = None;
             let mut content_length: usize = 0;
             let mut is_chunked = false;
+            let mut user_agent_header: Option<String> = None;
             loop {
                 let n = stream.read(&mut chunk).expect("read");
                 if n == 0 {
@@ -761,6 +762,8 @@ fn ureq_client_roundtrip_against_loopback_http_server() {
                                 && v.to_ascii_lowercase().contains("chunked")
                             {
                                 is_chunked = true;
+                            } else if k.trim().eq_ignore_ascii_case("user-agent") {
+                                user_agent_header = Some(v.trim().to_owned());
                             }
                         }
                     }
@@ -775,6 +778,11 @@ fn ureq_client_roundtrip_against_loopback_http_server() {
                     }
                 }
             }
+            assert_eq!(
+                user_agent_header.as_deref(),
+                Some(dingo_native::user_agent()),
+                "HTTP request must send shared runtime User-Agent"
+            );
             let req = String::from_utf8_lossy(&raw);
             let first_line = req.lines().next().unwrap_or("");
             let (status, body) = if first_line.starts_with("POST /v1/login ") {
