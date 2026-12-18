@@ -42,10 +42,19 @@ def notices(package):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("component", choices=["server", "client", "engine", "macos"])
+    parser.add_argument("component", choices=[
+        "server", "client", "engine", "macos", "windows-client", "windows-service",
+    ])
     component = parser.parse_args().component
     if component == "server":
         roots = ["server"]
+    elif component == "windows-service":
+        roots = ["platform/windows/service", "platform/windows/update"]
+    elif component == "windows-client":
+        client = Path(".nsh/rust-describe/windows-app")
+        if not (client / "Cargo.toml").is_file():
+            client = Path(".nsh/rust/windows-app")
+        roots = [client]
     else:
         # A fresh nsh package checkout may only contain the release workspace.
         client = Path(".nsh/rust-describe/macos-app")
