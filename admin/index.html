@@ -286,6 +286,16 @@ dialog.dlg::backdrop{background:rgba(20,20,24,.24)}
 .cellbtn{display:block;max-width:100%;padding:0;border:0;background:transparent;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;border-radius:4px}
 .cellbtn:hover{color:var(--acc-ink)}
 .cellbtn[aria-pressed="true"]{color:var(--acc-ink);font-weight:500}
+.dev{display:flex;flex-direction:column;min-width:0;line-height:1.35}
+.dev .nm{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev .sb{font-size:11.5px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev .id{font-family:var(--mono);font-size:11px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev .id.solo{font-size:12px;color:var(--fg);white-space:normal;overflow-wrap:anywhere}
+.dlink{align-self:flex-start;margin-top:2px;padding:0;border:0;background:none;color:var(--acc-ink);font-size:11.5px;border-radius:4px}
+.dlink:hover{text-decoration:underline}
+.tbl tr.ddet td{background:#fbf8f6;white-space:normal;padding-top:6px;padding-bottom:12px}
+.tbl tr.ddet .kv{grid-template-columns:auto minmax(0,1fr);max-width:520px}
+.tbl tr.ddet .kv dd{word-break:normal;overflow-wrap:anywhere}
 .tbl .sub2{display:block;font-size:11px;color:var(--faint);overflow:hidden;text-overflow:ellipsis}
 .tbl .two{display:flex;flex-direction:column;min-width:0;line-height:1.3}
 .tbl .two span{overflow:hidden;text-overflow:ellipsis}
@@ -365,6 +375,8 @@ dialog.dlg::backdrop{background:rgba(20,20,24,.24)}
   .tbl th:last-child,.tbl td:last-child{padding-right:12px}
   .tbl.wr td:nth-child(-n+2){white-space:normal;overflow-wrap:anywhere}
   .tbl.wr1 td:first-child{white-space:normal;overflow-wrap:anywhere}
+  .tbl.devt col.w-m{width:104px!important}
+  .dev .nm,.dev .sb{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere}
   .badge.xsd{height:auto;padding:0;gap:0;background:none}
   .badge.xsd .tx{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
   .badge.xsd i{width:9px;height:9px}
@@ -593,6 +605,17 @@ var STR = {
   "us.noDev": ["尚无设备登录", "No devices have signed in"],
   "us.devList": ["设备列表", "Device list"],
   "us.devId": ["设备 ID", "Device ID"],
+  "us.dName": ["名称", "Name"],
+  "us.dModel": ["机型", "Model"],
+  "us.dModelId": ["机型标识", "Model ID"],
+  "us.dOs": ["系统", "System"],
+  "us.dOsVer": ["系统版本", "OS version"],
+  "us.dArch": ["架构", "Architecture"],
+  "us.dApp": ["应用版本", "App version"],
+  "us.dOther": ["其他", "Other"],
+  "us.dDetails": ["详情", "Details"],
+  "us.dHide": ["收起", "Hide"],
+  "us.dMore": ["设备 {d} 的详细信息", "Details for device {d}"],
   "us.signedIn": ["登录于", "Signed in"],
   "us.lastSeen": ["最近在线", "Last seen"],
   "us.status": ["状态", "Status"],
@@ -1403,6 +1426,25 @@ function readFlow(f) {
     latency: typeof lat === "number" && isFinite(lat) && lat >= 0 ? lat : null
   };
 }
+/* Device info is reported by the client: optional, every field may be missing, and it is only ever shown as plain text. */
+var DEV_INFO_KEYS = ["name", "model", "modelId", "os", "osVersion", "arch", "appVersion"];
+function infoText(v, max) {
+  if (typeof v === "number" && isFinite(v)) v = String(v);
+  else if (typeof v === "boolean") v = v ? "true" : "false";
+  if (typeof v !== "string") return "";
+  return v.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max || 64);
+}
+function readDeviceInfo(d) {
+  var i = d && d.deviceInfo;
+  if (!i || typeof i !== "object" || Array.isArray(i)) return null;
+  var o = { extra: [] }, any = false;
+  DEV_INFO_KEYS.forEach(function (k) { o[k] = infoText(i[k], k === "name" ? 80 : 64); if (o[k]) any = true; });
+  Object.keys(i).filter(function (k) { return DEV_INFO_KEYS.indexOf(k) < 0; }).slice(0, 16).forEach(function (k) {
+    var v = infoText(i[k], 160), kk = infoText(k, 32);
+    if (v && kk) { o.extra.push([kk, v]); any = true; }
+  });
+  return any ? o : null;
+}
 function readLive(r) {
   return arr(r && r.devices).filter(function (d) { return d && typeof d === "object" && typeof d.deviceId === "string" && d.deviceId; }).map(function (d) {
     return {
@@ -2181,25 +2223,52 @@ function UsersView(init) {
       var active = devs.filter(function (d) { return !d.revoked; }).length;
       countEl.textContent = devs.length ? T("us.devActive", { n: num(active) }) + (devs.length > active ? T("us.devRevoked", { n: num(devs.length - active) }) : "") : "";
       if (!devs.length) { fill(box, h("div", { class: "state", text: T("us.noDev") })); return; }
-      var tb = h("tbody");
+      var tb = h("tbody"), dseq = 0;
       devs.forEach(function (d) {
         var lv = d.revoked ? null : liveMap[d.deviceId];
         var statusCell = d.revoked ? h("span", { class: "badge", text: T("us.revoked") })
           : lv ? h("div", { class: "two" }, h("span", null, onlineBadge(lv.online)),
             h("span", { class: "sm", text: T(lv.target && lv.target !== lv.revision ? "us.revTo" : "us.revLine", { r: num(lv.revision), t: num(lv.target) }) + (APPLY.hasOwnProperty(lv.apply) ? " · " + T("ap." + lv.apply) : "") }))
           : h("span", { class: "badge ok" }, h("i"), T("us.valid"));
+        var info = readDeviceInfo(d), did = "dd-" + shortId(d.deviceId).replace(/[^\w-]/g, "_") + "-" + (++dseq), more = null, mbtn = null;
+        var title = info && (info.name || info.model), sys = info && [info.name ? info.model : "", [info.os, info.osVersion].filter(Boolean).join(" ")].filter(Boolean).join(" · ");
         tb.append(h("tr", null,
-          h("td", { class: "mono", title: d.deviceId, text: d.deviceId }),
+          h("td", { title: [title, sys, d.deviceId].filter(Boolean).join(" · ") }, h("div", { class: "dev" },
+            title ? h("span", { class: "nm", text: title }) : null,
+            sys ? h("span", { class: "sb", text: sys }) : null,
+            h("span", { class: "id" + (title ? "" : " solo"), text: d.deviceId }),
+            info ? (mbtn = h("button", { type: "button", class: "dlink", "aria-expanded": "false", "aria-controls": did,
+              "aria-label": T("us.dMore", { d: shortId(d.deviceId) }), text: T("us.dDetails"),
+              onclick: function () {
+                var show = more.hidden; more.hidden = !show;
+                mbtn.setAttribute("aria-expanded", String(show)); mbtn.textContent = T(show ? "us.dHide" : "us.dDetails");
+              } })) : null)),
           h("td", { class: "hide-sm", title: dateLong(d.createdAt), text: day(d.createdAt) }),
           h("td", { class: "hide-sm", title: d.lastSeenAt ? dateLong(d.lastSeenAt, true) : "", text: ago(d.lastSeenAt) }),
           h("td", null, statusCell),
           h("td", { class: "num" }, d.revoked ? null : h("button", { type: "button", class: "btn dng", text: T("us.revoke"), "aria-label": T("us.revokeAria", { d: shortId(d.deviceId) }), onclick: function (e) { revoke(email, d.deviceId, e.currentTarget, box, countEl); } }))));
+        if (info) {
+          var rows = [["us.dName", info.name], ["us.dModel", info.model], ["us.dModelId", info.modelId, 1], ["us.dOs", info.os], ["us.dOsVer", info.osVersion], ["us.dArch", info.arch], ["us.dApp", info.appVersion]]
+            .filter(function (x) { return x[1]; }).map(function (x) { return [T(x[0]), x[1], x[2]]; })
+            .concat(info.extra.map(function (x) { return [x[0], x[1]]; }));
+          rows.push([T("us.devId"), d.deviceId, 1]);
+          more = h("tr", { class: "ddet", id: did, hidden: true }, h("td", { colspan: 5 },
+            h("dl", { class: "kv" }, rows.map(function (x) { return [h("dt", { text: x[0] }), h("dd", { class: x[2] ? "mono" : "", text: x[1] })]; }))));
+          tb.append(more);
+        }
       });
-      var cg = h("colgroup", null, h("col", { class: "w-t" }), h("col", { class: "hide-sm" }), h("col", { class: "hide-sm" }), h("col", { class: "w-m" }), h("col"));
-      cg.children[1].style.width = "130px"; cg.children[2].style.width = "110px"; cg.children[3].style.width = "164px"; cg.children[4].style.width = L === "en" ? "136px" : "100px";
-      fill(box, h("div", { class: "tbl-w" }, h("table", { class: "tbl wr1" }, h("caption", { class: "vh", text: T("us.devList") }), cg,
+      var cg = h("colgroup", null, h("col"), h("col", { class: "hide-sm" }), h("col", { class: "hide-sm" }), h("col", { class: "w-m" }), h("col"));
+      cg.children[1].style.width = "112px"; cg.children[2].style.width = "92px"; cg.children[3].style.width = "150px"; cg.children[4].style.width = L === "en" ? "136px" : "100px";
+      var wrap = h("div", { class: "tbl-w" });
+      function fit() { /* detail rows span exactly the visible columns, or fixed table layout adds a phantom column */
+        var n = 0; [].forEach.call(wrap.querySelectorAll("thead th"), function (c) { if (c.offsetParent) n++; });
+        [].forEach.call(wrap.querySelectorAll("tr.ddet td"), function (c) { c.colSpan = n || 1; });
+      }
+      fill(box, wrap, null); wrap.append(h("table", { class: "tbl wr1 devt" }, h("caption", { class: "vh", text: T("us.devList") }), cg,
         h("thead", null, h("tr", null, h("th", { scope: "col", text: T("us.devId") }), h("th", { scope: "col", class: "hide-sm", text: T("us.signedIn") }), h("th", { scope: "col", class: "hide-sm", text: T("us.lastSeen") }), h("th", { scope: "col", text: T("us.status") }), h("th", { scope: "col" }, h("span", { class: "vh", text: T("us.actions") })))),
-        tb)));
+        tb));
+      fit();
+      if (typeof ResizeObserver === "function") new ResizeObserver(fit).observe(wrap);
     }, function (e) {
       if (my !== st.dseq) return;
       fill(box, errorState(errText(e), function () { loadDevices(email, box, countEl); }));
