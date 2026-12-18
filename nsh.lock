@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "dingo-native",
+      "version": "0.1.0",
+      "path": "ext/dingo-native",
+      "module": "dingo-native"
+    }
+  ]
+}

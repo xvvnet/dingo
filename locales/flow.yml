@@ -1,0 +1,258 @@
+# The flow view (src/flow/**): labels, accessibility text, the canvas, tooltips and the table.
+# One file for every language (`_version: 2`). Keys start with `flow.`.
+# `flow.label.*` are the names of what the engine labels in Chinese itself (engine/diagnostics.rs):
+# the engine keeps those Chinese labels as the data, and the view shows them through these keys.
+_version: 2
+
+# The language shown: a cache key for what is measured in it.
+flow.lang:
+  zh: "zh"
+  en: "en"
+
+flow.dim.policy:
+  zh: "策略"
+  en: "Policy"
+flow.dim.rule:
+  zh: "规则"
+  en: "Rule"
+flow.dim.domain:
+  zh: "域名"
+  en: "Domain"
+flow.dim.outbound:
+  zh: "出口"
+  en: "Exit"
+
+flow.range.5m:
+  zh: "5 分钟"
+  en: "5 min"
+flow.range.15m:
+  zh: "15 分钟"
+  en: "15 min"
+flow.range.session:
+  zh: "本次"
+  en: "Session"
+
+flow.metric.bytes:
+  zh: "流量"
+  en: "Traffic"
+flow.metric.count:
+  zh: "条数"
+  en: "Count"
+
+flow.a11y.search:
+  zh: "搜索"
+  en: "Search"
+flow.a11y.range:
+  zh: "时间范围"
+  en: "Time range"
+flow.a11y.dim:
+  zh: "维度"
+  en: "Dimension"
+flow.a11y.metric:
+  zh: "统计"
+  en: "Metric"
+flow.a11y.step:
+  zh: "%{dim} %{label}，退回到此前"
+  en: "%{dim} %{label}, go back to before this step"
+flow.a11y.canvas:
+  zh: "流向图，%{dim}到出口，共 %{total}"
+  en: "Flow chart, %{dim} to exit, %{total} in total"
+
+flow.search.placeholder:
+  zh: "搜索域名、规则、出口、状态"
+  en: "Search domain, rule, exit, status"
+flow.back:
+  zh: "返回"
+  en: "Back"
+flow.clear:
+  zh: "清除"
+  en: "Clear"
+flow.partial:
+  zh: "仅部分记录"
+  en: "Partial records only"
+
+# What a folded tail is called, and what the step that opens it reads.
+flow.other:
+  zh: "其他"
+  en: "Other"
+flow.tail:
+  zh: "其他 %{n} 项"
+  en: "Other (%{n})"
+
+flow.empty.none:
+  zh: "暂无连接记录"
+  en: "No connections yet"
+flow.empty.range:
+  zh: "此时间范围内没有记录"
+  en: "No records in this time range"
+flow.empty.match:
+  zh: "没有匹配的记录"
+  en: "No matching records"
+flow.empty.idle:
+  zh: "这些连接没有产生流量"
+  en: "These connections moved no traffic"
+
+flow.col.ended:
+  zh: "结束于"
+  en: "Ended"
+flow.col.domain:
+  zh: "域名"
+  en: "Domain"
+flow.col.rule:
+  zh: "规则"
+  en: "Rule"
+flow.col.exit:
+  zh: "出口"
+  en: "Exit"
+flow.col.duration:
+  zh: "时长"
+  en: "Duration"
+flow.col.traffic:
+  zh: "流量"
+  en: "Traffic"
+# Details native 1.3 adds under a row's domain: network, status, latency. Absent ones are not shown.
+flow.net.tcp:
+  zh: "TCP"
+  en: "TCP"
+flow.net.udp:
+  zh: "UDP"
+  en: "UDP"
+flow.status.active:
+  zh: "进行中"
+  en: "Active"
+flow.status.closed:
+  zh: "已关闭"
+  en: "Closed"
+flow.status.blocked:
+  zh: "已拦截"
+  en: "Blocked"
+flow.status.failed:
+  zh: "失败"
+  en: "Failed"
+flow.status.timeout:
+  zh: "超时"
+  en: "Timed out"
+flow.latency.lt1:
+  zh: "<1 毫秒"
+  en: "<1 ms"
+flow.latency.ms:
+  zh: "%{ms} 毫秒"
+  en: "%{ms} ms"
+flow.latency.s:
+  zh: "%{s} 秒"
+  en: "%{s} s"
+flow.row.active:
+  zh: "进行中"
+  en: "Active"
+flow.more:
+  zh: "显示最近 %{limit} 条，共 %{total} 条"
+  en: "Showing the latest %{limit} of %{total}"
+
+# Connections: short, on labels and in the summary; long, in the tooltip.
+flow.conn.short:
+  zh: "%{n} 条"
+  en: "%{n} conn."
+flow.conn.long.one:
+  zh: "%{n} 条连接"
+  en: "%{n} connection"
+flow.conn.long.other:
+  zh: "%{n} 条连接"
+  en: "%{n} connections"
+
+# The graph as text for screen readers: the left column, then the exits.
+flow.outline:
+  zh: "%{dim}：%{left}。%{exit}：%{right}"
+  en: "%{dim}: %{left}; %{exit}: %{right}"
+flow.list:
+  zh: "，"
+  en: ", "
+
+flow.span.lt1:
+  zh: "<1 秒"
+  en: "<1s"
+flow.span.s:
+  zh: "%{s} 秒"
+  en: "%{s}s"
+flow.span.ms:
+  zh: "%{m} 分 %{s} 秒"
+  en: "%{m}m %{s}s"
+flow.span.hm:
+  zh: "%{h} 小时 %{m} 分"
+  en: "%{h}h %{m}m"
+
+# Names the engine gives (in Chinese) to what it labels itself; custom names are shown as they are.
+flow.label.direct:
+  zh: "直连"
+  en: "Direct"
+flow.label.reject:
+  zh: "拦截"
+  en: "Blocked"
+flow.label.default:
+  zh: "默认"
+  en: "Default"
+flow.label.global:
+  zh: "全局"
+  en: "Global"
+flow.label.domain:
+  zh: "完整域名"
+  en: "Full domain"
+flow.label.domainSuffix:
+  zh: "域名后缀"
+  en: "Domain suffix"
+flow.label.domainKeyword:
+  zh: "域名关键词"
+  en: "Domain keyword"
+flow.label.domainWildcard:
+  zh: "域名通配"
+  en: "Domain wildcard"
+flow.label.domainRegex:
+  zh: "域名正则"
+  en: "Domain regex"
+flow.label.geosite:
+  zh: "站点分组"
+  en: "Site group"
+flow.label.geoip:
+  zh: "国家地区"
+  en: "Country/region"
+flow.label.ipv4:
+  zh: "IPv4 规则"
+  en: "IPv4 rule"
+flow.label.ipv6:
+  zh: "IPv6 规则"
+  en: "IPv6 rule"
+flow.label.ipSuffix:
+  zh: "IP 后缀"
+  en: "IP suffix"
+flow.label.asn:
+  zh: "ASN 规则"
+  en: "ASN rule"
+flow.label.port:
+  zh: "端口规则"
+  en: "Port rule"
+flow.label.network:
+  zh: "协议规则"
+  en: "Protocol rule"
+flow.label.app:
+  zh: "应用规则"
+  en: "App rule"
+flow.label.combined:
+  zh: "组合规则"
+  en: "Combined rule"
+flow.label.inbound:
+  zh: "入站规则"
+  en: "Inbound rule"
+flow.label.ruleSet:
+  zh: "规则组"
+  en: "Rule set"
+flow.label.otherRule:
+  zh: "其他规则"
+  en: "Other rule"
+flow.label.unknownRule:
+  zh: "未知规则"
+  en: "Unknown rule"
+flow.label.unknownDomain:
+  zh: "未知域名"
+  en: "Unknown domain"
+flow.label.unknownExit:
+  zh: "未知出口"
+  en: "Unknown exit"

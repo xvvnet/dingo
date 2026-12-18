@@ -1,0 +1,431 @@
+# The Mac client's text, Simplified Chinese (zh) and English (en). English is the fallback.
+# `app.lang` is also what the app tells the native side (`locale`), so its values are exactly "zh" and "en".
+_version: 2
+
+app.lang:
+  zh: "zh"
+  en: "en"
+
+# Language choice
+lang.label:
+  zh: "语言"
+  en: "Language"
+lang.system:
+  zh: "跟随系统"
+  en: "System"
+lang.zh:
+  zh: "简体中文"
+  en: "简体中文"
+lang.en:
+  zh: "English"
+  en: "English"
+
+# Application menu
+menu.settings:
+  zh: "设置…"
+  en: "Settings…"
+menu.edit:
+  zh: "编辑"
+  en: "Edit"
+menu.view:
+  zh: "显示"
+  en: "View"
+menu.overview:
+  zh: "概览"
+  en: "Overview"
+menu.flow:
+  zh: "流向"
+  en: "Flow"
+menu.window:
+  zh: "窗口"
+  en: "Window"
+menu.showApp:
+  zh: "显示 Dingo"
+  en: "Show Dingo"
+
+# Toolbar
+toolbar.back:
+  zh: "返回"
+  en: "Back"
+toolbar.settings:
+  zh: "设置"
+  en: "Settings"
+toolbar.settingsTip:
+  zh: "设置（⌘,）"
+  en: "Settings (⌘,)"
+toolbar.views:
+  zh: "视图"
+  en: "Views"
+toolbar.overview:
+  zh: "概览"
+  en: "Overview"
+toolbar.flow:
+  zh: "流向"
+  en: "Flow"
+
+# Loading and unconfigured pages
+status.loading:
+  zh: "正在载入…"
+  en: "Loading…"
+status.unconfigured:
+  zh: "尚未配置服务"
+  en: "Service not configured"
+
+# Setup: the one service the app uses, from a setup link or an address and public key
+setup.title:
+  zh: "服务"
+  en: "Service"
+setup.changeTitle:
+  zh: "更换服务"
+  en: "Change service"
+setup.linkHelp:
+  zh: "粘贴服务提供方发来的设置链接，或直接打开该链接。"
+  en: "Paste the setup link from your service provider, or open the link."
+setup.manualHelp:
+  zh: "输入服务地址和服务公钥。"
+  en: "Enter the service address and its public key."
+setup.link:
+  zh: "设置链接"
+  en: "Setup link"
+setup.url:
+  zh: "服务地址"
+  en: "Service address"
+setup.key:
+  zh: "服务公钥"
+  en: "Service public key"
+setup.keyPlaceholder:
+  zh: "公钥（Base64）"
+  en: "Public key (Base64)"
+setup.continue:
+  zh: "继续"
+  en: "Continue"
+setup.useFields:
+  zh: "手动输入地址和公钥"
+  en: "Enter address and key instead"
+setup.useLink:
+  zh: "改用设置链接"
+  en: "Use a setup link instead"
+setup.badLink:
+  zh: "这不是有效的 Dingo 设置链接。"
+  en: "This isn't a valid Dingo setup link."
+setup.badUrl:
+  zh: "服务地址无效，应类似 https://dingo.example.com。"
+  en: "Invalid service address. It should look like https://dingo.example.com."
+setup.insecureUrl:
+  zh: "服务地址必须使用 HTTPS（仅本机地址可用 HTTP）。"
+  en: "The service address must use HTTPS (HTTP only for this Mac)."
+setup.badKey:
+  zh: "服务公钥无效，应为 44 个字符的 Base64。"
+  en: "Invalid public key. It should be 44 Base64 characters."
+setup.same:
+  zh: "已在使用此服务。"
+  en: "Already using this service."
+setup.confirmTitle:
+  zh: "使用此服务？"
+  en: "Use this service?"
+setup.resetTitle:
+  zh: "恢复默认服务？"
+  en: "Use the default service?"
+setup.loginNote:
+  zh: "确认后，请在此服务登录。确认前不会向它发送任何信息。"
+  en: "After confirming, sign in to this service. Nothing is sent to it before you confirm."
+setup.resetNote:
+  zh: "将改用安装包内置的服务。"
+  en: "Dingo will use the service this build came with."
+setup.signOutNote:
+  zh: "切换后将断开连接并退出当前账号，需要在新服务重新登录。"
+  en: "Switching disconnects and signs you out. You'll sign in again on the new service."
+setup.confirmUse:
+  zh: "使用此服务"
+  en: "Use service"
+setup.confirmReset:
+  zh: "恢复默认"
+  en: "Use default"
+setup.confirmSwitch:
+  zh: "切换并退出登录"
+  en: "Switch and sign out"
+
+# The service, on the login page and in settings
+service.label:
+  zh: "服务"
+  en: "Service"
+service.change:
+  zh: "更换"
+  en: "Change"
+service.changeLabel:
+  zh: "服务 %{server}，更换"
+  en: "Service %{server}, change"
+service.setUp:
+  zh: "设置"
+  en: "Set up"
+service.fingerprint:
+  zh: "公钥指纹"
+  en: "Key fingerprint"
+service.fingerprintValue:
+  zh: "公钥指纹 %{value}"
+  en: "Key fingerprint %{value}"
+service.custom:
+  zh: "正在使用自选服务"
+  en: "Using a custom service"
+service.useDefault:
+  zh: "恢复默认服务"
+  en: "Use default service"
+
+# Login
+login.email:
+  zh: "邮箱"
+  en: "Email"
+login.password:
+  zh: "密码"
+  en: "Password"
+login.submit:
+  zh: "登录"
+  en: "Sign in"
+login.submitting:
+  zh: "正在登录…"
+  en: "Signing in…"
+login.notice:
+  zh: "登录后，连接的时间、域名、线路和流量将上传至服务方。"
+  en: "Signing in uploads connection times, domains, routes and traffic to your service provider."
+
+# The connect switch
+connect.label:
+  zh: "连接"
+  en: "Connection"
+connect.connect:
+  zh: "连接"
+  en: "Connect"
+connect.disconnect:
+  zh: "断开连接"
+  en: "Disconnect"
+connect.cancel:
+  zh: "取消连接"
+  en: "Cancel connecting"
+
+# Overview
+overview.download:
+  zh: "下载"
+  en: "Download"
+overview.upload:
+  zh: "上传"
+  en: "Upload"
+overview.peak:
+  zh: "峰值"
+  en: "Peak"
+overview.none:
+  zh: "无"
+  en: "none"
+overview.downloadRate:
+  zh: "下载速率 %{value}"
+  en: "Download rate %{value}"
+overview.connectedFor:
+  zh: "已连接 %{time}"
+  en: "Connected for %{time}"
+overview.timeRange:
+  zh: "时间范围"
+  en: "Time range"
+overview.sessionDown:
+  zh: "本次下载"
+  en: "Downloaded"
+overview.sessionUp:
+  zh: "本次上传"
+  en: "Uploaded"
+overview.activeTcp:
+  zh: "活跃 TCP"
+  en: "Active TCP"
+
+# Rate chart
+wave.range1m:
+  zh: "1 分钟"
+  en: "1 min"
+wave.range5m:
+  zh: "5 分钟"
+  en: "5 min"
+wave.rangeSession:
+  zh: "本次"
+  en: "Session"
+wave.axis1mStart:
+  zh: "60 秒前"
+  en: "60 s ago"
+wave.axis1mMid:
+  zh: "30 秒"
+  en: "30 s"
+wave.axis5mStart:
+  zh: "5 分钟前"
+  en: "5 min ago"
+wave.axis5mMid:
+  zh: "2.5 分钟"
+  en: "2.5 min"
+wave.axisSpanAgo:
+  zh: "%{span}前"
+  en: "%{span} ago"
+wave.label:
+  zh: "%{range}速率，下载峰值 %{down}，上传峰值 %{up}"
+  en: "%{range} rate, peak download %{down}, peak upload %{up}"
+wave.hint:
+  zh: "左右方向键查看各时刻速率，按住 Shift 选择时段，Esc 清除"
+  en: "Left and right arrow keys read each moment, hold Shift to select a span, Esc to clear"
+wave.selected:
+  zh: "已选 %{span} · ↓ %{down} · ↑ %{up}"
+  en: "Selected %{span} · ↓ %{down} · ↑ %{up}"
+wave.clear:
+  zh: "清除所选时段"
+  en: "Clear selection"
+
+# Durations and times
+fmt.now:
+  zh: "现在"
+  en: "now"
+fmt.agoSeconds:
+  zh: "%{n} 秒前"
+  en: "%{n} s ago"
+fmt.agoMinutes:
+  zh: "%{n} 分钟前"
+  en: "%{n} min ago"
+fmt.agoHours:
+  zh: "%{h} 小时 %{m} 分前"
+  en: "%{h} h %{m} min ago"
+fmt.spanSeconds:
+  zh: "%{s} 秒"
+  en: "%{s} s"
+fmt.spanMinutes:
+  zh: "%{m} 分 %{s} 秒"
+  en: "%{m} min %{s} s"
+fmt.spanHours:
+  zh: "%{h} 小时 %{m} 分"
+  en: "%{h} h %{m} min"
+fmt.spokenHours:
+  zh: "%{n} 小时"
+  en: "%{n} hr"
+fmt.spokenMinutes:
+  zh: "%{n} 分"
+  en: "%{n} min"
+fmt.spokenSeconds:
+  zh: "%{n} 秒"
+  en: "%{n} sec"
+
+# Settings
+settings.title:
+  zh: "设置"
+  en: "Settings"
+settings.dismiss:
+  zh: "知道了"
+  en: "Dismiss"
+settings.accountLabel:
+  zh: "当前账号 %{account}"
+  en: "Account %{account}"
+settings.signedOut:
+  zh: "未登录"
+  en: "Not signed in"
+settings.sync:
+  zh: "同步配置"
+  en: "Configuration"
+settings.syncNow:
+  zh: "立即同步"
+  en: "Sync now"
+settings.version:
+  zh: "版本"
+  en: "Version"
+settings.logout:
+  zh: "退出登录"
+  en: "Sign out"
+settings.logoutQuestion:
+  zh: "退出登录？"
+  en: "Sign out?"
+settings.logoutBody:
+  zh: "将断开连接并撤销此设备的登录。"
+  en: "This disconnects and revokes this device's sign-in."
+settings.logoutConfirm:
+  zh: "确认退出登录"
+  en: "Confirm sign out"
+settings.cancel:
+  zh: "取消"
+  en: "Cancel"
+
+# Updates
+update.dev:
+  zh: "开发版"
+  en: "Dev build"
+update.check:
+  zh: "检查更新"
+  en: "Check for updates"
+update.checking:
+  zh: "检查中…"
+  en: "Checking…"
+update.unconfigured:
+  zh: "此版本没有配置更新源。"
+  en: "This build has no update source."
+update.latest:
+  zh: "已是最新版本（%{version}）"
+  en: "You're up to date (%{version})"
+update.download:
+  zh: "下载更新"
+  en: "Download"
+update.openPage:
+  zh: "前往下载页"
+  en: "Open download page"
+update.available:
+  zh: "发现新版本 %{version}"
+  en: "Version %{version} available"
+update.downloading:
+  zh: "下载中…"
+  en: "Downloading…"
+update.downloadingVersion:
+  zh: "正在下载 %{version}"
+  en: "Downloading %{version}"
+update.downloaded:
+  zh: "%{version} 已下载"
+  en: "%{version} downloaded"
+update.restart:
+  zh: "重启并更新"
+  en: "Restart to update"
+update.installing:
+  zh: "安装中…"
+  en: "Installing…"
+update.installingVersion:
+  zh: "正在安装 %{version}…"
+  en: "Installing %{version}…"
+update.retry:
+  zh: "重试"
+  en: "Retry"
+update.progress:
+  zh: "下载进度"
+  en: "Download progress"
+update.checkFailed:
+  zh: "检查更新失败：%{message}"
+  en: "Update check failed: %{message}"
+update.checkFailedPlain:
+  zh: "检查更新失败。"
+  en: "Update check failed."
+update.downloadFailed:
+  zh: "下载更新失败：%{message}"
+  en: "Download failed: %{message}"
+update.downloadFailedPlain:
+  zh: "下载更新失败。"
+  en: "Download failed."
+update.installFailed:
+  zh: "安装更新失败：%{message}"
+  en: "Install failed: %{message}"
+update.installFailedPlain:
+  zh: "安装更新失败。"
+  en: "Install failed."
+update.openFailed:
+  zh: "无法打开下载页面：%{url}"
+  en: "Can't open the download page: %{url}"
+
+# Errors of the client's own (native writes its own, in the language the client sends)
+err.invalid:
+  zh: "Dingo 返回了无法识别的数据。"
+  en: "Dingo returned data it couldn't read."
+err.invalidState:
+  zh: "Dingo 返回了无法识别的连接状态。"
+  en: "Dingo returned an unknown connection state."
+err.bridge:
+  zh: "无法与 Dingo 后台通信：%{message}"
+  en: "Can't reach the Dingo background service: %{message}"
+err.bridgeNoDetail:
+  zh: "无法与 Dingo 后台通信。"
+  en: "Can't reach the Dingo background service."
+err.credentials:
+  zh: "请输入邮箱和密码。"
+  en: "Enter your email and password."

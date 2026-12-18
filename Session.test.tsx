@@ -1,0 +1,71 @@
+// `nsh test` for what a tunnel session owns in telemetry: waveform, peak and rate start over with
+// each new session (`connectedAt`), while the hour history stays. Nothing touches the network or the VPN.
+
+import { beforeEach, describe, expect, test } from "nsh/test";
+import { hourly, rates, record, resetTelemetry, series } from "./src/telemetry";
+
+const T0 = Date.UTC(2026, 2, 18, 10, 0, 0);
+
+const sample = (uploaded: number, downloaded: number, extra: Partial<Parameters<typeof record>[0]> = {}) => ({
+  account: "me@example.com",
+  state: "connected",
+  uploaded,
+  downloaded,
+  connectedAt: T0,
+  ...extra,
+});
+
+describe("a tunnel session", () => {
+  beforeEach(() => resetTelemetry());
+
+  test("polls of the same session keep its waveform and peak", () => {
+    record(sample(0, 0), T0);
+    record(sample(2000, 10000), T0 + 2000);
+    record(sample(2000, 12000), T0 + 4000);
+    expect(series().map((p) => p.down)).toEqual([5000, 1000]);
+    expect(rates().peak).toBe(5000);
+  });
+
+  test("the last waveform stays after the tunnel stops, with no rate", () => {
+    record(sample(0, 0), T0);
+    record(sample(2000, 10000), T0 + 2000);
+    record(sample(0, 0, { state: "disconnected", connectedAt: null }), T0 + 4000);
+    record(sample(0, 0, { state: "disconnected", connectedAt: null }), T0 + 6000);
+    expect(series()).toEqual([{ at: T0 + 2000, up: 1000, down: 5000 }]);
+    expect(rates()).toEqual({ up: 0, down: 0, peak: 5000 });
+  });
+
+  test("a new session starts the waveform, peak and rate over and keeps the hours", () => {
+    record(sample(0, 0), T0);
+    record(sample(2000, 10000), T0 + 2000);
+    record(sample(0, 0, { state: "disconnected", connectedAt: null }), T0 + 4000);
+    const before = [{ at: T0, uploaded: 2000, downloaded: 10000 }];
+    expect(hourly()).toEqual(before);
+
+    const next = T0 + 10000;
+    record(sample(300, 600, { connectedAt: next }), next + 1000);
+    expect(series()).toEqual([]);
+    expect(rates()).toEqual({ up: 0, down: 0, peak: 0 });
+    expect(hourly()).toEqual(before);
+
+    record(sample(500, 1600, { connectedAt: next }), next + 3000);
+    expect(series()).toEqual([{ at: next + 3000, up: 100, down: 500 }]);
+    expect(rates()).toEqual({ up: 100, down: 500, peak: 500 });
+  });
+
+  test("a new session replaces a still running one that was never seen to stop", () => {
+    record(sample(0, 0), T0);
+    record(sample(2000, 10000), T0 + 2000);
+    record(sample(10, 10, { connectedAt: T0 + 5000 }), T0 + 6000);
+    expect(series()).toEqual([]);
+    expect(rates().peak).toBe(0);
+  });
+
+  test("another account still clears everything", () => {
+    record(sample(0, 0), T0);
+    record(sample(2000, 10000), T0 + 2000);
+    record({ ...sample(0, 0), account: "other@example.com" }, T0 + 4000);
+    expect(series()).toEqual([]);
+    expect(hourly()).toEqual([]);
+  });
+});

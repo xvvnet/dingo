@@ -1,0 +1,597 @@
+// `nsh test` for the menu bar item: rate and calendar maths, the menu bar title, and the panel
+// (opened through `TrayHarness.tsx`, which composes `setupTray` and `<TrayPanel/>` as App.tsx does).
+// `Dingo.request` is replaced by a stand-in that speaks the Snapshot JSON; nothing touches the network or the VPN.
+// Text comes from locales/tray.yml: the Chinese checks name `zh-CN` (pure functions take it as their last argument,
+// the app is opened in it), the English ones `en`, and one test switches the language of an open app.
+
+import { beforeEach, describe, expect, open, test } from "nsh/test";
+import { formatDuration, formatRate, monthDay, monthName, shortRate, stateText, weekdayCompact, weekdays, weekdayShort } from "./src/format";
+import { activeTcp, flows, hourly, monthGrid, partial, rates, record, resetTelemetry, series, totals, weekGrid } from "./src/telemetry";
+import { placePanel } from "./src/tray";
+import { calendarSize, placeCalendar } from "./src/desktop";
+import { buildTrayMenu, trayAction, trayTitle, trayTooltip } from "./src/trayMenu";
+
+const MB = 1048576;
+
+const base = {
+  configured: true,
+  account: "me@example.com",
+  state: "connected",
+  uploaded: 0,
+  downloaded: 0,
+  connectedAt: 1,
+  revision: 1,
+  reporting: false,
+  diagnostics: false,
+  error: null,
+} as const;
+
+describe("rate text", () => {
+  test("formatRate keeps three significant digits", () => {
+    expect(formatRate(0)).toBe("0 B/s");
+    expect(formatRate(1536)).toBe("1.5 KB/s");
+    expect(formatRate(1.5 * MB)).toBe("1.50 MB/s");
+    expect(formatRate(-5)).toBe("0 B/s");
+    expect(formatRate(Number.NaN)).toBe("0 B/s");
+  });
+
+  test("shortRate never exceeds four characters", () => {
+    expect(shortRate(0)).toBe("0B");
+    expect(shortRate(999)).toBe("999B");
+    expect(shortRate(1000)).toBe("1K");
+    expect(shortRate(12 * 1024 + 100)).toBe("12K");
+    expect(shortRate(1023000)).toBe("999K");
+    expect(shortRate(1.2 * MB)).toBe("1.2M");
+    expect(shortRate(340 * MB)).toBe("340M");
+    expect(shortRate(1.2 * 1024 * MB)).toBe("1.2G");
+    for (const v of [1, 99, 1000, 5000, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e12]) expect(shortRate(v).length).toBeLessThanOrEqual(4);
+  });
+});
+
+describe("menu bar item", () => {
+  test("the rates sit beside the icon only while connected", () => {
+    const r = { up: 2048, down: 3 * MB };
+    const runs = trayTitle(base, r);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].text).toContain("↑");
+    expect(runs[0].text).toContain("2K");
+    expect(runs[0].text).toContain("3.0M");
+    expect(trayTitle({ ...base, state: "disconnected" }, r)).toEqual([]);
+    expect(trayTitle({ ...base, state: "connecting" }, r)).toEqual([]);
+    expect(trayTitle({ ...base, account: null }, r)).toEqual([]);
+  });
+
+  test("columns keep their width as the numbers change", () => {
+    const width = (up: number, down: number) => trayTitle(base, { up, down })[0].text.length;
+    expect(width(0, 0)).toBe(width(999 * 1024, 340 * MB));
+  });
+
+  test("the tooltip names the rates while connected, and only then", () => {
+    expect(trayTooltip(base, { up: 1024, down: MB }, "zh-CN")).toBe("Dingo · 已连接 · ↓ 1.00 MB/s  ↑ 1.0 KB/s");
+    expect(trayTooltip(base, undefined, "zh-CN")).toBe("Dingo · 已连接");
+    expect(trayTooltip({ ...base, state: "disconnected" }, { up: 1, down: 1 }, "zh-CN")).toBe("Dingo · 未连接");
+    expect(trayTooltip({ ...base, configured: false, account: null }, undefined, "zh-CN")).toBe("Dingo · 尚未配置服务");
+  });
+
+  test("the tooltip, the states and the action read in English", () => {
+    expect(trayTooltip(base, { up: 1024, down: MB }, "en")).toBe("Dingo · Connected · ↓ 1.00 MB/s  ↑ 1.0 KB/s");
+    expect(trayTooltip(base, undefined, "en")).toBe("Dingo · Connected");
+    expect(trayTooltip({ ...base, state: "disconnected" }, { up: 1, down: 1 }, "en")).toBe("Dingo · Disconnected");
+    expect(trayTooltip({ ...base, configured: false, account: null }, undefined, "en")).toBe("Dingo · Service not configured");
+    expect(stateText("connecting", "en")).toBe("Connecting…");
+    expect(stateText("error", "en")).toBe("Connection error");
+    expect(stateText("error", "zh-CN")).toBe("连接出错");
+    const act = (s: Parameters<typeof trayAction>[0], locale: string) => trayAction(s, false, locale).label;
+    expect(act(base, "zh-CN")).toBe("断开连接");
+    expect(act(base, "en")).toBe("Disconnect");
+    expect(act({ ...base, state: "connecting" }, "zh-CN")).toBe("取消连接");
+    expect(act({ ...base, state: "connecting" }, "en")).toBe("Cancel Connecting");
+    expect(act({ ...base, state: "disconnecting" }, "en")).toBe("Disconnecting…");
+    expect(act({ ...base, state: "disconnected" }, "en")).toBe("Connect");
+    expect(act({ ...base, account: null }, "zh-CN")).toBe("登录…");
+    expect(act({ ...base, account: null }, "en")).toBe("Sign In…");
+  });
+
+  test("durations, weekdays and months follow the language", () => {
+    const day = 86_400_000;
+    expect(formatDuration(2 * day + 3_723_000, "zh-CN")).toBe("2天 01:02:03");
+    expect(formatDuration(2 * day + 3_723_000, "en")).toBe("2d 01:02:03");
+    expect(formatDuration(65_000, "en")).toBe("01:05");
+    expect(weekdays("zh-CN")).toEqual(["一", "二", "三", "四", "五", "六", "日"]);
+    expect(weekdays("en")).toEqual(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]);
+    expect(weekdayCompact(6, "en")).toBe("Su");
+    expect(weekdayShort(0, "zh-CN")).toBe("周一");
+    expect(weekdayShort(0, "en")).toBe("Mon");
+    expect(monthName(3, "zh-CN")).toBe("3 月");
+    expect(monthName(3, "en")).toBe("March");
+    expect(monthDay(3, 18, "zh-CN")).toBe("3 月 18 日");
+    expect(monthDay(3, 18, "en")).toBe("Mar 18");
+    // Past the ends: nothing is made up.
+    expect(weekdayCompact(9, "en")).toBe("");
+  });
+
+  test("the panel opens under the icon and stays on the screen", () => {
+    const screen = {
+      bounds: { origin: { x: 0, y: 0 }, size: { width: 1440, height: 900 } },
+      visibleBounds: { origin: { x: 0, y: 24 }, size: { width: 1440, height: 850 } },
+      primary: true,
+    };
+    const icon = (x: number) => ({ origin: { x, y: 0 }, size: { width: 80, height: 24 } });
+    expect(placePanel(icon(900), [screen])).toEqual({ x: 778, y: 28 });
+    expect(placePanel(icon(1380), [screen])).toEqual({ x: 1108, y: 28 });
+    expect(placePanel(icon(0), [screen]).x).toBe(8);
+    expect(placePanel(null, [screen])).toEqual({ x: 1108, y: 28 });
+  });
+});
+
+describe("desktop month", () => {
+  const screen = {
+    bounds: { origin: { x: 0, y: 0 }, size: { width: 1440, height: 900 } },
+    visibleBounds: { origin: { x: 0, y: 24 }, size: { width: 1440, height: 800 } },
+    primary: true,
+  };
+  const actions = { busy: false, showWindow: () => {}, openSettings: () => {}, toggle: () => {} };
+  const labels = (s: Parameters<typeof buildTrayMenu>[0], extra = {}, locale = "zh-CN") =>
+    buildTrayMenu(s, { ...actions, ...extra }, locale).map((i) => ("label" in i ? i.label : null));
+
+  test("it is sized by the rows of the month and sits low on the right, clear of the Dock", () => {
+    // 1 March 2026 is a Sunday: six blanks and 31 days make six rows.
+    expect(calendarSize(37).height).toBeGreaterThan(calendarSize(35).height);
+    expect(calendarSize(28).height).toBe(calendarSize(1).height);
+    const size = calendarSize(35);
+    const at = placeCalendar(size, [screen]);
+    expect(at.x + size.width).toBe(1440 - 20);
+    expect(at.y + size.height).toBe(24 + 800 - 20);
+  });
+
+  test("the menu offers to show it, then to hide it, only when signed in", () => {
+    const off = { desktopCalendar: { shown: false, toggle: () => {} } };
+    const on = { desktopCalendar: { shown: true, toggle: () => {} } };
+    expect(labels(base, off)).toContain("显示桌面月历");
+    expect(labels(base, on)).toContain("隐藏桌面月历");
+    expect(labels({ ...base, account: null }, off)).not.toContain("显示桌面月历");
+    expect(labels({ ...base, configured: false, account: null }, off)).not.toContain("显示桌面月历");
+    expect(labels(base)).not.toContain("显示桌面月历");
+  });
+
+  test("the menu reads in each language, with the same items", () => {
+    const off = { desktopCalendar: { shown: false, toggle: () => {} } };
+    const on = { desktopCalendar: { shown: true, toggle: () => {} } };
+    expect(labels(base, off, "zh-CN")).toEqual(["Dingo · 已连接", "↑ 0 B   ↓ 0 B", null, "断开连接", null, "显示 Dingo", "显示桌面月历", "设置…", null, "退出 Dingo"]);
+    expect(labels(base, off, "en")).toEqual(["Dingo · Connected", "↑ 0 B   ↓ 0 B", null, "Disconnect", null, "Show Dingo", "Show Desktop Calendar", "Settings…", null, "Quit Dingo"]);
+    expect(labels(base, on, "en")).toContain("Hide Desktop Calendar");
+    expect(labels({ ...base, configured: false, account: null, state: "disconnected" }, off, "en")[0]).toBe("Dingo · Service not configured");
+    expect(labels({ ...base, account: null, state: "disconnected" }, off, "en")).toContain("Sign In…");
+    expect(labels({ ...base, account: null, state: "disconnected" }, off, "en")).not.toContain("Show Desktop Calendar");
+    // A custom error text is shown as it is, in either language.
+    expect(labels({ ...base, error: "握手超时" }, off, "en")).toContain("⚠ 握手超时");
+    expect(labels({ ...base, error: "握手超时" }, off, "zh-CN")).toContain("⚠ 握手超时");
+  });
+});
+
+describe("rates from counters", () => {
+  const T0 = Date.UTC(2026, 2, 18, 10, 0, 0);
+  beforeEach(() => resetTelemetry());
+
+  const sample = (uploaded: number, downloaded: number, extra: Partial<Parameters<typeof record>[0]> = {}) => ({
+    account: "me@example.com",
+    state: "connected",
+    uploaded,
+    downloaded,
+    ...extra,
+  });
+
+  test("the first poll only sets the baseline", () => {
+    record(sample(500, 900), T0);
+    expect(series()).toEqual([]);
+    expect(rates()).toEqual({ up: 0, down: 0, peak: 0 });
+  });
+
+  test("a rate is the change of the counters over the time between polls", () => {
+    record(sample(0, 0), T0);
+    record(sample(2000, 10000), T0 + 2000);
+    expect(series()).toEqual([{ at: T0 + 2000, up: 1000, down: 5000 }]);
+    expect(rates()).toEqual({ up: 1000, down: 5000, peak: 5000 });
+    record(sample(2000, 12000), T0 + 4000);
+    expect(series().map((p) => p.down)).toEqual([5000, 1000]);
+    // About four seconds are averaged, so the figure does not jump between polls.
+    expect(rates().down).toBe(3000);
+    expect(rates().peak).toBe(5000);
+  });
+
+  test("a counter that went down is a new session whose bytes all count", () => {
+    record(sample(5000, 9000), T0);
+    record(sample(100, 200), T0 + 2000);
+    expect(series()[0]).toEqual({ at: T0 + 2000, up: 50, down: 100 });
+  });
+
+  test("nothing counts while the tunnel is down", () => {
+    record(sample(0, 0, { state: "disconnected" }), T0);
+    record(sample(9000, 9000, { state: "disconnected" }), T0 + 2000);
+    expect(series()[0].down).toBe(0);
+    expect(rates().down).toBe(0);
+    expect(hourly()).toEqual([]);
+  });
+
+  test("a poll that follows another within a quarter second waits for the next one", () => {
+    record(sample(0, 0), T0);
+    record(sample(100, 100), T0 + 100);
+    expect(series()).toEqual([]);
+    record(sample(2000, 2000), T0 + 2000);
+    expect(series()[0].down).toBe(1000);
+  });
+
+  test("the series keeps half an hour", () => {
+    record(sample(0, 0), T0);
+    for (let i = 1; i <= 1000; i += 1) record(sample(i * 1000, i * 1000), T0 + i * 2000);
+    const points = series();
+    expect(points.length).toBeLessThanOrEqual(901);
+    expect(points[points.length - 1].at - points[0].at).toBeLessThanOrEqual(30 * 60 * 1000);
+  });
+
+  test("hours come from the counters until native sends its own", () => {
+    record(sample(0, 0), T0);
+    record(sample(1000, 4000), T0 + 2000);
+    expect(hourly()).toEqual([{ at: T0, uploaded: 1000, downloaded: 4000 }]);
+    const native = [{ at: T0 - 3600000, uploaded: 7, downloaded: 9 }, { at: T0, uploaded: 2000, downloaded: 8000 }];
+    record(sample(1000, 4000, { hours: native }), T0 + 4000);
+    expect(hourly()).toEqual(native);
+  });
+
+  test("hours older than 35 days are dropped", () => {
+    const old = { at: T0 - 36 * 24 * 3600000, uploaded: 1, downloaded: 1 };
+    const fresh = { at: T0 - 24 * 3600000, uploaded: 2, downloaded: 2 };
+    record(sample(0, 0, { hours: [old, fresh] }), T0);
+    expect(hourly()).toEqual([fresh]);
+  });
+
+  test("connections, the open count and the partial flag follow native", () => {
+    const row = { id: "a", startedAt: 1, endedAt: 0, domain: "example.com", rule: "MATCH 默认", policy: "默认", outbound: "直连", uploaded: 1, downloaded: 2, count: 1 };
+    record(sample(0, 0, { flows: [row], activeTcp: 7, partial: true }), T0);
+    expect(flows()).toEqual([row]);
+    expect(activeTcp()).toBe(7);
+    expect(partial()).toBe(true);
+    record(sample(0, 0), T0 + 2000);
+    expect(flows()).toEqual([]);
+    expect(activeTcp()).toBe(0);
+    expect(partial()).toBe(false);
+  });
+
+  test("another account starts from nothing", () => {
+    record(sample(0, 0), T0);
+    record(sample(1000, 1000, { flows: [{ id: "x", startedAt: 1, endedAt: 0, domain: "a", rule: "", policy: "", outbound: "", uploaded: 0, downloaded: 0, count: 1 }] }), T0 + 2000);
+    expect(hourly()).toHaveLength(1);
+    record({ ...sample(0, 0), account: "other@example.com" }, T0 + 4000);
+    expect(series()).toEqual([]);
+    expect(hourly()).toEqual([]);
+    expect(flows()).toEqual([]);
+    expect(rates()).toEqual({ up: 0, down: 0, peak: 0 });
+    // Signing out clears it too.
+    record(sample(0, 0), T0 + 6000);
+    record(sample(500, 500), T0 + 8000);
+    record({ ...sample(0, 0), account: null, state: "disconnected" }, T0 + 10000);
+    expect(hourly()).toEqual([]);
+  });
+});
+
+describe("calendar", () => {
+  // Wednesday 18 March 2026, 15:30 local.
+  const NOW = new Date(2026, 2, 18, 15, 30).getTime();
+  const at = (day: number, hour: number) => new Date(2026, 2, day, hour).getTime();
+  const hours = [
+    { at: at(16, 9), uploaded: MB, downloaded: 3 * MB },
+    { at: at(18, 14), uploaded: 2 * MB, downloaded: 6 * MB },
+    { at: at(18, 15), uploaded: 0, downloaded: MB },
+    { at: at(3, 20), uploaded: MB, downloaded: MB },
+    { at: new Date(2026, 1, 27, 10).getTime(), uploaded: 5 * MB, downloaded: 5 * MB },
+  ];
+
+  test("the week is Monday first, with hours to come left empty", () => {
+    const grid = weekGrid(hours, NOW);
+    expect(grid.rows).toHaveLength(7);
+    expect(grid.rows[0]).toHaveLength(24);
+    expect(grid.rows[0][9].bytes).toBe(4 * MB);
+    expect(grid.rows[2][14].bytes).toBe(8 * MB);
+    expect(grid.rows[2][13].bytes).toBe(0);
+    expect(grid.rows[2][15].now).toBe(true);
+    expect(grid.rows[2][15].bytes).toBe(MB);
+    expect(grid.rows[2][16].bytes).toBeNull();
+    expect(grid.rows[3][0].bytes).toBeNull();
+    expect(grid.max).toBe(8 * MB);
+    expect(grid.peak).toEqual({ day: 2, hour: 14, bytes: 8 * MB });
+    // Earlier weeks are not in it.
+    expect(grid.rows.flat().reduce((sum, c) => sum + (c.bytes ?? 0), 0)).toBe(13 * MB);
+  });
+
+  test("an empty week has no peak", () => {
+    const grid = weekGrid([], NOW);
+    expect(grid.peak).toBeNull();
+    expect(grid.max).toBe(0);
+  });
+
+  test("the month starts under its weekday and counts days with traffic", () => {
+    const grid = monthGrid(hours, NOW);
+    expect(grid.month).toBe(3);
+    // 1 March 2026 is a Sunday: six blanks come first.
+    expect(grid.cells.slice(0, 6).every((c) => c.day === 0)).toBe(true);
+    expect(grid.cells).toHaveLength(6 + 31);
+    const day = (n: number) => grid.cells[5 + n];
+    expect(day(18).now).toBe(true);
+    expect(day(18).bytes).toBe(9 * MB);
+    expect(day(3).bytes).toBe(2 * MB);
+    expect(day(19).bytes).toBeNull();
+    expect(grid.activeDays).toBe(3);
+    expect(grid.total).toBe(15 * MB);
+    expect(grid.max).toBe(9 * MB);
+  });
+
+  test("today and this month are cut in local time", () => {
+    expect(totals(hours, NOW)).toEqual({ today: 9 * MB, month: 15 * MB });
+    expect(totals([], NOW)).toEqual({ today: 0, month: 0 });
+  });
+});
+
+// ── The panel ──────────────────────────────────────────────────────────────────
+
+const WINDOW = { platform: "macos", width: 410, height: 540 } as const;
+const PANEL = "id:tray-panel";
+
+interface Wire {
+  configured: boolean;
+  account: string | null;
+  state: string;
+  uploaded: number;
+  downloaded: number;
+  connectedAt: number | null;
+  revision: number;
+  reporting: boolean;
+  diagnostics: boolean;
+  error: string | null;
+  activeTcp?: number;
+  hours?: unknown[];
+  flows?: unknown[];
+  partial?: boolean;
+}
+
+/** Native's stand-in: each status poll moves the counters by `step` while connected. */
+function native(initial: Partial<Wire> = {}, step = { up: 2000, down: 10000 }) {
+  const wire: Wire = {
+    configured: true,
+    account: "me@example.com",
+    state: "connected",
+    uploaded: 0,
+    downloaded: 0,
+    connectedAt: Date.now(),
+    revision: 1,
+    reporting: false,
+    diagnostics: false,
+    error: null,
+    ...initial,
+  };
+  const log: string[] = [];
+  const request = (json: string): string => {
+    const req = JSON.parse(json) as { action: string };
+    log.push(req.action);
+    switch (req.action) {
+      case "status":
+        if (wire.state === "connected") {
+          wire.uploaded += step.up;
+          wire.downloaded += step.down;
+        }
+        break;
+      case "connect":
+        wire.state = "connected";
+        wire.connectedAt = Date.now();
+        break;
+      case "disconnect":
+        wire.state = "disconnected";
+        wire.connectedAt = null;
+        break;
+    }
+    return JSON.stringify(wire);
+  };
+  return { wire, log, modules: { "dingo-native": { "Dingo.request": request } } };
+}
+
+async function opened(initial: Partial<Wire> = {}, storage: Record<string, string> = {}, locale = "zh-CN") {
+  const n = native(initial);
+  const app = await open("./TrayHarness.tsx", { ...WINDOW, locale, modules: n.modules, clock: {}, storage });
+  await app.waitFor("id:icon");
+  return { app, n };
+}
+
+describe("panel", () => {
+  test("it is closed until the icon is clicked, and a second click closes it", async () => {
+    const { app } = await opened();
+    expect(app.windowIds()).not.toContain("tray-panel");
+    await app.press("id:icon");
+    await app.waitFor(PANEL);
+    expect(app.windowIds()).toContain("tray-panel");
+    const bounds = app.window("tray-panel").state()?.bounds;
+    expect(bounds?.size.width).toBe(324);
+    expect(bounds?.size.height).toBe(478);
+    await app.press("id:icon");
+    await app.wait(50);
+    expect(app.shows(PANEL)).toBe(false);
+  });
+
+  test("it shows the rate and the totals of the connected tunnel", async () => {
+    const { app } = await opened({ hours: [{ at: Math.floor(Date.now() / 3600000) * 3600000, uploaded: 1024, downloaded: 3 * MB }] });
+    await app.wait(6000);
+    await app.press("id:icon");
+    await app.waitFor("id:tray-down");
+    const texts = app.texts();
+    // Each poll moves the counters by 2000 up and 10000 down, two seconds apart.
+    expect(texts.some((t) => t.startsWith("已连接"))).toBe(true);
+    expect(texts).toContain("4.9 KB/s");
+    expect(texts).toContain("↑ 1000 B/s");
+    // Native's hour of 1 KB up and 3 MB down is today's and this month's total.
+    expect(texts.filter((t) => t === "3.00 MB")).toHaveLength(2);
+  });
+
+  test("the switch connects and disconnects", async () => {
+    const { app, n } = await opened({ state: "disconnected", connectedAt: null });
+    await app.press("id:icon");
+    await app.waitFor("id:tray-toggle");
+    await app.press("id:tray-toggle");
+    await app.wait(100);
+    expect(n.log).toContain("connect");
+    await app.press("id:tray-toggle");
+    await app.wait(100);
+    expect(n.log).toContain("disconnect");
+  });
+
+  test("week and month views switch, and a cell can be picked", async () => {
+    const { app } = await opened();
+    await app.press("id:icon");
+    await app.waitFor("id:tray-view-month");
+    expect(app.shows("id:tray-cell-0-0")).toBe(true);
+    await app.press("id:tray-view-month");
+    expect(app.shows("id:tray-cell-0-0")).toBe(false);
+    expect(app.shows("id:tray-day-10")).toBe(true);
+    await app.press("id:tray-view-week");
+    await app.press("id:tray-cell-0-0");
+    expect(app.texts().some((t) => t.startsWith("周一 0:00"))).toBe(true);
+  });
+
+  test("open and settings reach the app and close the panel", async () => {
+    const { app } = await opened();
+    await app.press("id:icon");
+    await app.waitFor("id:tray-open");
+    await app.press("id:tray-settings");
+    await app.wait(50);
+    expect(app.texts()).toContain("settings");
+    expect(app.shows(PANEL)).toBe(false);
+    // A click right after the panel closed is the one that closed it; wait it out.
+    await app.wait(500);
+    await app.press("id:icon");
+    await app.waitFor("id:tray-open");
+    await app.press("id:tray-open");
+    await app.wait(50);
+    expect(app.texts()).toContain("settings,window");
+  });
+
+  test("signed out it offers sign-in and no totals; unconfigured it offers neither", async () => {
+    const out = await opened({ account: null, state: "disconnected", connectedAt: null });
+    await out.app.press("id:icon");
+    await out.app.waitFor("id:tray-login");
+    expect(out.app.shows("id:tray-today")).toBe(false);
+    expect(out.app.shows("id:tray-toggle")).toBe(false);
+    expect(out.app.window("tray-panel").state()?.bounds.size.height).toBe(218);
+    await out.app.press("id:tray-login");
+    await out.app.wait(50);
+    expect(out.app.texts()).toContain("window");
+
+    const none = await opened({ configured: false, account: null, state: "disconnected", connectedAt: null });
+    await none.app.press("id:icon");
+    await none.app.waitFor("id:tray-open");
+    expect(none.app.shows("id:tray-login")).toBe(false);
+    expect(none.app.texts()).toContain("尚未配置服务");
+    expect(none.app.window("tray-panel").state()?.bounds.size.height).toBe(172);
+  });
+});
+
+describe("panel in English", () => {
+  test("every line reads in English, and a picked cell names its weekday", async () => {
+    const { app } = await opened({ hours: [{ at: Math.floor(Date.now() / 3600000) * 3600000, uploaded: 1024, downloaded: 3 * MB }] }, {}, "en");
+    await app.wait(6000);
+    await app.press("id:icon");
+    await app.waitFor("id:tray-down");
+    const texts = app.texts();
+    expect(texts.some((t) => t.startsWith("Connected"))).toBe(true);
+    expect(texts).toContain("This week");
+    expect(texts).toContain("By hour");
+    expect(texts).toContain("Month");
+    expect(texts).toContain("Session");
+    expect(texts).toContain("Today");
+    expect(texts).toContain("Open Dingo");
+    expect(texts).toContain("Settings…");
+    expect(texts).toContain("Quit Dingo");
+    expect(texts).toContain("Mo");
+    expect(texts.some((t) => /[一-龥]/.test(t))).toBe(false);
+    expect(app.accessibility("id:tray-toggle")?.label).toBe("Connect");
+    expect(app.accessibility("id:tray-bars")?.label).toBe("Download rate, last minute");
+    await app.press("id:tray-cell-0-0");
+    expect(app.texts().some((t) => t.startsWith("Mon 0:00"))).toBe(true);
+    expect(app.accessibility("id:tray-cell-0-0")?.label).toMatch(/^Mon 0:00, /);
+    await app.press("id:tray-view-month");
+    expect(app.texts().some((t) => /^(January|February|March|April|May|June|July|August|September|October|November|December)$/.test(t))).toBe(true);
+    await app.press("id:tray-day-10");
+    expect(app.texts().some((t) => /^[A-Z][a-z]{2} \d+ · /.test(t))).toBe(true);
+  });
+
+  test("signed out and unconfigured read in English", async () => {
+    const out = await opened({ account: null, state: "disconnected", connectedAt: null }, {}, "en");
+    await out.app.press("id:icon");
+    await out.app.waitFor("id:tray-login");
+    expect(out.app.texts()).toContain("Sign In");
+    expect(out.app.texts().some((t) => t.startsWith("Signed out"))).toBe(true);
+    expect(out.app.accessibility("id:tray-login")?.label).toBe("Sign In");
+
+    const none = await opened({ configured: false, account: null, state: "disconnected", connectedAt: null }, {}, "en");
+    await none.app.press("id:icon");
+    await none.app.waitFor("id:tray-open");
+    expect(none.app.texts()).toContain("Service not configured");
+  });
+
+  test("the language of an open panel changes with the system's, and back", async () => {
+    const { app } = await opened({}, {}, "zh-CN");
+    await app.press("id:icon");
+    await app.waitFor("id:tray-open");
+    expect(app.texts()).toContain("打开 Dingo");
+    expect(app.texts()).toContain("本周");
+    await app.setLocaleSettings({ languages: ["en"] });
+    await app.wait(50);
+    expect(app.texts()).toContain("Open Dingo");
+    expect(app.texts()).toContain("This week");
+    expect(app.texts()).not.toContain("打开 Dingo");
+    expect(app.accessibility("id:tray-open")?.label).toBe("Open Dingo");
+    await app.setLocaleSettings({ languages: ["zh-CN"] });
+    await app.wait(50);
+    expect(app.texts()).toContain("打开 Dingo");
+    expect(app.texts()).toContain("本周");
+  });
+});
+
+describe("desktop month window", () => {
+  test("it is hidden until chosen", async () => {
+    const { app } = await opened();
+    await app.wait(50);
+    expect(app.windowIds()).not.toContain("desktop-calendar");
+  });
+
+  test("a click on it opens the panel at the month", async () => {
+    const { app } = await opened({}, { desktopCalendar: "1" });
+    await app.waitFor("id:desktop-calendar");
+    expect(app.windowIds()).toContain("desktop-calendar");
+    expect(app.windowIds()).not.toContain("tray-panel");
+    // March has no more than six rows: every day of the month has its cell.
+    expect(app.shows("id:desktop-day-10")).toBe(true);
+    await app.press("id:desktop-calendar");
+    await app.waitFor("id:tray-day-10");
+    expect(app.shows("id:tray-cell-0-0")).toBe(false);
+  });
+
+  test("it reads in English: the month, the weekdays and the summary", async () => {
+    // Disconnected, so no counters turn into traffic of the month.
+    const { app } = await opened({ state: "disconnected", connectedAt: null }, { desktopCalendar: "1" }, "en");
+    await app.waitFor("id:desktop-calendar");
+    const texts = app.texts();
+    expect(texts.some((t) => /^(January|February|March|April|May|June|July|August|September|October|November|December)$/.test(t))).toBe(true);
+    expect(texts).toContain("Mo");
+    expect(texts).toContain("No traffic");
+    expect(texts.some((t) => /[一-龥]/.test(t))).toBe(false);
+    expect(app.accessibility("id:desktop-calendar")?.label).toMatch(/ traffic, No traffic$/);
+    await app.setLocaleSettings({ languages: ["zh-CN"] });
+    await app.wait(50);
+    expect(app.texts()).toContain("暂无流量");
+    expect(app.texts()).toContain("一");
+    expect(app.accessibility("id:desktop-calendar")?.label).toMatch(/月流量 暂无流量$/);
+  });
+
+  test("signed out it does not show", async () => {
+    const { app } = await opened({ account: null, state: "disconnected", connectedAt: null }, { desktopCalendar: "1" });
+    await app.wait(100);
+    expect(app.windowIds()).not.toContain("desktop-calendar");
+  });
+});

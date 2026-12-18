@@ -1,0 +1,185 @@
+# The menu bar item, its panel, the desktop month, and the shared display formats (src/format.ts).
+# One file for every language (`_version: 2`): each key, then its text per language.
+# Keys: `fmt.*` formats shared by the UI, `tray.*` the menu bar item, panel and desktop month.
+# A key ending in `.one` / `.other` is picked by the count (1, or anything else).
+# `fmt.weekdays.*` and `fmt.months.*` are comma-separated lists, Monday first / January first.
+_version: 2
+
+# ── fmt: shared formats ────────────────────────────────────────────────────────
+
+fmt.state.disconnected:
+  zh: "未连接"
+  en: "Disconnected"
+fmt.state.connecting:
+  zh: "正在连接…"
+  en: "Connecting…"
+fmt.state.connected:
+  zh: "已连接"
+  en: "Connected"
+fmt.state.disconnecting:
+  zh: "正在断开…"
+  en: "Disconnecting…"
+fmt.state.error:
+  zh: "连接出错"
+  en: "Connection error"
+
+fmt.duration.days:
+  zh: "%{days}天 %{time}"
+  en: "%{days}d %{time}"
+
+# Compact weekday names for the heat map's rows and columns.
+fmt.weekdays.compact:
+  zh: "一,二,三,四,五,六,日"
+  en: "Mo,Tu,We,Th,Fr,Sa,Su"
+# Weekday names inside a sentence.
+fmt.weekdays.short:
+  zh: "周一,周二,周三,周四,周五,周六,周日"
+  en: "Mon,Tue,Wed,Thu,Fri,Sat,Sun"
+fmt.months.long:
+  zh: "1 月,2 月,3 月,4 月,5 月,6 月,7 月,8 月,9 月,10 月,11 月,12 月"
+  en: "January,February,March,April,May,June,July,August,September,October,November,December"
+fmt.months.short:
+  zh: "1 月,2 月,3 月,4 月,5 月,6 月,7 月,8 月,9 月,10 月,11 月,12 月"
+  en: "Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sep,Oct,Nov,Dec"
+fmt.monthDay:
+  zh: "%{month} %{day} 日"
+  en: "%{month} %{day}"
+
+# ── tray: the menu bar item ────────────────────────────────────────────────────
+
+tray.notConfigured:
+  zh: "尚未配置服务"
+  en: "Service not configured"
+tray.signedOut:
+  zh: "未登录"
+  en: "Signed out"
+
+# The tooltip and the menu's first line.
+tray.status:
+  zh: "Dingo · %{state}"
+  en: "Dingo · %{state}"
+tray.tooltip.rates:
+  zh: "Dingo · %{state} · ↓ %{down}  ↑ %{up}"
+  en: "Dingo · %{state} · ↓ %{down}  ↑ %{up}"
+
+tray.action.connect:
+  zh: "连接"
+  en: "Connect"
+tray.action.signIn:
+  zh: "登录…"
+  en: "Sign In…"
+tray.action.disconnect:
+  zh: "断开连接"
+  en: "Disconnect"
+tray.action.cancel:
+  zh: "取消连接"
+  en: "Cancel Connecting"
+tray.action.disconnecting:
+  zh: "正在断开…"
+  en: "Disconnecting…"
+
+tray.menu.show:
+  zh: "显示 Dingo"
+  en: "Show Dingo"
+tray.menu.calendarShow:
+  zh: "显示桌面月历"
+  en: "Show Desktop Calendar"
+tray.menu.calendarHide:
+  zh: "隐藏桌面月历"
+  en: "Hide Desktop Calendar"
+tray.menu.settings:
+  zh: "设置…"
+  en: "Settings…"
+tray.menu.quit:
+  zh: "退出 Dingo"
+  en: "Quit Dingo"
+
+# ── tray: the panel ────────────────────────────────────────────────────────────
+
+tray.panel.signIn:
+  zh: "登录"
+  en: "Sign In"
+tray.panel.connect:
+  zh: "连接"
+  en: "Connect"
+tray.panel.bars:
+  zh: "最近一分钟下载速率"
+  en: "Download rate, last minute"
+tray.panel.open:
+  zh: "打开 Dingo"
+  en: "Open Dingo"
+
+tray.heat.thisWeek:
+  zh: "本周"
+  en: "This week"
+tray.heat.byHour:
+  zh: "按小时"
+  en: "By hour"
+tray.heat.month:
+  zh: "本月"
+  en: "Month"
+# Width in points of the weekday column of the week map: Latin names are wider than Chinese ones.
+tray.heat.dayColumn:
+  zh: "16"
+  en: "20"
+
+tray.insight.weekCell:
+  zh: "%{day} %{hour}:00 · %{bytes}"
+  en: "%{day} %{hour}:00 · %{bytes}"
+tray.insight.peak:
+  zh: "高峰 %{day} %{from}–%{to} 时"
+  en: "Peak %{day} %{from}:00–%{to}:00"
+tray.insight.noWeek:
+  zh: "本周暂无流量"
+  en: "No traffic this week"
+tray.insight.monthCell:
+  zh: "%{date} · %{bytes}"
+  en: "%{date} · %{bytes}"
+tray.insight.days.one:
+  zh: "共 %{n} 天 · %{bytes}"
+  en: "%{n} active day · %{bytes}"
+tray.insight.days.other:
+  zh: "共 %{n} 天 · %{bytes}"
+  en: "%{n} active days · %{bytes}"
+tray.insight.noMonth:
+  zh: "本月暂无流量"
+  en: "No traffic this month"
+
+# Accessibility labels of the heat map's cells; `value` is the bytes, or `tray.cell.future`.
+tray.cell.week:
+  zh: "%{day} %{hour}:00 %{value}"
+  en: "%{day} %{hour}:00, %{value}"
+tray.cell.month:
+  zh: "%{date} %{value}"
+  en: "%{date}, %{value}"
+tray.cell.future:
+  zh: "尚未到来"
+  en: "not yet"
+
+tray.stat.session:
+  zh: "本次"
+  en: "Session"
+tray.stat.today:
+  zh: "今日"
+  en: "Today"
+tray.stat.month:
+  zh: "本月"
+  en: "Month"
+
+# ── tray: the desktop month ────────────────────────────────────────────────────
+
+tray.desktop.title:
+  zh: "Dingo 本月流量"
+  en: "Dingo · Traffic This Month"
+tray.desktop.days.one:
+  zh: "%{n} 天 · %{bytes}"
+  en: "%{n} day · %{bytes}"
+tray.desktop.days.other:
+  zh: "%{n} 天 · %{bytes}"
+  en: "%{n} days · %{bytes}"
+tray.desktop.none:
+  zh: "暂无流量"
+  en: "No traffic"
+tray.desktop.label:
+  zh: "%{month}流量 %{summary}"
+  en: "%{month} traffic, %{summary}"

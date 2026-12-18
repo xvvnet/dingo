@@ -1,0 +1,672 @@
+// The menu bar item and its panel.
+//
+// The icon carries the live rates beside it. A primary click opens the panel, a small
+// borderless window set under the icon: connect switch, live rate, this week by hour or this
+// month by day, totals, and the window actions. A secondary click opens the plain menu, which
+// also turns the desktop month (desktop.tsx) on or off.
+
+import { Canvas, computed, effect, Path2D, signal, Text, token, untracked, View, type Bounds } from "nsh";
+import { Button, Switch } from "nsh/base";
+import { currentWindow, displays, isAvailable, Menu, Tray, Window, type TrayClickEvent } from "nsh/desktop";
+import { busy, snapshot, toggle } from "./client";
+import { formatBytes, formatDuration, formatRate, monthDay, monthName, stateText, tr, trCount, truncate, weekdayCompact, weekdays, weekdayShort } from "./format";
+import { hourly, monthGrid, rates, series, totals, weekGrid, type MonthGrid, type WeekGrid } from "./telemetry";
+import { DesktopCalendar, desktopCalendarOn, EMBER, EMPTY_CELL, FUTURE_EDGE, heat, loadDesktopCalendar, ramp, setDesktopCalendar } from "./desktop";
+import { buildTrayMenu, trayAction, trayIcon, trayTitle, trayTooltip } from "./trayMenu";
+
+const AMBER = "#FFC25E";
+const GREEN = "#3BD671";
+const RED = "#E5484D";
+const IDLE_DOT = "#8A8A92";
+
+// ── Panel geometry ─────────────────────────────────────────────────────────────
+
+/** Panel width, and the content width inside its 16-point margins. */
+export const PANEL_WIDTH = 324;
+/** The height of the panel by what it shows: everything, a sign-in prompt, or only the window actions. */
+export const PANEL_HEIGHT = { full: 478, login: 218, bare: 172 } as const;
+const MARGIN = 16;
+const GRID_HEIGHT = 128;
+/** The gap kept between the panel and the screen's edge. */
+const EDGE = 8;
+
+type Mode = keyof typeof PANEL_HEIGHT;
+
+function modeOf(s: { configured: boolean; account: string | null }): Mode {
+  if (!s.configured) return "bare";
+  return s.account ? "full" : "login";
+}
+
+interface Anchor {
+  x: number;
+  y: number;
+}
+
+/** Where the panel's top left goes: centered under the icon, kept inside the display's usable area. */
+export function placePanel(icon: Bounds | null, screens: readonly { bounds: Bounds; visibleBounds: Bounds; primary: boolean }[]): Anchor {
+  const centerX = icon ? icon.origin.x + icon.size.width / 2 : null;
+  const home =
+    (centerX !== null &&
+      screens.find((d) => centerX >= d.bounds.origin.x && centerX < d.bounds.origin.x + d.bounds.size.width)) ||
+    screens.find((d) => d.primary) ||
+    screens[0];
+  if (!home) return { x: icon ? Math.max(EDGE, (centerX ?? 0) - PANEL_WIDTH / 2) : EDGE, y: icon ? icon.origin.y + icon.size.height + 4 : 30 };
+  const area = home.visibleBounds;
+  const left = area.origin.x + EDGE;
+  const right = area.origin.x + area.size.width - PANEL_WIDTH - EDGE;
+  const wanted = centerX === null ? right : centerX - PANEL_WIDTH / 2;
+  const x = Math.max(left, Math.min(Math.max(left, right), wanted));
+  const y = Math.max(area.origin.y + 4, icon ? icon.origin.y + icon.size.height + 4 : area.origin.y + 4);
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
+// ── State shared by the tray item and the panel ────────────────────────────────
+
+const panel = signal<{ open: boolean; at: Anchor }>({ open: false, at: { x: 0, y: 0 } });
+let actions = { showWindow: () => {}, openSettings: () => {} };
+/** When the panel last closed: a click on the icon that closed it by blur must not reopen it. */
+let closedAt = 0;
+const REOPEN_GUARD_MS = 350;
+
+function closePanel(): void {
+  if (!untracked(panel).open) return;
+  panel.set({ ...untracked(panel), open: false });
+  closedAt = Date.now();
+}
+
+/** Where the icon was when last clicked: the desktop month opens the panel under it. */
+let iconAt: Bounds | null = null;
+
+/** A primary click on the icon (`icon` is where it is on screen, or null): opens the panel under it, or closes it. */
+export function togglePanel(icon: Bounds | null): void {
+  iconAt = icon ?? iconAt;
+  if (untracked(panel).open) {
+    closePanel();
+    return;
+  }
+  // The click that blurred the panel closed it already: that click must not open it again.
+  if (Date.now() - closedAt < REOPEN_GUARD_MS) return;
+  panel.set({ open: true, at: placePanel(icon, untracked(displays)) });
+}
+
+/** A click on the desktop month: the panel opens at this month. */
+export function openMonth(): void {
+  view.set("month");
+  picked.set(null);
+  hovered.set(null);
+  if (untracked(panel).open) return;
+  if (Date.now() - closedAt < REOPEN_GUARD_MS) return;
+  panel.set({ open: true, at: placePanel(iconAt, untracked(displays)) });
+}
+
+/** Installs the tray item and returns its cleanup. A no-op where there is no tray. */
+export function setupTray(showWindow: () => void, openSettings: () => void): () => void {
+  if (!isAvailable) return () => {};
+  actions = { showWindow, openSettings };
+  let disposed = false;
+  loadDesktopCalendar();
+
+  effect(() => {
+    if (disposed) return;
+    const s = snapshot();
+    const isBusy = busy();
+    const r = rates();
+    const calendar = desktopCalendarOn();
+    try {
+      Tray.set({
+        icon: trayIcon(s.state),
+        tooltip: trayTooltip(s, r),
+        title: trayTitle(s, r),
+        titlePlacement: "right",
+        menu: buildTrayMenu(s, {
+          busy: isBusy,
+          showWindow,
+          openSettings,
+          toggle: () => void toggle(),
+          desktopCalendar: { shown: calendar, toggle: () => setDesktopCalendar(!calendar) },
+        }),
+        onClick: (event: TrayClickEvent) => togglePanel(event.bounds),
+      });
+    } catch (error) {
+      console.warn("Dingo: the menu bar item could not be set", error);
+    }
+  });
+
+  return () => {
+    disposed = true;
+    actions = { showWindow: () => {}, openSettings: () => {} };
+    closePanel();
+    try {
+      Tray.set(null);
+    } catch {
+      // Already gone with the app.
+    }
+  };
+}
+
+// ── The panel ──────────────────────────────────────────────────────────────────
+
+/** Render once beside the main window. The panel is a window of its own that opens under the menu bar icon; the desktop month (off until chosen) is another. */
+export function TrayPanel() {
+  if (!isAvailable) return null;
+  const height = computed(() => PANEL_HEIGHT[modeOf(snapshot())]);
+  return (
+    <>
+    <DesktopCalendar open={openMonth} />
+    <Window
+      id="tray-panel"
+      title="Dingo"
+      open={panel().open}
+      onOpenChange={({ open }) => {
+        if (!open) closePanel();
+      }}
+      kind="popup"
+      frame="none"
+      transparent
+      shadow
+      level="floating"
+      taskbar={false}
+      resizable={false}
+      movable={false}
+      minimizable={false}
+      maximizable={false}
+      closeOnEscape
+      closeOnBlur
+      defaultPosition={panel().at}
+      defaultSize={{ width: PANEL_WIDTH, height: height() }}
+    >
+      {() => <PanelContent />}
+    </Window>
+    </>
+  );
+}
+
+function PanelContent() {
+  const s = computed(snapshot);
+  const mode = computed(() => modeOf(s()));
+
+  // The window follows the content class (signing in while the panel is open).
+  const win = currentWindow();
+  let applied: number = PANEL_HEIGHT[untracked(mode)];
+  effect(() => {
+    const next = PANEL_HEIGHT[mode()];
+    if (next === applied) return;
+    applied = next;
+    untracked(() => win.setBounds({ size: { width: PANEL_WIDTH, height: next } }));
+  });
+
+  return (
+    <View
+      testID="tray-panel"
+      class="rounded-[14px] overflow-hidden border border-border"
+      style={{ width: PANEL_WIDTH, height: PANEL_HEIGHT[mode()] }}
+      macos={{ backdrop: { material: "popover", blending: "behindWindow", state: "active" } }}
+    >
+      <View class="pt-3 pb-1.5">
+        <Head mode={mode} />
+        <If when={mode() === "full"}>
+          <Live />
+          <Heat />
+        </If>
+        <If when={mode() === "login"}>
+          <View class="px-4 pt-1 pb-2">
+            <Button
+              testID="tray-login"
+              accessibilityLabel={tr("tray.panel.signIn")}
+              onPress={() => {
+                closePanel();
+                actions.showWindow();
+              }}
+              class="h-8 rounded-[9px] items-center justify-center active:opacity-80"
+              style={{ backgroundColor: EMBER }}
+            >
+              <Text class="text-[13px] font-medium" style={{ color: "#FFFFFF" }}>{tr("tray.panel.signIn")}</Text>
+            </Button>
+          </View>
+        </If>
+        <Actions />
+      </View>
+    </View>
+  );
+}
+
+// ── Header ─────────────────────────────────────────────────────────────────────
+
+const HEAD = "M4.5 3.5 L9.6 8.2 L14.4 8.2 L19.5 3.5 L19.5 11.6 C19.5 15.6 16.1 18.9 12 21 C7.9 18.9 4.5 15.6 4.5 11.6 Z";
+const EYES = "M7.9 12.4 a1.4 1.6 0 1 0 2.8 0 a1.4 1.6 0 1 0 -2.8 0 Z M13.3 12.4 a1.4 1.6 0 1 0 2.8 0 a1.4 1.6 0 1 0 -2.8 0 Z";
+
+/** The app tile: the dingo head cut out of an amber-to-ember rounded square. */
+function Tile(props: { size: number }) {
+  return (
+    <Canvas
+      accessibilityElementsHidden
+      style={{ width: props.size, height: props.size }}
+      draw={(cx, size) => {
+        const w = size.width;
+        const k = w / 24;
+        cx.clearRect(0, 0, w, size.height);
+        const fill = cx.createLinearGradient(0, 0, w * 0.34, w);
+        fill.addColorStop(0, AMBER);
+        fill.addColorStop(0.45, "#FF8A3D");
+        fill.addColorStop(1, EMBER);
+        cx.fillStyle = fill;
+        cx.beginPath();
+        cx.roundRect(0, 0, w, w, w * 0.28);
+        cx.fill();
+        cx.save();
+        cx.translate(w * 0.17, w * 0.17);
+        cx.scale(k * 0.66, k * 0.66);
+        cx.fillStyle = "#FFFFFF";
+        cx.fill(new Path2D(`${HEAD} ${EYES}`), "evenodd");
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function dotColor(state: string, failed: boolean): string {
+  if (failed) return RED;
+  if (state === "connected") return GREEN;
+  if (state === "connecting" || state === "disconnecting") return AMBER;
+  return IDLE_DOT;
+}
+
+function Head(props: { mode: () => Mode }) {
+  const s = computed(snapshot);
+  const on = computed(() => s().state === "connected");
+  const moving = computed(() => s().state === "connecting" || s().state === "disconnecting");
+  const failed = computed(() => !!s().error && (s().state === "error" || s().state === "disconnected"));
+  // Elapsed time ticks only while the tunnel is up and the panel is on screen.
+  const now = signal(Date.now());
+  effect(() => {
+    if (!on()) return;
+    untracked(() => now.set(Date.now()));
+    const timer = setInterval(() => now.set(Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+  const elapsed = computed(() => (on() && s().connectedAt ? formatDuration(Math.max(0, now() - s().connectedAt!)) : ""));
+  const line = computed(() => {
+    if (!s().configured) return tr("tray.notConfigured");
+    if (!s().account) return tr("tray.signedOut");
+    if (failed()) return truncate(s().error ?? stateText(s().state), 30);
+    return stateText(s().state);
+  });
+  const locked = computed(() => s().state === "disconnecting" || (busy() && s().state !== "connecting"));
+  return (
+    <View class="flex-row items-center gap-2.5 px-4 pb-2.5">
+      <Tile size={32} />
+      <View class="flex-1 min-w-0">
+        <Text class="text-[13px] font-semibold text-foreground">Dingo</Text>
+        <View class="flex-row items-center gap-1.5">
+          <View class="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: dotColor(s().state, failed()) }} />
+          <Text
+            testID="tray-state"
+            class={`text-[11px] ${failed() ? "text-destructive" : "text-muted-foreground"} line-clamp-1`}
+            style={{ fontVariant: ["tabular-nums"] }}
+          >
+            {elapsed() ? `${line()} · ${elapsed()}` : line()}
+          </Text>
+        </View>
+      </View>
+      <If when={props.mode() === "full"}>
+        <Switch
+          testID="tray-toggle"
+          accessibilityLabel={tr("tray.panel.connect")}
+          checked={on() || s().state === "connecting"}
+          disabled={locked()}
+          onChange={() => void toggle()}
+          trackClass={`h-6 w-10 flex-row items-center rounded-full p-0.5 ${moving() ? "opacity-70" : ""} disabled:opacity-40`}
+          trackStyle={{ backgroundColor: on() || s().state === "connecting" ? EMBER : "rgba(128,128,136,0.32)" }}
+          thumbClass="h-5 w-5 rounded-full bg-white checked:translate-x-4"
+        />
+      </If>
+    </View>
+  );
+}
+
+// ── Live rate ──────────────────────────────────────────────────────────────────
+
+/** Slots in the live bars: the retained points of about a minute. */
+const BAR_SLOTS = 30;
+
+function Live() {
+  const on = computed(() => snapshot().state === "connected");
+  return (
+    <View class="flex-row items-end gap-2.5 mx-4 mt-1 px-2.5 pt-2.5 pb-2 rounded-xl bg-foreground/5" style={{ height: 62 }}>
+      <Canvas
+        testID="tray-bars"
+        accessibilityLabel={tr("tray.panel.bars")}
+        style={{ flex: 1, height: 40 }}
+        draw={(cx, size) => {
+          cx.clearRect(0, 0, size.width, size.height);
+          const points = series().slice(-BAR_SLOTS);
+          const live = on();
+          const peak = points.reduce((m, p) => (p.down > m ? p.down : m), 0);
+          const top = Math.max(250_000, peak) * 1.05;
+          const step = size.width / BAR_SLOTS;
+          const bar = Math.max(1.5, step - 2);
+          for (let i = 0; i < BAR_SLOTS; i += 1) {
+            const p = points[points.length - BAR_SLOTS + i];
+            const value = p && live ? p.down : 0;
+            const h = Math.max(2, (value / top) * (size.height - 2));
+            cx.fillStyle = value > 0 ? ramp(0.18 + (value / top) * 0.85) : "rgba(128,128,136,0.22)";
+            cx.beginPath();
+            cx.roundRect(i * step + (step - bar) / 2, size.height - h, bar, h, Math.min(1.5, bar / 2));
+            cx.fill();
+          }
+        }}
+      />
+      <View class="items-end" style={{ minWidth: 92 }}>
+        <Text testID="tray-down" class="text-[15px] font-semibold text-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+          {on() ? formatRate(rates().down) : "—"}
+        </Text>
+        <Text testID="tray-up" class="text-[11px] text-muted-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+          {on() ? `↑ ${formatRate(rates().up)}` : "↑ —"}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+// ── Heat map ───────────────────────────────────────────────────────────────────
+
+type Pick = { kind: "week"; day: number; hour: number } | { kind: "month"; index: number } | null;
+
+const DAY_ROWS = [0, 1, 2, 3, 4, 5, 6];
+const HOUR_COLS = Array.from({ length: 24 }, (_, i) => i);
+const MONTH_SLOTS = Array.from({ length: 42 }, (_, i) => i);
+const HOUR_MARKS = [0, 6, 12, 18];
+
+const view = signal<"week" | "month">("week");
+const picked = signal<Pick>(null);
+const hovered = signal<Pick>(null);
+
+function same(a: Pick, b: Pick): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.kind === "week" && b.kind === "week") return a.day === b.day && a.hour === b.hour;
+  if (a.kind === "month" && b.kind === "month") return a.index === b.index;
+  return false;
+}
+
+function Heat() {
+  const now = signal(Date.now());
+  // The running hour fills in, and the grid rolls over at midnight.
+  effect(() => {
+    const timer = setInterval(() => now.set(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  });
+  const week = computed(() => weekGrid(hourly(), now()));
+  const month = computed(() => monthGrid(hourly(), now()));
+  const sums = computed(() => totals(hourly(), now()));
+
+  const choose = (next: "week" | "month") => {
+    view.set(next);
+    picked.set(null);
+    hovered.set(null);
+  };
+
+  const insight = computed(() => {
+    const shown = hovered() ?? picked();
+    if (view() === "week") {
+      const g = week();
+      if (shown?.kind === "week") {
+        const cell = g.rows[shown.day]?.[shown.hour];
+        return cell ? tr("tray.insight.weekCell", { day: weekdayShort(shown.day), hour: shown.hour, bytes: formatBytes(cell.bytes ?? 0) }) : "";
+      }
+      return g.peak
+        ? tr("tray.insight.peak", { day: weekdayShort(g.peak.day), from: g.peak.hour, to: g.peak.hour + 1 })
+        : tr("tray.insight.noWeek");
+    }
+    const g = month();
+    if (shown?.kind === "month") {
+      const cell = g.cells[shown.index];
+      return cell && cell.day > 0 ? tr("tray.insight.monthCell", { date: monthDay(g.month, cell.day), bytes: formatBytes(cell.bytes ?? 0) }) : "";
+    }
+    return g.activeDays > 0 ? trCount("tray.insight.days", g.activeDays, { bytes: formatBytes(g.total) }) : tr("tray.insight.noMonth");
+  });
+
+  return (
+    <View>
+      <View class="flex-row items-center gap-1.5 mx-4 mt-3.5 mb-1.5" style={{ height: 20 }}>
+        <Text class="flex-1 text-[12px] font-semibold text-foreground">{view() === "week" ? tr("tray.heat.thisWeek") : monthName(month().month)}</Text>
+        <View class="flex-row p-0.5 rounded-[7px] bg-foreground/5">
+          <Segment testID="tray-view-week" label={tr("tray.heat.byHour")} on={() => view() === "week"} onPress={() => choose("week")} />
+          <Segment testID="tray-view-month" label={tr("tray.heat.month")} on={() => view() === "month"} onPress={() => choose("month")} />
+        </View>
+      </View>
+      <View class="mx-4" style={{ height: GRID_HEIGHT }}>
+        <If when={view() === "week"} else={<MonthHeat grid={month} />}>
+          <WeekHeat grid={week} />
+        </If>
+      </View>
+      <Text testID="tray-insight" class="mx-4 mt-2 text-[11px] text-muted-foreground line-clamp-1" style={{ height: 15 }}>
+        {insight()}
+      </Text>
+      <View class="flex-row mx-4 mt-3 pt-2.5 border-t border-border" style={{ borderTopWidth: 0.5 }}>
+        <Stat id="tray-session" label={tr("tray.stat.session")} bytes={() => snapshot().uploaded + snapshot().downloaded} first />
+        <Stat id="tray-today" label={tr("tray.stat.today")} bytes={() => sums().today} />
+        <Stat id="tray-month" label={tr("tray.stat.month")} bytes={() => sums().month} />
+      </View>
+    </View>
+  );
+}
+
+function Segment(props: { testID: string; label: string; on: () => boolean; onPress: () => void }) {
+  return (
+    <Button
+      testID={props.testID}
+      selected={props.on()}
+      accessibilityLabel={props.label}
+      onPress={props.onPress}
+      class={`px-2.5 py-0.5 rounded-[5px] ${props.on() ? "bg-background" : ""}`}
+    >
+      <Text class={`text-[11px] ${props.on() ? "text-foreground font-medium" : "text-muted-foreground"}`}>{props.label}</Text>
+    </Button>
+  );
+}
+
+/** The weekday column of the week map: wider where the names are Latin (`tray.heat.dayColumn`). */
+const dayColumn = (): number => Number(tr("tray.heat.dayColumn")) || 16;
+
+function WeekHeat(props: { grid: () => WeekGrid }) {
+  return (
+    <View class="flex-1" style={{ gap: 2 }}>
+      <View class="flex-row" style={{ height: 12, paddingLeft: dayColumn() + 2 }}>
+        <Each of={HOUR_MARKS}>
+          {(mark) => (
+            <View style={{ flex: 6 }}>
+              <Text class="text-[9.5px] text-muted-foreground">{mark()}</Text>
+            </View>
+          )}
+        </Each>
+      </View>
+      <Each of={DAY_ROWS}>
+        {(day) => (
+          <View class="flex-1 flex-row" style={{ gap: 2 }}>
+            <View style={{ width: dayColumn() }} class="justify-center">
+              <Text class="text-[9.5px] text-muted-foreground">{weekdayCompact(day())}</Text>
+            </View>
+            <Each of={HOUR_COLS}>{(hour) => <WeekCellView day={day()} hour={hour()} grid={props.grid} />}</Each>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+function WeekCellView(props: { day: number; hour: number; grid: () => WeekGrid }) {
+  const self: Pick = { kind: "week", day: props.day, hour: props.hour };
+  const cell = computed(() => props.grid().rows[props.day][props.hour]);
+  const edge = computed(() => {
+    if (same(picked(), self) || same(hovered(), self)) return token("foreground");
+    if (cell().now) return EMBER;
+    return cell().bytes === null ? FUTURE_EDGE : "transparent";
+  });
+  return (
+    <View
+      testID={`tray-cell-${props.day}-${props.hour}`}
+      accessible
+      role="button"
+      accessibilityLabel={tr("tray.cell.week", {
+        day: weekdayShort(props.day),
+        hour: props.hour,
+        value: cell().bytes === null ? tr("tray.cell.future") : formatBytes(cell().bytes ?? 0),
+      })}
+      class="flex-1 rounded-[2.5px]"
+      style={{
+        backgroundColor: heat(cell().bytes, props.grid().max),
+        borderWidth: cell().bytes === null || cell().now || same(picked(), self) || same(hovered(), self) ? 1 : 0,
+        borderColor: edge(),
+      }}
+      onPress={() => picked.set(same(picked(), self) ? null : self)}
+      onMouseEnter={() => cell().bytes !== null && hovered.set(self)}
+      onMouseLeave={() => same(hovered(), self) && hovered.set(null)}
+    />
+  );
+}
+
+function MonthHeat(props: { grid: () => MonthGrid }) {
+  const rows = [0, 1, 2, 3, 4, 5];
+  return (
+    <View class="flex-1" style={{ gap: 2 }}>
+      <View class="flex-row" style={{ height: 12, gap: 2 }}>
+        <Each of={weekdays()}>
+          {(name) => (
+            <View class="flex-1 items-center">
+              <Text class="text-[9.5px] text-muted-foreground">{name()}</Text>
+            </View>
+          )}
+        </Each>
+      </View>
+      <Each of={rows}>
+        {(row) => (
+          <View class="flex-1 flex-row" style={{ gap: 2, display: row() * 7 < props.grid().cells.length ? "flex" : "none" }}>
+            <Each of={[0, 1, 2, 3, 4, 5, 6]}>{(col) => <MonthCellView index={row() * 7 + col()} grid={props.grid} />}</Each>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+function MonthCellView(props: { index: number; grid: () => MonthGrid }) {
+  const self: Pick = { kind: "month", index: props.index };
+  const cell = computed(() => props.grid().cells[props.index]);
+  const blank = computed(() => !cell() || cell().day === 0);
+  const t = computed(() => {
+    const c = cell();
+    return !c || c.bytes === null || props.grid().max <= 0 ? 0 : Math.sqrt(c.bytes / props.grid().max);
+  });
+  /** Numbers read on the ramp: white on the dark end, brown on the pale end, muted where there is nothing. */
+  const dayInk = computed(() => {
+    const c = cell();
+    if (!c || c.bytes === null || c.bytes === 0) return token("muted-foreground");
+    return t() > 0.6 ? "#FFFFFF" : "#3A1A0C";
+  });
+  const marked = computed(() => !blank() && (same(picked(), self) || same(hovered(), self) || cell().now || cell().bytes === null));
+  const edge = computed(() => {
+    if (same(picked(), self) || same(hovered(), self)) return token("foreground");
+    return cell()?.now ? EMBER : FUTURE_EDGE;
+  });
+  return (
+    <View
+      testID={`tray-day-${props.index}`}
+      accessible={!blank()}
+      role="button"
+      accessibilityLabel={
+        blank()
+          ? ""
+          : tr("tray.cell.month", {
+              date: monthDay(props.grid().month, cell().day),
+              value: cell().bytes === null ? tr("tray.cell.future") : formatBytes(cell().bytes ?? 0),
+            })
+      }
+      class="flex-1 rounded-[3px] items-center justify-center"
+      style={{
+        backgroundColor: blank() ? "transparent" : heat(cell().bytes, props.grid().max),
+        borderWidth: marked() ? 1 : 0,
+        borderColor: edge(),
+      }}
+      onPress={() => !blank() && picked.set(same(picked(), self) ? null : self)}
+      onMouseEnter={() => !blank() && cell().bytes !== null && hovered.set(self)}
+      onMouseLeave={() => same(hovered(), self) && hovered.set(null)}
+    >
+      <If when={!blank()}>
+        <Text
+          class="text-[9.5px]"
+          style={{ color: dayInk() }}
+        >
+          {cell().day}
+        </Text>
+      </If>
+    </View>
+  );
+}
+
+function Stat(props: { id: string; label: string; bytes: () => number; first?: boolean }) {
+  return (
+    <View
+      testID={props.id}
+      accessible
+      accessibilityLabel={`${props.label} ${formatBytes(props.bytes())}`}
+      class={`flex-1 ${props.first ? "" : "pl-2.5 border-l border-border"}`}
+      style={props.first ? undefined : { borderLeftWidth: 0.5 }}
+    >
+      <Text class="text-[10.5px] text-muted-foreground">{props.label}</Text>
+      <Text class="text-[14px] font-semibold text-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+        {formatBytes(props.bytes())}
+      </Text>
+    </View>
+  );
+}
+
+// ── Window actions ─────────────────────────────────────────────────────────────
+
+function Actions() {
+  return (
+    <View class="mt-2.5 mx-1.5 pt-1.5 border-t border-border" style={{ borderTopWidth: 0.5 }}>
+      <Row
+        testID="tray-open"
+        label={tr("tray.panel.open")}
+        onPress={() => {
+          closePanel();
+          actions.showWindow();
+        }}
+      />
+      <Row
+        testID="tray-settings"
+        label={tr("tray.menu.settings")}
+        hint="⌘,"
+        onPress={() => {
+          closePanel();
+          actions.openSettings();
+        }}
+      />
+      <View class="h-px mx-2.5 my-1 bg-border" style={{ height: 0.5 }} />
+      <Row
+        testID="tray-quit"
+        label={tr("tray.menu.quit")}
+        onPress={() => {
+          closePanel();
+          Menu.perform("quit");
+        }}
+      />
+    </View>
+  );
+}
+
+function Row(props: { testID: string; label: string; hint?: string; onPress: () => void }) {
+  return (
+    <Button
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      onPress={props.onPress}
+      class="group flex-row items-center px-2.5 rounded-lg"
+      style={{ height: 26 }}
+      hoverStyle={{ backgroundColor: EMBER }}
+    >
+      <Text class="flex-1 text-[13px] text-foreground group-hover:text-white">{props.label}</Text>
+      <If when={props.hint}>{(hint) => <Text class="text-[12px] text-muted-foreground group-hover:text-white">{hint()}</Text>}</If>
+    </Button>
+  );
+}
