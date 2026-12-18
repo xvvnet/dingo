@@ -125,7 +125,8 @@ LINK_FLAGS_FILE="$ENGINE_DIR/link-flags.txt"
 if [[ ! -f "$ENGINE_LIB" || ! -f "$ENGINE_HEADER" ]]; then
     if [[ "$SKIP_ENGINE_BUILD" -eq 0 && -x "$REPO_ROOT/scripts/build-engine.sh" ]]; then
         echo "[build-macos-extension] Engine artifacts missing; running scripts/build-engine.sh..." >&2
-        (cd "$REPO_ROOT" && "$REPO_ROOT/scripts/build-engine.sh")
+        # The packager reads the bundle path from stdout, including on a cold build.
+        (cd "$REPO_ROOT" && "$REPO_ROOT/scripts/build-engine.sh") >&2
     fi
 fi
 
