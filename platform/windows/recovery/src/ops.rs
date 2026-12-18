@@ -44,19 +44,65 @@ impl Default for RecoveryPolicy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendError {
+    /// Target interface, per-family IP interface row, registry key, or route no
+    /// longer exists (e.g. Win32 `ERROR_NOT_FOUND` 1168, `ERROR_FILE_NOT_FOUND`
+    /// 2, `ERROR_PATH_NOT_FOUND` 3, or `ERROR_KEY_DELETED` 1018).
+    NotFound(String),
+    /// Any other backend error that must never be treated as an expected
+    /// ephemeral-adapter disappearance.
+    Other(String),
+}
+
+impl BackendError {
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound(_))
+    }
+}
+
+impl std::fmt::Display for BackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<BackendError> for String {
+    fn from(err: BackendError) -> Self {
+        err.to_string()
+    }
+}
+
 pub trait NetworkBackend {
-    fn list_adapters(&self) -> Result<Vec<AdapterInfo>, String>;
-    fn list_routes(&self) -> Result<Vec<RouteEntry>, String>;
-    fn read_dns(&self, guid: &str, family: AddressFamily) -> Result<DnsConfig, String>;
-    fn write_dns(&self, guid: &str, family: AddressFamily, cfg: &DnsConfig) -> Result<(), String>;
-    fn read_metric(&self, luid: u64, family: AddressFamily) -> Result<InterfaceMetric, String>;
+    fn list_adapters(&self) -> Result<Vec<AdapterInfo>, BackendError>;
+    fn list_routes(&self) -> Result<Vec<RouteEntry>, BackendError>;
+    /// Authoritative per-family IP interface check verifying both `(LUID -> GUID)`
+    /// binding and live presence of the per-family IP interface row (e.g.
+    /// `ConvertInterfaceLuidToGuid` + `GetIpInterfaceEntry`), independent of
+    /// potentially stale or ghost `GetAdaptersAddresses` entries.
+    fn ip_interface_exists(
+        &self,
+        guid: &str,
+        luid: u64,
+        family: AddressFamily,
+    ) -> Result<bool, BackendError>;
+    fn read_dns(&self, guid: &str, family: AddressFamily) -> Result<DnsConfig, BackendError>;
+    fn write_dns(
+        &self,
+        guid: &str,
+        family: AddressFamily,
+        cfg: &DnsConfig,
+    ) -> Result<(), BackendError>;
+    fn read_metric(&self, luid: u64, family: AddressFamily) -> Result<InterfaceMetric, BackendError>;
     fn write_metric(
         &self,
         luid: u64,
         family: AddressFamily,
         metric: InterfaceMetric,
-    ) -> Result<(), String>;
-    fn delete_route(&self, route: &RouteRecord) -> Result<(), String>;
+    ) -> Result<(), BackendError>;
+    fn delete_route(&self, route: &RouteRecord) -> Result<(), BackendError>;
     fn flush_dns_cache(&self);
 }
 
@@ -137,6 +183,7 @@ pub fn connected_with<B: NetworkBackend, S: JournalStore>(
     let dingo = find_dingo_tun(&adapters, journal.dingo_adapter.as_ref())?.clone();
     let dingo_guid = canonical_or_raw(&dingo.guid);
 
+    let previous_dingo = journal.dingo_adapter.clone();
     let dingo_ref = AdapterRef {
         guid: dingo_guid.clone(),
         luid: dingo.luid,
@@ -222,21 +269,38 @@ pub fn connected_with<B: NetworkBackend, S: JournalStore>(
         if !same_adapter {
             continue;
         }
-        if let Ok(current) = backend.read_dns(&rec.interface_guid, rec.family) {
-            if !dns_configs_equivalent(&current, &rec.original)
-                && dns_configs_equivalent(&current, &rec.applied)
-            {
-                if backend
-                    .write_dns(&rec.interface_guid, rec.family, &rec.original)
-                    .is_ok()
+        match backend.read_dns(&rec.interface_guid, rec.family) {
+            Ok(current) => {
+                if !dns_configs_equivalent(&current, &rec.original)
+                    && dns_configs_equivalent(&current, &rec.applied)
                 {
-                    dns_changed = true;
-                } else {
-                    kept_dns.push(rec);
+                    match backend.write_dns(&rec.interface_guid, rec.family, &rec.original) {
+                        Ok(()) => dns_changed = true,
+                        Err(err)
+                            if err.is_not_found()
+                                && is_known_dingo_family_gone(
+                                    backend,
+                                    journal.dingo_adapter.as_ref(),
+                                    previous_dingo.as_ref(),
+                                    &rec.interface_guid,
+                                    rec.interface_luid,
+                                    rec.family,
+                                ) => {}
+                        Err(_) => kept_dns.push(rec),
+                    }
                 }
             }
-        } else {
-            kept_dns.push(rec);
+            Err(err)
+                if err.is_not_found()
+                    && is_known_dingo_family_gone(
+                        backend,
+                        journal.dingo_adapter.as_ref(),
+                        previous_dingo.as_ref(),
+                        &rec.interface_guid,
+                        rec.interface_luid,
+                        rec.family,
+                    ) => {}
+            Err(_) => kept_dns.push(rec),
         }
     }
     journal.dns_records = kept_dns;
@@ -327,25 +391,46 @@ pub fn connected_with<B: NetworkBackend, S: JournalStore>(
             if !same_adapter {
                 continue;
             }
-            if let Ok(current) = backend.read_metric(rec.interface_luid, rec.family) {
-                if !current.use_automatic && current.metric == rec.applied_metric {
-                    let restored = InterfaceMetric {
-                        use_automatic: rec.original_automatic,
-                        metric: if rec.original_automatic {
-                            0
-                        } else {
-                            rec.original_metric
-                        },
-                    };
-                    if backend
-                        .write_metric(rec.interface_luid, rec.family, restored)
-                        .is_err()
-                    {
-                        kept_metrics.push(rec);
+            match backend.read_metric(rec.interface_luid, rec.family) {
+                Ok(current) => {
+                    if !current.use_automatic && current.metric == rec.applied_metric {
+                        let restored = InterfaceMetric {
+                            use_automatic: rec.original_automatic,
+                            metric: if rec.original_automatic {
+                                0
+                            } else {
+                                rec.original_metric
+                            },
+                        };
+                        if let Err(err) =
+                            backend.write_metric(rec.interface_luid, rec.family, restored)
+                        {
+                            if !(err.is_not_found()
+                                && is_known_dingo_family_gone(
+                                    backend,
+                                    journal.dingo_adapter.as_ref(),
+                                    previous_dingo.as_ref(),
+                                    &rec.interface_guid,
+                                    rec.interface_luid,
+                                    rec.family,
+                                ))
+                            {
+                                kept_metrics.push(rec);
+                            }
+                        }
                     }
                 }
-            } else {
-                kept_metrics.push(rec);
+                Err(err)
+                    if err.is_not_found()
+                        && is_known_dingo_family_gone(
+                            backend,
+                            journal.dingo_adapter.as_ref(),
+                            previous_dingo.as_ref(),
+                            &rec.interface_guid,
+                            rec.interface_luid,
+                            rec.family,
+                        ) => {}
+                Err(_) => kept_metrics.push(rec),
             }
         }
         journal.metric_records = kept_metrics;
@@ -433,6 +518,17 @@ pub fn restore_with<B: NetworkBackend, S: JournalStore>(
                 match backend.write_dns(&rec.interface_guid, rec.family, &rec.original) {
                     Ok(()) => dns_changed = true,
                     Err(err) => {
+                        if err.is_not_found()
+                            && is_bound_dingo_family_gone(
+                                backend,
+                                journal.dingo_adapter.as_ref(),
+                                &rec.interface_guid,
+                                rec.interface_luid,
+                                rec.family,
+                            )
+                        {
+                            continue;
+                        }
                         errors.push(format!(
                             "restore {} DNS on '{}' ({}): {err}",
                             rec.family.as_str(),
@@ -444,6 +540,17 @@ pub fn restore_with<B: NetworkBackend, S: JournalStore>(
                 }
             }
             Err(err) => {
+                if err.is_not_found()
+                    && is_bound_dingo_family_gone(
+                        backend,
+                        journal.dingo_adapter.as_ref(),
+                        &rec.interface_guid,
+                        rec.interface_luid,
+                        rec.family,
+                    )
+                {
+                    continue;
+                }
                 errors.push(format!(
                     "read {} DNS on '{}' ({}): {err}",
                     rec.family.as_str(),
@@ -480,6 +587,17 @@ pub fn restore_with<B: NetworkBackend, S: JournalStore>(
                     },
                 };
                 if let Err(err) = backend.write_metric(rec.interface_luid, rec.family, restored) {
+                    if err.is_not_found()
+                        && is_bound_dingo_family_gone(
+                            backend,
+                            journal.dingo_adapter.as_ref(),
+                            &rec.interface_guid,
+                            rec.interface_luid,
+                            rec.family,
+                        )
+                    {
+                        continue;
+                    }
                     errors.push(format!(
                         "restore {} metric on '{}' ({}): {err}",
                         rec.family.as_str(),
@@ -490,6 +608,17 @@ pub fn restore_with<B: NetworkBackend, S: JournalStore>(
                 }
             }
             Err(err) => {
+                if err.is_not_found()
+                    && is_bound_dingo_family_gone(
+                        backend,
+                        journal.dingo_adapter.as_ref(),
+                        &rec.interface_guid,
+                        rec.interface_luid,
+                        rec.family,
+                    )
+                {
+                    continue;
+                }
                 errors.push(format!(
                     "read {} metric on '{}' ({}): {err}",
                     rec.family.as_str(),
@@ -515,6 +644,16 @@ pub fn restore_with<B: NetworkBackend, S: JournalStore>(
             continue;
         }
         if let Err(err) = backend.delete_route(&rec) {
+            if err.is_not_found()
+                && is_bound_dingo_adapter(
+                    journal.dingo_adapter.as_ref(),
+                    &rec.interface_guid,
+                    rec.interface_luid,
+                )
+                && is_dingo_route_gone(backend, &rec)
+            {
+                continue;
+            }
             errors.push(format!(
                 "delete route {}/{} on luid {}: {err}",
                 rec.destination, rec.prefix_len, rec.interface_luid
@@ -572,6 +711,9 @@ pub fn restore_with<B: NetworkBackend, S: JournalStore>(
                 continue;
             }
             if let Err(err) = backend.delete_route(&rec) {
+                if err.is_not_found() && is_dingo_route_gone(backend, &rec) {
+                    continue;
+                }
                 errors.push(format!(
                     "delete stray split-default route {}/{} on luid {}: {err}",
                     rec.destination, rec.prefix_len, rec.interface_luid
@@ -672,6 +814,51 @@ fn matches_adapter(adapter: &AdapterInfo, guid: &str, luid: u64) -> bool {
 
 fn has_matching_adapter(adapters: &[AdapterInfo], guid: &str, luid: u64) -> bool {
     adapters.iter().any(|a| matches_adapter(a, guid, luid))
+}
+
+fn is_bound_dingo_adapter(dingo_adapter: Option<&AdapterRef>, guid: &str, luid: u64) -> bool {
+    dingo_adapter.is_some_and(|dingo| dingo.luid == luid && guids_equal(&dingo.guid, guid))
+}
+
+fn is_bound_dingo_family_gone<B: NetworkBackend>(
+    backend: &B,
+    dingo_adapter: Option<&AdapterRef>,
+    guid: &str,
+    luid: u64,
+    family: AddressFamily,
+) -> bool {
+    is_bound_dingo_adapter(dingo_adapter, guid, luid)
+        && matches!(backend.ip_interface_exists(guid, luid, family), Ok(false))
+}
+
+fn is_known_dingo_family_gone<B: NetworkBackend>(
+    backend: &B,
+    current_dingo: Option<&AdapterRef>,
+    previous_dingo: Option<&AdapterRef>,
+    guid: &str,
+    luid: u64,
+    family: AddressFamily,
+) -> bool {
+    let matches_dingo = [current_dingo, previous_dingo]
+        .into_iter()
+        .flatten()
+        .any(|d| d.luid == luid && guids_equal(&d.guid, guid));
+    matches_dingo && matches!(backend.ip_interface_exists(guid, luid, family), Ok(false))
+}
+
+fn is_dingo_route_gone<B: NetworkBackend>(backend: &B, rec: &RouteRecord) -> bool {
+    if let Some(family) = rec.family() {
+        if matches!(
+            backend.ip_interface_exists(&rec.interface_guid, rec.interface_luid, family),
+            Ok(false)
+        ) {
+            return true;
+        }
+    }
+    matches!(
+        backend.list_routes(),
+        Ok(current_routes) if !current_routes.iter().any(|entry| rec.matches_entry(entry))
+    )
 }
 
 fn find_dingo_tun<'a>(

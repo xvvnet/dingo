@@ -98,7 +98,7 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -111,8 +111,8 @@ mod tests {
         pick_primary_default_adapter,
     };
     use crate::ops::{
-        DnsTargetMode, JournalStore, NetworkBackend, RecoveryPolicy, connected_with, prepare_with,
-        restore_with,
+        BackendError, DnsTargetMode, JournalStore, NetworkBackend, RecoveryPolicy, connected_with,
+        prepare_with, restore_with,
     };
     use crate::store::{FileJournalStore, JOURNAL_FILE_NAME};
 
@@ -143,9 +143,19 @@ mod tests {
         routes: Vec<RouteEntry>,
         dns: HashMap<(String, AddressFamily), DnsConfig>,
         metrics: HashMap<(u64, AddressFamily), InterfaceMetric>,
+        /// `(luid, family)` pairs whose per-family IP interface row does not exist
+        /// even if `adapters` still returns a ghost/non-present entry.
+        missing_ip_interfaces: HashSet<(u64, AddressFamily)>,
         flush_count: u32,
+        fail_read_dns: HashMap<(String, AddressFamily), BackendError>,
         fail_write_dns: Option<(String, AddressFamily)>,
-        fail_delete_route_dest: Option<String>,
+        fail_write_dns_err: HashMap<(String, AddressFamily), BackendError>,
+        fail_read_metric: HashMap<(u64, AddressFamily), BackendError>,
+        fail_write_metric: HashMap<(u64, AddressFamily), BackendError>,
+        fail_delete_route: HashMap<String, BackendError>,
+        /// Destinations whose route should be removed from `routes` right as
+        /// `delete_route` returns its injected error (simulating async removal).
+        vanish_route_on_delete: HashSet<String>,
         write_dns_calls: Vec<(String, AddressFamily, DnsConfig)>,
         write_metric_calls: Vec<(u64, AddressFamily, InterfaceMetric)>,
         delete_route_calls: Vec<RouteRecord>,
@@ -164,19 +174,39 @@ mod tests {
     }
 
     impl NetworkBackend for MockBackend {
-        fn list_adapters(&self) -> Result<Vec<AdapterInfo>, String> {
+        fn list_adapters(&self) -> Result<Vec<AdapterInfo>, BackendError> {
             Ok(self.state.borrow().adapters.clone())
         }
 
-        fn list_routes(&self) -> Result<Vec<RouteEntry>, String> {
+        fn list_routes(&self) -> Result<Vec<RouteEntry>, BackendError> {
             Ok(self.state.borrow().routes.clone())
         }
 
-        fn read_dns(&self, guid: &str, family: AddressFamily) -> Result<DnsConfig, String> {
+        fn ip_interface_exists(
+            &self,
+            guid: &str,
+            luid: u64,
+            family: AddressFamily,
+        ) -> Result<bool, BackendError> {
             let key = canonical_guid(guid).unwrap_or_else(|| guid.to_string());
-            Ok(self
-                .state
-                .borrow()
+            let st = self.state.borrow();
+            let adapter_matches = st.adapters.iter().any(|a| {
+                a.luid == luid
+                    && canonical_guid(&a.guid).as_deref() == Some(key.as_str())
+            });
+            if !adapter_matches {
+                return Ok(false);
+            }
+            Ok(!st.missing_ip_interfaces.contains(&(luid, family)))
+        }
+
+        fn read_dns(&self, guid: &str, family: AddressFamily) -> Result<DnsConfig, BackendError> {
+            let key = canonical_guid(guid).unwrap_or_else(|| guid.to_string());
+            let st = self.state.borrow();
+            if let Some(err) = st.fail_read_dns.get(&(key.clone(), family)) {
+                return Err(err.clone());
+            }
+            Ok(st
                 .dns
                 .get(&(key, family))
                 .cloned()
@@ -188,26 +218,40 @@ mod tests {
             guid: &str,
             family: AddressFamily,
             cfg: &DnsConfig,
-        ) -> Result<(), String> {
+        ) -> Result<(), BackendError> {
             let key = canonical_guid(guid).unwrap_or_else(|| guid.to_string());
             let mut st = self.state.borrow_mut();
             st.write_dns_calls
                 .push((key.clone(), family, cfg.clone()));
+            if let Some(err) = st.fail_write_dns_err.get(&(key.clone(), family)) {
+                return Err(err.clone());
+            }
             if st
                 .fail_write_dns
                 .as_ref()
                 .is_some_and(|(g, f)| g == &key && *f == family)
             {
-                return Err("injected write_dns failure".to_string());
+                return Err(BackendError::Other("injected write_dns failure".to_string()));
             }
             st.dns.insert((key, family), cfg.clone());
             Ok(())
         }
 
-        fn read_metric(&self, luid: u64, family: AddressFamily) -> Result<InterfaceMetric, String> {
-            Ok(self
-                .state
-                .borrow()
+        fn read_metric(
+            &self,
+            luid: u64,
+            family: AddressFamily,
+        ) -> Result<InterfaceMetric, BackendError> {
+            let st = self.state.borrow();
+            if let Some(err) = st.fail_read_metric.get(&(luid, family)) {
+                return Err(err.clone());
+            }
+            if st.missing_ip_interfaces.contains(&(luid, family)) {
+                return Err(BackendError::NotFound(format!(
+                    "GetIpInterfaceEntry(luid={luid}) failed: 1168"
+                )));
+            }
+            Ok(st
                 .metrics
                 .get(&(luid, family))
                 .copied()
@@ -222,22 +266,29 @@ mod tests {
             luid: u64,
             family: AddressFamily,
             metric: InterfaceMetric,
-        ) -> Result<(), String> {
+        ) -> Result<(), BackendError> {
             let mut st = self.state.borrow_mut();
             st.write_metric_calls.push((luid, family, metric));
+            if let Some(err) = st.fail_write_metric.get(&(luid, family)) {
+                return Err(err.clone());
+            }
+            if st.missing_ip_interfaces.contains(&(luid, family)) {
+                return Err(BackendError::NotFound(format!(
+                    "GetIpInterfaceEntry(luid={luid}) failed: 1168"
+                )));
+            }
             st.metrics.insert((luid, family), metric);
             Ok(())
         }
 
-        fn delete_route(&self, route: &RouteRecord) -> Result<(), String> {
+        fn delete_route(&self, route: &RouteRecord) -> Result<(), BackendError> {
             let mut st = self.state.borrow_mut();
             st.delete_route_calls.push(route.clone());
-            if st
-                .fail_delete_route_dest
-                .as_deref()
-                .is_some_and(|d| d == route.destination)
-            {
-                return Err("injected delete_route failure".to_string());
+            if st.vanish_route_on_delete.contains(&route.destination) {
+                st.routes.retain(|r| !route.matches_entry(r));
+            }
+            if let Some(err) = st.fail_delete_route.get(&route.destination) {
+                return Err(err.clone());
             }
             st.routes.retain(|r| !route.matches_entry(r));
             Ok(())
@@ -1302,6 +1353,340 @@ mod tests {
                 .iter()
                 .all(|(luid, _, _)| *luid != 10)
         );
+    }
+
+    #[test]
+    fn restore_handles_persistent_ghost_dingo_missing_ipv4_interface_row_1168() {
+        let mut st = MockState::default();
+        st.adapters = sample_adapters(true, false);
+        st.routes = vec![
+            route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
+            route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5),
+        ];
+        st.dns.insert(
+            (GUID_WIFI.to_string(), AddressFamily::Ipv4),
+            DnsConfig::parse_registry("8.8.8.8"),
+        );
+        let backend = MockBackend::new(st);
+        let store = MemStore::default();
+
+        prepare_with(&backend, &store, 1, 1).unwrap();
+        connected_with(&backend, &store, RecoveryPolicy::default(), 2, 1).unwrap();
+
+        // Simulate persistent Windows PnP non-present Wintun ghost (registered=1,
+        // present=0): `GetAdaptersAddresses` STILL returns `(GUID_DINGO, 10)` on
+        // every call, routes are already gone, and `GetIpInterfaceEntry(10, IPv4)`
+        // persistently fails with 1168 (`ERROR_NOT_FOUND`).
+        {
+            let mut st = backend.state.borrow_mut();
+            st.adapters
+                .iter_mut()
+                .find(|a| a.guid == GUID_DINGO)
+                .unwrap()
+                .oper_up = false;
+            st.adapters
+                .iter_mut()
+                .find(|a| a.guid == GUID_DINGO)
+                .unwrap()
+                .ipv4_addrs
+                .clear();
+            st.routes.retain(|r| r.interface_luid != 10);
+            st.missing_ip_interfaces.insert((10, AddressFamily::Ipv4));
+        }
+
+        // First test full disconnect / startup recovery with Wi-Fi DNS + Dingo ghost.
+        restore_with(&backend, &store).unwrap();
+        assert!(store.load().unwrap().is_none());
+        assert_eq!(
+            backend.read_dns(GUID_WIFI, AddressFamily::Ipv4).unwrap(),
+            DnsConfig::parse_registry("8.8.8.8")
+        );
+
+        // Also test the exact `--repair` residual journal case (DNS=0, metric=1, route=0
+        // with matching `dingo_adapter` GUID/LUID) against the same persistent ghost.
+        let mut residual = Journal::new(10, 2);
+        residual.dingo_adapter = Some(crate::model::AdapterRef {
+            guid: GUID_DINGO.to_string(),
+            luid: 10,
+            alias: "Dingo".to_string(),
+        });
+        residual.metric_records.push(crate::model::MetricRecord {
+            interface_guid: GUID_DINGO.to_string(),
+            interface_luid: 10,
+            alias: "Dingo".to_string(),
+            family: AddressFamily::Ipv4,
+            original_automatic: true,
+            original_metric: 25,
+            applied_metric: 5,
+        });
+        store.save(&residual).unwrap();
+
+        restore_with(&backend, &store).unwrap();
+        assert!(store.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_handles_bound_dingo_dns_metric_route_not_found_races_when_confirmed_gone() {
+        let mut st = MockState::default();
+        st.adapters = sample_adapters(false, true);
+        st.routes = vec![
+            route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
+            route_v6(20, "::", 0, "fe80::1", 20),
+        ];
+        st.dns.insert(
+            (GUID_WIFI.to_string(), AddressFamily::Ipv4),
+            DnsConfig::parse_registry("1.1.1.1"),
+        );
+        let backend = MockBackend::new(st);
+        let store = MemStore::default();
+
+        prepare_with(&backend, &store, 1, 1).unwrap();
+        {
+            let mut st = backend.state.borrow_mut();
+            st.adapters = sample_adapters(true, true);
+            st.routes.push(route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5));
+            st.routes.push(route_v6(10, "::", 1, "::", 5));
+        }
+        connected_with(&backend, &store, RecoveryPolicy::default(), 2, 1).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().route_records.len(), 2);
+
+        // Simulate async Wintun teardown after `list_adapters()` snapshot:
+        // - Dingo IPv4 DNS write hits `NotFound` (1168)
+        // - Dingo IPv6 DNS read hits `NotFound` (1018)
+        // - Dingo IPv4 metric write hits `NotFound` (1168) after read succeeded
+        // - Dingo IPv6 metric read hits `NotFound` (1168)
+        // - Dingo IPv4/IPv6 route delete hits `NotFound` (1168)
+        // Native per-family check confirms both families on Dingo are gone.
+        {
+            let mut st = backend.state.borrow_mut();
+            st.missing_ip_interfaces.insert((10, AddressFamily::Ipv4));
+            st.missing_ip_interfaces.insert((10, AddressFamily::Ipv6));
+            st.fail_write_dns_err.insert(
+                (GUID_DINGO.to_string(), AddressFamily::Ipv4),
+                BackendError::NotFound("SetInterfaceDnsSettings failed: 1168".to_string()),
+            );
+            st.fail_read_dns.insert(
+                (GUID_DINGO.to_string(), AddressFamily::Ipv6),
+                BackendError::NotFound("RegQueryValueExW failed: 1018".to_string()),
+            );
+            st.fail_write_metric.insert(
+                (10, AddressFamily::Ipv4),
+                BackendError::NotFound("SetIpInterfaceEntry(luid=10) failed: 1168".to_string()),
+            );
+            st.fail_read_metric.insert(
+                (10, AddressFamily::Ipv6),
+                BackendError::NotFound("GetIpInterfaceEntry(luid=10) failed: 1168".to_string()),
+            );
+            st.fail_delete_route.insert(
+                "0.0.0.0".to_string(),
+                BackendError::NotFound("DeleteIpForwardEntry2 failed: 1168".to_string()),
+            );
+            st.fail_delete_route.insert(
+                "::".to_string(),
+                BackendError::NotFound("DeleteIpForwardEntry2 failed: 1168".to_string()),
+            );
+        }
+
+        restore_with(&backend, &store).unwrap();
+        assert!(store.load().unwrap().is_none());
+        assert_eq!(
+            backend.read_dns(GUID_WIFI, AddressFamily::Ipv4).unwrap(),
+            DnsConfig::parse_registry("1.1.1.1")
+        );
+        assert_eq!(
+            backend.read_dns(GUID_WIFI, AddressFamily::Ipv6).unwrap(),
+            DnsConfig::Dhcp
+        );
+    }
+
+    #[test]
+    fn restore_per_family_check_keeps_live_ipv4_when_only_ipv6_is_gone() {
+        let mut st = MockState::default();
+        st.adapters = sample_adapters(true, true);
+        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let backend = MockBackend::new(st);
+        let store = MemStore::default();
+
+        prepare_with(&backend, &store, 1, 1).unwrap();
+        connected_with(&backend, &store, RecoveryPolicy::default(), 2, 1).unwrap();
+
+        // Only IPv6 interface row is missing on Dingo; IPv4 interface row is STILL live,
+        // yet `read_metric(10, IPv4)` returns a spurious `NotFound`.
+        {
+            let mut st = backend.state.borrow_mut();
+            st.missing_ip_interfaces.insert((10, AddressFamily::Ipv6));
+            st.fail_read_metric.insert(
+                (10, AddressFamily::Ipv4),
+                BackendError::NotFound("transient 1168 while IPv4 still exists".to_string()),
+            );
+        }
+
+        let err = restore_with(&backend, &store).unwrap_err();
+        assert!(err.contains("IPv4 metric"));
+        let remaining = store.load().unwrap().unwrap();
+        // IPv6 metric was confirmed gone and dropped; live IPv4 metric is retained for retry.
+        assert_eq!(remaining.metric_records.len(), 1);
+        assert_eq!(remaining.metric_records[0].family, AddressFamily::Ipv4);
+
+        // Retry succeeds once IPv4 read works again.
+        backend
+            .state
+            .borrow_mut()
+            .fail_read_metric
+            .remove(&(10, AddressFamily::Ipv4));
+        restore_with(&backend, &store).unwrap();
+        assert!(store.load().unwrap().is_none());
+        assert!(
+            backend
+                .read_metric(10, AddressFamily::Ipv4)
+                .unwrap()
+                .use_automatic
+        );
+    }
+
+    #[test]
+    fn restore_never_swallows_non_not_found_on_dingo_or_not_found_on_non_dingo() {
+        let mut st = MockState::default();
+        st.adapters = sample_adapters(false, false);
+        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        st.dns.insert(
+            (GUID_WIFI.to_string(), AddressFamily::Ipv4),
+            DnsConfig::parse_registry("9.9.9.9"),
+        );
+        let backend = MockBackend::new(st);
+        let store = MemStore::default();
+
+        prepare_with(&backend, &store, 1, 1).unwrap();
+        {
+            let mut st = backend.state.borrow_mut();
+            st.adapters = sample_adapters(true, false);
+            st.routes.push(route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5));
+        }
+        connected_with(&backend, &store, RecoveryPolicy::default(), 2, 1).unwrap();
+
+        {
+            let mut st = backend.state.borrow_mut();
+            // Even if both interfaces report missing IP rows:
+            // 1. Wi-Fi (not bound Dingo adapter) returning NotFound MUST fail & stay retryable.
+            // 2. Dingo metric returning Other (e.g. ERROR_ACCESS_DENIED=5) MUST fail & stay retryable.
+            // 3. Dingo route returning Other MUST fail & stay retryable.
+            st.missing_ip_interfaces.insert((10, AddressFamily::Ipv4));
+            st.missing_ip_interfaces.insert((20, AddressFamily::Ipv4));
+            st.fail_write_dns_err.insert(
+                (GUID_WIFI.to_string(), AddressFamily::Ipv4),
+                BackendError::NotFound("SetInterfaceDnsSettings(Wi-Fi) failed: 1168".to_string()),
+            );
+            st.fail_read_metric.insert(
+                (10, AddressFamily::Ipv4),
+                BackendError::Other("GetIpInterfaceEntry(luid=10) failed: 5".to_string()),
+            );
+            st.fail_delete_route.insert(
+                "0.0.0.0".to_string(),
+                BackendError::Other("DeleteIpForwardEntry2 failed: 5".to_string()),
+            );
+        }
+
+        let err = restore_with(&backend, &store).unwrap_err();
+        assert!(err.contains("Wi-Fi"));
+        assert!(err.contains("failed: 5"));
+        let remaining = store.load().unwrap().unwrap();
+        assert_eq!(remaining.dns_records.len(), 1);
+        assert_eq!(remaining.dns_records[0].interface_guid, GUID_WIFI);
+        assert_eq!(remaining.metric_records.len(), 1);
+        assert_eq!(remaining.metric_records[0].interface_guid, GUID_DINGO);
+        assert_eq!(remaining.route_records.len(), 1);
+
+        // Clearing injected failures allows retry to complete cleanly.
+        {
+            let mut st = backend.state.borrow_mut();
+            st.missing_ip_interfaces.remove(&(20, AddressFamily::Ipv4));
+            st.fail_write_dns_err.clear();
+            st.fail_read_metric.clear();
+            st.fail_delete_route.clear();
+        }
+        restore_with(&backend, &store).unwrap();
+        assert!(store.load().unwrap().is_none());
+        assert_eq!(
+            backend.read_dns(GUID_WIFI, AddressFamily::Ipv4).unwrap(),
+            DnsConfig::parse_registry("9.9.9.9")
+        );
+    }
+
+    #[test]
+    fn reload_releases_stale_dingo_ipv6_metric_when_ipv6_interface_gone_1168() {
+        let mut st = MockState::default();
+        st.adapters = sample_adapters(true, true);
+        st.routes = vec![
+            route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20),
+            route_v6(20, "::", 0, "fe80::1", 20),
+        ];
+        let backend = MockBackend::new(st);
+        let store = MemStore::default();
+
+        prepare_with(&backend, &store, 1, 1).unwrap();
+        connected_with(&backend, &store, RecoveryPolicy::default(), 2, 1).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().metric_records.len(), 2);
+
+        // Reload disables IPv6 on Dingo and its IPv6 interface row is already gone (1168).
+        {
+            let mut st = backend.state.borrow_mut();
+            st.adapters
+                .iter_mut()
+                .find(|a| a.is_dingo_tun())
+                .unwrap()
+                .ipv6_addrs = vec![("fe80::1".parse().unwrap(), 64)];
+            st.missing_ip_interfaces.insert((10, AddressFamily::Ipv6));
+        }
+
+        connected_with(&backend, &store, RecoveryPolicy::default(), 3, 1).unwrap();
+        let journal = store.load().unwrap().unwrap();
+        assert_eq!(journal.metric_records.len(), 1);
+        assert_eq!(journal.metric_records[0].family, AddressFamily::Ipv4);
+    }
+
+    #[test]
+    fn restore_route_not_found_requires_confirmed_disappearance() {
+        let mut st = MockState::default();
+        st.adapters = sample_adapters(false, false);
+        st.routes = vec![route_v4(20, "0.0.0.0", 0, "192.168.1.1", 20)];
+        let backend = MockBackend::new(st);
+        let store = MemStore::default();
+
+        prepare_with(&backend, &store, 1, 1).unwrap();
+        {
+            let mut st = backend.state.borrow_mut();
+            st.adapters = sample_adapters(true, false);
+            st.routes.push(route_v4(10, "0.0.0.0", 1, "0.0.0.0", 5));
+            st.routes.push(route_v4(10, "128.0.0.0", 1, "0.0.0.0", 5));
+        }
+        connected_with(&backend, &store, RecoveryPolicy::default(), 2, 1).unwrap();
+
+        // Dingo interface is STILL live:
+        // - `0.0.0.0/1` disappears asynchronously right as `delete_route` returns NotFound -> OK.
+        // - `128.0.0.0/1` returns NotFound while STILL present in `list_routes()` -> MUST fail.
+        {
+            let mut st = backend.state.borrow_mut();
+            st.vanish_route_on_delete.insert("0.0.0.0".to_string());
+            st.fail_delete_route.insert(
+                "0.0.0.0".to_string(),
+                BackendError::NotFound("DeleteIpForwardEntry2 failed: 1168".to_string()),
+            );
+            st.fail_delete_route.insert(
+                "128.0.0.0".to_string(),
+                BackendError::NotFound("DeleteIpForwardEntry2 failed: 1168".to_string()),
+            );
+        }
+
+        let err = restore_with(&backend, &store).unwrap_err();
+        assert!(err.contains("128.0.0.0/1"));
+        let remaining = store.load().unwrap().unwrap();
+        assert_eq!(remaining.route_records.len(), 1);
+        assert_eq!(remaining.route_records[0].destination, "128.0.0.0");
+
+        // Once the remaining route actually disappears or deletes cleanly, retry finishes.
+        backend.state.borrow_mut().fail_delete_route.clear();
+        restore_with(&backend, &store).unwrap();
+        assert!(store.load().unwrap().is_none());
     }
 
     #[cfg(unix)]

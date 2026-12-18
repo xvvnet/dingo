@@ -193,6 +193,13 @@ impl RouteRecord {
         dest == entry.destination && hop == entry.next_hop
     }
 
+    pub fn family(&self) -> Option<AddressFamily> {
+        match self.destination.parse::<IpAddr>().ok()? {
+            IpAddr::V4(_) => Some(AddressFamily::Ipv4),
+            IpAddr::V6(_) => Some(AddressFamily::Ipv6),
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         if canonical_guid(&self.interface_guid).is_none() {
             return false;

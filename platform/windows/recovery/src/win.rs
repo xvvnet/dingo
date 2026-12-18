@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND,
-    ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FreeLibrary,
-    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_KEY_DELETED, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    ERROR_SUCCESS, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
@@ -65,7 +66,7 @@ use crate::model::{
     AdapterInfo, AddressFamily, DnsConfig, InterfaceMetric, MAX_JOURNAL_BYTES, RouteEntry,
     RouteRecord, canonical_guid,
 };
-use crate::ops::NetworkBackend;
+use crate::ops::{BackendError, NetworkBackend};
 
 /// Protected DACL allowing full control ONLY to `NT AUTHORITY\SYSTEM` and
 /// `BUILTIN\Administrators`, blocking inherited ACEs from `ProgramData`.
@@ -543,7 +544,7 @@ fn verify_admin_owner(handle: &OwnedHandle, path: &Path) -> Result<(), String> {
 pub struct WindowsNetworkBackend;
 
 impl NetworkBackend for WindowsNetworkBackend {
-    fn list_adapters(&self) -> Result<Vec<AdapterInfo>, String> {
+    fn list_adapters(&self) -> Result<Vec<AdapterInfo>, BackendError> {
         let flags = GAA_FLAG_SKIP_ANYCAST
             | GAA_FLAG_SKIP_MULTICAST
             | GAA_FLAG_SKIP_DNS_SERVER
@@ -568,7 +569,9 @@ impl NetworkBackend for WindowsNetworkBackend {
                 break;
             }
             if rc != ERROR_BUFFER_OVERFLOW {
-                return Err(format!("GetAdaptersAddresses failed: {rc}"));
+                return Err(BackendError::Other(format!(
+                    "GetAdaptersAddresses failed: {rc}"
+                )));
             }
         }
 
@@ -643,12 +646,14 @@ impl NetworkBackend for WindowsNetworkBackend {
         Ok(adapters)
     }
 
-    fn list_routes(&self) -> Result<Vec<RouteEntry>, String> {
+    fn list_routes(&self) -> Result<Vec<RouteEntry>, BackendError> {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
         // SAFETY: `GetIpForwardTable2` allocates a table freed by `FreeMibTable`.
         let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) };
         if rc != ERROR_SUCCESS {
-            return Err(format!("GetIpForwardTable2 failed: {rc}"));
+            return Err(BackendError::Other(format!(
+                "GetIpForwardTable2 failed: {rc}"
+            )));
         }
         if table.is_null() {
             return Ok(Vec::new());
@@ -682,8 +687,41 @@ impl NetworkBackend for WindowsNetworkBackend {
         Ok(rows)
     }
 
-    fn read_dns(&self, guid: &str, family: AddressFamily) -> Result<DnsConfig, String> {
-        let guid = canonical_guid(guid).ok_or_else(|| format!("invalid GUID: {guid}"))?;
+    fn ip_interface_exists(
+        &self,
+        guid: &str,
+        luid: u64,
+        family: AddressFamily,
+    ) -> Result<bool, BackendError> {
+        if !luid_matches_guid(luid, guid)? {
+            return Ok(false);
+        }
+        let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        // SAFETY: initializes defaults before querying.
+        unsafe {
+            InitializeIpInterfaceEntry(&mut row);
+        }
+        row.Family = match family {
+            AddressFamily::Ipv4 => AF_INET,
+            AddressFamily::Ipv6 => AF_INET6,
+        };
+        row.InterfaceLuid.Value = luid;
+        // SAFETY: `row` is initialized with `Family` and `InterfaceLuid`.
+        let rc = unsafe { GetIpInterfaceEntry(&mut row) };
+        if rc == ERROR_SUCCESS {
+            Ok(true)
+        } else if rc == ERROR_NOT_FOUND || rc == ERROR_FILE_NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(BackendError::Other(format!(
+                "GetIpInterfaceEntry(luid={luid}) failed: {rc}"
+            )))
+        }
+    }
+
+    fn read_dns(&self, guid: &str, family: AddressFamily) -> Result<DnsConfig, BackendError> {
+        let guid = canonical_guid(guid)
+            .ok_or_else(|| BackendError::Other(format!("invalid GUID: {guid}")))?;
         let service = match family {
             AddressFamily::Ipv4 => "Tcpip",
             AddressFamily::Ipv6 => "Tcpip6",
@@ -697,8 +735,15 @@ impl NetworkBackend for WindowsNetworkBackend {
         if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
             return Ok(DnsConfig::Dhcp);
         }
+        if rc == ERROR_KEY_DELETED {
+            return Err(BackendError::NotFound(format!(
+                "RegOpenKeyExW({service}/{guid}) failed: {rc}"
+            )));
+        }
         if rc != ERROR_SUCCESS {
-            return Err(format!("RegOpenKeyExW({service}/{guid}) failed: {rc}"));
+            return Err(BackendError::Other(format!(
+                "RegOpenKeyExW({service}/{guid}) failed: {rc}"
+            )));
         }
         let _guard = RegKeyGuard(hkey);
 
@@ -719,8 +764,15 @@ impl NetworkBackend for WindowsNetworkBackend {
         if rc == ERROR_FILE_NOT_FOUND {
             return Ok(DnsConfig::Dhcp);
         }
+        if rc == ERROR_KEY_DELETED {
+            return Err(BackendError::NotFound(format!(
+                "RegQueryValueExW(NameServer) failed: {rc}"
+            )));
+        }
         if rc != ERROR_SUCCESS {
-            return Err(format!("RegQueryValueExW(NameServer) failed: {rc}"));
+            return Err(BackendError::Other(format!(
+                "RegQueryValueExW(NameServer) failed: {rc}"
+            )));
         }
         if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
             return Ok(DnsConfig::Dhcp);
@@ -741,8 +793,15 @@ impl NetworkBackend for WindowsNetworkBackend {
                 &mut byte_len,
             )
         };
+        if rc == ERROR_KEY_DELETED {
+            return Err(BackendError::NotFound(format!(
+                "RegQueryValueExW(NameServer data) failed: {rc}"
+            )));
+        }
         if rc != ERROR_SUCCESS {
-            return Err(format!("RegQueryValueExW(NameServer data) failed: {rc}"));
+            return Err(BackendError::Other(format!(
+                "RegQueryValueExW(NameServer data) failed: {rc}"
+            )));
         }
 
         let wide: Vec<u16> = raw_bytes[..byte_len as usize]
@@ -754,8 +813,13 @@ impl NetworkBackend for WindowsNetworkBackend {
         Ok(DnsConfig::parse_registry(&text))
     }
 
-    fn write_dns(&self, guid: &str, family: AddressFamily, cfg: &DnsConfig) -> Result<(), String> {
-        let win_guid = parse_guid(guid)?;
+    fn write_dns(
+        &self,
+        guid: &str,
+        family: AddressFamily,
+        cfg: &DnsConfig,
+    ) -> Result<(), BackendError> {
+        let win_guid = parse_guid(guid).map_err(BackendError::Other)?;
         let formatted = cfg.format_nameserver();
         let mut wide = to_wide(&formatted);
 
@@ -772,13 +836,20 @@ impl NetworkBackend for WindowsNetworkBackend {
 
         // SAFETY: `settings` and `wide` stay alive for the duration of the call.
         let rc = unsafe { SetInterfaceDnsSettings(win_guid, &settings) };
-        if rc != ERROR_SUCCESS && rc != ERROR_NOT_FOUND {
-            return Err(format!("SetInterfaceDnsSettings({guid}) failed: {rc}"));
+        if rc == ERROR_SUCCESS {
+            return Ok(());
         }
-        Ok(())
+        if rc == ERROR_NOT_FOUND || rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+            return Err(BackendError::NotFound(format!(
+                "SetInterfaceDnsSettings({guid}) failed: {rc}"
+            )));
+        }
+        Err(BackendError::Other(format!(
+            "SetInterfaceDnsSettings({guid}) failed: {rc}"
+        )))
     }
 
-    fn read_metric(&self, luid: u64, family: AddressFamily) -> Result<InterfaceMetric, String> {
+    fn read_metric(&self, luid: u64, family: AddressFamily) -> Result<InterfaceMetric, BackendError> {
         let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
         // SAFETY: initializes defaults before querying.
         unsafe {
@@ -791,8 +862,15 @@ impl NetworkBackend for WindowsNetworkBackend {
         row.InterfaceLuid.Value = luid;
         // SAFETY: `row` is initialized with `Family` and `InterfaceLuid`.
         let rc = unsafe { GetIpInterfaceEntry(&mut row) };
+        if rc == ERROR_NOT_FOUND || rc == ERROR_FILE_NOT_FOUND {
+            return Err(BackendError::NotFound(format!(
+                "GetIpInterfaceEntry(luid={luid}) failed: {rc}"
+            )));
+        }
         if rc != ERROR_SUCCESS {
-            return Err(format!("GetIpInterfaceEntry(luid={luid}) failed: {rc}"));
+            return Err(BackendError::Other(format!(
+                "GetIpInterfaceEntry(luid={luid}) failed: {rc}"
+            )));
         }
         Ok(InterfaceMetric {
             use_automatic: row.UseAutomaticMetric,
@@ -805,7 +883,7 @@ impl NetworkBackend for WindowsNetworkBackend {
         luid: u64,
         family: AddressFamily,
         metric: InterfaceMetric,
-    ) -> Result<(), String> {
+    ) -> Result<(), BackendError> {
         let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
         // SAFETY: read existing row first so unrelated fields stay intact.
         unsafe {
@@ -817,11 +895,15 @@ impl NetworkBackend for WindowsNetworkBackend {
         };
         row.InterfaceLuid.Value = luid;
         let rc = unsafe { GetIpInterfaceEntry(&mut row) };
-        if rc == ERROR_NOT_FOUND {
-            return Ok(());
+        if rc == ERROR_NOT_FOUND || rc == ERROR_FILE_NOT_FOUND {
+            return Err(BackendError::NotFound(format!(
+                "GetIpInterfaceEntry(luid={luid}) failed: {rc}"
+            )));
         }
         if rc != ERROR_SUCCESS {
-            return Err(format!("GetIpInterfaceEntry(luid={luid}) failed: {rc}"));
+            return Err(BackendError::Other(format!(
+                "GetIpInterfaceEntry(luid={luid}) failed: {rc}"
+            )));
         }
         // Per Microsoft docs, `SitePrefixLength` must be 0 for IPv4 calls to `SetIpInterfaceEntry`.
         if family == AddressFamily::Ipv4 {
@@ -831,13 +913,20 @@ impl NetworkBackend for WindowsNetworkBackend {
         row.Metric = if metric.use_automatic { 0 } else { metric.metric };
         // SAFETY: `row` was populated by `GetIpInterfaceEntry`.
         let rc = unsafe { SetIpInterfaceEntry(&mut row) };
-        if rc != ERROR_SUCCESS && rc != ERROR_NOT_FOUND {
-            return Err(format!("SetIpInterfaceEntry(luid={luid}) failed: {rc}"));
+        if rc == ERROR_NOT_FOUND || rc == ERROR_FILE_NOT_FOUND {
+            return Err(BackendError::NotFound(format!(
+                "SetIpInterfaceEntry(luid={luid}) failed: {rc}"
+            )));
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(BackendError::Other(format!(
+                "SetIpInterfaceEntry(luid={luid}) failed: {rc}"
+            )));
         }
         Ok(())
     }
 
-    fn delete_route(&self, route: &RouteRecord) -> Result<(), String> {
+    fn delete_route(&self, route: &RouteRecord) -> Result<(), BackendError> {
         // Re-verify the live LUID -> GUID binding right before mutating to guard
         // against TOCTOU LUID reuse between `list_adapters()` and deletion.
         if !luid_matches_guid(route.interface_luid, &route.interface_guid)? {
@@ -847,19 +936,19 @@ impl NetworkBackend for WindowsNetworkBackend {
         // SAFETY: `GetIpForwardTable2` allocates a table freed by `FreeMibTable`.
         let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) };
         if rc != ERROR_SUCCESS {
-            return Err(format!("GetIpForwardTable2 failed: {rc}"));
+            return Err(BackendError::Other(format!(
+                "GetIpForwardTable2 failed: {rc}"
+            )));
         }
         if table.is_null() {
             return Ok(());
         }
-        let target_dest: IpAddr = route
-            .destination
-            .parse()
-            .map_err(|_| format!("invalid route destination: {}", route.destination))?;
-        let target_hop: IpAddr = route
-            .next_hop
-            .parse()
-            .map_err(|_| format!("invalid route next_hop: {}", route.next_hop))?;
+        let target_dest: IpAddr = route.destination.parse().map_err(|_| {
+            BackendError::Other(format!("invalid route destination: {}", route.destination))
+        })?;
+        let target_hop: IpAddr = route.next_hop.parse().map_err(|_| {
+            BackendError::Other(format!("invalid route next_hop: {}", route.next_hop))
+        })?;
 
         let mut matching: Option<MIB_IPFORWARD_ROW2> = None;
         unsafe {
@@ -883,8 +972,15 @@ impl NetworkBackend for WindowsNetworkBackend {
         };
         // SAFETY: `row` is an exact copy of a live `MIB_IPFORWARD_ROW2`.
         let rc = unsafe { DeleteIpForwardEntry2(&row) };
-        if rc != ERROR_SUCCESS && rc != ERROR_NOT_FOUND {
-            return Err(format!("DeleteIpForwardEntry2 failed: {rc}"));
+        if rc == ERROR_NOT_FOUND || rc == ERROR_FILE_NOT_FOUND {
+            return Err(BackendError::NotFound(format!(
+                "DeleteIpForwardEntry2 failed: {rc}"
+            )));
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(BackendError::Other(format!(
+                "DeleteIpForwardEntry2 failed: {rc}"
+            )));
         }
         Ok(())
     }
@@ -927,9 +1023,9 @@ fn sockaddr_inet_to_ip(sa: &SOCKADDR_INET) -> Option<IpAddr> {
     }
 }
 
-fn luid_matches_guid(luid: u64, expected_guid: &str) -> Result<bool, String> {
-    let expected =
-        canonical_guid(expected_guid).ok_or_else(|| format!("invalid GUID: {expected_guid}"))?;
+fn luid_matches_guid(luid: u64, expected_guid: &str) -> Result<bool, BackendError> {
+    let expected = canonical_guid(expected_guid)
+        .ok_or_else(|| BackendError::Other(format!("invalid GUID: {expected_guid}")))?;
     let net_luid = NET_LUID_LH { Value: luid };
     let mut win_guid: GUID = unsafe { std::mem::zeroed() };
     // SAFETY: `net_luid` is initialized by value; `win_guid` receives the interface GUID.
@@ -938,7 +1034,9 @@ fn luid_matches_guid(luid: u64, expected_guid: &str) -> Result<bool, String> {
         return Ok(false);
     }
     if rc != ERROR_SUCCESS {
-        return Err(format!("ConvertInterfaceLuidToGuid(luid={luid}) failed: {rc}"));
+        return Err(BackendError::Other(format!(
+            "ConvertInterfaceLuidToGuid(luid={luid}) failed: {rc}"
+        )));
     }
     Ok(format_guid(&win_guid) == expected)
 }
