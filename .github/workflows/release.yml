@@ -114,7 +114,21 @@ jobs:
         with:
           kind: tests
       - run: nsh check
-      - run: nsh test
+      - name: Run NSH tests
+        shell: bash
+        run: |
+          # Each mounted NSH tab group repeats the same debug diagnostics.
+          # Keep the first occurrence, counts and the original test exit status.
+          nsh test 2>&1 | awk '
+            /^warn a signal was written in a component body:/ {
+              if (++seen[$0] > 1) next
+            }
+            { print; fflush() }
+            END {
+              for (message in seen)
+                if (seen[message] > 1)
+                  print seen[message] " occurrences: " substr(message, 1, index(message, ":") - 1)
+            }'
       - run: python3 scripts/local.py --test
       - run: cargo clippy --locked --manifest-path ext/dingo-native/Cargo.toml --all-targets -- -D warnings
 
