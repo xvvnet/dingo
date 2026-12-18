@@ -838,7 +838,7 @@ mod windows_tun {
                 core_done,
                 if_index,
                 routes,
-                tun_nets,
+                tun_nets: Arc::clone(&tun_nets),
             }));
         }
 
