@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Dingo Tunnel</string>
+    <key>CFBundleExecutable</key>
+    <string>DingoTunnel</string>
+    <key>CFBundleIdentifier</key>
+    <string>@EXT_BUNDLE_ID@</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>DingoTunnel</string>
+    <key>CFBundlePackageType</key>
+    <string>SYSX</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@APP_VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@APP_BUILD@</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>@MIN_MACOS_VERSION@</string>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>Dingo uses a network system extension to route network traffic through your configured VPN tunnel.</string>
+    <key>NetworkExtension</key>
+    <dict>
+        <key>NEMachServiceName</key>
+        <string>@NE_MACH_SERVICE_NAME@</string>
+        <key>NEProviderClasses</key>
+        <dict>
+            <key>com.apple.networkextension.packet-tunnel</key>
+            <string>DingoPacketTunnelProvider</string>
+        </dict>
+    </dict>
+</dict>
+</plist>
