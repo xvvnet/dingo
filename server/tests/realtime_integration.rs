@@ -505,7 +505,7 @@ async fn admin_service_setup_endpoint_validation_and_cli_startup() {
             .len(),
         32
     );
-    assert_eq!(body["version"], "1.3.0");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 
     // Verify /admin/ CSP explicitly includes connect-src 'self'
     let html_resp = srv_none
@@ -535,7 +535,7 @@ async fn admin_service_setup_endpoint_validation_and_cli_startup() {
         .expect("spawn invalid serve");
     assert!(!bad_status.success(), "non-loopback HTTP DINGO_PUBLIC_URL must fail startup");
 
-    // CLI serve with valid DINGO_PUBLIC_URL serves normalized publicUrl and version 1.3.0
+    // CLI serve returns the normalized publicUrl and package version.
     let mut child = Command::new(dingo_server_bin())
         .args(["--data-dir", cli_dir.path().to_str().unwrap(), "serve", "--bind", "127.0.0.1:0"])
         .env("DINGO_ADMIN_TOKEN", TEST_ADMIN_TOKEN)
@@ -579,7 +579,7 @@ async fn admin_service_setup_endpoint_validation_and_cli_startup() {
         .unwrap();
     assert_eq!(svc_body["publicUrl"], "https://vpn.example.com");
     assert_eq!(svc_body["publicKey"], config_key);
-    assert_eq!(svc_body["version"], "1.3.0");
+    assert_eq!(svc_body["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[tokio::test]
