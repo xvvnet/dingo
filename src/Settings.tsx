@@ -1,7 +1,8 @@
 // Settings: the account and its service, configuration sync, the version and its updates, and signing out.
+// On Windows also the startup choices (start with Windows, restore the connection), both off until chosen.
 
 import { Scroll, Text, View, signal } from "nsh";
-import { Button, Progress } from "nsh/base";
+import { Button, Progress, Switch } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, logout, snapshot, sync } from "./client";
 import { formatBytes } from "./format";
@@ -9,6 +10,8 @@ import { Group, Pill, Row } from "./settingsParts";
 import { checkUpdate, currentVersion, downloadFoundUpdate, installDownloadedUpdate, updateErrorText, updateState, type UpdateState } from "./update";
 import { askReset, displayUrl, fingerprint, openSetup } from "./setup";
 import { LanguagePicker } from "./ui/LanguagePicker";
+import { launchAtLoginOn, readLaunchAtLogin, restoreConnectionOn, setLaunchAtLogin, setRestoreConnection } from "./lifecycle";
+import { IS_WINDOWS } from "./platform";
 
 interface UpdateView {
   /** What the version row's button says and does. */
@@ -126,6 +129,10 @@ export function Settings() {
           </View>
         </Group>
 
+        <If when={IS_WINDOWS}>
+          <Startup />
+        </If>
+
         <Group>
           <Row label={t("settings.sync")} value={snapshot().revision > 0 ? `#${snapshot().revision}` : null}>
             <Pill testID="settings-sync" label={t("settings.syncNow")} onPress={() => void sync()} disabled={!signedIn() || busy()} busy={busy()} />
@@ -202,5 +209,51 @@ export function Settings() {
         </View>
       </If>
     </View>
+  );
+}
+
+/** Windows: start with Windows (the system's own setting, read again each time the page shows) and restoring the connection. */
+function Startup() {
+  const problem = signal<string | null>(null);
+  void readLaunchAtLogin();
+  return (
+    <Group testID="settings-startup">
+      <Row label={t("settings.launchAtLogin")}>
+        <Toggle
+          testID="settings-launch-at-login"
+          label={t("settings.launchAtLogin")}
+          checked={launchAtLoginOn() === true}
+          disabled={launchAtLoginOn() === null}
+          onChange={(next) => {
+            problem.set(null);
+            void setLaunchAtLogin(next).then((message) => problem.set(message === null ? null : t("settings.launchAtLoginFailed", { message })));
+          }}
+        />
+      </Row>
+      <If when={problem()}>
+        <Text testID="settings-launch-error" role="alert" class="px-3 pb-2 -mt-1 text-[11px] leading-4 text-[#FF8A80]">
+          {problem()}
+        </Text>
+      </If>
+      <Row first={false} label={t("settings.restoreConnection")}>
+        <Toggle testID="settings-restore" label={t("settings.restoreConnection")} checked={restoreConnectionOn()} onChange={setRestoreConnection} />
+      </Row>
+      <Text class="px-3 pb-2.5 -mt-1.5 text-[11px] leading-4 text-[rgba(235,235,245,0.56)]">{t("settings.restoreConnectionHint")}</Text>
+    </Group>
+  );
+}
+
+function Toggle(props: { testID: string; label: string; checked: boolean; disabled?: boolean; onChange: (next: boolean) => void }) {
+  return (
+    <Switch
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      checked={props.checked}
+      disabled={props.disabled}
+      onChange={(event) => props.onChange(event.checked)}
+      trackClass="h-[22px] w-[38px] flex-row items-center rounded-full p-0.5 disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/60"
+      trackStyle={{ backgroundColor: props.checked ? "#FF5A36" : "rgba(255,255,255,0.18)" }}
+      thumbClass="h-[18px] w-[18px] rounded-full bg-white checked:translate-x-4"
+    />
   );
 }

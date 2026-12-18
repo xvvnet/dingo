@@ -353,6 +353,27 @@ export async function toggle(): Promise<void> {
   await act(state === "connected" || state === "connecting" ? "disconnect" : "connect");
 }
 
+/**
+ * Disconnects before the app exits: sent at once, whatever action is running (a connect in progress is
+ * cancelled), and given up after `timeoutMs` so that quitting never hangs on it. Nothing to do while the
+ * tunnel is down without an error.
+ */
+export async function disconnectForQuit(timeoutMs = 8_000): Promise<void> {
+  const s = untracked(current);
+  if (s.state === "disconnected" && !connecting) return;
+  // Polls that started before this must not show a state from before it.
+  epoch += 1;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+  });
+  try {
+    await Promise.race([send("disconnect").then((next) => apply(next, false)), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Signs out, revoking the device token and disconnecting. */
 export async function logout(): Promise<void> {
   await act("logout");

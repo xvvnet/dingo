@@ -1,6 +1,7 @@
-# The menu bar item, its panel, the desktop month, and the shared display formats (src/format.ts).
+# The tray icon (the Mac's menu bar item, Windows' notification area icon), its panel, the desktop month (Mac),
+# and the shared display formats (src/format.ts).
 # One file for every language (`_version: 2`): each key, then its text per language.
-# Keys: `fmt.*` formats shared by the UI, `tray.*` the menu bar item, panel and desktop month.
+# Keys: `fmt.*` formats shared by the UI, `tray.*` the tray icon, panel and desktop month.
 # A key ending in `.one` / `.other` is picked by the count (1, or anything else).
 # `fmt.weekdays.*` and `fmt.months.*` are comma-separated lists, Monday first / January first.
 _version: 2
@@ -45,7 +46,7 @@ fmt.monthDay:
   zh: "%{month} %{day} 日"
   en: "%{month} %{day}"
 
-# ── tray: the menu bar item ────────────────────────────────────────────────────
+# ── tray: the menu bar item / notification area icon ───────────────────────────
 
 tray.notConfigured:
   zh: "尚未配置服务"

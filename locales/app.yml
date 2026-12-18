@@ -1,4 +1,4 @@
-# The Mac client's text, Simplified Chinese (zh) and English (en). English is the fallback.
+# The client's text (Mac and Windows), Simplified Chinese (zh) and English (en). English is the fallback.
 # `app.lang` is also what the app tells the native side (`locale`), so its values are exactly "zh" and "en".
 _version: 2
 
@@ -50,9 +50,10 @@ toolbar.back:
 toolbar.settings:
   zh: "设置"
   en: "Settings"
+# `key` is the shortcut as the platform writes it: ⌘, on the Mac, Ctrl+, on Windows.
 toolbar.settingsTip:
-  zh: "设置（⌘,）"
-  en: "Settings (⌘,)"
+  zh: "设置（%{key}）"
+  en: "Settings (%{key})"
 toolbar.views:
   zh: "视图"
   en: "Views"
@@ -62,6 +63,20 @@ toolbar.overview:
 toolbar.flow:
   zh: "流向"
   en: "Flow"
+
+# Windows' caption buttons, drawn in the toolbar (closing keeps Dingo running in the notification area)
+window.minimize:
+  zh: "最小化"
+  en: "Minimize"
+window.maximize:
+  zh: "最大化"
+  en: "Maximize"
+window.restore:
+  zh: "向下还原"
+  en: "Restore Down"
+window.close:
+  zh: "关闭"
+  en: "Close"
 
 # Loading and unconfigured pages
 status.loading:
@@ -113,7 +128,7 @@ setup.badUrl:
   en: "Invalid service address. It should look like https://dingo.example.com."
 setup.insecureUrl:
   zh: "服务地址必须使用 HTTPS（仅本机地址可用 HTTP）。"
-  en: "The service address must use HTTPS (HTTP only for this Mac)."
+  en: "The service address must use HTTPS (HTTP only for this computer)."
 setup.badKey:
   zh: "服务公钥无效，应为 44 个字符的 Base64。"
   en: "Invalid public key. It should be 44 Base64 characters."
@@ -323,6 +338,19 @@ settings.sync:
 settings.syncNow:
   zh: "立即同步"
   en: "Sync now"
+# Windows: the startup choices, both off until the user turns them on
+settings.launchAtLogin:
+  zh: "登录 Windows 时启动"
+  en: "Start when I sign in to Windows"
+settings.launchAtLoginFailed:
+  zh: "无法更改启动设置：%{message}"
+  en: "Couldn't change the startup setting: %{message}"
+settings.restoreConnection:
+  zh: "启动时恢复连接"
+  en: "Restore connection at start"
+settings.restoreConnectionHint:
+  zh: "若上次退出时处于连接状态，Dingo 启动后会自动重新连接。"
+  en: "If Dingo was connected when it last exited, it reconnects when it starts."
 settings.version:
   zh: "版本"
   en: "Version"

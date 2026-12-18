@@ -4,6 +4,8 @@ import { t } from "nsh/i18n";
 import { ready, refresh, snapshot } from "./src/client";
 import { Flow } from "./src/flow/Flow";
 import { initLanguage, languageReady } from "./src/language";
+import { setupWindowsLifecycle } from "./src/lifecycle";
+import { IS_WINDOWS } from "./src/platform";
 import { Settings } from "./src/Settings";
 import { setupTray, TrayPanel } from "./src/tray";
 import { ConnectSwitch, elapsedText, StatusLight, tunnel, useClock } from "./src/ui/connection";
@@ -27,6 +29,8 @@ let home: Page = "overview";
 
 /** The light surface the flow page draws on; the toolbar above it matches. */
 const FLOW_SURFACE = "#F6F6F8";
+/** The dark glass: on Windows nearly opaque, as Windows 10 has no material behind it and Windows 11's is lighter. */
+const GLASS_SURFACE = IS_WINDOWS ? "rgba(30,27,31,0.94)" : GLASS.surface;
 
 /** Overview, settings and login: a compact panel. The flow page: a wide one that fits its graph. */
 const COMPACT = { size: { width: 380, height: 490 }, min: { width: 360, height: 460 }, max: { width: 520, height: 780 } };
@@ -95,8 +99,11 @@ function Root() {
     });
   });
 
-  // The menu bar item lives as long as the app does.
+  // The menu bar item (Windows: the notification area icon) lives as long as the app does.
   effect(() => untracked(() => setupTray(showWindow, openSettings)));
+
+  // Windows: the app lives in the tray; only an explicit quit ends it, disconnecting first.
+  if (IS_WINDOWS) effect(() => untracked(() => setupWindowsLifecycle()));
 
   // Setup links, at launch or while the app runs: they open the setup page to be confirmed, never applied as they come.
   effect(() => untracked(() => listenForLinks(showWindow)));
@@ -108,7 +115,7 @@ function Root() {
     return untracked(() => startAutoUpdate());
   });
 
-  // Dock icon clicked while the window is hidden.
+  // Dock icon clicked while the window is hidden (Windows: Dingo launched again while it runs).
   cleanup(Application.on("reopen", showWindow));
 
   // Signing out lands on the login page; the next sign-in starts at the overview.
@@ -152,7 +159,7 @@ function Root() {
   });
 
   return (
-    <View class="flex-1" style={{ backgroundColor: wide() ? FLOW_SURFACE : GLASS.surface }}>
+    <View class="flex-1" style={{ backgroundColor: wide() ? FLOW_SURFACE : GLASS_SURFACE }}>
       <Toolbar
         surface={wide() ? "paper" : "glass"}
         page={mainPage()}
@@ -161,6 +168,7 @@ function Root() {
         onBack={view() === "settings" ? back : setupBack() ? closeSetup : undefined}
         title={view() === "settings" ? t("settings.title") : setupBack() ? t("setup.title") : undefined}
         trailing={wide() ? <FlowStatus /> : undefined}
+        maximizable={wide()}
       />
       <UpdateNotice surface={wide() ? "paper" : "glass"} />
       <View class="flex-1">
@@ -252,7 +260,7 @@ mount(() => (
     <Window
       id="main"
       title="Dingo"
-      titleBar={{ style: "hidden", height: TOOLBAR_HEIGHT }}
+      titleBar={IS_WINDOWS ? { style: "hidden", height: TOOLBAR_HEIGHT, controls: "app" } : { style: "hidden", height: TOOLBAR_HEIGHT }}
       backdrop="hud"
       defaultSize={COMPACT.size}
       minSize={COMPACT.min}
@@ -260,6 +268,7 @@ mount(() => (
       maximizable={false}
       restoreBounds
       closeOnPress={false}
+      // Closing hides the window (Windows: to the notification area); Dingo keeps running until it is quit.
       onClosePress={() => Window.get("main")?.hide()}
     >
       {Root}

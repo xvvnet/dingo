@@ -1,9 +1,10 @@
-// The menu bar item and its panel.
+// The menu bar item and its panel (on Windows: the notification area icon and its panel).
 //
-// The icon carries the live rates beside it. A primary click opens the panel, a small
-// borderless window set under the icon: connect switch, live rate, this week by hour or this
-// month by day, totals, and the window actions. A secondary click opens the plain menu, which
-// also turns the desktop month (desktop.tsx) on or off.
+// The icon carries the live rates beside it (Windows shows the icon alone: its tooltip carries them).
+// A primary click opens the panel, a small borderless window set under the icon (above it, over a
+// taskbar at the bottom): connect switch, live rate, this week by hour or this month by day, totals,
+// and the window actions. A secondary click opens the plain menu, which on the Mac also turns the
+// desktop month (desktop.tsx) on or off; Windows has no desktop month.
 
 import { Canvas, computed, effect, Path2D, signal, Text, token, untracked, View, type Bounds } from "nsh";
 import { Button, Switch } from "nsh/base";
@@ -13,6 +14,7 @@ import { formatBytes, formatDuration, formatRate, monthDay, monthName, stateText
 import { hourly, monthGrid, rates, series, totals, weekGrid, type MonthGrid, type WeekGrid } from "./telemetry";
 import { DesktopCalendar, desktopCalendarOn, EMBER, EMPTY_CELL, FUTURE_EDGE, heat, loadDesktopCalendar, ramp, setDesktopCalendar } from "./desktop";
 import { buildTrayMenu, trayAction, trayIcon, trayTitle, trayTooltip } from "./trayMenu";
+import { IS_WINDOWS, shortcutLabel } from "./platform";
 
 const AMBER = "#FFC25E";
 const GREEN = "#3BD671";
@@ -42,27 +44,68 @@ interface Anchor {
   y: number;
 }
 
-/** Where the panel's top left goes: centered under the icon, kept inside the display's usable area. */
-export function placePanel(icon: Bounds | null, screens: readonly { bounds: Bounds; visibleBounds: Bounds; primary: boolean }[]): Anchor {
+type Screen = { bounds: Bounds; visibleBounds: Bounds; primary: boolean };
+
+function homeOf(icon: Bounds | null, screens: readonly Screen[]): Screen | undefined {
   const centerX = icon ? icon.origin.x + icon.size.width / 2 : null;
-  const home =
-    (centerX !== null &&
-      screens.find((d) => centerX >= d.bounds.origin.x && centerX < d.bounds.origin.x + d.bounds.size.width)) ||
+  const centerY = icon ? icon.origin.y + icon.size.height / 2 : null;
+  const inside = (d: Screen) =>
+    centerX !== null && centerX >= d.bounds.origin.x && centerX < d.bounds.origin.x + d.bounds.size.width &&
+    (centerY === null || (centerY >= d.bounds.origin.y && centerY < d.bounds.origin.y + d.bounds.size.height));
+  return (
+    screens.find(inside) ||
+    (centerX !== null && screens.find((d) => centerX >= d.bounds.origin.x && centerX < d.bounds.origin.x + d.bounds.size.width)) ||
     screens.find((d) => d.primary) ||
-    screens[0];
-  if (!home) return { x: icon ? Math.max(EDGE, (centerX ?? 0) - PANEL_WIDTH / 2) : EDGE, y: icon ? icon.origin.y + icon.size.height + 4 : 30 };
+    screens[0]
+  );
+}
+
+/**
+ * Whether the panel opens above the icon: an icon in the lower half of its display (Windows' taskbar at the
+ * bottom). Where the system does not say where the icon is, the Mac's menu bar is at the top and Windows'
+ * taskbar is taken to be where the display's usable area stops short of its edge (the bottom by default).
+ */
+export function panelOpensAbove(icon: Bounds | null, home: Screen | undefined, windows = IS_WINDOWS): boolean {
+  if (!windows) return false;
+  if (!home) return true;
+  const display = home.bounds;
+  if (icon) return icon.origin.y + icon.size.height / 2 > display.origin.y + display.size.height / 2;
+  const area = home.visibleBounds;
+  return area.origin.y <= display.origin.y;
+}
+
+/**
+ * Where the panel's top left goes: centered under the icon (on Windows above it, over a bottom taskbar),
+ * kept inside the display's usable area. `height` is the panel's, for placing it above.
+ */
+export function placePanel(icon: Bounds | null, screens: readonly Screen[], height: number = PANEL_HEIGHT.full, windows = IS_WINDOWS): Anchor {
+  const centerX = icon ? icon.origin.x + icon.size.width / 2 : null;
+  const home = homeOf(icon, screens);
+  const above = panelOpensAbove(icon, home, windows);
+  if (!home) {
+    const x = icon ? Math.max(EDGE, (centerX ?? 0) - PANEL_WIDTH / 2) : EDGE;
+    if (above) return { x: Math.round(x), y: Math.round(Math.max(EDGE, icon ? icon.origin.y - height - 4 : EDGE)) };
+    return { x, y: icon ? icon.origin.y + icon.size.height + 4 : 30 };
+  }
   const area = home.visibleBounds;
   const left = area.origin.x + EDGE;
   const right = area.origin.x + area.size.width - PANEL_WIDTH - EDGE;
   const wanted = centerX === null ? right : centerX - PANEL_WIDTH / 2;
   const x = Math.max(left, Math.min(Math.max(left, right), wanted));
+  if (above) {
+    const top = area.origin.y + EDGE;
+    const bottom = area.origin.y + area.size.height - height - EDGE;
+    const wantedY = icon ? Math.min(icon.origin.y - height - 4, bottom) : bottom;
+    return { x: Math.round(x), y: Math.round(Math.max(top, wantedY)) };
+  }
   const y = Math.max(area.origin.y + 4, icon ? icon.origin.y + icon.size.height + 4 : area.origin.y + 4);
   return { x: Math.round(x), y: Math.round(y) };
 }
 
 // ── State shared by the tray item and the panel ────────────────────────────────
 
-const panel = signal<{ open: boolean; at: Anchor }>({ open: false, at: { x: 0, y: 0 } });
+/** `above`: placed above the icon, so a change of height moves its top to keep its bottom. */
+const panel = signal<{ open: boolean; at: Anchor; above: boolean }>({ open: false, at: { x: 0, y: 0 }, above: false });
 let actions = { showWindow: () => {}, openSettings: () => {} };
 /** When the panel last closed: a click on the icon that closed it by blur must not reopen it. */
 let closedAt = 0;
@@ -86,7 +129,13 @@ export function togglePanel(icon: Bounds | null): void {
   }
   // The click that blurred the panel closed it already: that click must not open it again.
   if (Date.now() - closedAt < REOPEN_GUARD_MS) return;
-  panel.set({ open: true, at: placePanel(icon, untracked(displays)) });
+  openPanel(icon);
+}
+
+function openPanel(icon: Bounds | null): void {
+  const screens = untracked(displays);
+  const height = PANEL_HEIGHT[modeOf(untracked(snapshot))];
+  panel.set({ open: true, at: placePanel(icon, screens, height), above: panelOpensAbove(icon, homeOf(icon, screens)) });
 }
 
 /** A click on the desktop month: the panel opens at this month. */
@@ -96,7 +145,7 @@ export function openMonth(): void {
   hovered.set(null);
   if (untracked(panel).open) return;
   if (Date.now() - closedAt < REOPEN_GUARD_MS) return;
-  panel.set({ open: true, at: placePanel(iconAt, untracked(displays)) });
+  openPanel(iconAt);
 }
 
 /** Installs the tray item and returns its cleanup. A no-op where there is no tray. */
@@ -104,31 +153,33 @@ export function setupTray(showWindow: () => void, openSettings: () => void): () 
   if (!isAvailable) return () => {};
   actions = { showWindow, openSettings };
   let disposed = false;
-  loadDesktopCalendar();
+  // No desktop month on Windows.
+  if (!IS_WINDOWS) loadDesktopCalendar();
 
   effect(() => {
     if (disposed) return;
     const s = snapshot();
     const isBusy = busy();
     const r = rates();
-    const calendar = desktopCalendarOn();
+    const calendar = IS_WINDOWS ? false : desktopCalendarOn();
     try {
       Tray.set({
         icon: trayIcon(s.state),
         tooltip: trayTooltip(s, r),
-        title: trayTitle(s, r),
+        // Windows' notification area shows the icon alone: the tooltip carries the rates there.
+        title: IS_WINDOWS ? undefined : trayTitle(s, r),
         titlePlacement: "right",
         menu: buildTrayMenu(s, {
           busy: isBusy,
           showWindow,
           openSettings,
           toggle: () => void toggle(),
-          desktopCalendar: { shown: calendar, toggle: () => setDesktopCalendar(!calendar) },
+          desktopCalendar: IS_WINDOWS ? undefined : { shown: calendar, toggle: () => setDesktopCalendar(!calendar) },
         }),
         onClick: (event: TrayClickEvent) => togglePanel(event.bounds),
       });
     } catch (error) {
-      console.warn("Dingo: the menu bar item could not be set", error);
+      console.warn("Dingo: the tray icon could not be set", error);
     }
   });
 
@@ -152,7 +203,9 @@ export function TrayPanel() {
   const height = computed(() => PANEL_HEIGHT[modeOf(snapshot())]);
   return (
     <>
-    <DesktopCalendar open={openMonth} />
+    <If when={!IS_WINDOWS}>
+      <DesktopCalendar open={openMonth} />
+    </If>
     <Window
       id="tray-panel"
       title="Dingo"
@@ -191,15 +244,21 @@ function PanelContent() {
   effect(() => {
     const next = PANEL_HEIGHT[mode()];
     if (next === applied) return;
+    const grown = next - applied;
     applied = next;
-    untracked(() => win.setBounds({ size: { width: PANEL_WIDTH, height: next } }));
+    untracked(() => {
+      // Above the icon the panel keeps its bottom edge where it was: it grows and shrinks upward.
+      const state = win.state();
+      const origin = panel().above && state ? { x: state.bounds.origin.x, y: Math.max(0, state.bounds.origin.y - grown) } : undefined;
+      win.setBounds({ origin, size: { width: PANEL_WIDTH, height: next } });
+    });
   });
 
   return (
     <View
       testID="tray-panel"
       class="rounded-[14px] overflow-hidden border border-border"
-      style={{ width: PANEL_WIDTH, height: PANEL_HEIGHT[mode()] }}
+      style={{ width: PANEL_WIDTH, height: PANEL_HEIGHT[mode()], backgroundColor: IS_WINDOWS ? token("popover") : undefined }}
       macos={{ backdrop: { material: "popover", blending: "behindWindow", state: "active" } }}
     >
       <View class="pt-3 pb-1.5">
@@ -636,7 +695,7 @@ function Actions() {
       <Row
         testID="tray-settings"
         label={tr("tray.menu.settings")}
-        hint="⌘,"
+        hint={shortcutLabel(",")}
         onPress={() => {
           closePanel();
           actions.openSettings();

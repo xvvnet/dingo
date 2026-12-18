@@ -5,16 +5,20 @@
 // invents a source: without one configured, the UI says so.
 //
 // An update is the whole signed app (native shell and UI together), so there is one
-// path for everything. Settings can check by hand. Besides that `startAutoUpdate`
+// path for everything. On Windows, Dingo lives under Program Files with a service, so NSH can only check and verify:
+// the signed Windows archive (`.zip`) is fetched and installed by native (`Dingo.windowsUpdate`), through the same
+// states below. Settings can check by hand. Besides that `startAutoUpdate`
 // checks quietly after launch and then every few hours, and downloads a release it
 // finds in the background; only the restart that installs it waits for the user's
 // yes, because restarting stops the VPN. Every step goes through the one `state`,
 // and nothing starts while another step is running.
 
-import { appInfo, openUrl, signal, untracked } from "nsh";
+import { appInfo, openUrl, platform, signal, untracked } from "nsh";
+import { Dingo } from "dingo-native";
 import { t } from "nsh/i18n";
 import { checkForUpdate, downloadUpdate, installAndRestart, shellInfo, type AppUpdate } from "nsh/updater";
 import { currentLanguage } from "./language";
+import { quitApp } from "./lifecycle";
 
 export type UpdateState =
   | { kind: "idle" }
@@ -77,6 +81,31 @@ export function updateErrorText(u: Extract<UpdateState, { kind: "error" }>): str
   }
 }
 
+/**
+ * Whether this is a signed Windows release that native installs: NSH's signed check found a `.zip` archive on Windows.
+ * NSH says `canInstall: false` there because Program Files is only writable by the system, so it must not decide.
+ */
+function isWindowsPackage(update: AppUpdate): boolean {
+  return platform.os === "windows" && /\.zip(?:[?#].*)?$/i.test(update.url);
+}
+
+/** What the UI is offered: a Windows release native installs counts as installable (download, then restart). */
+function offered(update: AppUpdate): AppUpdate {
+  return isWindowsPackage(update) && !update.canInstall ? { ...update, canInstall: true } : update;
+}
+
+/** Runs one step of the Windows update in native; rejects with its words when it says it failed. */
+async function windowsStep(action: "download" | "install"): Promise<void> {
+  const reply = await Dingo.windowsUpdate(action);
+  let result: { ok?: boolean; error?: string } | null = null;
+  try {
+    result = JSON.parse(reply) as { ok?: boolean; error?: string } | null;
+  } catch {
+    // An answer that is not JSON is a failure all the same.
+  }
+  if (!result || result.ok !== true) throw new Error(typeof result?.error === "string" ? result.error : "");
+}
+
 function busyNow(): boolean {
   const kind = state().kind;
   return kind === "checking" || kind === "downloading" || kind === "installing";
@@ -93,7 +122,7 @@ export async function checkUpdate(): Promise<void> {
   state.set({ kind: "checking" });
   try {
     const update = await checkForUpdate({ locale: untracked(currentLanguage) === "zh" ? "zh-CN" : "en" });
-    state.set(update ? { kind: "available", update } : { kind: "latest", version: currentVersion() });
+    state.set(update ? { kind: "available", update: offered(update) } : { kind: "latest", version: currentVersion() });
   } catch (error) {
     state.set(failed("check", error));
   }
@@ -111,9 +140,13 @@ export async function downloadFoundUpdate(): Promise<void> {
   }
   state.set({ kind: "downloading", update, received: 0, total: null });
   try {
-    await downloadUpdate((progress) => {
-      state.set({ kind: "downloading", update, received: progress.received, total: progress.total ?? null });
-    });
+    if (isWindowsPackage(update)) {
+      await windowsStep("download");
+    } else {
+      await downloadUpdate((progress) => {
+        state.set({ kind: "downloading", update, received: progress.received, total: progress.total ?? null });
+      });
+    }
     state.set({ kind: "downloaded", update });
   } catch (error) {
     state.set(failed("download", error));
@@ -126,7 +159,13 @@ export async function installDownloadedUpdate(): Promise<void> {
   if (now.kind !== "downloaded") return;
   state.set({ kind: "installing", update: now.update });
   try {
-    await installAndRestart();
+    if (isWindowsPackage(now.update)) {
+      // The installer takes over; Dingo then leaves the way it always does (disconnecting first), and this run ends.
+      await windowsStep("install");
+      await quitApp();
+    } else {
+      await installAndRestart();
+    }
   } catch (error) {
     state.set(failed("install", error));
   }
@@ -166,6 +205,7 @@ async function fetchUpdate(quiet: boolean): Promise<void> {
     state.set({ kind: "latest", version: currentVersion() });
     return;
   }
+  update = offered(update);
   state.set({ kind: "available", update });
   if (update.canInstall && isRelease(update.version)) await downloadFoundUpdate();
 }

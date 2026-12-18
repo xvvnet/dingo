@@ -1,4 +1,5 @@
-// The menu bar menu as plain data: pure, so tests can read it without a tray.
+// The tray's menu, tooltip, title and icon as plain data: pure, so tests can read them without a tray.
+// The Mac's is the menu bar item; Windows' the notification area icon.
 
 import type { ImageAsset } from "nsh";
 import type { MenuItem, TrayTitleRun } from "nsh/desktop";
@@ -7,7 +8,12 @@ import connected from "./assets/tray-on.svg";
 import failed from "./assets/tray-error.svg";
 import idle from "./assets/tray-idle.svg";
 import moving from "./assets/tray-busy.svg";
+import winConnected from "./assets/tray-win-on.svg";
+import winFailed from "./assets/tray-win-error.svg";
+import winIdle from "./assets/tray-win-idle.svg";
+import winMoving from "./assets/tray-win-busy.svg";
 import { formatBytes, formatRate, shortRate, stateText, tr, truncate } from "./format";
+import { IS_WINDOWS } from "./platform";
 
 export interface TrayActions {
   busy: boolean;
@@ -44,12 +50,19 @@ export interface TrayRates {
   down: number;
 }
 
+/** Windows cuts a notification area tooltip at 127 characters. */
+export const TOOLTIP_MAX = 127;
+
+/** The tooltip: the state, and while connected the live rates (Windows' icon shows no title, so they live here). */
 export function trayTooltip(s: Snapshot, rates?: TrayRates, locale?: string): string {
   if (!s.configured) return tr("tray.status", { state: tr("tray.notConfigured", undefined, locale) }, locale);
   const state = stateText(s.state, locale);
-  return rates && s.state === "connected"
-    ? tr("tray.tooltip.rates", { state, down: formatRate(rates.down), up: formatRate(rates.up) }, locale)
-    : tr("tray.status", { state }, locale);
+  const text =
+    rates && s.state === "connected"
+      ? tr("tray.tooltip.rates", { state, down: formatRate(rates.down), up: formatRate(rates.up) }, locale)
+      : tr("tray.status", { state }, locale);
+  const chars = Array.from(text);
+  return chars.length <= TOOLTIP_MAX ? text : `${chars.slice(0, TOOLTIP_MAX - 1).join("")}…`;
 }
 
 /** Figure space: as wide as a digit, so the rates keep the item's width steady. */
@@ -94,17 +107,20 @@ export function buildTrayMenu(s: Snapshot, a: TrayActions, locale?: string): Men
   return items.filter((item): item is MenuItem => item !== false);
 }
 
-/** The menu bar icon: the Dingo head, whose look says the state (SVG, so macOS tints it as a template). */
-export function trayIcon(state: Snapshot["state"]): ImageAsset {
+/**
+ * The tray icon: the Dingo head, whose look says the state. On the Mac a black SVG that macOS tints as a
+ * template; Windows keeps an SVG's colors, so its set is drawn in colors that read on light and dark taskbars.
+ */
+export function trayIcon(state: Snapshot["state"], windows = IS_WINDOWS): ImageAsset {
   switch (state) {
     case "connected":
-      return connected;
+      return windows ? winConnected : connected;
     case "connecting":
     case "disconnecting":
-      return moving;
+      return windows ? winMoving : moving;
     case "error":
-      return failed;
+      return windows ? winFailed : failed;
     default:
-      return idle;
+      return windows ? winIdle : idle;
   }
 }

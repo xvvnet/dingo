@@ -5,6 +5,7 @@
   "id": "net.xvv.dingo",
   "version": "1.5.0",
   "build": 11,
+  "singleInstance": true,
   "schemes": ["dingo"],
   "dependencies": {
     "dingo-native": {
