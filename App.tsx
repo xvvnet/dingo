@@ -4,7 +4,7 @@ import { t } from "nsh/i18n";
 import { ready, refresh, snapshot } from "./src/client";
 import { Flow } from "./src/flow/Flow";
 import { initLanguage, languageReady } from "./src/language";
-import { setupWindowsLifecycle } from "./src/lifecycle";
+import { quitMenuItem, setupWindowsLifecycle } from "./src/lifecycle";
 import { IS_WINDOWS } from "./src/platform";
 import { Settings } from "./src/Settings";
 import { setupTray, TrayPanel } from "./src/tray";
@@ -226,7 +226,7 @@ function applicationMenu() {
         { role: "hideOthers" },
         { role: "showAll" },
         { type: "separator" },
-        { role: "quit" },
+        quitMenuItem(),
       ],
     },
     {

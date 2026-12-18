@@ -5,7 +5,8 @@
 // exited. The Mac client keeps its own lifecycle and has neither.
 
 import { effect, signal, Storage } from "nsh";
-import { Application } from "nsh/desktop";
+import { Application, type MenuItem } from "nsh/desktop";
+import { IS_WINDOWS } from "./platform";
 import { disconnectForQuit, ready, snapshot, toggle } from "./client";
 
 /** Storage keys: the user's restore choice, and whether the tunnel was up when Dingo last ran. */
@@ -40,6 +41,16 @@ export async function quitApp(timeoutMs?: number): Promise<void> {
   } finally {
     Application.quit();
   }
+}
+
+/**
+ * The app menu's Quit. The Mac's is the `quit` role with its own Cmd+Q. On Windows NSH gives that role Alt+F4, the
+ * window's close key, so Alt+F4 would quit (and disconnect) instead of hiding the window to the tray. An item of our
+ * own is not enough there: with no `quit` role in the menu NSH adds one, Alt+F4 included. So the role stays, with a
+ * key of its own; it asks to quit as the system does, and the quit request listener quits through `quitApp`.
+ */
+export function quitMenuItem(windows = IS_WINDOWS): MenuItem {
+  return windows ? { role: "quit", shortcut: "ctrl+q" } : { role: "quit" };
 }
 
 // ── Starting with Windows ─────────────────────────────────────────────────────

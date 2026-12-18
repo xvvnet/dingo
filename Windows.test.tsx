@@ -7,7 +7,7 @@ import { describe, expect, open, test } from "nsh/test";
 import { shortcutLabel } from "./src/platform";
 import { PANEL_HEIGHT, panelOpensAbove, placePanel } from "./src/tray";
 import { buildTrayMenu, TOOLTIP_MAX, trayIcon, trayTooltip } from "./src/trayMenu";
-import { RESTORE_KEY, WAS_CONNECTED_KEY } from "./src/lifecycle";
+import { quitMenuItem, RESTORE_KEY, WAS_CONNECTED_KEY } from "./src/lifecycle";
 
 const MB = 1048576;
 
@@ -194,6 +194,33 @@ describe("Windows: the window", () => {
     await app.waitUntil(() => app.quit());
     expect(sys.log).toContain("disconnect");
     expect(sys.wire.state).toBe("disconnected");
+  });
+
+  test("Alt+F4 is the window's close, not a quit: the app stays, still connected", async () => {
+    const { app, sys } = await openWindows({ state: "connected", connectedAt: Date.now() });
+    await app.keyboard.press("alt+f4");
+    await app.wait(1000);
+    expect(app.quit()).toBe(false);
+    expect(sys.log).not.toContain("disconnect");
+    expect(sys.wire.state).toBe("connected");
+    // The close it stands for hides the window to the tray, as the caption button does.
+    await app.window("main").pressClose();
+    expect(app.window("main").state()?.visible ?? false).toBe(false);
+    expect(app.quit()).toBe(false);
+    expect(sys.wire.state).toBe("connected");
+  });
+
+  test("Ctrl+Q, the menu's own Quit key on Windows, quits: disconnects first, then exits", async () => {
+    const { app, sys } = await openWindows({ state: "connected", connectedAt: Date.now() });
+    await app.keyboard.press("ctrl+q");
+    await app.waitUntil(() => app.quit());
+    expect(sys.log).toContain("disconnect");
+    expect(sys.wire.state).toBe("disconnected");
+  });
+
+  test("the menu's Quit keeps the quit role off Alt+F4 on Windows; the Mac keeps its own key", () => {
+    expect(quitMenuItem(true)).toEqual({ role: "quit", shortcut: "ctrl+q" });
+    expect(quitMenuItem(false)).toEqual({ role: "quit" });
   });
 
   test("quitting while disconnected exits without a request", async () => {
