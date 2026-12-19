@@ -1,0 +1,130 @@
+diff --git a/core/rust/meow-ios-ffi/src/tun2socks.rs b/core/rust/meow-ios-ffi/src/tun2socks.rs
+--- a/core/rust/meow-ios-ffi/src/tun2socks.rs
++++ b/core/rust/meow-ios-ffi/src/tun2socks.rs
+@@ -329,20 +329,16 @@
+     TCP_IDLE_TTL_MS.load(Ordering::Relaxed)
+ }
+
+-// Live-UDP-session cap. This is NOT merely a burst/dispatch-window cap: the
+-// `udp_sem` permit acquired when a **new source socket** opens an ASSOCIATE
+-// is moved into the per-source reply-reader task (see
+-// `spawn_socks5_udp_reply_reader`) and held until that task exits, so the
+-// permit population equals the live ASSOCIATE population. Subsequent
+-// datagrams from a source that already has a session take no permit —
+-// destinations are multiplexed on that one control TCP. 512 live
+-// ASSOCIATEs * (session + 4 KiB reader buffer) fits the ~50 MB NE jetsam
+-// budget; once full, new *sources* are dropped (UDP is lossy) rather than
+-// evicting working ones.
+ const TCP_ACTIVE_CAP: usize = 256;
+ static TCP_CAP_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
++// One permit per source socket, held through the reply reader's lifetime.
+ const UDP_BURST_CAP: usize = 256;
++
++// Each follow-up task retains a datagram. Match the lwIP UDP queue depth
++// per path so stalled negotiations cannot consume the live send budget.
++const UDP_DISPATCH_CAP: usize = 128;
++static UDP_DISPATCH_DROP_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+ // In-TUN UDP/53 handler fan-out cap. Each UDP/53 packet spawns an async
+ // task that may block on a real DNS round-trip (forward_dns_to_upstream
+@@ -1101,6 +1097,8 @@
+     let udp_reply_tx_accept = udp_reply_tx.clone();
+     let udp_nat_accept = udp_nat.clone();
+     let udp_sem_accept = udp_sem.clone();
++    let udp_wait_slots = Arc::new(Semaphore::new(UDP_DISPATCH_CAP));
++    let udp_send_slots = Arc::new(Semaphore::new(UDP_DISPATCH_CAP));
+     let dns_sem_accept = dns_sem.clone();
+     let engine_handle_for_udp = crate::get_engine_runtime().handle().clone();
+     let udp_accept_handle = tokio::spawn(async move {
+@@ -1138,15 +1136,23 @@
+             } else {
+                 match udp_nat_accept.lookup(src) {
+                     UdpLookup::Live(session) => {
++                        let Some(slot) = udp_dispatch_slot(&udp_send_slots) else {
++                            continue;
++                        };
+                         let nat = udp_nat_accept.clone();
+                         engine_handle_for_udp.spawn(async move {
++                            let _slot = slot;
+                             dispatch_udp_on_session(session, payload, src, dst, Some(&nat)).await;
+                         });
+                         continue;
+                     }
+                     UdpLookup::Opening(wait) => {
++                        let Some(slot) = udp_dispatch_slot(&udp_wait_slots) else {
++                            continue;
++                        };
+                         let nat = udp_nat_accept.clone();
+                         engine_handle_for_udp.spawn(async move {
++                            let _slot = slot;
+                             dispatch_udp_wait(nat, wait, payload, src, dst).await;
+                         });
+                         continue;
+@@ -1682,6 +1688,17 @@
+     dispatch_udp_on_session(session, payload, src, dst, Some(&nat)).await;
+ }
+
++fn udp_dispatch_slot(slots: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
++    let permit = slots.clone().try_acquire_owned().ok();
++    if permit.is_none() {
++        warn_capped(
++            &UDP_DISPATCH_DROP_LOG_LAST_MS,
++            "tun2socks: UDP dispatch saturated, dropping datagram",
++        );
++    }
++    permit
++}
++
+ async fn dispatch_udp_wait(
+     nat: UdpNat,
+     mut wait: watch::Receiver<bool>,
+@@ -1762,12 +1779,15 @@
+ }
+
+ async fn open_socks5_udp_session(mixed_addr: SocketAddr) -> io::Result<Arc<Socks5UdpSession>> {
+-    let mut control =
+-        tokio::time::timeout(UDP_ASSOCIATE_DIAL_TIMEOUT, TcpStream::connect(mixed_addr))
+-            .await
+-            .map_err(|_| {
+-                io::Error::new(io::ErrorKind::TimedOut, "UDP ASSOCIATE connect timed out")
+-            })??;
++    // connect() can succeed into the backlog while the mixed listener
++    // waits for a free connection slot. Bound negotiation and reply too.
++    tokio::time::timeout(UDP_ASSOCIATE_DIAL_TIMEOUT, negotiate_udp_session(mixed_addr))
++        .await
++        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP ASSOCIATE timed out"))?
++}
++
++async fn negotiate_udp_session(mixed_addr: SocketAddr) -> io::Result<Arc<Socks5UdpSession>> {
++    let mut control = TcpStream::connect(mixed_addr).await?;
+     socks5_negotiate(&mut control).await?;
+     control
+         .write_all(&[
+@@ -2613,6 +2633,26 @@
+         }
+     }
+
++    #[tokio::test]
++    async fn udp_associate_deadline_includes_reply() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let open = tokio::spawn(open_socks5_udp_session(addr));
++        let (mut peer, _) = listener.accept().await.unwrap();
++        peer.read_exact(&mut [0u8; 3]).await.unwrap();
++        peer.write_all(&[5, 0]).await.unwrap();
++        peer.read_exact(&mut [0u8; 10]).await.unwrap();
++
++        // Keep the socket open without returning an ASSOCIATE reply.
++        tokio::time::pause();
++        tokio::time::advance(UDP_ASSOCIATE_DIAL_TIMEOUT).await;
++        let result = tokio::time::timeout(UDP_ASSOCIATE_DIAL_TIMEOUT, open)
++            .await
++            .expect("stuck waiting for ASSOCIATE")
++            .unwrap();
++        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
++    }
++
+     #[test]
+     fn udp_nat_lookup_shares_one_open_per_source() {
+         let nat = UdpNat::new();
