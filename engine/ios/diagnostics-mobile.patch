@@ -1,5 +1,5 @@
 diff --git a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
-index 85160ca..327896b 100644
+index 85160ca..cb89067 100644
 --- a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
 +++ b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
 @@ -74,22 +74,17 @@ const MAX_ROUTE_LABEL_CHARS: usize = 64;
@@ -228,7 +228,7 @@ index 85160ca..327896b 100644
  
          // 3. Active sampling (> 128 active connections + pending closed) -> reports true activeTcp, reserves closed slots, signals partial!
          let mut many_active = Vec::new();
-@@ -4043,4 +3985,199 @@ mod tests {
+@@ -4043,4 +3985,202 @@ mod tests {
          assert_eq!(snap.flows.len(), FLOW_MAX_ROWS_PER_CALL);
          assert_eq!(snap.flows[0].domain, "seq-2199.example.com");
      }
@@ -391,15 +391,18 @@ index 85160ca..327896b 100644
 +        tunnel3.set_connection_notes(true);
 +        spawn_flow_sampler(&tunnel3);
 +        rt.block_on(async {
-+            for i in 0..RECENTLY_CLOSED_CAPACITY {
-+                let g = ConnectionGuard::track(
-+                    tunnel3.statistics(),
-+                    Metadata { network: Network::Tcp, host: format!("tcp-wrap-{i}.example.test"), ..Metadata::default() },
-+                    "MATCH".into(),
-+                    "".into(),
-+                    vec![Arc::<str>::from("DIRECT")].into_iter().collect(),
-+                );
-+                drop(g);
++            for i in 0..=RECENTLY_CLOSED_CAPACITY {
++                ConnNotes::scope(tunnel3.inner().connection_notes(), async {
++                    let g = ConnectionGuard::track(
++                        tunnel3.statistics(),
++                        Metadata { network: Network::Tcp, host: format!("tcp-wrap-{i}.example.test").into(), ..Metadata::default() },
++                        "MATCH".into(),
++                        "".into(),
++                        vec![Arc::<str>::from("DIRECT")].into_iter().collect(),
++                    );
++                    drop(g);
++                })
++                .await;
 +            }
 +        });
 +        let tcp_wrap = flow_collector().lock().collect_snapshot(Some(&tunnel3));
