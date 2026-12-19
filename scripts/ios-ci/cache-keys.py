@@ -11,11 +11,13 @@ import sys
 
 
 ENGINE_PATHS = (
+    "LICENSE",
     "engine/pin.env",
     "engine/patches",
     "engine/diagnostics.rs",
     "engine/ios",
     "scripts/build-ios-engine.sh",
+    "scripts/notices.py",
     ".github/actions/ios-cache/action.yml",
     "scripts/ios-ci/cache-keys.py",
 )

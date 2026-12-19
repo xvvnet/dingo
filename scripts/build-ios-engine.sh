@@ -7,8 +7,8 @@
 # Preserves desktop `target/engine/` and desktop engine cache inputs untouched.
 #
 # Outputs (relative to project root):
-#   target/ios/engine/iphoneos/{libmeow_core.a,meow_core.h,link-flags.txt}
-#   target/ios/engine/iphonesimulator/{libmeow_core.a,meow_core.h,link-flags.txt}
+#   target/ios/engine/iphoneos/{libmeow_core.a,meow_core.h,link-flags.txt,notices.txt}
+#   target/ios/engine/iphonesimulator/{libmeow_core.a,meow_core.h,link-flags.txt,notices.txt}
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -490,6 +490,7 @@ build_one_sdk() {
     refuse_if_symlink "$out_dir/libmeow_core.a"
     refuse_if_symlink "$out_dir/meow_core.h"
     refuse_if_symlink "$out_dir/link-flags.txt"
+    refuse_if_symlink "$out_dir/notices.txt"
 
     echo "==> Building meow-ios-ffi staticlib ($rust_target, $sdk >= $MIN_IOS)"
     local build_log
@@ -575,6 +576,25 @@ build_one_sdk() {
         mv "$tmp_flags" "$out_dir/link-flags.txt"
     fi
 
+    local tmp_notices="$out_dir/notices.txt.tmp.$$"
+    python3 "$ROOT/scripts/notices.py" ios-engine \
+        --target "$rust_target" \
+        --engine-dir "$CRATE_DIR" > "$tmp_notices" || {
+        rm -f "$tmp_notices"
+        echo "error: failed to generate iOS engine notices ($rust_target)" >&2
+        exit 1
+    }
+    if [[ ! -s "$tmp_notices" ]]; then
+        rm -f "$tmp_notices"
+        echo "error: generated iOS engine notices are empty ($rust_target)" >&2
+        exit 1
+    fi
+    if [[ -f "$out_dir/notices.txt" ]] && cmp -s "$tmp_notices" "$out_dir/notices.txt"; then
+        rm -f "$tmp_notices"
+    else
+        mv "$tmp_notices" "$out_dir/notices.txt"
+    fi
+
     # Verify arm64 slice, Mach-O LC_BUILD_VERSION platform, and required exported symbols.
     local arch_info
     arch_info="$(xcrun lipo -info "$out_dir/libmeow_core.a")"
@@ -633,8 +653,9 @@ PY
 
     echo "==> Built iOS engine artifacts ($sdk / $rust_target):"
     echo "    lib:   $out_dir/libmeow_core.a ($(du -h "$out_dir/libmeow_core.a" | awk '{print $1}'), arm64, $expected_platform)"
-    echo "    hdr:   $out_dir/meow_core.h"
-    echo "    flags: $out_dir/link-flags.txt -> $(cat "$out_dir/link-flags.txt")"
+    echo "    hdr:     $out_dir/meow_core.h"
+    echo "    flags:   $out_dir/link-flags.txt -> $(cat "$out_dir/link-flags.txt")"
+    echo "    notices: $out_dir/notices.txt ($(wc -l < "$out_dir/notices.txt" | tr -d ' ') lines)"
 }
 
 for sdk in "${SDKS[@]}"; do

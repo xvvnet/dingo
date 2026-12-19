@@ -1,0 +1,16 @@
+#include "Shared.xcconfig"
+
+PRODUCT_NAME = DingoTunnel
+PRODUCT_BUNDLE_IDENTIFIER = net.xvv.dingo.ios.tunnel
+INFOPLIST_FILE = $(DINGO_TUNNEL_INFOPLIST_FILE)
+CODE_SIGN_ENTITLEMENTS = Config/DingoTunnel.entitlements
+PROVISIONING_PROFILE_SPECIFIER = $(DINGO_TUNNEL_PROVISIONING_PROFILE_SPECIFIER)
+SKIP_INSTALL = YES
+APPLICATION_EXTENSION_API_ONLY = YES
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks @executable_path/../../Frameworks
+
+HEADER_SEARCH_PATHS = $(inherited) "$(SRCROOT)/../apple" "$(SRCROOT)/../apple/Tunnel" "$(SRCROOT)/TunnelExtension" "$(SRCROOT)/Shared" "$(DINGO_IOS_TARGET_DIR)/engine/$(PLATFORM_NAME)" "$(DINGO_REPO_ROOT)/crates/dingo-tunnel-control/include"
+LIBRARY_SEARCH_PATHS = $(inherited) "$(DINGO_IOS_TARGET_DIR)/engine/$(PLATFORM_NAME)" "$(DINGO_IOS_TARGET_DIR)/control/$(PLATFORM_NAME)"
+
+// Link real Rust meow-ios-ffi engine + Rust dingo-tunnel-control staticlibs and required iOS frameworks.
+OTHER_LDFLAGS = $(inherited) -lmeow_core -ldingo_tunnel_control -framework Foundation -framework NetworkExtension -framework Network -framework Security -framework CoreFoundation -framework SystemConfiguration -lsqlite3 -liconv -lc++ -lresolv -lz -lc -lm $(DINGO_ENGINE_EXTRA_LDFLAGS)

@@ -1,0 +1,17 @@
+#include "Shared.xcconfig"
+
+PRODUCT_NAME = Dingo
+PRODUCT_BUNDLE_IDENTIFIER = net.xvv.dingo.ios
+INFOPLIST_FILE = $(DINGO_APP_INFOPLIST_FILE)
+CODE_SIGN_ENTITLEMENTS = Config/DingoApp.entitlements
+PROVISIONING_PROFILE_SPECIFIER = $(DINGO_APP_PROVISIONING_PROFILE_SPECIFIER)
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor
+SWIFT_OBJC_BRIDGING_HEADER = App/DingoHostBridge.h
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
+
+HEADER_SEARCH_PATHS = $(inherited) "$(SRCROOT)/Shared" "$(SRCROOT)/App" "$(SRCROOT)/../apple"
+LIBRARY_SEARCH_PATHS = $(inherited) "$(DINGO_IOS_TARGET_DIR)/runtime/$(PLATFORM_NAME)"
+
+// Link full NSH 0.10.0 + dingo-native Rust runtime staticlib and required Apple system frameworks.
+OTHER_LDFLAGS = $(inherited) -ldingo_ios_runtime -framework Foundation -framework UIKit -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -framework Security -framework Network -framework NetworkExtension -framework AuthenticationServices -framework AVFoundation -framework Metal -framework CoreLocation -liconv -lc++ -lz -lresolv
