@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify built iOS .app or .xcarchive metadata, versions, minimum OS, and embedded-server policy."""
+"""Verify built iOS .app or .xcarchive metadata, versions, minimum OS, privacy manifests, notices, and embedded-server policy."""
 
 import argparse
 import json
@@ -9,6 +9,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import xml.parsers.expat
 
 
 EXPECTED_APP_ID = "net.xvv.dingo.ios"
@@ -16,6 +17,122 @@ EXPECTED_EXT_ID = "net.xvv.dingo.ios.tunnel"
 EXPECTED_APP_GROUP = "group.net.xvv.dingo.ios"
 EXPECTED_URL_SCHEME = "dingo"
 EXPECTED_EXT_POINT = "com.apple.networkextension.packet-tunnel"
+
+REQUIRED_MAIN_BUNDLE_NOTICES = (
+    "LICENSE",
+    "ThirdPartyNotices.txt",
+    "EngineNotices.txt",
+)
+
+# Authoritative Apple PrivacyInfo.xcprivacy schema (matches Xcode DVTCorePlistStructDefs).
+PRIVACY_TOP_LEVEL_KEYS = frozenset(
+    {
+        "NSPrivacyTracking",
+        "NSPrivacyTrackingDomains",
+        "NSPrivacyAccessedAPITypes",
+        "NSPrivacyCollectedDataTypes",
+    }
+)
+
+PRIVACY_API_ENTRY_KEYS = frozenset(
+    {
+        "NSPrivacyAccessedAPIType",
+        "NSPrivacyAccessedAPITypeReasons",
+    }
+)
+
+PRIVACY_API_ALLOWED_REASONS = {
+    "NSPrivacyAccessedAPICategoryFileTimestamp": frozenset({"0A2A.1", "3B52.1", "C617.1", "DDA9.1"}),
+    "NSPrivacyAccessedAPICategorySystemBootTime": frozenset({"35F9.1", "3D61.1", "8FFB.1"}),
+    "NSPrivacyAccessedAPICategoryDiskSpace": frozenset({"7D9E.1", "85F4.1", "B728.1", "E174.1"}),
+    "NSPrivacyAccessedAPICategoryActiveKeyboards": frozenset({"3EC4.1", "54BD.1"}),
+    "NSPrivacyAccessedAPICategoryUserDefaults": frozenset({"1C8F.1", "AC6B.1", "C56D.1", "CA92.1"}),
+}
+
+PRIVACY_DATA_ENTRY_KEYS = frozenset(
+    {
+        "NSPrivacyCollectedDataType",
+        "NSPrivacyCollectedDataTypeLinked",
+        "NSPrivacyCollectedDataTypeTracking",
+        "NSPrivacyCollectedDataTypePurposes",
+    }
+)
+
+PRIVACY_ALLOWED_DATA_TYPES = frozenset(
+    {
+        "NSPrivacyCollectedDataTypeAdvertisingData",
+        "NSPrivacyCollectedDataTypeAudioData",
+        "NSPrivacyCollectedDataTypeBrowsingHistory",
+        "NSPrivacyCollectedDataTypeCoarseLocation",
+        "NSPrivacyCollectedDataTypeContacts",
+        "NSPrivacyCollectedDataTypeCrashData",
+        "NSPrivacyCollectedDataTypeCreditInfo",
+        "NSPrivacyCollectedDataTypeCustomerSupport",
+        "NSPrivacyCollectedDataTypeDeviceID",
+        "NSPrivacyCollectedDataTypeEmailAddress",
+        "NSPrivacyCollectedDataTypeEmailsOrTextMessages",
+        "NSPrivacyCollectedDataTypeEnvironmentScanning",
+        "NSPrivacyCollectedDataTypeFitness",
+        "NSPrivacyCollectedDataTypeGameplayContent",
+        "NSPrivacyCollectedDataTypeHands",
+        "NSPrivacyCollectedDataTypeHead",
+        "NSPrivacyCollectedDataTypeHealth",
+        "NSPrivacyCollectedDataTypeName",
+        "NSPrivacyCollectedDataTypeOtherDataTypes",
+        "NSPrivacyCollectedDataTypeOtherDiagnosticData",
+        "NSPrivacyCollectedDataTypeOtherFinancialInfo",
+        "NSPrivacyCollectedDataTypeOtherUsageData",
+        "NSPrivacyCollectedDataTypeOtherUserContactInfo",
+        "NSPrivacyCollectedDataTypeOtherUserContent",
+        "NSPrivacyCollectedDataTypePaymentInfo",
+        "NSPrivacyCollectedDataTypePerformanceData",
+        "NSPrivacyCollectedDataTypePhoneNumber",
+        "NSPrivacyCollectedDataTypePhotosorVideos",
+        "NSPrivacyCollectedDataTypePhysicalAddress",
+        "NSPrivacyCollectedDataTypePreciseLocation",
+        "NSPrivacyCollectedDataTypeProductInteraction",
+        "NSPrivacyCollectedDataTypePurchaseHistory",
+        "NSPrivacyCollectedDataTypeSearchHistory",
+        "NSPrivacyCollectedDataTypeSensitiveInfo",
+        "NSPrivacyCollectedDataTypeUserID",
+    }
+)
+
+PRIVACY_ALLOWED_PURPOSES = frozenset(
+    {
+        "NSPrivacyCollectedDataTypePurposeAnalytics",
+        "NSPrivacyCollectedDataTypePurposeAppFunctionality",
+        "NSPrivacyCollectedDataTypePurposeDeveloperAdvertising",
+        "NSPrivacyCollectedDataTypePurposeOther",
+        "NSPrivacyCollectedDataTypePurposeProductPersonalization",
+        "NSPrivacyCollectedDataTypePurposeThirdPartyAdvertising",
+    }
+)
+
+EXPECTED_APP_API_REASONS = {
+    "NSPrivacyAccessedAPICategoryFileTimestamp": frozenset({"C617.1"}),
+    "NSPrivacyAccessedAPICategorySystemBootTime": frozenset({"35F9.1", "8FFB.1"}),
+}
+
+EXPECTED_EXT_API_REASONS = {
+    "NSPrivacyAccessedAPICategoryFileTimestamp": frozenset({"C617.1"}),
+    "NSPrivacyAccessedAPICategorySystemBootTime": frozenset({"35F9.1"}),
+}
+
+EXPECTED_APP_COLLECTED_DATA_TYPES = frozenset(
+    {
+        "NSPrivacyCollectedDataTypeEmailAddress",
+        "NSPrivacyCollectedDataTypeDeviceID",
+        "NSPrivacyCollectedDataTypeOtherUsageData",
+    }
+)
+
+EXPECTED_EXT_COLLECTED_DATA_TYPES = frozenset(
+    {
+        "NSPrivacyCollectedDataTypeDeviceID",
+        "NSPrivacyCollectedDataTypeOtherUsageData",
+    }
+)
 
 
 def parse_version_tuple(version_str):
@@ -61,6 +178,177 @@ def locate_app_bundle(*, archive=None, app=None, search_root=None, sdk="iphoneos
 def read_plist(path):
     with open(path, "rb") as handle:
         return plistlib.load(handle)
+
+
+def verify_privacy_manifest(
+    bundle_path,
+    label,
+    *,
+    expected_api_reasons,
+    expected_collected_data_types,
+):
+    """Validate PrivacyInfo.xcprivacy schema, Apple categories/reasons, and expected declarations."""
+    errors = []
+    manifest_path = Path(bundle_path) / "PrivacyInfo.xcprivacy"
+    if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
+        return [f"{label} missing non-empty PrivacyInfo.xcprivacy at {manifest_path}"]
+
+    try:
+        manifest = read_plist(manifest_path)
+    except (plistlib.InvalidFileException, xml.parsers.expat.ExpatError, ValueError, OSError) as exc:
+        return [f"{label} PrivacyInfo.xcprivacy is not a valid plist: {exc}"]
+
+    if not isinstance(manifest, dict):
+        return [f"{label} PrivacyInfo.xcprivacy root must be a dictionary"]
+
+    unknown_top = sorted(set(manifest.keys()) - PRIVACY_TOP_LEVEL_KEYS)
+    if unknown_top:
+        errors.append(f"{label} PrivacyInfo.xcprivacy has unknown top-level keys: {unknown_top}")
+
+    tracking = manifest.get("NSPrivacyTracking")
+    if not isinstance(tracking, bool) or tracking is not False:
+        errors.append(f"{label} PrivacyInfo.xcprivacy NSPrivacyTracking must be false, got {tracking!r}")
+
+    tracking_domains = manifest.get("NSPrivacyTrackingDomains")
+    if not isinstance(tracking_domains, list) or len(tracking_domains) != 0:
+        errors.append(
+            f"{label} PrivacyInfo.xcprivacy NSPrivacyTrackingDomains must be an empty array, got {tracking_domains!r}"
+        )
+
+    # Validate NSPrivacyAccessedAPITypes against Apple's exact category/reason schema.
+    api_types = manifest.get("NSPrivacyAccessedAPITypes")
+    if not isinstance(api_types, list):
+        errors.append(f"{label} PrivacyInfo.xcprivacy NSPrivacyAccessedAPITypes must be an array")
+    else:
+        seen_api_reasons = {}
+        api_schema_invalid = False
+        for idx, entry in enumerate(api_types):
+            if not isinstance(entry, dict):
+                errors.append(f"{label} NSPrivacyAccessedAPITypes[{idx}] must be a dictionary")
+                api_schema_invalid = True
+                continue
+            unknown_entry_keys = sorted(set(entry.keys()) - PRIVACY_API_ENTRY_KEYS)
+            missing_entry_keys = sorted(PRIVACY_API_ENTRY_KEYS - set(entry.keys()))
+            if unknown_entry_keys:
+                errors.append(
+                    f"{label} NSPrivacyAccessedAPITypes[{idx}] has unknown keys: {unknown_entry_keys}"
+                )
+                api_schema_invalid = True
+            if missing_entry_keys:
+                errors.append(
+                    f"{label} NSPrivacyAccessedAPITypes[{idx}] missing required keys: {missing_entry_keys}"
+                )
+                api_schema_invalid = True
+                continue
+
+            category = entry.get("NSPrivacyAccessedAPIType")
+            reasons = entry.get("NSPrivacyAccessedAPITypeReasons")
+            if not isinstance(category, str) or category not in PRIVACY_API_ALLOWED_REASONS:
+                errors.append(
+                    f"{label} NSPrivacyAccessedAPITypes[{idx}] has unsupported Apple category {category!r}"
+                )
+                api_schema_invalid = True
+                continue
+            if category in seen_api_reasons:
+                errors.append(f"{label} PrivacyInfo.xcprivacy duplicates API category {category!r}")
+                api_schema_invalid = True
+                continue
+            if not isinstance(reasons, list) or not reasons or any(not isinstance(r, str) for r in reasons):
+                errors.append(
+                    f"{label} NSPrivacyAccessedAPITypes[{idx}] ({category}) reasons must be a non-empty string array"
+                )
+                api_schema_invalid = True
+                continue
+            if len(reasons) != len(set(reasons)):
+                errors.append(f"{label} NSPrivacyAccessedAPITypes[{idx}] ({category}) has duplicate reason codes")
+                api_schema_invalid = True
+            allowed = PRIVACY_API_ALLOWED_REASONS[category]
+            invalid_reasons = sorted(set(reasons) - allowed)
+            if invalid_reasons:
+                errors.append(
+                    f"{label} NSPrivacyAccessedAPITypes[{idx}] ({category}) has invalid Apple reason codes: {invalid_reasons}"
+                )
+                api_schema_invalid = True
+                continue
+            seen_api_reasons[category] = frozenset(reasons)
+
+        if not api_schema_invalid:
+            for category, expected_reasons in sorted(expected_api_reasons.items()):
+                actual_reasons = seen_api_reasons.get(category)
+                if actual_reasons != expected_reasons:
+                    errors.append(
+                        f"{label} PrivacyInfo.xcprivacy {category}: expected reasons "
+                        f"{sorted(expected_reasons)!r}, got {sorted(actual_reasons) if actual_reasons is not None else None!r}"
+                    )
+            extra_categories = sorted(set(seen_api_reasons.keys()) - set(expected_api_reasons.keys()))
+            if extra_categories:
+                errors.append(
+                    f"{label} PrivacyInfo.xcprivacy declares unexpected API categories: {extra_categories}"
+                )
+
+    # Validate NSPrivacyCollectedDataTypes against Apple's exact data-type/purpose schema.
+    collected = manifest.get("NSPrivacyCollectedDataTypes")
+    if not isinstance(collected, list):
+        errors.append(f"{label} PrivacyInfo.xcprivacy NSPrivacyCollectedDataTypes must be an array")
+    else:
+        seen_data_types = set()
+        for idx, entry in enumerate(collected):
+            if not isinstance(entry, dict):
+                errors.append(f"{label} NSPrivacyCollectedDataTypes[{idx}] must be a dictionary")
+                continue
+            unknown_entry_keys = sorted(set(entry.keys()) - PRIVACY_DATA_ENTRY_KEYS)
+            missing_entry_keys = sorted(PRIVACY_DATA_ENTRY_KEYS - set(entry.keys()))
+            if unknown_entry_keys:
+                errors.append(
+                    f"{label} NSPrivacyCollectedDataTypes[{idx}] has unknown keys: {unknown_entry_keys}"
+                )
+            if missing_entry_keys:
+                errors.append(
+                    f"{label} NSPrivacyCollectedDataTypes[{idx}] missing required keys: {missing_entry_keys}"
+                )
+                continue
+
+            data_type = entry.get("NSPrivacyCollectedDataType")
+            linked = entry.get("NSPrivacyCollectedDataTypeLinked")
+            used_for_tracking = entry.get("NSPrivacyCollectedDataTypeTracking")
+            purposes = entry.get("NSPrivacyCollectedDataTypePurposes")
+
+            if not isinstance(data_type, str) or data_type not in PRIVACY_ALLOWED_DATA_TYPES:
+                errors.append(
+                    f"{label} NSPrivacyCollectedDataTypes[{idx}] has unsupported Apple data type {data_type!r}"
+                )
+                continue
+            if data_type in seen_data_types:
+                errors.append(f"{label} PrivacyInfo.xcprivacy duplicates collected data type {data_type!r}")
+                continue
+            seen_data_types.add(data_type)
+
+            if not isinstance(linked, bool):
+                errors.append(
+                    f"{label} NSPrivacyCollectedDataTypes[{idx}] ({data_type}) Linked must be boolean"
+                )
+            if not isinstance(used_for_tracking, bool) or used_for_tracking is not False:
+                errors.append(
+                    f"{label} NSPrivacyCollectedDataTypes[{idx}] ({data_type}) Tracking must be false"
+                )
+            if not isinstance(purposes, list) or not purposes or any(not isinstance(p, str) for p in purposes):
+                errors.append(
+                    f"{label} NSPrivacyCollectedDataTypes[{idx}] ({data_type}) Purposes must be a non-empty string array"
+                )
+                continue
+            invalid_purposes = sorted(set(purposes) - PRIVACY_ALLOWED_PURPOSES)
+            if invalid_purposes:
+                errors.append(
+                    f"{label} NSPrivacyCollectedDataTypes[{idx}] ({data_type}) has invalid Apple purposes: {invalid_purposes}"
+                )
+
+        if seen_data_types != expected_collected_data_types:
+            errors.append(
+                f"{label} PrivacyInfo.xcprivacy collected data types mismatch: "
+                f"expected {sorted(expected_collected_data_types)!r}, got {sorted(seen_data_types)!r}"
+            )
+
+    return errors
 
 
 def verify_bundle(
@@ -127,6 +415,22 @@ def verify_bundle(
         if not target.is_file() or target.stat().st_size == 0:
             errors.append(f"App missing non-empty NSH bundle file: {rel}")
 
+    # Verify required license and third-party notices in the main app bundle.
+    for notice_file in REQUIRED_MAIN_BUNDLE_NOTICES:
+        notice_path = app_path / notice_file
+        if not notice_path.is_file() or notice_path.stat().st_size == 0:
+            errors.append(f"App missing non-empty notice file: {notice_file}")
+
+    # Verify App PrivacyInfo.xcprivacy manifest.
+    errors.extend(
+        verify_privacy_manifest(
+            app_path,
+            "App",
+            expected_api_reasons=EXPECTED_APP_API_REASONS,
+            expected_collected_data_types=EXPECTED_APP_COLLECTED_DATA_TYPES,
+        )
+    )
+
     # Locate and verify Packet Tunnel Extension inside PlugIns/.
     plugins_dir = app_path / "PlugIns"
     appex_list = sorted(p for p in plugins_dir.glob("*.appex") if p.is_dir()) if plugins_dir.is_dir() else []
@@ -136,6 +440,14 @@ def verify_bundle(
         ext_info = {}
     else:
         ext_path = appex_list[0]
+        errors.extend(
+            verify_privacy_manifest(
+                ext_path,
+                "Extension",
+                expected_api_reasons=EXPECTED_EXT_API_REASONS,
+                expected_collected_data_types=EXPECTED_EXT_COLLECTED_DATA_TYPES,
+            )
+        )
         ext_plist = ext_path / "Info.plist"
         if not ext_plist.is_file():
             errors.append(f"Missing Extension Info.plist at {ext_plist}")

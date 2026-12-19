@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import importlib.util
 from pathlib import Path
 import plistlib
+import shutil
 import tempfile
 import unittest
 
@@ -96,13 +97,36 @@ class VerifyBundleTests(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_mod("verify_bundle", "verify-bundle.py")
 
-    def _build_fake_app(self, root, *, app_overrides=None, ext_overrides=None):
+    def _build_fake_app(
+        self,
+        root,
+        *,
+        app_overrides=None,
+        ext_overrides=None,
+        include_app_privacy=True,
+        include_ext_privacy=True,
+        notices=("LICENSE", "ThirdPartyNotices.txt", "EngineNotices.txt"),
+    ):
         app = Path(root) / "Release-iphoneos" / "Dingo.app"
         ext = app / "PlugIns" / "DingoTunnel.appex"
         (app / "nsh").mkdir(parents=True, exist_ok=True)
         ext.mkdir(parents=True, exist_ok=True)
         (app / "nsh" / "bundle.nshc").write_bytes(b"NSHC")
         (app / "nsh" / "app.json").write_text('{"id":"net.xvv.dingo.ios"}', encoding="utf-8")
+
+        for notice in notices:
+            (app / notice).write_text(f"Notice placeholder for {notice}\n", encoding="utf-8")
+
+        if include_app_privacy:
+            shutil.copyfile(
+                REPO_ROOT / "platform" / "ios" / "Privacy" / "App" / "PrivacyInfo.xcprivacy",
+                app / "PrivacyInfo.xcprivacy",
+            )
+        if include_ext_privacy:
+            shutil.copyfile(
+                REPO_ROOT / "platform" / "ios" / "Privacy" / "Tunnel" / "PrivacyInfo.xcprivacy",
+                ext / "PrivacyInfo.xcprivacy",
+            )
 
         app_info = {
             "CFBundleIdentifier": "net.xvv.dingo.ios",
@@ -167,6 +191,126 @@ class VerifyBundleTests(unittest.TestCase):
                 expected_server_key=TEST_PUBKEY_B64,
             )
             self.assertTrue(summary["embed_server"])
+
+    def test_rejects_missing_or_invalid_privacy_manifests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp, include_app_privacy=False)
+            with self.assertRaisesRegex(ValueError, "App missing non-empty PrivacyInfo.xcprivacy"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp, include_ext_privacy=False)
+            with self.assertRaisesRegex(ValueError, "Extension missing non-empty PrivacyInfo.xcprivacy"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            (app / "PrivacyInfo.xcprivacy").write_text("<not valid plist", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not a valid plist"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        # Rejects false/unexpected API category (e.g., UserDefaults CA92.1 on App).
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            manifest_path = app / "PrivacyInfo.xcprivacy"
+            data = self.mod.read_plist(manifest_path)
+            data["NSPrivacyAccessedAPITypes"].append(
+                {
+                    "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults",
+                    "NSPrivacyAccessedAPITypeReasons": ["CA92.1"],
+                }
+            )
+            with open(manifest_path, "wb") as handle:
+                plistlib.dump(data, handle)
+            with self.assertRaisesRegex(ValueError, "unexpected API categories"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        # Rejects invalid Apple reason code in Extension.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            ext_manifest = app / "PlugIns" / "DingoTunnel.appex" / "PrivacyInfo.xcprivacy"
+            data = self.mod.read_plist(ext_manifest)
+            data["NSPrivacyAccessedAPITypes"][0]["NSPrivacyAccessedAPITypeReasons"] = ["BOGUS.1"]
+            with open(ext_manifest, "wb") as handle:
+                plistlib.dump(data, handle)
+            with self.assertRaisesRegex(ValueError, "invalid Apple reason codes"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        # Rejects tracking=true or non-empty tracking domains or unknown top-level keys.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            manifest_path = app / "PrivacyInfo.xcprivacy"
+            data = self.mod.read_plist(manifest_path)
+            data["NSPrivacyTracking"] = True
+            data["NSPrivacyTrackingDomains"] = ["tracker.example.test"]
+            data["UnexpectedKey"] = "nope"
+            with open(manifest_path, "wb") as handle:
+                plistlib.dump(data, handle)
+            with self.assertRaisesRegex(ValueError, "NSPrivacyTracking must be false"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        # Rejects unexpected collected data type in Extension (e.g. EmailAddress).
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            ext_manifest = app / "PlugIns" / "DingoTunnel.appex" / "PrivacyInfo.xcprivacy"
+            data = self.mod.read_plist(ext_manifest)
+            data["NSPrivacyCollectedDataTypes"].append(
+                {
+                    "NSPrivacyCollectedDataType": "NSPrivacyCollectedDataTypeEmailAddress",
+                    "NSPrivacyCollectedDataTypeLinked": True,
+                    "NSPrivacyCollectedDataTypeTracking": False,
+                    "NSPrivacyCollectedDataTypePurposes": [
+                        "NSPrivacyCollectedDataTypePurposeAppFunctionality"
+                    ],
+                }
+            )
+            with open(ext_manifest, "wb") as handle:
+                plistlib.dump(data, handle)
+            with self.assertRaisesRegex(ValueError, "collected data types mismatch"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+    def test_requires_license_and_third_party_notices_in_main_bundle(self):
+        all_notices = ("LICENSE", "ThirdPartyNotices.txt", "EngineNotices.txt")
+        for missing in all_notices:
+            present = tuple(n for n in all_notices if n != missing)
+            with tempfile.TemporaryDirectory() as tmp:
+                app = self._build_fake_app(tmp, notices=present)
+                with self.assertRaisesRegex(ValueError, f"App missing non-empty notice file: {missing}"):
+                    self.mod.verify_bundle(
+                        app, expected_apple_version="0.1.0", expected_build="42",
+                        expected_product_version="1.6.1", embed_server=False,
+                    )
+
+        # Empty notice file must also fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            (app / "EngineNotices.txt").write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "App missing non-empty notice file: EngineNotices.txt"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
 
 
 class ParseProfileTests(unittest.TestCase):
