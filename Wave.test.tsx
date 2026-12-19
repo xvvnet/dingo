@@ -59,8 +59,15 @@ async function flowing(options: Record<string, unknown>, rate: (k: number) => nu
       await app.wait(500);
     }
   }
+  // The app animates the rate it shows from poll to poll, a frame at a time, so on a running clock every step that waits
+  // for it to be quiet (a gesture, a press) lets seconds pass and the window slides under what the test just read. The
+  // chart is read at a moment of its own: hold the clock there, and move it with `later`.
+  app.clock!.pause();
   return app;
 }
+
+/** Lets `ms` of the app's time pass, as the running clock would; the clock `flowing` returns is held. */
+const later = (app: App, ms: number) => app.clock!.runFor(ms);
 
 /** Whether `a` is within `tolerance` of `b`. */
 const near = (a: number, b: number, tolerance: number) => Math.abs(a - b) <= tolerance;
@@ -288,7 +295,7 @@ describe("a finger on the phone", () => {
     expect(near(held.ago, 12, 1)).toBe(true);
     expect(selection(app)).toBeNull();
     // The window of time does not slide under a resting finger.
-    await app.wait(3000);
+    await later(app, 3000);
     expect(reading(app)!.ago).toBe(held.ago);
     await app.touch([finger(1, { to: 0.6 }, { to: 0.5 })]);
     expect(near(reading(app)!.ago, 30, 1)).toBe(true);
@@ -327,7 +334,7 @@ describe("a finger on the phone", () => {
     expect(near(tapped.ago, 12, 1)).toBe(true);
     expect(near(tapped.down, MB, RATE)).toBe(true);
     // Time passes and the chart moves on: the same moment is still read, now longer ago.
-    await app.wait(10_000);
+    await later(app, 10_000);
     expect(near(reading(app)!.ago, tapped.ago + 10, 1)).toBe(true);
     // Another tap elsewhere moves it; one on it puts it away.
     await app.touch([finger(1, { down: 0.4 }, "up")]);
@@ -374,7 +381,7 @@ describe("the mouse on the desktop", () => {
     expect(span).toMatch(/^已选 [89] 秒 · ↓ [6-9]\.\d+ MB · ↑ 0 B$/);
     const ago = reading(app)!.ago;
     expect(near(ago, 39, 1)).toBe(true);
-    await app.wait(4000);
+    await later(app, 4000);
     expect(selection(app)).toBe(span);
     expect(reading(app)!.ago).toBe(ago);
     await app.drop();

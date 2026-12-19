@@ -1,5 +1,6 @@
-// 概览 on a phone: the live card (state, switch, download rate, the waveform and its range) on the desktop's
-// dark glass, then the traffic of this session, today and this month on the system's grouped cards.
+// 概览 on a phone: the live card (state, switch, download rate, the waveform and its range), a light card in the
+// light and the desktop's dark glass in the dark, then the traffic of this session, today and this month on the
+// system's grouped cards.
 
 import { computed, effect, signal, Text, View, windowSize, type Signal } from "nsh";
 import { t } from "nsh/i18n";
@@ -11,13 +12,15 @@ import { formatRate, rateParts, speakElapsed } from "../ui/format";
 import { DingoMark } from "../ui/glyphs";
 import { RANGES, Wave, type Range } from "../ui/Wave";
 import { Banner, Page, Row, Section, Segmented } from "./parts";
-import { COLD, GLASS, palette } from "./theme";
+import { isDark, liveInk, palette, RADIUS, SPACE } from "./theme";
 
 /** The page column's widest; from `SPLIT_AT` of it (the column as laid out, not the window) the figures sit beside the live card. */
 const PAGE_MAX = 980;
 const SPLIT_AT = 680;
-/** The gap between the two columns (`gap-5`). */
-const GAP = 20;
+/** The gap between the two columns, as between any two cards. */
+const GAP = SPACE.section;
+/** The card's own padding, left and right. */
+const INSET = { paddingLeft: SPACE.card, paddingRight: SPACE.card } as const;
 
 export function Overview() {
   const now = useClock();
@@ -32,7 +35,7 @@ export function Overview() {
   const sums = computed(() => totals(hourly(), Math.max(day(), now())));
   const off = computed(() => snapshot().state === "disconnected" || snapshot().state === "error");
   // What the page really has: a split or Stage Manager window is narrower than the screen's size class says.
-  const width = signal(Math.min(PAGE_MAX, windowSize().width - 32));
+  const width = signal(Math.min(PAGE_MAX, windowSize().width - 2 * SPACE.page));
   const split = computed(() => width() >= SPLIT_AT);
   const cardWidth = computed(() => (split() ? ((width() - GAP) * 3) / 5 : width()));
 
@@ -48,7 +51,8 @@ export function Overview() {
       </If>
       <View
         testID="overview-columns"
-        class={split() ? "flex-row items-start gap-5" : "gap-6"}
+        class={split() ? "flex-row items-start" : undefined}
+        style={{ gap: GAP }}
         onLayout={(e) => {
           const w = e.bounds.size.width;
           if (w > 0 && Math.abs(w - width()) > 0.5) width.set(w);
@@ -57,7 +61,7 @@ export function Overview() {
         <View style={split() ? { flex: 3, minWidth: 0 } : undefined}>
           <LiveCard now={now} range={range} width={cardWidth()} />
         </View>
-        <View class="gap-6" style={split() ? { flex: 2, minWidth: 0 } : undefined}>
+        <View style={split() ? { gap: SPACE.section, flex: 2, minWidth: 0 } : { gap: SPACE.section }}>
           <Section title={t("mobile.overview.traffic")} testID="overview-traffic">
             <Row first label={t("mobile.overview.session")} value={off() ? "—" : formatBytes(snapshot().downloaded + snapshot().uploaded)} testID="traffic-session" />
             <Row first={false} label={`↓ ${t("mobile.overview.download")}`} value={off() ? "—" : formatBytes(snapshot().downloaded)} testID="downloaded" />
@@ -74,7 +78,7 @@ export function Overview() {
   );
 }
 
-/** The live card: always on the dark glass, so the waveform's ember and cold blue read as on the desktop. */
+/** The live card: every part of it follows the appearance: its text, the waveform, the switch and the range control. */
 function LiveCard(props: { now: () => number; range: Signal<Range>; width: number }) {
   const sub = computed(() => (tunnel.failed() ? "" : elapsedText(props.now)));
   const big = computed(() => (tunnel.on() ? rateParts(rates().down) : { n: "—", u: "" }));
@@ -83,14 +87,19 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
   const bigSize = () => (!tunnel.on() ? 34 : props.width < 300 ? 42 : 48);
   // The waveform keeps about the card's proportion, from a phone in split view to an iPad's column.
   const waveHeight = () => Math.round(Math.min(184, Math.max(128, props.width * 0.34)));
+  const ink = liveInk;
   return (
-    <View testID="live-card" class="rounded-[18px] overflow-hidden pt-4 pb-4" style={{ backgroundColor: palette().live }}>
-      <View class="flex-row items-center gap-3 px-4">
+    <View
+      testID="live-card"
+      class="overflow-hidden"
+      style={{ backgroundColor: palette().live, borderRadius: RADIUS.card, paddingTop: SPACE.card, paddingBottom: SPACE.card }}
+    >
+      <View class="flex-row items-center" style={{ ...INSET, gap: SPACE.control }}>
         <DingoMark size={34} />
         <View class="flex-1 min-w-0" accessibilityLiveRegion="polite">
-          <View class="flex-row items-center gap-2">
+          <View class="flex-row items-center" style={{ gap: SPACE.compact }}>
             <StatusLight size={8} />
-            <Text testID="status-title" role="header" class="text-[17px] font-semibold" style={{ color: tunnel.failed() ? "#FF6B5E" : GLASS.ink }}>
+            <Text testID="status-title" role="header" class="text-[17px] font-semibold" style={{ color: tunnel.failed() ? ink().failed : ink().ink }}>
               {tunnel.label()}
             </Text>
           </View>
@@ -98,17 +107,21 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
             testID="status-detail"
             accessibilityLabel={elapsed(props.now) !== null ? t("overview.connectedFor", { time: speakElapsed(elapsed(props.now)!) }) : undefined}
             class="text-[13px] font-mono mt-0.5 min-h-[17px]"
-            style={{ color: GLASS.muted, fontVariant: ["tabular-nums"] }}
+            style={{ color: ink().muted, fontVariant: ["tabular-nums"] }}
           >
             {sub()}
           </Text>
         </View>
-        <ConnectSwitch large />
+        <ConnectSwitch large surface={isDark() ? "glass" : "paper"} />
       </View>
 
-      <View testID="live-rates" class={stacked() ? "gap-2 px-4 pt-4" : "flex-row items-end gap-3 px-4 pt-5"}>
+      <View
+        testID="live-rates"
+        class={stacked() ? undefined : "flex-row items-end"}
+        style={{ ...INSET, paddingTop: SPACE.card, gap: stacked() ? SPACE.compact : SPACE.control }}
+      >
         <View class={stacked() ? "gap-0.5" : "flex-1 min-w-0 gap-0.5"}>
-          <Text class="text-[13px]" style={{ color: GLASS.muted }}>{`↓ ${t("mobile.overview.download")}`}</Text>
+          <Text class="text-[13px]" style={{ color: ink().muted }}>{`↓ ${t("mobile.overview.download")}`}</Text>
           <View
             testID="rate-down"
             class="flex-row items-baseline gap-1.5"
@@ -118,30 +131,29 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
             <Text
               class="font-semibold"
               maxFontSizeMultiplier={1.4}
-              style={{ fontSize: bigSize(), color: tunnel.on() ? "#FFE9DC" : "rgba(255,255,255,0.35)", fontVariant: ["tabular-nums"], letterSpacing: tunnel.on() ? -1.4 : -0.3 }}
+              style={{ fontSize: bigSize(), color: tunnel.on() ? ink().rate : ink().rateOff, fontVariant: ["tabular-nums"], letterSpacing: tunnel.on() ? -1.4 : -0.3 }}
             >
               {big().n}
             </Text>
             <If when={big().u}>
-              <Text class="text-[17px] font-medium" style={{ color: "rgba(255,255,255,0.6)" }}>
+              <Text class="text-[17px] font-medium" style={{ color: ink().unit }}>
                 {big().u}
               </Text>
             </If>
           </View>
         </View>
-        <View class={stacked() ? "flex-row justify-between gap-3" : "items-end gap-1 pb-1.5"}>
-          <Cap testID="rate-up" label={`↑ ${t("mobile.overview.upload")}`} value={tunnel.on() ? formatRate(rates().up) : "—"} color={COLD} fixed={!stacked()} />
-          <Cap testID="rate-peak" label={t("mobile.overview.peak")} value={rates().peak > 0 && tunnel.on() ? formatRate(rates().peak) : "—"} color="rgba(255,255,255,0.88)" fixed={!stacked()} />
+        <View class={stacked() ? "flex-row justify-between" : "items-end gap-1 pb-1.5"} style={stacked() ? { gap: SPACE.control } : undefined}>
+          <Cap testID="rate-up" label={`↑ ${t("mobile.overview.upload")}`} value={tunnel.on() ? formatRate(rates().up) : "—"} color={ink().up} fixed={!stacked()} />
+          <Cap testID="rate-peak" label={t("mobile.overview.peak")} value={rates().peak > 0 && tunnel.on() ? formatRate(rates().peak) : "—"} color={ink().peak} fixed={!stacked()} />
         </View>
       </View>
 
-      <View testID="live-wave" class="mt-3" style={{ height: waveHeight() }}>
-        <Wave range={props.range} now={props.now} />
+      <View testID="live-wave" style={{ marginTop: SPACE.control, height: waveHeight() }}>
+        <Wave range={props.range} now={props.now} light={() => !isDark()} />
       </View>
 
-      <View class="px-4 pt-3">
+      <View style={{ ...INSET, paddingTop: SPACE.control }}>
         <Segmented
-          dark
           testID="wave-range"
           label={t("overview.timeRange")}
           options={RANGES.map((r) => ({ id: r.id, label: r.label }))}
@@ -156,8 +168,8 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
 /** A caption and its figure. `fixed`: the figure keeps its width, so stacked captions line up as the digits change. */
 function Cap(props: { testID: string; label: string; value: string; color: string; fixed: boolean }) {
   return (
-    <View class="flex-row items-center gap-2" accessible accessibilityLabel={`${props.label} ${props.value}`}>
-      <Text class="text-[13px]" style={{ color: GLASS.muted }}>
+    <View class="flex-row items-center" style={{ gap: SPACE.compact }} accessible accessibilityLabel={`${props.label} ${props.value}`}>
+      <Text class="text-[13px]" style={{ color: liveInk().muted }}>
         {props.label}
       </Text>
       <Text testID={props.testID} class="text-[13px] font-semibold text-right" style={{ color: props.color, fontVariant: ["tabular-nums"], minWidth: props.fixed ? 78 : undefined }}>

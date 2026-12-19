@@ -26,6 +26,73 @@ import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, 
 
 export type Range = "1m" | "5m" | "session";
 
+/** What the chart is drawn in: for the dark glass (the desktop, the phone in the dark) or for a light card. */
+interface Ink {
+  grid: string;
+  baseline: string;
+  scale: string;
+  axis: string;
+  selection: string;
+  selectionEdge: string;
+  downFill: [string, string, string];
+  downLine: [string, string, string];
+  downGlow: string;
+  upFill: string;
+  upLine: string;
+  connecting: string;
+  connectingLine: string;
+  halo: [number, number, number];
+  head: string;
+  cursor: string;
+  curveEdge: string;
+  down: string;
+  up: string;
+}
+
+const DARK_INK: Ink = {
+  grid: "rgba(255,255,255,0.055)",
+  baseline: "rgba(255,255,255,0.12)",
+  scale: "rgba(235,235,245,0.32)",
+  axis: GLASS.faint,
+  selection: "rgba(255,138,61,0.13)",
+  selectionEdge: "rgba(255,194,94,0.55)",
+  downFill: ["rgba(255,120,64,0.55)", "rgba(255,90,54,0.16)", "rgba(255,90,54,0)"],
+  downLine: [EMBER.deep, EMBER.mid, "#FFD27A"],
+  downGlow: "rgba(255,110,60,0.65)",
+  upFill: "rgba(100,210,255,0.30)",
+  upLine: "rgba(120,215,255,0.85)",
+  connecting: "rgba(255,180,100,0.5)",
+  connectingLine: "rgba(255,200,140,0.9)",
+  halo: [255, 170, 90],
+  head: "#FFE2B8",
+  cursor: "rgba(255,255,255,0.28)",
+  curveEdge: "rgba(30,27,31,0.9)",
+  down: EMBER.light,
+  up: COLD,
+};
+
+const LIGHT_INK: Ink = {
+  grid: "rgba(60,60,67,0.09)",
+  baseline: "rgba(60,60,67,0.2)",
+  scale: "rgba(60,60,67,0.5)",
+  axis: "rgba(60,60,67,0.5)",
+  selection: "rgba(232,70,31,0.09)",
+  selectionEdge: "rgba(232,70,31,0.5)",
+  downFill: ["rgba(255,110,60,0.38)", "rgba(255,90,54,0.11)", "rgba(255,90,54,0)"],
+  downLine: [EMBER.deep, "#F07A22", "#E39A18"],
+  downGlow: "rgba(255,110,60,0.32)",
+  upFill: "rgba(10,132,255,0.2)",
+  upLine: "rgba(10,111,214,0.85)",
+  connecting: "rgba(255,140,60,0.34)",
+  connectingLine: "rgba(232,100,40,0.85)",
+  halo: [232, 90, 40],
+  head: "#E8461F",
+  cursor: "rgba(60,60,67,0.3)",
+  curveEdge: "#FFFFFF",
+  down: "#E8461F",
+  up: "#0A6FD6",
+};
+
 /** The ranges of the picker. `label` is read where it is shown, so it follows the app's language. */
 export const RANGES: readonly { id: Range; label: string; ms: number }[] = [
   {
@@ -97,7 +164,9 @@ interface Finger {
   prior: { selection: Selection; cursor: CursorState };
 }
 
-export function Wave(props: { range: () => Range; now: () => number }) {
+export function Wave(props: { range: () => Range; now: () => number; /** Drawn for a light card (default: the dark glass). */ light?: () => boolean }) {
+  const light = () => props.light?.() === true;
+  const ink = () => (light() ? LIGHT_INK : DARK_INK);
   const width = signal(0);
   /** Ticks while the live head is on screen, to pulse its halo; it stays still under reduced motion. Only the front canvas reads it. */
   const pulse = signal(0);
@@ -248,9 +317,10 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     const x1 = Math.max(0, xOf(d, Math.min(s.a, s.b), w));
     const x2 = Math.min(w, xOf(d, Math.max(s.a, s.b), w));
     if (x2 > x1) {
-      cx.fillStyle = "rgba(255,138,61,0.13)";
+      const k = ink();
+      cx.fillStyle = k.selection;
       cx.fillRect(x1, top - 6, x2 - x1, bottom - top + 6);
-      cx.fillStyle = "rgba(255,194,94,0.55)";
+      cx.fillStyle = k.selectionEdge;
       cx.fillRect(x1, top - 6, 1, bottom - top + 6);
       cx.fillRect(x2 - 1, top - 6, 1, bottom - top + 6);
     }
@@ -264,10 +334,11 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     const sc = scales();
     const on = tunnel.on();
     const { top, bottom, base } = bands(h);
+    const k = ink();
     cx.clearRect(0, 0, w, h);
 
     // Grid: two faint dashed lines above the baseline, one scale label.
-    cx.strokeStyle = "rgba(255,255,255,0.055)";
+    cx.strokeStyle = k.grid;
     cx.lineWidth = 1;
     cx.setLineDash([2, 5]);
     for (const f of [0.33, 0.66]) {
@@ -278,21 +349,21 @@ export function Wave(props: { range: () => Range; now: () => number }) {
       cx.stroke();
     }
     cx.setLineDash([]);
-    cx.strokeStyle = "rgba(255,255,255,0.12)";
+    cx.strokeStyle = k.baseline;
     cx.beginPath();
     cx.moveTo(0, base + 0.5);
     cx.lineTo(w, base + 0.5);
     cx.stroke();
     cx.font = "10px ui-monospace, Menlo, monospace";
     cx.fontVariantNumeric = "tabular-nums";
-    cx.fillStyle = "rgba(235,235,245,0.32)";
+    cx.fillStyle = k.scale;
     cx.textAlign = "right";
     // The scale label only means something once a positive rate has been drawn.
     if (sc.seen) cx.fillText(formatRate(sc.down * 0.67), w - 18, top + (base - top) * 0.33 - 4);
 
     // Time axis.
     const ax = axis();
-    cx.fillStyle = GLASS.faint;
+    cx.fillStyle = k.axis;
     cx.textBaseline = "bottom";
     cx.textAlign = "left";
     cx.fillText(ax[0], 18, h - 2);
@@ -307,9 +378,9 @@ export function Wave(props: { range: () => Range; now: () => number }) {
       cx.globalAlpha = on ? 1 : tunnel.state() === "disconnecting" ? 0.7 : 0.35;
       // Download: ember area and a glowing ember line.
       const fill = cx.createLinearGradient(0, top, 0, base);
-      fill.addColorStop(0, "rgba(255,120,64,0.55)");
-      fill.addColorStop(0.6, "rgba(255,90,54,0.16)");
-      fill.addColorStop(1, "rgba(255,90,54,0)");
+      fill.addColorStop(0, k.downFill[0]);
+      fill.addColorStop(0.6, k.downFill[1]);
+      fill.addColorStop(1, k.downFill[2]);
       cx.beginPath();
       cx.moveTo(pd[0][0], base);
       trace(cx, pd, false);
@@ -318,11 +389,11 @@ export function Wave(props: { range: () => Range; now: () => number }) {
       cx.fillStyle = fill;
       cx.fill();
       const line = cx.createLinearGradient(0, 0, w, 0);
-      line.addColorStop(0, EMBER.deep);
-      line.addColorStop(0.6, EMBER.mid);
-      line.addColorStop(1, "#FFD27A");
+      line.addColorStop(0, k.downLine[0]);
+      line.addColorStop(0.6, k.downLine[1]);
+      line.addColorStop(1, k.downLine[2]);
       cx.save();
-      cx.shadowColor = "rgba(255,110,60,0.65)";
+      cx.shadowColor = k.downGlow;
       cx.shadowBlur = on ? 12 : 0;
       cx.beginPath();
       trace(cx, pd, true);
@@ -335,7 +406,7 @@ export function Wave(props: { range: () => Range; now: () => number }) {
       // Upload: cold blue, mirrored below.
       const ufill = cx.createLinearGradient(0, base, 0, bottom);
       ufill.addColorStop(0, "rgba(100,210,255,0)");
-      ufill.addColorStop(1, "rgba(100,210,255,0.30)");
+      ufill.addColorStop(1, k.upFill);
       cx.beginPath();
       cx.moveTo(pu[0][0], base);
       trace(cx, pu, false);
@@ -345,7 +416,7 @@ export function Wave(props: { range: () => Range; now: () => number }) {
       cx.fill();
       cx.beginPath();
       trace(cx, pu, true);
-      cx.strokeStyle = "rgba(120,215,255,0.85)";
+      cx.strokeStyle = k.upLine;
       cx.lineWidth = 1.25;
       cx.stroke();
       cx.globalAlpha = 1;
@@ -354,11 +425,11 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     // Connecting: a warm glow along the baseline.
     if (tunnel.connecting()) {
       const glow = cx.createRadialGradient(w / 2, base, 0, w / 2, base, 90);
-      glow.addColorStop(0, "rgba(255,180,100,0.5)");
+      glow.addColorStop(0, k.connecting);
       glow.addColorStop(1, "rgba(255,180,100,0)");
       cx.fillStyle = glow;
       cx.fillRect(w / 2 - 90, base - 45, 180, 90);
-      cx.fillStyle = "rgba(255,200,140,0.9)";
+      cx.fillStyle = k.connectingLine;
       cx.fillRect(w / 2 - 45, base, 90, 1);
     }
 
@@ -389,33 +460,35 @@ export function Wave(props: { range: () => Range; now: () => number }) {
       const k = reducedMotion() ? 0 : (1 - Math.cos(((pulse() % 1600) / 1600) * Math.PI * 2)) / 2;
       cx.beginPath();
       cx.arc(head[0] - 1, head[1], 7 + 4 * k, 0, Math.PI * 2);
-      cx.fillStyle = `rgba(255,170,90,${(0.18 - 0.1 * k).toFixed(3)})`;
+      const [hr, hg, hb] = ink().halo;
+      cx.fillStyle = `rgba(${hr},${hg},${hb},${(0.18 - 0.1 * k).toFixed(3)})`;
       cx.fill();
       cx.beginPath();
       cx.arc(head[0] - 1, head[1], 3, 0, Math.PI * 2);
-      cx.fillStyle = "#FFE2B8";
+      cx.fillStyle = ink().head;
       cx.fill();
     }
 
     // The moment being read: a line at the cursor and a dot on each curve exactly there.
     const r = reading();
     if (r) {
-      cx.strokeStyle = "rgba(255,255,255,0.28)";
+      const k = ink();
+      cx.strokeStyle = k.cursor;
       cx.lineWidth = 1;
       cx.beginPath();
       cx.moveTo(r.x, 4);
       cx.lineTo(r.x, bottom);
       cx.stroke();
       for (const [curve, color] of [
-        [pd, EMBER.light],
-        [pu, COLD],
+        [pd, k.down],
+        [pu, k.up],
       ] as const) {
         cx.beginPath();
         cx.arc(r.x, curveY(curve, r.x), 3.5, 0, Math.PI * 2);
         cx.fillStyle = color;
         cx.fill();
         cx.lineWidth = 2;
-        cx.strokeStyle = "rgba(30,27,31,0.9)";
+        cx.strokeStyle = k.curveEdge;
         cx.stroke();
       }
     }
@@ -681,15 +754,15 @@ export function Wave(props: { range: () => Range; now: () => number }) {
         <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawSelection} />
         <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawChart} />
         <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawReading} />
-        <If when={reading()}>{(r) => <Tip reading={r} width={width} />}</If>
+        <If when={reading()}>{(r) => <Tip reading={r} width={width} light={light} />}</If>
       </View>
-      <SelectionBar summary={summary} clear={() => selection.set(null)} />
+      <SelectionBar summary={summary} clear={() => selection.set(null)} light={light} />
     </View>
   );
 }
 
 /** The numbers of the moment being read, beside its line: on the right of it, or on the left where the right has no room. */
-function Tip(props: { reading: () => { x: number; at: number; down: number; up: number; d: Domain }; width: () => number }) {
+function Tip(props: { reading: () => { x: number; at: number; down: number; up: number; d: Domain }; width: () => number; light: () => boolean }) {
   const tipWidth = signal(0);
   const left = () => {
     const w = props.width();
@@ -703,14 +776,21 @@ function Tip(props: { reading: () => { x: number; at: number; down: number; up: 
       testID="wave-tip"
       accessibilityLiveRegion="polite"
       onLayout={(e) => tipWidth.set(e.bounds.size.width)}
-      class="absolute top-1 flex-row items-center gap-2 rounded-[9px] px-2.5 py-1.5 bg-[rgba(40,38,44,0.88)] border border-white/15 shadow-lg"
-      style={{ left: left(), pointerEvents: "none" }}
+      class="absolute top-1 flex-row items-center gap-2 rounded-[9px] px-2.5 py-1.5 border shadow-lg"
+      style={{
+        left: left(),
+        pointerEvents: "none",
+        backgroundColor: props.light() ? "rgba(255,255,255,0.94)" : "rgba(40,38,44,0.88)",
+        borderColor: props.light() ? "rgba(60,60,67,0.16)" : "rgba(255,255,255,0.15)",
+      }}
     >
-      <Text class="text-[11px] text-[rgba(235,235,245,0.5)]">{formatAgo(props.reading().d.to - props.reading().at)}</Text>
-      <Text class="text-[11px] font-semibold text-[#FFC25E]" style={{ fontVariant: ["tabular-nums"] }}>
+      <Text class="text-[11px]" style={{ color: props.light() ? "rgba(60,60,67,0.62)" : "rgba(235,235,245,0.5)" }}>
+        {formatAgo(props.reading().d.to - props.reading().at)}
+      </Text>
+      <Text class="text-[11px] font-semibold" style={{ color: props.light() ? "#D9480F" : "#FFC25E", fontVariant: ["tabular-nums"] }}>
         {`↓ ${formatRate(props.reading().down)}`}
       </Text>
-      <Text class="text-[11px] font-semibold text-[#8FDCFF]" style={{ fontVariant: ["tabular-nums"] }}>
+      <Text class="text-[11px] font-semibold" style={{ color: props.light() ? "#0A6FD6" : "#8FDCFF", fontVariant: ["tabular-nums"] }}>
         {`↑ ${formatRate(props.reading().up)}`}
       </Text>
     </View>
@@ -718,21 +798,30 @@ function Tip(props: { reading: () => { x: number; at: number; down: number; up: 
 }
 
 /** The selected span's length and bytes, with a button that clears it. Shown only while a span is selected. */
-function SelectionBar(props: { summary: () => { span: number; up: number; down: number } | null; clear: () => void }) {
+function SelectionBar(props: { summary: () => { span: number; up: number; down: number } | null; clear: () => void; light: () => boolean }) {
   return (
     <If when={props.summary()}>
       {(s) => (
-        <View class="absolute right-[18px] bottom-[22px] flex-row items-center gap-2 rounded-full pl-3 pr-1 py-1 bg-[rgba(40,38,44,0.88)] border border-white/15">
-          <Text testID="wave-selection" class="text-[11px] text-white/85" style={{ fontVariant: ["tabular-nums"] }}>
+        <View
+          class="absolute right-[18px] bottom-[22px] flex-row items-center gap-2 rounded-full pl-3 pr-1 py-1 border"
+          style={{
+            backgroundColor: props.light() ? "rgba(255,255,255,0.94)" : "rgba(40,38,44,0.88)",
+            borderColor: props.light() ? "rgba(60,60,67,0.16)" : "rgba(255,255,255,0.15)",
+          }}
+        >
+          <Text testID="wave-selection" class="text-[11px]" style={{ color: props.light() ? "rgba(29,29,31,0.85)" : "rgba(255,255,255,0.85)", fontVariant: ["tabular-nums"] }}>
             {t("wave.selected", { span: formatSpan(s().span), down: formatBytes(s().down), up: formatBytes(s().up) })}
           </Text>
           <Button
             testID="wave-selection-clear"
             accessibilityLabel={t("wave.clear")}
             onPress={props.clear}
-            class="w-[18px] h-[18px] rounded-full items-center justify-center bg-white/15 hover:bg-white/25"
+            class="w-[18px] h-[18px] rounded-full items-center justify-center hover:bg-white/25"
+            style={{ backgroundColor: props.light() ? "rgba(60,60,67,0.12)" : "rgba(255,255,255,0.15)" }}
           >
-            <Text class="text-[10px] text-white">✕</Text>
+            <Text class="text-[10px]" style={{ color: props.light() ? "#1D1D1F" : "#FFFFFF" }}>
+              ✕
+            </Text>
           </Button>
         </View>
       )}

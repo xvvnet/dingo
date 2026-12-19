@@ -307,6 +307,23 @@ describe("overview", () => {
     expect(native.actions()).toEqual(["connect"]);
   });
 
+  test("a stale error from status polling cannot interrupt an active connect", async () => {
+    const { app, native } = await signedIn({}, { slowConnect: true });
+    await app.press(SEL.power);
+    await app.waitFor("text:正在连接…");
+
+    // Model a poll that observes the old disconnected/error edge while the same
+    // user connect request is still waiting for NetworkExtension to advance.
+    native.wire.state = "error";
+    native.failNext("VPN tunnel failed to start");
+    await app.wait(2500);
+    expect(app.texts()).toContain("正在连接…");
+    expect(app.texts()).not.toContain("VPN tunnel failed to start");
+
+    native.finishConnect();
+    await app.waitFor("text:已连接", { timeout: 6000 });
+  });
+
   test("a connection error stays readable across polls, then clears", async () => {
     const { app, native } = await signedIn({}, { clock: true });
     const message = "无法连接到服务器，请检查网络后重试。";

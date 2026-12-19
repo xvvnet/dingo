@@ -5,7 +5,7 @@
 // reads as English, and a Chinese system language (`zh-CN`, `zh-Hans-CN`, ...) as `zh`.
 
 import { signal, Storage, untracked } from "nsh";
-import { setLocale, t } from "nsh/i18n";
+import { setLocale, t, type TranslationKey } from "nsh/i18n";
 
 /** What the user picked: the system's language, or one of ours. */
 export type LanguagePreference = "system" | "zh" | "en";
@@ -14,6 +14,18 @@ export type LanguagePreference = "system" | "zh" | "en";
 export type AppLanguage = "zh" | "en";
 
 export const LANGUAGE_PREFERENCES: readonly LanguagePreference[] = ["system", "zh", "en"];
+
+/**
+ * Each choice's name, the `lang.*` key of `locales/app.yml`: the two languages are written in themselves, so they can
+ * be found from the wrong one. A new language is one more entry here, in `LANGUAGE_PREFERENCES` and in `TAGS`
+ * (the compiler asks for each of them) and one more `lang.*` entry in the locales: the pickers list what is here.
+ */
+const NAME_KEYS: Record<LanguagePreference, TranslationKey> = { system: "lang.system", zh: "lang.zh", en: "lang.en" };
+
+/** A choice's name in the language shown now (reactive). */
+export function languageName(pref: LanguagePreference): string {
+  return t(NAME_KEYS[pref]);
+}
 
 /** The Storage key of the choice. */
 export const LANGUAGE_KEY = "dingo.language";

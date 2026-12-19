@@ -13,7 +13,7 @@ import { confirmSend, NoticeLink } from "./Consent";
 import { Banner, Page, PrimaryButton } from "./parts";
 import { resolveService, useService } from "./service";
 import { INPUT, ServiceFields, serviceForm } from "./ServiceFields";
-import { palette } from "./theme";
+import { palette, RADIUS, SPACE } from "./theme";
 
 type Stage = "idle" | "checking" | "signing";
 
@@ -70,8 +70,11 @@ export function Login() {
 
   return (
     <Page testID="mobile-login" topInset bottomInset balanced maxWidth={480}>
-      <View class={tight() ? "gap-3" : "gap-6"}>
-        <View class={`items-center ${tight() ? "gap-2 pt-0 pb-0" : "gap-3 pt-6 pb-2"}`}>
+      <View style={{ gap: tight() ? SPACE.control : SPACE.section }}>
+        <View
+          class="items-center"
+          style={{ gap: tight() ? SPACE.compact : SPACE.control, paddingTop: tight() ? 0 : SPACE.section, paddingBottom: tight() ? 0 : SPACE.compact }}
+        >
           <DingoMark size={tight() ? 44 : 64} />
           <If when={!squeezed()}>
             <Text role="header" class={`${tight() ? "text-[22px]" : "text-[28px]"} font-bold`} style={{ color: palette().ink, letterSpacing: 0.2 }}>
@@ -80,11 +83,11 @@ export function Login() {
           </If>
         </View>
 
-        <View class="gap-3">
+        <View style={{ gap: SPACE.control }}>
           <ServiceFields form={form} disabled={working()} onEdit={edit} testPrefix="login" />
 
-          <View class="rounded-[12px] overflow-hidden" style={{ backgroundColor: palette().card }}>
-            <View class="pl-4 pr-4">
+          <View class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
+            <View style={{ paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
               <Input
                 testID="login-email"
                 accessibilityLabel={t("mobile.login.email")}
@@ -104,7 +107,7 @@ export function Login() {
                 style={fieldStyle()}
               />
             </View>
-            <View class="ml-4 pr-4" style={{ borderTopWidth: 0.5, borderColor: palette().line }}>
+            <View style={{ marginLeft: SPACE.card, paddingRight: SPACE.card, borderTopWidth: 0.5, borderColor: palette().line }}>
               <Input
                 testID="login-password"
                 accessibilityLabel={t("mobile.login.password")}

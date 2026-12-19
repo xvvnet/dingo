@@ -1,6 +1,12 @@
 // Draws a finished layout on a Canvas 2D context. No state of its own: the caller passes what is hovered.
 // Names, headings and the tooltip are read in the language shown when drawn (the canvas draws again when it
 // changes); the text functions take an optional last `locale` for another.
+//
+// The look is the design's (design/dingo.html, the Sankey of 流向): ribbons that fade from the source's colour to
+// the target's with a faint dotted course along them, 8-point bars rounded by 2.5, names in 11 points with a halo
+// of the card's own colour so a ribbon never cuts a word, figures in 10.5 points mono, headings in 10.5 points.
+// It is drawn for a light card (the desktop's, the default) or a dark one (`DARK`), each with the ink and the
+// ribbon strengths that read on it.
 
 import type { CanvasRenderingContext2D } from "nsh";
 import { formatBytes, tr } from "../format";
@@ -10,6 +16,67 @@ export const INK = "#1D1D20";
 export const MUTED = "#74747D";
 const FAINT = "#9A9AA3";
 const SANS = '-apple-system, "PingFang SC", "Helvetica Neue", sans-serif';
+const MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
+
+/** What a graph is drawn in on one kind of card. */
+export interface PaintTheme {
+  /** Names; figures and the tail's name; the column headings. */
+  ink: string;
+  muted: string;
+  heading: string;
+  /** The card's own colour, around each word. */
+  halo: string;
+  /** A ribbon's strength at rest, lit (hovered, or of the hovered node) and dimmed (the rest, while one is lit). */
+  rest: number;
+  lit: number;
+  dim: number;
+  /** The dotted course along a ribbon at rest and lit. */
+  dots: number;
+  /** What the nodes outside a lit one fall to. */
+  fade: number;
+  /** The tooltip. */
+  tip: { fill: string; line: string; ink: string; shadow: string };
+  /** A bar's colour on this card (the dark card lifts the greys, which would sink into it). */
+  bar(color: string): string;
+}
+
+export const LIGHT: PaintTheme = {
+  ink: INK,
+  muted: "rgba(60,60,67,0.62)",
+  heading: "rgba(60,60,67,0.5)",
+  halo: "rgba(255,255,255,0.95)",
+  rest: 0.34,
+  lit: 0.62,
+  dim: 0.07,
+  dots: 0.5,
+  fade: 0.3,
+  tip: { fill: "#FFFFFF", line: "rgba(0,0,0,0.08)", ink: INK, shadow: "rgba(0,0,0,0.14)" },
+  bar: (c) => c,
+};
+
+/** The greys and the deep blues of the bars, lifted to stay clear of a dark card. */
+const LIFT: Record<string, string> = {
+  "#5B6776": "#8E9BAE",
+  "#9AA3AE": "#8A93A0",
+  "#34607F": "#5E92BA",
+  "#2F6DA8": "#5B96D0",
+  "#C9552F": "#E2704A",
+  "#D9482B": "#EE6244",
+};
+
+export const DARK: PaintTheme = {
+  ink: "rgba(255,255,255,0.92)",
+  muted: "rgba(235,235,245,0.6)",
+  heading: "rgba(235,235,245,0.5)",
+  halo: "rgba(28,28,30,0.95)",
+  rest: 0.42,
+  lit: 0.74,
+  dim: 0.1,
+  dots: 0.6,
+  fade: 0.34,
+  tip: { fill: "#2C2C2E", line: "rgba(255,255,255,0.14)", ink: "rgba(255,255,255,0.92)", shadow: "rgba(0,0,0,0.5)" },
+  bar: (c) => LIFT[c.toUpperCase()] ?? c,
+};
 
 /** `#rrggbb` as `rgba(...)`. */
 export function rgba(hex: string, alpha: number): string {
@@ -50,8 +117,8 @@ export function summarize(lay: Layout, locale?: string): string {
   return tr("flow.outline", { dim: dimLabel(lay.leftDim, locale), left: column(lay.left), exit: dimLabel("outbound", locale), right: column(lay.right) }, locale);
 }
 
-const NAME_FONT = (n: LNode) => `${n.members ? 400 : 500} 12px ${SANS}`;
-const VALUE_FONT = `400 11px ${SANS}`;
+const NAME_FONT = (n: LNode) => `${n.members ? 400 : 500} 11px ${SANS}`;
+const VALUE_FONT = `400 10.5px ${MONO}`;
 const LABEL_GAP = 6;
 /** What a label asks of its column beside the text: the gap to the bar and the margin on the far side. */
 const LABEL_PAD = 14;
@@ -90,13 +157,13 @@ function fit(cx: CanvasRenderingContext2D, s: string, maxW: number): string {
   return lo === 0 ? "" : `${chars.slice(0, lo).join("")}…`;
 }
 
-function ribbon(cx: CanvasRenderingContext2D, lay: Layout, l: LLink, alpha: number): void {
+function ribbon(cx: CanvasRenderingContext2D, lay: Layout, l: LLink, alpha: number, theme: PaintTheme): void {
   const a = lay.xl + lay.barW;
   const b = lay.xr;
   const m = (a + b) / 2;
   const g = cx.createLinearGradient(a, 0, b, 0);
-  g.addColorStop(0, rgba(l.s.color, alpha));
-  g.addColorStop(1, rgba(l.t.color, alpha));
+  g.addColorStop(0, rgba(theme.bar(l.s.color), alpha));
+  g.addColorStop(1, rgba(theme.bar(l.t.color), alpha));
   cx.beginPath();
   cx.moveTo(a, l.sy);
   cx.bezierCurveTo(m, l.sy, m, l.ty, b, l.ty);
@@ -107,13 +174,49 @@ function ribbon(cx: CanvasRenderingContext2D, lay: Layout, l: LLink, alpha: numb
   cx.fill();
 }
 
+/** The design's dotted course along a ribbon's middle (dots 1.5 apart in 20), in the colour of its source; none on a hairline. */
+function course(cx: CanvasRenderingContext2D, lay: Layout, l: LLink, alpha: number, theme: PaintTheme): void {
+  if (l.h < 3) return;
+  const a = lay.xl + lay.barW;
+  const b = lay.xr;
+  const m = (a + b) / 2;
+  const y0 = l.sy + l.h / 2;
+  const y1 = l.ty + l.h / 2;
+  cx.save();
+  cx.setLineDash([0.1, 17]);
+  cx.lineCap = "round";
+  cx.lineWidth = Math.min(2.6, Math.max(1.2, l.h * 0.22));
+  cx.strokeStyle = rgba(theme.bar(l.s.color), alpha);
+  cx.beginPath();
+  cx.moveTo(a, y0);
+  cx.bezierCurveTo(m, y0, m, y1, b, y1);
+  cx.stroke();
+  cx.restore();
+}
+
+/** A word with the design's halo: the card's colour 3 points around it, so a ribbon under it never cuts a letter. */
+function word(cx: CanvasRenderingContext2D, text: string, x: number, y: number, ink: string, theme: PaintTheme): void {
+  if (text === "") return;
+  cx.save();
+  cx.lineJoin = "round";
+  cx.lineWidth = 3;
+  cx.strokeStyle = theme.halo;
+  cx.strokeText(text, x, y);
+  cx.restore();
+  cx.fillStyle = ink;
+  cx.fillText(text, x, y);
+}
+
 export interface PaintState {
   hit: Hit | null;
   pointer: { x: number; y: number } | null;
+  /** The card it is drawn on: `LIGHT` (the default) or `DARK`. */
+  theme?: PaintTheme;
 }
 
 export function paint(cx: CanvasRenderingContext2D, lay: Layout, state: PaintState): void {
   const { hit } = state;
+  const theme = state.theme ?? LIGHT;
   const strongLink = (l: LLink) => (hit?.kind === "link" ? hit.link === l : hit?.kind === "node" ? l.s === hit.node || l.t === hit.node : false);
   const lit = (n: LNode) => {
     if (!hit) return true;
@@ -124,25 +227,26 @@ export function paint(cx: CanvasRenderingContext2D, lay: Layout, state: PaintSta
   cx.fontVariantNumeric = "tabular-nums";
 
   // Column headings.
-  cx.font = `500 11px ${SANS}`;
-  cx.fillStyle = FAINT;
+  cx.font = `400 10.5px ${SANS}`;
+  cx.fillStyle = theme.heading;
   cx.textBaseline = "middle";
   cx.textAlign = "right";
   cx.fillText(DIM_LABEL[lay.leftDim], lay.xl - 7, 10);
   cx.textAlign = "left";
   cx.fillText(DIM_LABEL.outbound, lay.xr + lay.barW + 7, 10);
 
-  // Ribbons, the hovered one on top.
-  const base = hit ? 0.07 : 0.3;
-  for (const l of lay.links) if (!strongLink(l)) ribbon(cx, lay, l, base);
-  for (const l of lay.links) if (strongLink(l)) ribbon(cx, lay, l, 0.58);
+  // Ribbons, the hovered one on top; the dotted course follows the ones that are not dimmed.
+  const base = hit ? theme.dim : theme.rest;
+  for (const l of lay.links) if (!strongLink(l)) ribbon(cx, lay, l, base, theme);
+  for (const l of lay.links) if (strongLink(l)) ribbon(cx, lay, l, theme.lit, theme);
+  for (const l of lay.links) if (!hit || strongLink(l)) course(cx, lay, l, strongLink(l) ? Math.min(1, theme.dots + 0.25) : theme.dots, theme);
 
   // Bars and labels.
   for (const col of [lay.left, lay.right]) {
     for (const n of col) {
       const on = lit(n);
-      cx.globalAlpha = on ? 1 : 0.32;
-      cx.fillStyle = n.color;
+      cx.globalAlpha = on ? 1 : theme.fade;
+      cx.fillStyle = theme.bar(n.color);
       cx.beginPath();
       cx.roundRect(n.x, n.y, lay.barW, n.h, 2.5);
       cx.fill();
@@ -154,24 +258,21 @@ export function paint(cx: CanvasRenderingContext2D, lay: Layout, state: PaintSta
       cx.textAlign = isLeft ? "right" : "left";
       const value = formatWeight(lay.metric, n.value);
       const name = nodeName(n);
+      const nameInk = n.members ? theme.muted : theme.ink;
       if (n.h >= 30) {
         cx.font = NAME_FONT(n);
-        cx.fillStyle = n.members ? MUTED : INK;
-        cx.fillText(fit(cx, name, room), tx, cy - 7);
+        word(cx, fit(cx, name, room), tx, cy - 7, nameInk, theme);
         cx.font = VALUE_FONT;
-        cx.fillStyle = MUTED;
-        cx.fillText(value, tx, cy + 7);
+        word(cx, value, tx, cy + 7, theme.muted, theme);
       } else {
         cx.font = VALUE_FONT;
         const vw = cx.measureText(value).width;
         cx.font = NAME_FONT(n);
         const shown = fit(cx, name, room - vw - LABEL_GAP);
         const nw = cx.measureText(shown).width;
-        cx.fillStyle = n.members ? MUTED : INK;
-        cx.fillText(shown, isLeft ? tx - vw - LABEL_GAP : tx, cy);
+        word(cx, shown, isLeft ? tx - vw - LABEL_GAP : tx, cy, nameInk, theme);
         cx.font = VALUE_FONT;
-        cx.fillStyle = MUTED;
-        cx.fillText(value, isLeft ? tx : tx + nw + LABEL_GAP, cy);
+        word(cx, value, isLeft ? tx : tx + nw + LABEL_GAP, cy, theme.muted, theme);
       }
     }
   }
@@ -184,29 +285,29 @@ export function paint(cx: CanvasRenderingContext2D, lay: Layout, state: PaintSta
     const w = Math.min(lay.width - 8, cx.measureText(line).width + 20);
     const x = Math.max(4, Math.min(lay.width - w - 4, state.pointer.x - w / 2));
     const y = Math.max(2, state.pointer.y - 38);
-    cx.shadowColor = "rgba(0,0,0,0.14)";
+    cx.shadowColor = theme.tip.shadow;
     cx.shadowBlur = 10;
     cx.shadowOffsetY = 2;
-    cx.fillStyle = "#FFFFFF";
+    cx.fillStyle = theme.tip.fill;
     cx.beginPath();
     cx.roundRect(x, y, w, 26, 7);
     cx.fill();
     cx.shadowColor = "transparent";
     cx.shadowBlur = 0;
     cx.shadowOffsetY = 0;
-    cx.strokeStyle = "rgba(0,0,0,0.08)";
+    cx.strokeStyle = theme.tip.line;
     cx.lineWidth = 1;
     cx.stroke();
-    cx.fillStyle = INK;
+    cx.fillStyle = theme.tip.ink;
     cx.textAlign = "left";
     cx.fillText(fit(cx, line, w - 20), x + 10, y + 13.5);
   }
 }
 
 /** The empty canvas: one muted line, centred. */
-export function paintEmpty(cx: CanvasRenderingContext2D, width: number, height: number, message: string): void {
+export function paintEmpty(cx: CanvasRenderingContext2D, width: number, height: number, message: string, theme: PaintTheme = LIGHT): void {
   cx.font = `400 12.5px ${SANS}`;
-  cx.fillStyle = FAINT;
+  cx.fillStyle = theme === LIGHT ? FAINT : theme.heading;
   cx.textAlign = "center";
   cx.textBaseline = "middle";
   cx.fillText(message, width / 2, height / 2);

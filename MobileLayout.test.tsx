@@ -5,6 +5,7 @@
 
 import { describe, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { concentric, RADIUS, SPACE, TRACK_PADDING } from "./src/mobile/theme";
 
 // A synthetic Ed25519 public key (32 bytes, standard base64); every address and account here is synthetic.
 const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -56,6 +57,12 @@ function modules() {
   return { "dingo-native": { "Dingo.request": request } };
 }
 
+/** The native side with no account: the sign-in page, with an error to show if one is given. */
+function signedOut(error: string | null = null) {
+  const wire = { configured: false, account: null, state: "disconnected", uploaded: 0, downloaded: 0, revision: 0, error, hours: [], flows: [] };
+  return { "dingo-native": { "Dingo.request": () => JSON.stringify(wire) } };
+}
+
 async function launch(width: number, locale: string, options: Record<string, unknown> = {}) {
   const height = width > 900 ? 744 : 1133;
   const app = await open("./App.tsx", { platform: "ios", width, height, locale, modules: modules(), ...options });
@@ -68,6 +75,8 @@ function box(app: App, id: string) {
   expect(b).toBeTruthy();
   return b!;
 }
+
+const corners = (radius: number) => [radius, radius, radius, radius];
 
 function inside(app: App, width: number, ids: readonly string[]) {
   for (const id of ids) {
@@ -124,7 +133,8 @@ describe("flow", () => {
         const last = box(app, "flow-cell-6-23");
         // The 24 hours share the row evenly and end at the grid's edge.
         expect(Math.abs(last.x + last.width - (week.x + week.width))).toBeLessThan(1.5);
-        expect(Math.abs(box(app, "flow-cell-3-12").width - first.width)).toBeLessThan(1);
+        // Layout lays cells out on whole points, so equal cells may differ by one.
+        expect(Math.abs(box(app, "flow-cell-3-12").width - first.width)).toBeLessThanOrEqual(1);
         expect(first.height).toBeGreaterThanOrEqual(22);
         expect(first.height).toBeLessThanOrEqual(30);
         // Side by side from an iPad's full width, stacked below it.
@@ -202,12 +212,182 @@ describe("connection flow", () => {
     expect(label()).not.toBe(byBytes);
   });
 
-  test("in the dark the page follows the system while the graph keeps its own paper", async () => {
-    const app = await launch(744, "zh-CN", { colorScheme: "dark" });
+  test("in the dark the graph sits on the dark card, not on a light paper; in the light, on the white card", async () => {
+    const dark = await launch(744, "zh-CN", { colorScheme: "dark" });
+    await dark.keyboard.press("mod+2");
+    await dark.press("id:flow-connections");
+    await dark.waitFor("id:mobile-connections");
+    expect(dark.viewStyle("id:mobile-connections")?.backgroundColor?.toLowerCase()).toMatch(/^#000000(ff)?$/);
+    expect(dark.viewStyle("id:flow-graph")?.backgroundColor?.toLowerCase()).toMatch(/^#1c1c1e(ff)?$/);
+    const light = await launch(744, "zh-CN", { colorScheme: "light" });
+    await light.keyboard.press("mod+2");
+    await light.press("id:flow-connections");
+    await light.waitFor("id:mobile-connections");
+    expect(light.viewStyle("id:flow-graph")?.backgroundColor?.toLowerCase()).toMatch(/^#ffffff(ff)?$/);
+    // The graph's card is a whole card: the large radius of every other card, the page's margin around it.
+    expect(dark.viewStyle("id:flow-graph")?.cornerRadii).toEqual(corners(RADIUS.card));
+    expect(box(dark, "flow-graph").x).toBe(SPACE.page);
+  });
+
+  test("the segmented controls show their choice clearly in both appearances", async () => {
+    for (const colorScheme of ["light", "dark"] as const) {
+      const app = await launch(744, "en-US", { colorScheme });
+      await app.keyboard.press("mod+2");
+      await app.press("id:flow-connections");
+      await app.waitFor("id:mobile-connections");
+      for (const id of ["flow-range", "flow-dim", "flow-metric"]) {
+        const track = app.viewStyle(`id:${id}`)?.backgroundColor;
+        // A neutral fill that stands off the page and the card in either appearance.
+        expect(track).toBe(colorScheme === "light" ? "#7676801f" : "#7676804d");
+      }
+      const chosen = () => app.spanStyle("text:Session");
+      const other = () => app.spanStyle("text:15 min");
+      expect(chosen().fontWeight).not.toBe(600);
+      await app.press("id:flow-range-session");
+      // The chosen label is the strongest ink of the appearance, bold; the others are legible but plainer.
+      expect(chosen().fontWeight).toBe(600);
+      expect(chosen().color).toBe(colorScheme === "light" ? "#000000ff" : "#ffffffff");
+      expect(other().fontWeight).not.toBe(600);
+      expect(other().color).not.toBe(chosen().color);
+      expect(app.accessibility("id:flow-range-session")?.selected).toBe(true);
+      expect(app.accessibility("id:flow-range-15m")?.selected).toBe(false);
+    }
+  });
+});
+
+describe("shape and spacing", () => {
+  const PHONE = 375;
+  const radii = (app: App, id: string) => app.viewStyle(`id:${id}`)?.cornerRadii;
+
+  test("the tokens nest: a control is the card's corner inset by its padding, a thumb the control's inset by its track", () => {
+    expect(SPACE.page).toBe(16);
+    expect(SPACE.section).toBeGreaterThan(SPACE.control);
+    expect(RADIUS.control).toBe(concentric(RADIUS.card, SPACE.card));
+    expect(RADIUS.thumb).toBe(concentric(RADIUS.control, TRACK_PADDING));
+    expect(RADIUS.card).toBeGreaterThan(RADIUS.control);
+    expect(RADIUS.control).toBeGreaterThan(RADIUS.thumb);
+    expect(RADIUS.compact).toBeGreaterThan(RADIUS.cell);
+    for (const space of Object.values(SPACE)) expect(space % 4).toBe(0);
+  });
+
+  for (const locale of LOCALES)
+    test(`${locale}: every page's cards stand ${SPACE.page}pt from both screen edges, with the large card radius`, async () => {
+      const app = await launch(PHONE, locale);
+      const edge = (id: string) => {
+        const b = box(app, id);
+        expect(b.x).toBe(SPACE.page);
+        expect(b.x + b.width).toBe(PHONE - SPACE.page);
+      };
+      for (const id of ["live-card", "overview-traffic"]) edge(id);
+      expect(radii(app, "live-card")).toEqual(corners(RADIUS.card));
+      expect(radii(app, "overview-traffic-card")).toEqual(corners(RADIUS.card));
+
+      await app.keyboard.press("mod+2");
+      await app.waitFor("id:flow-week");
+      for (const id of ["flow-heat", "flow-totals"]) edge(id);
+      expect(radii(app, "flow-heat-card")).toEqual(corners(RADIUS.card));
+      expect(radii(app, "flow-totals-card")).toEqual(corners(RADIUS.card));
+
+      await app.keyboard.press("mod+3");
+      await app.waitFor("id:settings-logout");
+      for (const id of ["settings-account", "settings-service"]) edge(id);
+      expect(radii(app, "settings-service-card")).toEqual(corners(RADIUS.card));
+      // A row's text starts a card's padding inside the card, and the cards are a section apart.
+      expect(box(app, "settings-logout").x).toBe(SPACE.page + SPACE.card);
+      expect(box(app, "settings-account").y + box(app, "settings-account").height + SPACE.compact).toBeLessThan(box(app, "settings-service").y);
+    });
+
+  test("the live card and the sections below it are one section apart, side by side or stacked", async () => {
+    const stacked = await launch(PHONE, "en-US");
+    const card = box(stacked, "live-card");
+    expect(box(stacked, "overview-traffic").y - (card.y + card.height)).toBe(SPACE.section);
+    const wide = await launch(1133, "en-US");
+    const live = box(wide, "live-card");
+    expect(box(wide, "overview-traffic").x - (live.x + live.width)).toBe(SPACE.section);
+  });
+
+  test("the range control sits concentric in the live card: its corner shares the card's center", async () => {
+    for (const colorScheme of ["light", "dark"] as const) {
+      const app = await launch(PHONE, "en-US", { colorScheme });
+      const card = box(app, "live-card");
+      const track = box(app, "wave-range");
+      // Inset by the card's padding on the left, right and bottom, so card radius less the inset is its own.
+      expect(track.x - card.x).toBe(SPACE.card);
+      expect(card.x + card.width - (track.x + track.width)).toBe(SPACE.card);
+      expect(card.y + card.height - (track.y + track.height)).toBe(SPACE.card);
+      expect(radii(app, "wave-range")).toEqual(corners(concentric(RADIUS.card, SPACE.card)));
+      // And its thumb sits inside the track by the track's padding, with the corner inset by as much.
+      const thumb = box(app, "wave-range-1m");
+      expect(thumb.x - track.x).toBe(TRACK_PADDING);
+      expect(thumb.y - track.y).toBe(TRACK_PADDING);
+      expect(radii(app, "wave-range-1m")).toEqual(corners(concentric(RADIUS.control, TRACK_PADDING)));
+    }
+  });
+
+  test("the heat card's controls sit a card's padding inside it, with the same concentric corners", async () => {
+    const app = await launch(PHONE, "en-US");
+    await app.keyboard.press("mod+2");
+    await app.waitFor("id:flow-week");
+    const track = box(app, "flow-view");
+    const week = box(app, "flow-week");
+    const heat = box(app, "flow-heat");
+    expect(track.x - heat.x).toBe(SPACE.card);
+    expect(week.x - heat.x).toBe(SPACE.card);
+    expect(heat.x + heat.width - (week.x + week.width)).toBe(SPACE.card);
+    expect(radii(app, "flow-view")).toEqual(corners(RADIUS.control));
+    expect(radii(app, "flow-cell-0-0")).toEqual(corners(RADIUS.cell));
+    await app.press("id:flow-view-month");
+    expect(radii(app, "flow-day-10")).toEqual(corners(RADIUS.compact));
+  });
+
+  test("the connection page's search field and segmented controls share one corner, its graph card the large one", async () => {
+    const app = await launch(PHONE, "en-US");
     await app.keyboard.press("mod+2");
     await app.press("id:flow-connections");
     await app.waitFor("id:mobile-connections");
-    expect(app.viewStyle("id:mobile-connections")?.backgroundColor?.toLowerCase()).toMatch(/^#000000(ff)?$/);
-    expect(app.viewStyle("id:flow-graph")?.backgroundColor?.toLowerCase()).toMatch(/^#e9e9ee(ff)?$/);
+    for (const id of ["flow-range", "flow-dim", "flow-metric"]) expect(radii(app, id)).toEqual(corners(RADIUS.control));
+    expect(box(app, "flow-range").x).toBe(SPACE.page);
+    expect(box(app, "flow-graph").x).toBe(SPACE.page);
+    expect(radii(app, "flow-graph")).toEqual(corners(RADIUS.card));
+    expect(radii(app, "flow-table-card")).toEqual(corners(RADIUS.card));
+  });
+
+  test("the sign-in page: fields on a large card, capsule buttons, the margin of every other page", async () => {
+    const app = await open("./App.tsx", { platform: "ios", width: PHONE, height: 812, locale: "en-US", modules: signedOut() });
+    await app.waitFor("id:login-submit");
+    const submit = box(app, "login-submit");
+    expect(submit.x).toBe(SPACE.page);
+    expect(submit.x + submit.width).toBe(PHONE - SPACE.page);
+    // A capsule: every corner reaches half the button's height (what is more is the shape's to round off).
+    const scan = box(app, "login-scan");
+    for (const [id, height] of [["login-submit", submit.height], ["login-scan", scan.height]] as const) {
+      const corner = radii(app, id);
+      expect(corner).toHaveLength(4);
+      for (const radius of corner!) expect(radius).toBeGreaterThanOrEqual(height / 2);
+    }
+    // The scan button keeps its small margin to the card's edge, the field its padding.
+    expect(box(app, "login-server").x).toBe(SPACE.page + SPACE.card);
+    expect(SPACE.page + submit.width - (scan.x + scan.width)).toBeGreaterThanOrEqual(SPACE.compact);
+    expect(box(app, "login-email").x).toBe(SPACE.page + SPACE.card);
+    expect(box(app, "language-picker").x).toBe(SPACE.page);
+  });
+
+  test("the language choices are control-radius cells on a wide window and one large card of rows on a narrow one", async () => {
+    const wide = await open("./App.tsx", { platform: "ios", width: 744, height: 1133, locale: "en-US", modules: signedOut() });
+    await wide.waitFor("id:language-picker-en");
+    for (const id of ["system", "zh", "en"]) expect(radii(wide, `language-picker-${id}`)).toEqual(corners(RADIUS.control));
+    const narrow = await open("./App.tsx", { platform: "ios", width: 320, height: 568, locale: "en-US", modules: signedOut() });
+    await narrow.waitFor("id:language-picker-en");
+    expect(box(narrow, "language-picker").x).toBe(SPACE.page);
+    expect(box(narrow, "language-picker-system").x).toBe(SPACE.page);
+  });
+
+  test("a notice is a large card of its own, a page margin from the screen's edges", async () => {
+    const app = await open("./App.tsx", { platform: "ios", width: PHONE, height: 812, locale: "en-US", modules: signedOut("No route to the service.") });
+    await app.waitFor("id:login-error");
+    const notice = box(app, "login-error");
+    expect(notice.x).toBe(SPACE.page);
+    expect(notice.x + notice.width).toBe(PHONE - SPACE.page);
+    expect(radii(app, "login-error")).toEqual(corners(RADIUS.card));
   });
 });

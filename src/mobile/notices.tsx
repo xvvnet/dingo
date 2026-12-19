@@ -11,7 +11,7 @@ import { Button } from "nsh/base";
 import { Haptics } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import { tab, type TabId } from "./state";
-import { palette } from "./theme";
+import { palette, RADIUS, SPACE } from "./theme";
 
 /** The tab whose pane a page is in (`null`: not in a tab, the login page), so a hidden tab's notice waits. */
 export const PaneContext = context<TabId | null>(null);
@@ -122,8 +122,15 @@ export function NoticeHost() {
     <If when={shownNotices().length > 0}>
       <View
         testID="notices"
-        class="absolute left-0 right-0 top-0 items-center gap-2"
-        style={{ pointerEvents: "box-none", zIndex: 10, paddingTop: insets().top + 6, paddingLeft: Math.max(12, insets().left), paddingRight: Math.max(12, insets().right) }}
+        class="absolute left-0 right-0 top-0 items-center"
+        style={{
+          pointerEvents: "box-none",
+          zIndex: 10,
+          gap: SPACE.compact,
+          paddingTop: insets().top + SPACE.compact,
+          paddingLeft: Math.max(SPACE.page, insets().left),
+          paddingRight: Math.max(SPACE.page, insets().right),
+        }}
       >
         <Each of={shownNotices()} key={(n) => n.key}>
           {(n) => <NoticeCard notice={n()} />}
@@ -141,9 +148,15 @@ function NoticeCard(props: { notice: Notice }) {
       testID={props.notice.testID}
       role="alert"
       accessibilityLiveRegion="assertive"
-      class="w-full max-w-[520px] flex-row items-center gap-3 rounded-[16px] pl-4 pr-2 py-2"
+      class="w-full max-w-[520px] flex-row items-center"
       style={{
         ...motion.style,
+        gap: SPACE.control,
+        borderRadius: RADIUS.card,
+        paddingLeft: SPACE.card,
+        paddingRight: SPACE.compact,
+        paddingTop: SPACE.compact,
+        paddingBottom: SPACE.compact,
         backgroundColor: palette().card,
         backdropFilter: "blur(20px)",
         borderWidth: 0.5,
@@ -164,8 +177,9 @@ function NoticeCard(props: { notice: Notice }) {
         testID={`${props.notice.testID}-dismiss`}
         accessibilityLabel={label()}
         onPress={() => dismiss(props.notice.key)}
-        hitSlop={6}
-        class="min-h-[44px] min-w-[44px] px-2 items-center justify-center active:opacity-60"
+        hitSlop={SPACE.compact}
+        class="min-h-[44px] min-w-[44px] items-center justify-center active:opacity-60"
+        style={{ paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}
       >
         <Text class="text-[14px] font-medium" style={{ color: palette().accent }}>
           {label()}

@@ -294,6 +294,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
     BOOL _osIPv6Enabled;
     BOOL _tunnelEstablished;
     BOOL _stopping;
+    uint64_t _lifecycleGeneration;
     BOOL _pathUnsatisfied;
     BOOL _observingDefaultPath;
     uint64_t _pathGeneration;
@@ -912,6 +913,12 @@ static void DingoIOSControlTerminateCB(void *ctx,
              completionHandler:(void (^)(NSError *_Nullable error))completionHandler {
     os_log_info(DingoIOSProviderLog(), "startTunnelWithOptions invoked");
 
+    uint64_t startGeneration;
+    @synchronized (self) {
+        startGeneration = ++_lifecycleGeneration;
+        _stopping = NO;
+    }
+
     // Extract non-sensitive inline options (if launched by the Dingo app).
     NSString *inlineYAML = nil;
     id yamlObj = options[DingoTunnelOptionYAMLKey];
@@ -931,6 +938,18 @@ static void DingoIOSControlTerminateCB(void *ctx,
             return;
         }
 
+        BOOL cancelledBeforeQueue = NO;
+        @synchronized (self) {
+            cancelledBeforeQueue = self->_lifecycleGeneration != startGeneration || self->_stopping;
+        }
+        if (cancelledBeforeQueue) {
+            NSError *cancelErr = [NSError errorWithDomain:DingoTunnelErrorDomain
+                                                     code:3009
+                                                 userInfo:@{NSLocalizedDescriptionKey: @"Tunnel startup was cancelled."}];
+            completionHandler(cancelErr);
+            return;
+        }
+
         // Clean up any stale state from an interrupted prior run.
         [self stopDefaultPathObserver];
         [self stopMemoryPressureMonitor];
@@ -941,7 +960,6 @@ static void DingoIOSControlTerminateCB(void *ctx,
             self->_engine = nil;
             self->_osIPv6Enabled = NO;
             self->_tunnelEstablished = NO;
-            self->_stopping = NO;
         }
         if (staleEngine) {
             [staleEngine stop];
@@ -1053,7 +1071,8 @@ static void DingoIOSControlTerminateCB(void *ctx,
                 }
                 BOOL cancelledWhileStarting = NO;
                 @synchronized (strongSelf) {
-                    cancelledWhileStarting = strongSelf->_stopping;
+                    cancelledWhileStarting = strongSelf->_stopping ||
+                        strongSelf->_lifecycleGeneration != startGeneration;
                 }
                 if (cancelledWhileStarting) {
                     [ctrlHandle stop];
@@ -1183,6 +1202,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
     meow_core_log(2, "Dingo: stopTunnel requested");
 
     @synchronized (self) {
+        _lifecycleGeneration++;
         _stopping = YES;
         _tunnelEstablished = NO;
     }

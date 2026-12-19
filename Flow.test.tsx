@@ -52,7 +52,7 @@ import {
   type Metric,
   type Step,
 } from "./src/flow/model";
-import { describe as hitText, nodeName, rgba, summarize } from "./src/flow/paint";
+import { DARK, describe as hitText, INK, LIGHT, nodeName, paint, rgba, summarize } from "./src/flow/paint";
 import { activeTcp, flowDetail, flows as telemetryFlows, record, resetTelemetry, type FlowNetwork, type FlowStatus } from "./src/telemetry";
 
 interface Row {
@@ -1496,5 +1496,96 @@ describe("changing language", () => {
   test("a language the app does not have shows English", async () => {
     const { app } = await mount([], { locale: "fr" });
     expect(app.texts()).toContain("No connections yet");
+  });
+});
+
+// ── the graph's two inks ─────────────────────────────────────────────────────────────────────────
+
+/** A canvas that only writes down what is drawn with: fills, strokes, gradient stops, and the text drawn. */
+function recorder() {
+  const log = { fills: [] as string[], strokes: [] as string[], stops: [] as string[], texts: [] as string[], dash: 0 };
+  const held: Record<string, unknown> = {};
+  const gradient = () => ({ addColorStop: (_at: number, color: string) => void log.stops.push(color) });
+  const cx = new Proxy(
+    {},
+    {
+      get(_t, key: string) {
+        if (key === "measureText") return (text: string) => ({ width: text.length * 6 });
+        if (key === "createLinearGradient" || key === "createRadialGradient") return gradient;
+        if (key === "fillText" || key === "strokeText") return (text: string) => void log.texts.push(`${key}:${text}`);
+        if (key === "setLineDash") return (segments: number[]) => void (log.dash += segments.length > 0 ? 1 : 0);
+        return key in held ? held[key] : () => {};
+      },
+      set(_t, key: string, value: unknown) {
+        held[key] = value;
+        if (key === "fillStyle" && typeof value === "string") log.fills.push(value);
+        if (key === "strokeStyle" && typeof value === "string") log.strokes.push(value);
+        return true;
+      },
+    },
+  ) as unknown as Parameters<typeof paint>[0];
+  return { cx, log };
+}
+
+describe("graph on a dark card", () => {
+  const items = normalize(synthetic(NOW, { domains: 30, rules: 6, exits: 3, rows: 200 }));
+  const lay = () => viewOf(items, "rule", 366, 220);
+
+  test("the light ink is the default: the desktop's card is light whatever the theme", () => {
+    const { cx, log } = recorder();
+    paint(cx, lay(), { hit: null, pointer: null });
+    expect(log.fills).toContain(INK);
+    expect(log.fills).toContain(LIGHT.muted);
+    expect(log.strokes).toContain(LIGHT.halo);
+    expect(log.stops.some((c) => c.endsWith(",0.34)"))).toBe(true);
+  });
+
+  test("the dark ink draws no name or figure in the desktop's dark-on-light ink", () => {
+    const { cx, log } = recorder();
+    paint(cx, lay(), { hit: null, pointer: null, theme: DARK });
+    expect(log.fills).toContain(DARK.ink);
+    expect(log.fills).toContain(DARK.muted);
+    expect(log.fills).not.toContain(INK);
+    expect(log.fills).not.toContain(LIGHT.muted);
+    expect(log.fills).toContain(DARK.heading);
+    // The halo around each word is the dark card's own colour, never a white one that would glare on it.
+    expect(log.strokes).toContain(DARK.halo);
+    expect(log.strokes).not.toContain(LIGHT.halo);
+  });
+
+  test("the ribbons are stronger on the dark card, and a lit one is stronger still, as the design's are on light", () => {
+    const rest = recorder();
+    paint(rest.cx, lay(), { hit: null, pointer: null, theme: DARK });
+    expect(rest.log.stops.every((c) => c.endsWith(`,${DARK.rest})`))).toBe(true);
+    const l = lay();
+    const lit = recorder();
+    paint(lit.cx, l, { hit: { kind: "link", link: l.links[0]! }, pointer: null, theme: DARK });
+    expect(lit.log.stops.some((c) => c.endsWith(`,${DARK.lit})`))).toBe(true);
+    expect(lit.log.stops.some((c) => c.endsWith(`,${DARK.dim})`))).toBe(true);
+    expect(DARK.rest).toBeGreaterThan(LIGHT.rest);
+    expect(DARK.lit).toBeGreaterThan(LIGHT.lit);
+  });
+
+  test("the direct outbound's slate and the other deep greys are lifted so their bars do not sink into the dark card", () => {
+    const l = lay();
+    const direct = l.right.find((n) => n.id === "直连");
+    expect(direct).toBeDefined();
+    expect(DARK.bar(direct!.color)).not.toBe(direct!.color);
+    expect(LIGHT.bar(direct!.color)).toBe(direct!.color);
+    const { cx, log } = recorder();
+    paint(cx, l, { hit: null, pointer: null, theme: DARK });
+    expect(log.fills).toContain(DARK.bar(direct!.color));
+    expect(log.fills).not.toContain(direct!.color);
+  });
+
+  test("every name and figure is drawn with a halo first, and wide ribbons carry the dotted course", () => {
+    const { cx, log } = recorder();
+    const l = lay();
+    paint(cx, l, { hit: null, pointer: null, theme: DARK });
+    const halo = log.texts.filter((t) => t.startsWith("strokeText:")).map((t) => t.slice("strokeText:".length));
+    const text = log.texts.filter((t) => t.startsWith("fillText:")).map((t) => t.slice("fillText:".length));
+    for (const n of [...l.left, ...l.right]) expect(halo.some((h) => h.includes(nodeName(n).slice(0, 2)))).toBe(true);
+    expect(text.length).toBeGreaterThanOrEqual(halo.length);
+    expect(log.dash).toBe(l.links.filter((k) => k.h >= 3).length);
   });
 });

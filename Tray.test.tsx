@@ -184,19 +184,19 @@ describe("rates from counters", () => {
   test("the first poll only sets the baseline", () => {
     record(sample(500, 900), T0);
     expect(series()).toEqual([]);
-    expect(rates()).toEqual({ up: 0, down: 0, peak: 0 });
+    expect(rates(T0)).toEqual({ up: 0, down: 0, peak: 0 });
   });
 
-  test("a rate is the change of the counters over the time between polls", () => {
+  test("a waveform point is raw while the display rate transitions to its average", () => {
     record(sample(0, 0), T0);
     record(sample(2000, 10000), T0 + 2000);
     expect(series()).toEqual([{ at: T0 + 2000, up: 1000, down: 5000 }]);
-    expect(rates()).toEqual({ up: 1000, down: 5000, peak: 5000 });
+    expect(rates(T0 + 2000)).toEqual({ up: 0, down: 0, peak: 5000 });
     record(sample(2000, 12000), T0 + 4000);
     expect(series().map((p) => p.down)).toEqual([5000, 1000]);
-    // About four seconds are averaged, so the figure does not jump between polls.
-    expect(rates().down).toBe(3000);
-    expect(rates().peak).toBe(5000);
+    expect(rates(T0 + 4000).down).toBe(5000);
+    expect(rates(T0 + 6000).down).toBe(3000);
+    expect(rates(T0 + 6000).peak).toBe(5000);
   });
 
   test("a counter that went down is a new session whose bytes all count", () => {
@@ -209,7 +209,7 @@ describe("rates from counters", () => {
     record(sample(0, 0, { state: "disconnected" }), T0);
     record(sample(9000, 9000, { state: "disconnected" }), T0 + 2000);
     expect(series()[0].down).toBe(0);
-    expect(rates().down).toBe(0);
+    expect(rates(T0 + 2000).down).toBe(0);
     expect(hourly()).toEqual([]);
   });
 
@@ -265,7 +265,7 @@ describe("rates from counters", () => {
     expect(series()).toEqual([]);
     expect(hourly()).toEqual([]);
     expect(flows()).toEqual([]);
-    expect(rates()).toEqual({ up: 0, down: 0, peak: 0 });
+    expect(rates(T0 + 4000)).toEqual({ up: 0, down: 0, peak: 0 });
     // Signing out clears it too.
     record(sample(0, 0), T0 + 6000);
     record(sample(500, 500), T0 + 8000);

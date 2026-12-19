@@ -6,7 +6,7 @@
 // the background. Setup links (opened from the system or scanned) only fill in the service's fields: they are
 // confirmed on the login page, or on the change-service page while signed in, never applied as they come.
 
-import { computed, effect, keymap, lifecycle, mount, Text, untracked, UrlScheme, View } from "nsh";
+import { cleanup, computed, effect, keymap, lifecycle, mount, Text, untracked, UrlScheme, View } from "nsh";
 import type { JSX } from "nsh";
 import { NavPage, NavStack, Button } from "nsh/base";
 import { Icon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
@@ -19,8 +19,9 @@ import { Login } from "./Login";
 import { Overview } from "./Overview";
 import { NoticeHost, PaneContext } from "./notices";
 import { readLink } from "./service";
+import { LanguagePage } from "./LanguageChoice";
 import { ServicePage, SettingsHome } from "./Settings";
-import { putOffer, resetNavigation, stacks, tab, TABS, type TabId } from "./state";
+import { putOffer, resetNavigation, stacks, tab, tabBarInset, TABS, type TabId } from "./state";
 import { palette } from "./theme";
 
 /** How often native is read while the app is in front. */
@@ -129,12 +130,50 @@ function useTabKeys(): void {
   }
 }
 
+/**
+ * The system's tab bar, floating over the bottom of the pages as Liquid Glass does: the pages run the whole height
+ * of the window beneath it (their content shows through the glass) and each ends its content above it by `tabBarInset`,
+ * the bar's height as laid out. The bar sits on its own layer, out of the pages' flow, so a window that is being
+ * resized moves nothing but the bar: the pages keep their place, and the tabs are not mounted again. Its items
+ * are made once per language, not once per frame.
+ */
+function FloatingTabBar() {
+  const index = computed(() => TABS.indexOf(tab()));
+  const items = computed(() =>
+    TABS.map((id) => ({ title: TITLES[id](), icon: <Icon symbol={SYMBOLS[id].icon} />, selectedIcon: <Icon symbol={SYMBOLS[id].selected} /> })),
+  );
+  cleanup(() => tabBarInset.set(0));
+  return (
+    <View
+      testID="tab-bar-layer"
+      class="absolute left-0 right-0 bottom-0"
+      style={{ zIndex: 10 }}
+      onLayout={(e) => {
+        // Rounded to the point and written only when it moved: a resize that keeps the bar's height changes nothing.
+        const h = Math.round(e.bounds.size.height);
+        if (h !== untracked(tabBarInset)) tabBarInset.set(h);
+      }}
+    >
+      <TabBar
+        testID="tab-bar"
+        class="min-h-[49px]"
+        items={items()}
+        selectedIndex={index()}
+        onChange={(e) => {
+          const next = TABS[e.index];
+          if (next) choose(next);
+        }}
+      />
+    </View>
+  );
+}
+
 function Tabs() {
   useTabKeys();
-  const index = computed(() => TABS.indexOf(tab()));
   return (
     <View class="flex-1">
-      <View class="flex-1 relative">
+      {/* Under a floating bar the pages run the window's whole height; beside an in-flow one, down to it. */}
+      <View class={tabBarAvailable ? "absolute inset-0" : "flex-1 relative"}>
         <TabPane id="overview">
           <NavStack testID="stack-overview" state={stacks.overview} class="flex-1">
             {() => (
@@ -179,6 +218,13 @@ function Tabs() {
                   </NavPage>
                 );
               }
+              if (route.page === "language") {
+                return (
+                  <NavPage title={t("mobile.settings.language")} testID="page-language">
+                    <LanguagePage />
+                  </NavPage>
+                );
+              }
               return (
                 <NavPage title={t("mobile.tab.settings")} headerLargeTitle testID="page-settings">
                   <SettingsHome />
@@ -188,18 +234,7 @@ function Tabs() {
           </NavStack>
         </TabPane>
       </View>
-      <If when={tabBarAvailable} else={<FallbackTabs />}>
-        <TabBar
-          testID="tab-bar"
-          class="min-h-[49px]"
-          items={TABS.map((id) => ({ title: TITLES[id](), icon: <Icon symbol={SYMBOLS[id].icon} />, selectedIcon: <Icon symbol={SYMBOLS[id].selected} /> }))}
-          selectedIndex={index()}
-          onChange={(e) => {
-            const next = TABS[e.index];
-            if (next) choose(next);
-          }}
-        />
-      </If>
+      {tabBarAvailable ? <FloatingTabBar /> : <FallbackTabs />}
     </View>
   );
 }

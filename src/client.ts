@@ -297,8 +297,14 @@ export function refresh(): Promise<void> {
   const run = (async () => {
     const parsed = await send("status");
     let next = parsed.snapshot;
-    // Between pressing connect and the tunnel coming up native may still say disconnected: the user's press stands.
-    if (connecting && next.state === "disconnected" && !next.error) next = { ...next, state: "connecting" };
+    // Between pressing connect and the tunnel coming up NetworkExtension may still say
+    // disconnected, or a status poll may carry the previous attempt's error. The active
+    // user action owns this intermediate window. A real failure is applied by `act` after
+    // the connect request completes.
+    const connectInProgress = connecting || untracked(current).state === "connecting";
+    if (connectInProgress && (next.state === "disconnected" || next.state === "error")) {
+      next = { ...next, state: "connecting", error: null };
+    }
     if (started === epoch || !untracked(loaded)) apply({ ...parsed, snapshot: next }, true);
   })();
   polling = run.finally(() => {

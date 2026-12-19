@@ -7,7 +7,7 @@ import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { scanSetupLink } from "../discovery";
 import { fingerprint } from "../setup";
-import { palette } from "./theme";
+import { palette, RADIUS, SPACE } from "./theme";
 import { addressText, isLink, readLink } from "./service";
 import { putOffer, takeOffer, type Offer } from "./state";
 
@@ -65,9 +65,9 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
   const inputStyle = () => ({ color: palette().ink, placeholderColor: palette().faint, caretColor: palette().accent });
 
   return (
-    <View class="gap-1.5">
-      <View class="rounded-[12px] overflow-hidden" style={{ backgroundColor: palette().card }}>
-        <View class="pl-4 pr-2 flex-row items-center gap-2">
+    <View style={{ gap: SPACE.compact }}>
+      <View class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
+        <View class="flex-row items-center" style={{ gap: SPACE.compact, paddingLeft: SPACE.card, paddingRight: SPACE.compact }}>
           <Input
             testID={`${props.testPrefix}-server`}
             accessibilityLabel={t("mobile.login.server")}
@@ -94,13 +94,13 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
             accessibilityLabel={t("mobile.login.scan")}
             busy={scanning()}
             disabled={props.disabled || scanning()}
-            hitSlop={6}
+            hitSlop={SPACE.compact}
             onPress={() => {
               scanning.set(true);
               void scan().finally(() => scanning.set(false));
             }}
-            class="min-h-[36px] px-2.5 shrink-0 rounded-[8px] items-center justify-center active:opacity-60 disabled:opacity-40"
-            style={{ backgroundColor: palette().fill }}
+            class="min-h-[36px] shrink-0 items-center justify-center active:opacity-60 disabled:opacity-40"
+            style={{ backgroundColor: palette().fill, borderRadius: RADIUS.pill, paddingLeft: SPACE.control, paddingRight: SPACE.control }}
           >
             <Text class="text-[13px] font-medium line-clamp-1" style={{ color: palette().accent }}>
               {t("mobile.login.scanShort")}
@@ -108,7 +108,7 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
           </Button>
         </View>
         <If when={f.showKey()}>
-          <View class="ml-4 pr-4" style={{ borderTopWidth: 0.5, borderColor: palette().line }}>
+          <View style={{ marginLeft: SPACE.card, paddingRight: SPACE.card, borderTopWidth: 0.5, borderColor: palette().line }}>
             <Input
               testID={`${props.testPrefix}-key`}
               accessibilityLabel={t("mobile.login.key")}
@@ -130,7 +130,7 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
           </View>
         </If>
       </View>
-      <View class="flex-row items-center px-4 gap-2 min-h-[28px]">
+      <View class="flex-row items-center min-h-[28px]" style={{ gap: SPACE.compact, paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
         <Text testID={`${props.testPrefix}-pinned`} class="flex-1 text-[12px] font-mono line-clamp-1" style={{ color: palette().muted }}>
           {f.showKey() ? (pinned() ?? "") : ""}
         </Text>
@@ -138,7 +138,7 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
           testID={`${props.testPrefix}-key-toggle`}
           accessibilityLabel={f.showKey() ? t("mobile.login.keyHide") : t("mobile.login.keyShow")}
           disabled={props.disabled}
-          hitSlop={8}
+          hitSlop={SPACE.compact}
           onPress={() => {
             const next = !untracked(f.showKey);
             f.showKey.set(next);

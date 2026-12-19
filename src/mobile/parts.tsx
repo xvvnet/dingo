@@ -5,7 +5,8 @@ import { keyboardFrame, safeAreaInsets, Scroll, signal, Text, View } from "nsh";
 import type { JSX } from "nsh";
 import { Button, Tab, Tabs } from "nsh/base";
 import { useNotice, usePaneShown } from "./notices";
-import { MAX_COLUMN, palette } from "./theme";
+import { tabBarInset } from "./state";
+import { isDark, MAX_COLUMN, palette, RADIUS, SPACE, TRACK_PADDING } from "./theme";
 
 /** The share of a balanced page's spare height that goes above it (0.5 would be the exact middle). */
 const BALANCE_ABOVE = 0.4;
@@ -36,8 +37,9 @@ export function Page(props: {
   const shown = usePaneShown();
   const viewport = signal(0);
   const content = signal(0);
-  const top = () => (props.topInset ? insets().top : 0) + 8;
-  const bottom = () => (props.bottomInset ? insets().bottom : 0) + 28;
+  const top = () => (props.topInset ? insets().top : 0) + SPACE.compact;
+  // The floating tab bar covers the end of the pane: the content ends above it, the last row reachable.
+  const bottom = () => (props.bottomInset ? insets().bottom : 0) + SPACE.section + tabBarInset();
   const fits = () => viewport() > 0 && content() + top() + bottom() <= viewport() + 0.5;
   // `balanced`: a page that fits whole puts a share of the room left over above its content, so on a tall
   // screen it sits a little above the middle rather than hugging the top. The room is what the page really
@@ -62,15 +64,16 @@ export function Page(props: {
       onRefresh={props.onRefresh}
       refreshing={props.refreshing}
       onLayout={(e) => viewport.set(e.bounds.size.height)}
+      scrollbarInset={{ bottom: tabBarInset() }}
       contentStyle={{
         paddingTop: top() + lift(),
         paddingBottom: bottom(),
-        paddingLeft: Math.max(16, insets().left),
-        paddingRight: Math.max(16, insets().right),
+        paddingLeft: Math.max(SPACE.page, insets().left),
+        paddingRight: Math.max(SPACE.page, insets().right),
         alignItems: "center",
       }}
     >
-      <View class="w-full gap-6" style={{ maxWidth: props.maxWidth ?? MAX_COLUMN }} onLayout={(e) => content.set(e.bounds.size.height)}>
+      <View class="w-full" style={{ gap: SPACE.section, maxWidth: props.maxWidth ?? MAX_COLUMN }} onLayout={(e) => content.set(e.bounds.size.height)}>
         {props.children}
       </View>
     </Scroll>
@@ -80,17 +83,17 @@ export function Page(props: {
 /** A titled group of rows on a card, with an optional footnote. */
 export function Section(props: { title?: string; footer?: string | null; children: JSX.Element; testID?: string }) {
   return (
-    <View testID={props.testID} class="gap-1.5">
+    <View testID={props.testID} style={{ gap: SPACE.compact }}>
       <If when={props.title}>
-        <Text role="header" class="px-4 text-[13px]" style={{ color: palette().muted }}>
+        <Text role="header" class="text-[13px]" style={{ color: palette().muted, paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
           {props.title}
         </Text>
       </If>
-      <View class="rounded-[12px] overflow-hidden" style={{ backgroundColor: palette().card }}>
+      <View testID={props.testID ? `${props.testID}-card` : undefined} class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
         {props.children}
       </View>
       <If when={props.footer}>
-        <Text class="px-4 text-[12px] leading-4" style={{ color: palette().muted }}>
+        <Text class="text-[12px] leading-4" style={{ color: palette().muted, paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
           {props.footer}
         </Text>
       </If>
@@ -115,8 +118,16 @@ export function Row(props: {
   const color = () => (props.tone === "danger" ? palette().danger : props.tone === "accent" ? palette().accent : palette().ink);
   const body = (
     <View
-      class={`flex-row items-center gap-3 min-h-[44px] py-2.5 pr-4 ml-4 ${props.first === false ? "border-t" : ""}`}
-      style={{ borderColor: palette().line, borderTopWidth: props.first === false ? 0.5 : 0 }}
+      class={`flex-row items-center min-h-[44px] ${props.first === false ? "border-t" : ""}`}
+      style={{
+        gap: SPACE.control,
+        marginLeft: SPACE.card,
+        paddingRight: SPACE.card,
+        paddingTop: SPACE.control,
+        paddingBottom: SPACE.control,
+        borderColor: palette().line,
+        borderTopWidth: props.first === false ? 0.5 : 0,
+      }}
     >
       <Text class={`text-[16px] ${props.tone && props.tone !== "plain" ? "" : "flex-1"} min-w-0`} style={{ color: color() }}>
         {props.label}
@@ -154,25 +165,36 @@ export function Row(props: {
   );
 }
 
-/** A segmented control: one choice of a few, the system's look in the ember-free neutral fill. */
+/**
+ * A segmented control: one choice of a few, in the system's look in either appearance. The track is the neutral
+ * fill; the selected segment is white with a soft shadow in the light, and a lifted grey with a hairline in the
+ * dark (a fill as dark as the card would not show which one is selected).
+ */
 export function Segmented<T extends string>(props: {
   testID: string;
   label: string;
   options: readonly { id: T; label: string }[];
   value: T;
   onChange: (next: T) => void;
-  dark?: boolean;
 }) {
-  const fill = () => (props.dark ? "rgba(255,255,255,0.08)" : palette().fill);
+  const track = () => (isDark() ? "rgba(118,118,128,0.30)" : palette().fill);
+  const thumb = () => (isDark() ? "#636366" : "#FFFFFF");
   return (
     <Tabs
       testID={props.testID}
       accessibilityLabel={props.label}
       orientation="horizontal"
-      class="flex-row p-[2px] rounded-[9px]"
-      style={{ backgroundColor: fill() }}
-      indicatorClass="inset-y-[2px] rounded-[7px] shadow-sm"
-      indicatorStyle={{ backgroundColor: props.dark ? "rgba(255,255,255,0.2)" : palette().card }}
+      class="flex-row"
+      style={{ backgroundColor: track(), padding: TRACK_PADDING, borderRadius: RADIUS.control }}
+      indicatorClass="shadow-sm"
+      indicatorStyle={{
+        top: TRACK_PADDING,
+        bottom: TRACK_PADDING,
+        borderRadius: RADIUS.thumb,
+        backgroundColor: thumb(),
+        borderWidth: isDark() ? 0.5 : 0,
+        borderColor: "rgba(255,255,255,0.16)",
+      }}
     >
       <Each of={props.options}>
         {(o) => (
@@ -180,11 +202,12 @@ export function Segmented<T extends string>(props: {
             testID={`${props.testID}-${o().id}`}
             selected={props.value === o().id}
             onPress={() => props.onChange(o().id)}
-            class="flex-1 min-h-[30px] px-3 rounded-[7px] items-center justify-center"
+            class="flex-1 min-h-[30px] items-center justify-center"
+            style={{ borderRadius: RADIUS.thumb, paddingLeft: SPACE.control, paddingRight: SPACE.control }}
           >
             <Text
               class={`text-[13px] line-clamp-1 ${props.value === o().id ? "font-semibold" : ""}`}
-              style={{ color: props.dark ? (props.value === o().id ? "#FFFFFF" : "rgba(255,255,255,0.6)") : palette().ink }}
+              style={{ color: props.value === o().id ? (isDark() ? "#FFFFFF" : "#000000") : palette().ink }}
             >
               {o().label}
             </Text>
@@ -215,7 +238,8 @@ export function PrimaryButton(props: { testID: string; label: string; onPress: (
       busy={props.busy}
       disabled={props.disabled}
       onPress={props.onPress}
-      class="min-h-[50px] rounded-[12px] bg-[#FF5A36] items-center justify-center px-4 active:opacity-80 disabled:opacity-50"
+      class="min-h-[50px] bg-[#FF5A36] items-center justify-center active:opacity-80 disabled:opacity-50"
+      style={{ borderRadius: RADIUS.pill, paddingLeft: SPACE.card, paddingRight: SPACE.card }}
     >
       <Text class="text-[17px] font-semibold text-white">{props.label}</Text>
     </Button>
@@ -225,7 +249,7 @@ export function PrimaryButton(props: { testID: string; label: string; onPress: (
 /** A quieter action: text in the accent. */
 export function TextButton(props: { testID: string; label: string; onPress: () => void; disabled?: boolean }) {
   return (
-    <Button testID={props.testID} accessibilityLabel={props.label} disabled={props.disabled} onPress={props.onPress} hitSlop={8} class="min-h-[44px] items-center justify-center px-2 active:opacity-60 disabled:opacity-40">
+    <Button testID={props.testID} accessibilityLabel={props.label} disabled={props.disabled} onPress={props.onPress} hitSlop={SPACE.compact} class="min-h-[44px] items-center justify-center active:opacity-60 disabled:opacity-40" style={{ paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}>
       <Text class="text-[16px]" style={{ color: palette().accent }}>
         {props.label}
       </Text>

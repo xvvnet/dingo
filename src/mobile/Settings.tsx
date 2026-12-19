@@ -1,20 +1,21 @@
 // 设置 on a phone: the account, the service and its key, configuration sync, the language, the privacy notice
-// (the public PRIVACY.md, opened in the browser), the version, and signing out. Changing the service is a page of its own.
+// (the public PRIVACY.md, opened in the browser), the version, and signing out. Changing the service, and the language
+// (one row with the current choice, opening the list), are pages of their own.
 // No updates here: the App Store and TestFlight update the app.
 
 import { effect, signal, Text, untracked, View } from "nsh";
 import { AlertDialog } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, logout, resetServer, snapshot, sync } from "../client";
+import { languageName, languagePreference } from "../language";
 import { productInfo } from "../discovery";
 import { displayUrl, fingerprint } from "../setup";
-import { LanguageChoice } from "./LanguageChoice";
 import { openNotice } from "./Consent";
 import { Banner, Page, PrimaryButton, Row, Section } from "./parts";
 import { confirmTrust, resolveService, useService, verdict } from "./service";
 import { ServiceFields, serviceForm } from "./ServiceFields";
 import { stacks, tab } from "./state";
-import { palette } from "./theme";
+import { palette, RADIUS, SPACE } from "./theme";
 
 /** The product's version and build, read once; `null` while unknown or where native cannot say. */
 const product = signal<{ version: string; build: string } | null>(null);
@@ -76,9 +77,10 @@ export function SettingsHome() {
           testID="settings-account"
           accessible
           accessibilityLabel={snapshot().account ?? t("mobile.settings.signedOut")}
-          class="flex-row items-center gap-3 px-4 min-h-[64px]"
+          class="flex-row items-center min-h-[64px]"
+          style={{ gap: SPACE.control, paddingLeft: SPACE.card, paddingRight: SPACE.card }}
         >
-          <View class="w-10 h-10 rounded-full items-center justify-center bg-[#FF5A36]">
+          <View class="w-10 h-10 items-center justify-center bg-[#FF5A36]" style={{ borderRadius: RADIUS.pill }}>
             <Text class="text-[17px] font-semibold text-white">{initial()}</Text>
           </View>
           <Text class="flex-1 min-w-0 text-[17px] line-clamp-1" style={{ color: palette().ink }}>
@@ -103,8 +105,16 @@ export function SettingsHome() {
         <Row first={false} tone="accent" label={t("mobile.settings.syncNow")} testID="settings-sync" disabled={!signedIn() || busy()} onPress={() => void sync()} />
       </Section>
 
-      <Section title={t("mobile.settings.language")} testID="settings-language">
-        <LanguageChoice inCard />
+      <Section>
+        <Row
+          first
+          chevron
+          label={t("mobile.settings.language")}
+          value={languageName(languagePreference())}
+          accessibilityLabel={`${t("mobile.settings.language")}, ${languageName(languagePreference())}`}
+          testID="settings-language"
+          onPress={() => stacks.settings.push({ page: "language" })}
+        />
       </Section>
 
       <Section title={t("mobile.settings.about")}>
@@ -117,7 +127,7 @@ export function SettingsHome() {
           onPress={() => void openNotice().then((opened) => noticeFailed.set(!opened))}
         />
         <If when={noticeFailed()}>
-          <View selectable class="px-4 pb-3">
+          <View selectable style={{ paddingLeft: SPACE.card, paddingRight: SPACE.card, paddingBottom: SPACE.control }}>
             <Text testID="settings-privacy-url" class="text-[12px] leading-4" style={{ color: palette().muted }}>
               {t("mobile.privacy.url")}
             </Text>
@@ -166,8 +176,8 @@ export function ServicePage() {
       <Section title={t("mobile.service.current")}>
         <Row first label={displayUrl(snapshot().serverUrl) || "—"} value={fingerprint(snapshot().serverKey)} mono testID="service-current" />
       </Section>
-      <View class="gap-2">
-        <Text class="px-4 text-[13px] leading-[18px]" style={{ color: palette().muted }}>
+      <View style={{ gap: SPACE.compact }}>
+        <Text class="text-[13px] leading-[18px]" style={{ color: palette().muted, paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
           {t("mobile.service.help")}
         </Text>
         <ServiceFields form={form} disabled={working()} testPrefix="service" />

@@ -11,9 +11,17 @@ export const TABS: readonly TabId[] = ["overview", "flow", "settings"];
 
 export type OverviewRoute = { page: "home" };
 export type FlowRoute = { page: "home" } | { page: "day"; year: number; month: number; day: number } | { page: "connections" };
-export type SettingsRoute = { page: "home" } | { page: "service" };
+export type SettingsRoute = { page: "home" } | { page: "service" } | { page: "language" };
 
 export const tab = signal<TabId>("overview");
+
+/**
+ * How much of the bottom of the tabs' pages the floating tab bar covers, in points: its height as it is laid out
+ * now (the system's own, with the home indicator's room, whatever the window and the text size make of it).
+ * Every page adds it to the end of its content, so the last row scrolls clear of the glass; 0 where no bar floats
+ * (the login page, a platform whose tabs are drawn in the flow by the app).
+ */
+export const tabBarInset = signal(0);
 
 export const stacks = {
   overview: createNavStack<OverviewRoute>([{ page: "home" }]),

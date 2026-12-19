@@ -6,6 +6,8 @@
 import { describe, expect, open, test } from "nsh/test";
 import { isLink, normalizeAddress } from "./src/mobile/service";
 import { dayHours } from "./src/mobile/Flow";
+import { LANGUAGE_PREFERENCES } from "./src/language";
+import { SPACE } from "./src/mobile/theme";
 
 // Synthetic Ed25519 public keys (32 bytes each, standard base64) and their SHA-256 fingerprints.
 const KEY_A = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -22,6 +24,21 @@ const link = (url: string, key: string) => `dingo://setup?url=${encodeURICompone
 
 const ZH = { platform: "ios", width: 390, height: 844, locale: "zh-CN", safeArea: { top: 47, bottom: 34, left: 0, right: 0 } } as const;
 const EN = { ...ZH, locale: "en-US" } as const;
+
+/** Connections recorded on the device, as native reports them (synthetic). */
+const NOW = Date.now();
+const ROWS = Array.from({ length: 12 }, (_, i) => ({
+  id: `r${i}`,
+  startedAt: NOW - 60_000 - i * 1000,
+  endedAt: i % 3 === 0 ? 0 : NOW - 5000 - i * 1000,
+  domain: `host-${i}.example.org`,
+  rule: i % 2 ? "DOMAIN-SUFFIX" : "MATCH",
+  policy: i % 2 ? "Proxy" : "Direct",
+  outbound: `node-${i % 3}`,
+  uploaded: 1000 * i,
+  downloaded: 200_000 * (i + 1),
+  count: 1,
+}));
 
 interface Wire extends Record<string, unknown> {
   configured: boolean;
@@ -735,6 +752,140 @@ describe("signed in", () => {
   });
 });
 
+describe("floating tab bar", () => {
+  const SHORT = { ...ZH, height: 520 } as const;
+
+  test("the pages run beneath the bar and end their content a fixed margin above it, tab by tab", async () => {
+    const { app } = await signedIn({}, SHORT);
+    const bar = app.layout("id:tab-bar")!;
+    expect(bar.y + bar.height).toBe(520);
+    // The page is as tall as the window: its content shows through the glass while it scrolls.
+    expect(app.layout("id:pane-overview")!.height).toBe(520);
+    const lastRows = [
+      { key: "1", page: "mobile-overview", last: "traffic-month" },
+      { key: "2", page: "mobile-flow", last: "flow-total-month" },
+      { key: "3", page: "mobile-settings", last: "settings-logout" },
+    ];
+    for (const { key, page, last } of lastRows) {
+      await app.keyboard.press(`mod+${key}`);
+      await app.waitFor(`id:${last}`);
+      expect(app.layout(`id:pane-${page.replace("mobile-", "")}`)!.height).toBe(520);
+      await app.scroll(`id:${page}`, 5000);
+      const row = app.layout(`id:${last}`)!;
+      // Scrolled to the end, the last row stands clear of the bar by the page's own bottom margin.
+      expect(Math.abs(bar.y - (row.y + row.height) - SPACE.section)).toBeLessThan(1);
+    }
+  });
+
+  test("a pushed page and the connection list keep clear of the bar as well", async () => {
+    const native = fakeNative({ account: "me@example.com", revision: 3, flows: ROWS } as Partial<Wire>);
+    const app = await open("./App.tsx", { ...SHORT, modules: native.modules });
+    await app.waitFor("id:connect-toggle");
+    await app.keyboard.press("mod+2");
+    await app.press("id:flow-connections");
+    await app.waitFor("id:mobile-connections");
+    await app.scroll("id:mobile-connections", 20000);
+    const bar = app.layout("id:tab-bar")!;
+    const rows = [...Array(12).keys()].map((i) => app.layout(`id:flow-row-r${i}`)).filter((b) => b && b.y > 0);
+    const last = rows.reduce((a, b) => (a!.y > b!.y ? a : b))!;
+    expect(last.y + last.height).toBeLessThanOrEqual(bar.y);
+  });
+
+  test("the login page, before any tabs, adds no room for a bar", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...SHORT, modules: native.modules });
+    await app.waitFor("id:login-submit");
+    expect(app.shows("id:tab-bar")).toBe(false);
+    const submit = app.layout("id:login-submit")!;
+    expect(submit.y + submit.height).toBeLessThanOrEqual(520);
+  });
+
+  test("a window resized again and again moves the bar and nothing else: no tab or page is mounted anew", async () => {
+    const { app } = await signedIn({}, { ...ZH, width: 1024, height: 360 });
+    // Scrolled to the end, the range control is clear of the bar (before that, the glass would cover it).
+    await app.scroll("id:mobile-overview", 5000);
+    await app.press("id:wave-range-5m");
+    expect(app.layout("id:live-card")!.y).toBeLessThan(0);
+    const props = () => JSON.stringify(app.nativeProps("id:tab-bar")?.props);
+    const first = props();
+    const sel = () => app.accessibility("id:wave-range-5m")?.selected;
+    expect(sel()).toBe(true);
+    const before = app.workCounts().ops;
+    const widths = [1000, 985, 970, 955, 940, 925, 910, 895, 880, 865, 850, 835, 820, 805, 790];
+    for (const [i, width] of widths.entries()) {
+      await app.setViewport(width, 360 - (i % 3));
+      const bar = app.layout("id:tab-bar")!;
+      const layer = app.layout("id:tab-bar-layer")!;
+      // Always the window's width, at its foot, the same height, with the same items.
+      expect(bar.width).toBe(width);
+      expect(bar.y + bar.height).toBe(360 - (i % 3));
+      expect(layer.height).toBe(bar.height);
+      expect(props()).toBe(first);
+      expect(app.shows("id:tab-bar")).toBe(true);
+    }
+    // The pages kept their state (a page mounted anew would have started at 1 min, at the top).
+    expect(sel()).toBe(true);
+    expect(app.layout("id:live-card")!.y).toBeLessThan(0);
+    // And JS did only what a layout change asks (a handful of reads of the new size per step), no mounting.
+    expect(app.workCounts().ops - before).toBeLessThan(widths.length * 40);
+  });
+});
+
+describe("the live card follows the appearance", () => {
+  const ink = (app: Awaited<ReturnType<typeof open>>, text: string) => app.spanStyle(`text:${text}`).color;
+
+  test("light: a light card with dark text; dark: the glass with light text", async () => {
+    const light = await signedIn({ state: "connected", connectedAt: Date.now() - 5000 }, { ...EN, colorScheme: "light" });
+    expect(light.app.viewStyle("id:live-card")?.backgroundColor).toBe("#ffffffff");
+    expect(ink(light.app, "Connected")).toBe("#1d1d1fff");
+    const dark = await signedIn({ state: "connected", connectedAt: Date.now() - 5000 }, { ...EN, colorScheme: "dark" });
+    expect(dark.app.viewStyle("id:live-card")?.backgroundColor).toBe("#1e1b1fff");
+    expect(ink(dark.app, "Connected")).toBe("#ffffffeb");
+  });
+
+  test("every text on the card is dark on light and light on dark: none keeps the other appearance's colour", async () => {
+    const luminance = (hex: string) => {
+      const n = parseInt(hex.slice(1, 7), 16);
+      return (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+    };
+    for (const scheme of ["light", "dark"] as const) {
+      const { app } = await signedIn({ state: "connected", connectedAt: Date.now() - 5000, uploaded: 5000, downloaded: 9000 }, { ...EN, colorScheme: scheme });
+      for (const text of ["Connected", "Peak", "00:05"]) {
+        const color = ink(app, text);
+        expect(color).toBeTruthy();
+        // Light: ink below the card's mid-tone. Dark: ink above it.
+        const l = luminance(color!);
+        if (scheme === "light") expect(l).toBeLessThan(0.6);
+        else expect(l).toBeGreaterThan(0.6);
+      }
+    }
+  });
+
+  test("changing the system appearance while the page is open re-colours the card at once", async () => {
+    const { app } = await signedIn({}, { ...EN, colorScheme: "light" });
+    expect(app.viewStyle("id:live-card")?.backgroundColor).toBe("#ffffffff");
+    await app.setColorScheme("dark");
+    await app.waitUntil(() => app.viewStyle("id:live-card")?.backgroundColor === "#1e1b1fff");
+    await app.setColorScheme("light");
+    await app.waitUntil(() => app.viewStyle("id:live-card")?.backgroundColor === "#ffffffff");
+  });
+
+  test("the time range control reads in both appearances: its track is a visible fill and its choice is bold", async () => {
+    for (const scheme of ["light", "dark"] as const) {
+      const { app } = await signedIn({}, { ...EN, colorScheme: scheme });
+      const track = app.viewStyle("id:wave-range")?.backgroundColor;
+      // The neutral fill the system's controls use: light grey on white, a stronger one on the dark card.
+      expect(track).toBe(scheme === "light" ? "#7676801f" : "#7676804d");
+      expect(app.spanStyle("text:1 min").fontWeight).toBe(600);
+      expect(app.spanStyle("text:5 min").fontWeight).not.toBe(600);
+      expect(app.spanStyle("text:1 min").color).toBe(scheme === "light" ? "#000000ff" : "#ffffffff");
+      await app.press("id:wave-range-5m");
+      expect(app.spanStyle("text:5 min").fontWeight).toBe(600);
+      expect(app.spanStyle("text:1 min").fontWeight).not.toBe(600);
+    }
+  });
+});
+
 describe("language choice", () => {
   const state = (app: Awaited<ReturnType<typeof open>>, id: string) => app.accessibility(`id:language-picker-${id}`)?.checked;
 
@@ -753,15 +904,56 @@ describe("language choice", () => {
     expect(app.texts().filter((s) => s === "✓")).toHaveLength(1);
   });
 
-  test("settings offers the same choice inside its card", async () => {
+  test("settings has one row with the current choice on its right; it opens a list of every language", async () => {
     const { app } = await signedIn({}, EN);
     await app.keyboard.press("mod+3");
+    await app.waitFor("id:settings-language");
+    // One line, not the choices in place: the value is on the row, the list is a page away.
+    expect(app.shows("id:language-picker")).toBe(false);
+    expect(app.accessibility("id:settings-language")?.label).toBe("Language, System");
+    expect(app.texts()).toContain("System");
+    const row = app.layout("id:settings-language")!;
+    expect(row.height).toBeGreaterThanOrEqual(44);
+    expect(row.height).toBeLessThan(60);
+    await app.press("id:settings-language");
     await app.waitFor("id:language-picker");
+    expect(app.accessibility("id:language-picker")?.label).toBe("Language");
+    // The list is whatever the language module has: a language added there appears here with no other change.
+    for (const id of LANGUAGE_PREFERENCES) expect(app.shows(`id:language-picker-${id}`)).toBe(true);
     expect(state(app, "system")).toBe("true");
     await app.press("id:language-picker-zh");
-    await app.waitFor("text:退出登录");
+    await app.waitUntil(() => app.accessibility("id:language-picker")?.label === "语言");
     expect(state(app, "zh")).toBe("true");
-    expect(app.accessibility("id:language-picker")?.label).toBe("语言");
+    expect(state(app, "system")).toBe("false");
+    await app.waitUntil(() => app.storage()["dingo.language"] === "zh");
+    // The checked row is drawn as such, not only said.
+    expect(app.texts().filter((t) => t === "✓")).toHaveLength(1);
+    await app.back();
+    await app.waitFor("id:settings-language");
+    expect(app.accessibility("id:settings-language")?.label).toBe("语言, 简体中文");
+    expect(app.texts()).toContain("简体中文");
+  });
+
+  test("the list's rows are touch-sized and each fits its window", async () => {
+    const cases: { width: number; height: number; fontScale?: number }[] = [
+      { width: 320, height: 568 },
+      { width: 390, height: 844, fontScale: 1.6 },
+      { width: 1024, height: 1366 },
+    ];
+    for (const size of cases) {
+      const options = { ...EN, ...size };
+      const { app } = await signedIn({}, options);
+      await app.keyboard.press("mod+3");
+      await app.waitFor("id:settings-language");
+      await app.press("id:settings-language");
+      await app.waitFor("id:language-picker-en");
+      for (const id of LANGUAGE_PREFERENCES) {
+        const b = app.layout(`id:language-picker-${id}`)!;
+        expect(b.height).toBeGreaterThanOrEqual(44);
+        expect(b.x).toBeGreaterThanOrEqual(0);
+        expect(b.x + b.width).toBeLessThanOrEqual(options.width + 0.5);
+      }
+    }
   });
 
   test("a narrow window or large text stacks the choices as rows that each fit", async () => {
@@ -832,7 +1024,7 @@ describe("sign-in and settings layout", () => {
       const { app } = await signedIn({}, { ...EN, width: size.width, height: size.height });
       await app.keyboard.press("mod+3");
       await app.waitFor("id:settings-version");
-      for (const id of ["settings-account", "settings-privacy", "settings-version", "settings-logout", "language-picker"]) {
+      for (const id of ["settings-account", "settings-privacy", "settings-version", "settings-logout", "settings-language"]) {
         const box = app.layout(`id:${id}`)!;
         expect(box).toBeTruthy();
         expect(box.x).toBeGreaterThanOrEqual(0);

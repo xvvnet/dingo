@@ -23,7 +23,7 @@ describe("a tunnel session", () => {
     record(sample(2000, 10000), T0 + 2000);
     record(sample(2000, 12000), T0 + 4000);
     expect(series().map((p) => p.down)).toEqual([5000, 1000]);
-    expect(rates().peak).toBe(5000);
+    expect(rates(T0 + 4000).peak).toBe(5000);
   });
 
   test("the last waveform stays after the tunnel stops, with no rate", () => {
@@ -32,7 +32,7 @@ describe("a tunnel session", () => {
     record(sample(0, 0, { state: "disconnected", connectedAt: null }), T0 + 4000);
     record(sample(0, 0, { state: "disconnected", connectedAt: null }), T0 + 6000);
     expect(series()).toEqual([{ at: T0 + 2000, up: 1000, down: 5000 }]);
-    expect(rates()).toEqual({ up: 0, down: 0, peak: 5000 });
+    expect(rates(T0 + 6000)).toEqual({ up: 0, down: 0, peak: 5000 });
   });
 
   test("a new session starts the waveform, peak and rate over and keeps the hours", () => {
@@ -45,12 +45,12 @@ describe("a tunnel session", () => {
     const next = T0 + 10000;
     record(sample(300, 600, { connectedAt: next }), next + 1000);
     expect(series()).toEqual([]);
-    expect(rates()).toEqual({ up: 0, down: 0, peak: 0 });
+    expect(rates(next + 1000)).toEqual({ up: 0, down: 0, peak: 0 });
     expect(hourly()).toEqual(before);
 
     record(sample(500, 1600, { connectedAt: next }), next + 3000);
     expect(series()).toEqual([{ at: next + 3000, up: 100, down: 500 }]);
-    expect(rates()).toEqual({ up: 100, down: 500, peak: 500 });
+    expect(rates(next + 5000)).toEqual({ up: 100, down: 500, peak: 500 });
   });
 
   test("a new session replaces a still running one that was never seen to stop", () => {
@@ -58,7 +58,7 @@ describe("a tunnel session", () => {
     record(sample(2000, 10000), T0 + 2000);
     record(sample(10, 10, { connectedAt: T0 + 5000 }), T0 + 6000);
     expect(series()).toEqual([]);
-    expect(rates().peak).toBe(0);
+    expect(rates(T0 + 6000).peak).toBe(0);
   });
 
   test("another account still clears everything", () => {
@@ -67,5 +67,69 @@ describe("a tunnel session", () => {
     record({ ...sample(0, 0), account: "other@example.com" }, T0 + 4000);
     expect(series()).toEqual([]);
     expect(hourly()).toEqual([]);
+  });
+
+  test("a burst changes the display smoothly while the waveform stays raw", () => {
+    record(sample(0, 0), T0);
+    record(sample(0, 10000), T0 + 2000);
+
+    expect(series()).toEqual([{ at: T0 + 2000, up: 0, down: 5000 }]);
+    expect(rates(T0 + 2000).down).toBe(0);
+    expect(rates(T0 + 3000).down).toBe(2500);
+    expect(rates(T0 + 4000).down).toBe(5000);
+
+    record(sample(0, 10000), T0 + 4000);
+    expect(series().map((p) => p.down)).toEqual([5000, 0]);
+    expect(rates(T0 + 5000).down).toBe(3750);
+    expect(rates(T0 + 6000).down).toBe(2500);
+    expect(rates(T0 + 6000).peak).toBe(5000);
+  });
+
+  test("stable traffic settles on the measured rate", () => {
+    record(sample(0, 0), T0);
+    record(sample(0, 10000), T0 + 2000);
+    expect(rates(T0 + 3000).down).toBe(2500);
+    expect(rates(T0 + 4000).down).toBe(5000);
+
+    record(sample(0, 20000), T0 + 4000);
+    expect(rates(T0 + 4000).down).toBe(5000);
+
+    record(sample(0, 30000), T0 + 6000);
+
+    expect(series().map((p) => p.down)).toEqual([5000, 5000, 5000]);
+    expect(rates(T0 + 7000).down).toBe(5000);
+  });
+
+  test("stopping drops the display rate quickly without adding a waveform point", () => {
+    record(sample(0, 0), T0);
+    record(sample(0, 10000), T0 + 2000);
+    record(sample(0, 10000, { state: "disconnected", connectedAt: null }), T0 + 4000);
+
+    expect(series()).toEqual([{ at: T0 + 2000, up: 0, down: 5000 }]);
+    expect(rates(T0 + 4000).down).toBe(5000);
+    expect(rates(T0 + 4175).down).toBe(2500);
+    expect(rates(T0 + 4400).down).toBe(0);
+  });
+
+  test("a missing live poll does not keep a stale rate forever", () => {
+    record(sample(0, 0), T0);
+    record(sample(0, 10000), T0 + 2000);
+
+    expect(rates(T0 + 4600).down).toBe(5000);
+    expect(rates(T0 + 4950).down).toBe(0);
+  });
+
+  test("display smoothing does not change cumulative byte totals", () => {
+    record(sample(0, 0), T0);
+    record(sample(2000, 10000), T0 + 2000);
+    const before = hourly();
+
+    expect(rates(T0 + 2500).down).toBe(1250);
+    expect(rates(T0 + 3000).down).toBe(2500);
+    expect(hourly()).toEqual(before);
+
+    record(sample(2000, 10000), T0 + 4000);
+    expect(hourly()).toEqual(before);
+    expect(series().map((p) => p.down)).toEqual([5000, 0]);
   });
 });

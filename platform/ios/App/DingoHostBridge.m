@@ -305,12 +305,21 @@ static NSString *DingoSerializeActionResult(BOOL ok,
 - (NSString *)handleRequestJSON:(NSString *)jsonString;
 @end
 
+typedef NS_ENUM(NSUInteger, DingoConnectObservation) {
+    DingoConnectObservationWaiting = 0,
+    DingoConnectObservationActive = 1,
+    DingoConnectObservationConnected = 2,
+    DingoConnectObservationFailed = 3,
+};
+
 @implementation DingoIOSHostController {
     dispatch_queue_t _mutationQueue;
     DingoQRScanHandler _qrScanHandler;
 
     BOOL _userInitiatedDisconnect;
     BOOL _sawActiveSession;
+    BOOL _connectAttemptActive;
+    uint64_t _sessionEpoch;
     NSString *_lastError;
     int64_t _pendingRevision;
     int64_t _lastRevision;
@@ -797,6 +806,91 @@ static NSString *DingoSerializeActionResult(BOOL ok,
     return session.status;
 }
 
+- (DingoConnectObservation)waitForConnectOutcome:(NETunnelProviderSession *)session
+                                  didObserveActive:(BOOL *)outObservedActive
+                                         timeout:(NSTimeInterval)timeout {
+    NEVPNStatus initialStatus = session.status;
+    BOOL initialActive = initialStatus == NEVPNStatusConnecting ||
+                         initialStatus == NEVPNStatusReasserting;
+    if (initialStatus == NEVPNStatusConnected) {
+        if (outObservedActive) {
+            *outObservedActive = YES;
+        }
+        return DingoConnectObservationConnected;
+    }
+
+    DingoIOSAsyncBox *box = [[DingoIOSAsyncBox alloc] init];
+    __block BOOL observedActive = initialActive;
+    id observer = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NEVPNStatusDidChangeNotification
+                    object:session
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+        (void)note;
+        NEVPNStatus status = session.status;
+        @synchronized (box) {
+            if (status == NEVPNStatusConnecting || status == NEVPNStatusReasserting) {
+                observedActive = YES;
+                return;
+            }
+            if (status == NEVPNStatusConnected) {
+                observedActive = YES;
+                [box completeWithValue:@(DingoConnectObservationConnected) error:nil];
+                return;
+            }
+            if (status == NEVPNStatusInvalid ||
+                (status == NEVPNStatusDisconnected && observedActive)) {
+                [box completeWithValue:@(DingoConnectObservationFailed) error:nil];
+            }
+        }
+    }];
+
+    NEVPNStatus current = session.status;
+    @synchronized (box) {
+        if (current == NEVPNStatusConnecting || current == NEVPNStatusReasserting) {
+            observedActive = YES;
+        } else if (current == NEVPNStatusConnected) {
+            observedActive = YES;
+            [box completeWithValue:@(DingoConnectObservationConnected) error:nil];
+        } else if (current == NEVPNStatusInvalid ||
+                   (current == NEVPNStatusDisconnected && observedActive)) {
+            [box completeWithValue:@(DingoConnectObservationFailed) error:nil];
+        }
+    }
+
+    [box waitWithTimeout:timeout];
+    [[NSNotificationCenter defaultCenter] removeObserver:observer];
+
+    DingoConnectObservation outcome = DingoConnectObservationWaiting;
+    @synchronized (box) {
+        if ([box.value isKindOfClass:[NSNumber class]]) {
+            outcome = (DingoConnectObservation)[(NSNumber *)box.value unsignedIntegerValue];
+        }
+    }
+
+    if (outcome == DingoConnectObservationWaiting) {
+        NEVPNStatus currentStatus = session.status;
+        if (currentStatus == NEVPNStatusConnected) {
+            outcome = DingoConnectObservationConnected;
+            observedActive = YES;
+        } else if (currentStatus == NEVPNStatusConnecting ||
+                   currentStatus == NEVPNStatusReasserting) {
+            outcome = DingoConnectObservationActive;
+            observedActive = YES;
+        } else if (currentStatus == NEVPNStatusInvalid ||
+                   (currentStatus == NEVPNStatusDisconnected && observedActive)) {
+            outcome = DingoConnectObservationFailed;
+        }
+    }
+
+    if (outObservedActive) {
+        @synchronized (box) {
+            *outObservedActive = observedActive;
+        }
+    }
+    return outcome;
+}
+
 #pragma mark - Live Connected Session Snapshot
 
 - (NSString *)snapshotFromConnectedSession:(NETunnelProviderSession *)session
@@ -924,6 +1018,12 @@ static NSString *DingoSerializeActionResult(BOOL ok,
     }
     return DingoSerializeStatusSnapshot(DingoStateDisconnected, 0, 0, 0, nil, 0, YES, 0, @[], NO);
 #else
+    uint64_t statusEpoch = 0;
+    BOOL connectAttemptActive = NO;
+    @synchronized (self) {
+        statusEpoch = _sessionEpoch;
+        connectAttemptActive = _connectAttemptActive;
+    }
     NSString *extBundleID = [self tunnelExtensionBundleIdentifier];
     if (![self hasEmbeddedTunnelExtension]) {
         if (recordedError.length > 0) {
@@ -951,6 +1051,11 @@ static NSString *DingoSerializeActionResult(BOOL ok,
     NEVPNStatus status = session.status;
 
     if (status == NEVPNStatusConnected) {
+        @synchronized (self) {
+            _connectAttemptActive = NO;
+            _sawActiveSession = YES;
+            _lastError = nil;
+        }
         return [self snapshotFromConnectedSession:session
                                          revision:reqRevision
                                         expiresAt:expiresAt
@@ -966,6 +1071,17 @@ static NSString *DingoSerializeActionResult(BOOL ok,
         return DingoSerializeStatusSnapshot(DingoStateConnecting, 0, 0, 0, nil, rev, YES, 0, @[], NO);
     }
 
+    if (connectAttemptActive) {
+        int64_t rev = 0;
+        @synchronized (self) {
+            rev = _pendingRevision > 0 ? _pendingRevision : _lastRevision;
+        }
+        // A start request can leave NETunnelProviderSession at Disconnected until the
+        // asynchronous status notification for Connecting is delivered. Keep that
+        // intermediate observation inside the current attempt.
+        return DingoSerializeStatusSnapshot(DingoStateConnecting, 0, 0, 0, nil, rev, YES, 0, @[], NO);
+    }
+
     if (status == NEVPNStatusDisconnecting) {
         int64_t up = 0, down = 0, connAt = 0, rev = 0;
         @synchronized (self) {
@@ -978,23 +1094,43 @@ static NSString *DingoSerializeActionResult(BOOL ok,
     }
 
     BOOL checkUnexpectedDisconnect = NO;
+    BOOL staleStatus = NO;
     @synchronized (self) {
-        if (_sawActiveSession && !_userInitiatedDisconnect) {
+        staleStatus = statusEpoch != _sessionEpoch;
+        if (!staleStatus && _sawActiveSession && !_userInitiatedDisconnect) {
             checkUnexpectedDisconnect = YES;
         }
-        _sawActiveSession = NO;
-        _lastUploaded = 0;
-        _lastDownloaded = 0;
-        _lastConnectedAtMs = 0;
-        _lastRevision = 0;
+        if (!staleStatus) {
+            _sawActiveSession = NO;
+            _lastUploaded = 0;
+            _lastDownloaded = 0;
+            _lastConnectedAtMs = 0;
+            _lastRevision = 0;
+        }
+    }
+
+    if (staleStatus) {
+        @synchronized (self) {
+            if (_connectAttemptActive) {
+                int64_t rev = _pendingRevision > 0 ? _pendingRevision : _lastRevision;
+                return DingoSerializeStatusSnapshot(DingoStateConnecting, 0, 0, 0, nil, rev, YES, 0, @[], NO);
+            }
+            recordedError = _lastError;
+        }
+        if (recordedError.length > 0) {
+            return DingoSerializeStatusSnapshot(DingoStateError, 0, 0, 0, recordedError, 0, YES, 0, @[], NO);
+        }
+        return DingoSerializeStatusSnapshot(DingoStateDisconnected, 0, 0, 0, nil, 0, YES, 0, @[], NO);
     }
 
     if (checkUnexpectedDisconnect) {
         NSString *disconnectErr = [self fetchLastDisconnectErrorStringForConnection:session];
         if (disconnectErr.length > 0) {
             @synchronized (self) {
-                _lastError = disconnectErr;
-                recordedError = disconnectErr;
+                if (statusEpoch == _sessionEpoch && !_connectAttemptActive && !_userInitiatedDisconnect) {
+                    _lastError = disconnectErr;
+                    recordedError = disconnectErr;
+                }
             }
         }
     }
@@ -1019,6 +1155,8 @@ static NSString *DingoSerializeActionResult(BOOL ok,
         _userInitiatedDisconnect = NO;
         _lastError = nil;
         _pendingRevision = revision;
+        _sessionEpoch++;
+        _connectAttemptActive = NO;
     }
 
 #if TARGET_OS_SIMULATOR
@@ -1083,6 +1221,7 @@ static NSString *DingoSerializeActionResult(BOOL ok,
 
     @synchronized (self) {
         _sawActiveSession = YES;
+        _connectAttemptActive = YES;
         _lastUploaded = 0;
         _lastDownloaded = 0;
         _lastConnectedAtMs = 0;
@@ -1093,22 +1232,22 @@ static NSString *DingoSerializeActionResult(BOOL ok,
     if (!started || startErr) {
         NSString *msg = DingoFormatNEError(startErr, @"Failed to start VPN tunnel");
         @synchronized (self) {
+            _connectAttemptActive = NO;
             _sawActiveSession = NO;
             _lastError = msg;
         }
         return DingoSerializeStatusSnapshot(DingoStateError, 0, 0, 0, msg, 0, NO, 0, nil, NO);
     }
 
-    NEVPNStatus finalStatus = [self waitForSession:session
-                                        untilMatch:^BOOL(NEVPNStatus st) {
-                                            return st == NEVPNStatusConnected ||
-                                                   st == NEVPNStatusDisconnected ||
-                                                   st == NEVPNStatusInvalid;
-                                        }
-                                           timeout:kTunnelStartWaitTimeoutSec];
+    BOOL observedActive = NO;
+    DingoConnectObservation outcome = [self waitForConnectOutcome:session
+                                                  didObserveActive:&observedActive
+                                                         timeout:kTunnelStartWaitTimeoutSec];
 
-    if (finalStatus == NEVPNStatusConnected) {
+    if (outcome == DingoConnectObservationConnected) {
         @synchronized (self) {
+            _connectAttemptActive = NO;
+            _sawActiveSession = YES;
             _lastRevision = revision;
             _lastError = nil;
         }
@@ -1118,15 +1257,21 @@ static NSString *DingoSerializeActionResult(BOOL ok,
                               includeStatusFields:NO];
     }
 
-    if (finalStatus == NEVPNStatusConnecting || finalStatus == NEVPNStatusReasserting) {
+    if (outcome == DingoConnectObservationActive) {
         return DingoSerializeStatusSnapshot(DingoStateConnecting, 0, 0, 0, nil, revision, NO, 0, nil, NO);
     }
 
-    NSString *disconnectErr = [self fetchLastDisconnectErrorStringForConnection:session];
+    BOOL timedOutBeforeActivation = outcome == DingoConnectObservationWaiting && !observedActive;
+    NSString *disconnectErr = !timedOutBeforeActivation
+        ? [self fetchLastDisconnectErrorStringForConnection:session]
+        : nil;
     NSString *msg = disconnectErr.length > 0
         ? disconnectErr
-        : @"VPN tunnel failed to start. Check VPN permissions and network connectivity.";
+        : (!timedOutBeforeActivation
+            ? @"VPN tunnel failed to start. Check VPN permissions and network connectivity."
+            : @"VPN tunnel did not start before the connection timeout. Check VPN permissions and network connectivity.");
     @synchronized (self) {
+        _connectAttemptActive = NO;
         _sawActiveSession = NO;
         _lastError = msg;
     }
@@ -1139,6 +1284,8 @@ static NSString *DingoSerializeActionResult(BOOL ok,
 
     @synchronized (self) {
         _userInitiatedDisconnect = YES;
+        _sessionEpoch++;
+        _connectAttemptActive = NO;
         _sawActiveSession = NO;
         _lastError = nil;
         _pendingRevision = 0;
