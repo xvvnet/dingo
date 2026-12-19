@@ -535,8 +535,11 @@ if [[ -n "$APP_PROFILE_SPEC" && -n "$TUNNEL_PROFILE_SPEC" ]]; then
     if [[ -n "$IOS_KEYCHAIN" ]]; then
         XCODE_ARGS+=("OTHER_CODE_SIGN_FLAGS=--keychain $IOS_KEYCHAIN")
     fi
+elif [[ "$IOS_SDK" == "iphonesimulator" ]]; then
+    # Simulator Keychain access needs an application identity even for local builds.
+    XCODE_ARGS+=("CODE_SIGNING_ALLOWED=YES" "CODE_SIGN_IDENTITY=-" "CODE_SIGN_STYLE=Automatic")
 else
-    # Unsigned local/CI build (no signing identities or developer accounts required).
+    # Unsigned device CI builds do not require a developer account.
     XCODE_ARGS+=(
         "CODE_SIGNING_ALLOWED=NO"
         "CODE_SIGNING_REQUIRED=NO"
