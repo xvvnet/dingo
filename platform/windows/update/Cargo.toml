@@ -1,26 +1,26 @@
 [package]
 name = "dingo-update"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
-publish = false
-
-[workspace]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "DingoUpdate"
 path = "src/main.rs"
 
 [dependencies]
+nsh-updater = "0.10.0"
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+url.workspace = true
+uuid.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 dirs = "6"
-nsh-updater = "0.10.0"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
-url = "2.5"
-uuid = { version = "1", features = ["v4"] }
+# Matches ext/dingo-native/src/windows_update.rs (included via #[path]) and rustls-platform-verifier.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -35,17 +35,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 base64 = "0.22"
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
-
-[target.'cfg(not(target_os = "windows"))'.dev-dependencies]
-nsh-updater = "0.10.0"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
-url = "2.5"
-uuid = { version = "1", features = ["v4"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }

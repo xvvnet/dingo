@@ -14,7 +14,8 @@ def dependencies(directory, target):
     ))
     graph = data["resolve"]
     nodes = {node["id"]: node for node in graph["nodes"]}
-    pending = [graph["root"]]
+    # The Windows workspace has a virtual root. Traverse its members in one pass.
+    pending = [graph["root"]] if graph["root"] else list(data["workspace_members"])
     used = set()
     while pending:
         crate = pending.pop()
@@ -49,7 +50,7 @@ def main():
     if component == "server":
         roots = ["server"]
     elif component == "windows-service":
-        roots = ["platform/windows/service", "platform/windows/update"]
+        roots = ["platform/windows"]
     elif component == "windows-client":
         client = Path(".nsh/rust-describe/windows-app")
         if not (client / "Cargo.toml").is_file():

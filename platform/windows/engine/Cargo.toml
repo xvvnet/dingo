@@ -1,11 +1,9 @@
 [package]
 name = "dingo-engine"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
-publish = false
-
-[workspace]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [lib]
 name = "dingo_engine"
@@ -17,8 +15,8 @@ indexmap = { version = "2.14", features = ["serde"] }
 ipnet = "2"
 parking_lot = "0.12"
 rand = "0.9"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 smol_str = "0.3"
 tokio = { version = "1", features = [
     "io-util",
@@ -29,16 +27,13 @@ tokio = { version = "1", features = [
     "time",
 ] }
 tracing = "0.1"
-url = "2"
-uuid = { version = "1", features = ["v4"] }
+url.workspace = true
+uuid.workspace = true
 
-# Pinned upstream meow-rs v0.29.0 (de176935fedf00c98c6580109cd0034bf67801a8).
-# Deliberately omits meow-listener/listener-tun (upstream tun/dns.rs mutates
-# DNS on all adapters via PowerShell and tun/local_dns.rs binds host port 53),
-# omits meow-api (no local REST controller), and omits external-ui-download.
-lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
-meow-common = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
-meow-config = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8", default-features = false, features = [
+# Pinned upstream meow-rs v0.29.0 (see workspace Cargo.toml for security boundary).
+lwip.workspace = true
+meow-common.workspace = true
+meow-config = { workspace = true, features = [
     "anytls",
     "hysteria2",
     "mux",
@@ -48,14 +43,14 @@ meow-config = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf0
     "vless-vision",
     "vmess",
 ] }
-meow-dns = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8", features = ["encrypted"] }
-meow-proxy = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8", default-features = false }
-meow-tunnel = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
+meow-dns = { workspace = true, features = ["encrypted"] }
+meow-proxy.workspace = true
+meow-tunnel.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 route_manager = "0.2"
 tun-rs = { version = "2.8", features = ["async_tokio"] }
-windows-sys = { version = "0.60", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -69,5 +64,5 @@ windows-sys = { version = "0.60", features = [
 
 [dev-dependencies]
 hickory-proto = "0.26"
-meow-rules = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
-meow-trie = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
+meow-rules.workspace = true
+meow-trie.workspace = true
