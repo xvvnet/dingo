@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run only on a fresh GitHub-hosted signing runner after the unsigned build.
+# Run only on a fresh macOS signing runner after the unsigned build.
 set -euo pipefail
 umask 077
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == macOS ]]
@@ -40,10 +40,6 @@ notarize() {
     test "$(plutil -extract status raw "$work/result.json")" = Accepted
 }
 
-if plutil -extract updater json -o - nsh.json >/dev/null 2>&1; then
-    decode "$DINGO_UPDATE_SECRET" "$work/update.secret"
-fi
-unset DINGO_UPDATE_SECRET
 umask 022
 ./scripts/package-macos.sh --app .nsh/out/Dingo.app --skip-engine-build \
     --sign "$identity" --app-profile "$work/app.provisionprofile" --ext-profile "$work/tunnel.provisionprofile"
@@ -64,11 +60,6 @@ xcrun stapler staple "$dmg"
 xcrun stapler validate "$dmg"
 spctl --assess --type open --context context:primary-signature "$dmg"
 codesign --verify --strict "$dmg"
-if [[ -s "$work/update.secret" ]]; then
-    export DINGO_WINDOWS_ARCHIVE="target/windows-dist/Dingo-$version-windows-x86_64.zip"
-    ./scripts/archive-update.sh "$app" "$work/update.secret" "$out"
-else
-    COPYFILE_DISABLE=1 tar -czf "$out/Dingo-$version-macos-aarch64.tar.gz" -C target/macos Dingo.app
-fi
+./scripts/archive-update.sh "$app" --archive-only "$out"
 tar -czf "$out/dingo-server-$version-darwin-arm64.tar.gz" -C target/macos 'Dingo Control'
 

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# != 3 ]]; then
-    echo "Usage: $0 Dingo.app update.secret output-directory" >&2
+    echo "Usage: $0 Dingo.app update.secret|--archive-only output-directory" >&2
     exit 2
 fi
 app=${1%/}
@@ -39,6 +39,10 @@ staging=$(mktemp -d "$out/.update.XXXXXXXX")
 trap 'rm -rf "$staging"' EXIT
 archive="$staging/Dingo-$version-macos-$architecture.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$archive" -C "$(dirname "$app")" "$(basename "$app")"
+if [[ "$key" == --archive-only ]]; then
+    mv "$archive" "$out/"
+    exit 0
+fi
 args=(--key "$key" --out "$staging")
 if [[ -n "${GITHUB_REPOSITORY:-}" && "${GITHUB_REF_TYPE:-}" == tag ]]; then
     args+=(--base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME")
