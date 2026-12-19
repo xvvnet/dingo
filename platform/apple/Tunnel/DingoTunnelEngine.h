@@ -60,8 +60,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onExpired)(int64_t revision, int64_t expiresAt);
 
 /**
- * Optional callback invoked on the path monitor queue when the internal
- * nw_path_monitor observes a satisfaction or network-kind change.
+ * Optional callback on the path monitor queue. When set, the provider
+ * owns updateNetworkKind: so it can reconcile physical and default paths.
  */
 @property (nonatomic, copy, nullable) void (^onNetworkPathChanged)(BOOL satisfied, int networkKind);
 

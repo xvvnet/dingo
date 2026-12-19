@@ -5,6 +5,7 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sys/socket.h>
 #import <time.h>
 #import <unistd.h>
 
@@ -65,7 +66,12 @@ static int gFlowsRecentCalls = 0;
 static int gCloseTCPCalls = 0;
 static int gHealthProbeCalls = 0;
 static int gHealthProbeRC = 0;
-static int gLastNetworkKind = -99;
+static int gProbeTimeouts = 0;
+static void (^gDuringProbe)(void);
+static void *gWriteContext;
+static MeowWritePacket gWriteCallback;
+static int gIngestCalls;
+static _Atomic int gLastNetworkKind = -99;
 static int64_t gActiveTcpConns = 3;
 static int64_t gTrafficUp = 1234;
 static int64_t gTrafficDown = 5678;
@@ -93,6 +99,9 @@ static void ResetMockEngineFFI(void) {
     gCloseTCPCalls = 0;
     gHealthProbeCalls = 0;
     gHealthProbeRC = 0;
+    gProbeTimeouts = 0;
+    gDuringProbe = nil;
+    gIngestCalls = 0;
     gLastNetworkKind = -99;
     gActiveTcpConns = 3;
     gTrafficUp = 1234;
@@ -221,12 +230,27 @@ int meow_tun_close_all_tcp_flows(void) { gCloseTCPCalls++; return (int)gActiveTc
 int meow_tun_set_tcp_first_payload_wait_ms(int ms) { gTcpFirstPayloadWaitMs = ms; return 0; }
 int meow_tun_set_udp_first_reply_deadline_ms(int ms) { gUdpFirstReplyDeadlineMs = ms; return 0; }
 int meow_tun_set_tcp_idle_ttl_ms(int ms) { gTcpIdleTtlMs = ms; return 0; }
-int meow_tun_start(void *ctx, MeowWritePacket cb) { (void)ctx; (void)cb; return 0; }
-int meow_tun_ingest(const uint8_t *d, uintptr_t l) { (void)d; (void)l; return 0; }
-void meow_tun_stop_blocking(void) {}
+int meow_tun_start(void *ctx, MeowWritePacket cb) {
+    gWriteContext = ctx;
+    gWriteCallback = cb;
+    return 0;
+}
+int meow_tun_ingest(const uint8_t *d, uintptr_t l) {
+    gIngestCalls++;
+    return l && d[0] ? 0 : -1;
+}
+void meow_tun_stop_blocking(void) {
+    gWriteContext = NULL;
+    gWriteCallback = NULL;
+}
 int meow_tun_health_probe(const char *s, const char *d, int t) {
     (void)s; (void)d; (void)t;
     gHealthProbeCalls++;
+    if (gDuringProbe) gDuringProbe();
+    if (gProbeTimeouts > 0) {
+        gProbeTimeouts--;
+        return -2;
+    }
     return gHealthProbeRC;
 }
 
@@ -248,10 +272,10 @@ static int gCtrlPrepareCalls = 0;
 static int gCtrlStartCalls = 0;
 static uint64_t gCtrlStartRev = 0;
 static uint64_t gCtrlStartExp = 0;
-static int gCtrlWakeCalls = 0;
+static _Atomic int gCtrlWakeCalls = 0;
 static int gCtrlSyncCalls = 0;
 static int gCtrlStopCalls = 0;
-static int gCtrlDestroyCalls = 0;
+static _Atomic int gCtrlDestroyCalls = 0;
 static int gCtrlStringFrees = 0;
 static int gCtrlStartConfigFrees = 0;
 static BOOL gCtrlStopSawEngineRunning = NO;
@@ -396,7 +420,6 @@ void dingo_tunnel_control_stop(DingoTunnelControl *handle) {
 }
 
 void dingo_tunnel_control_destroy(DingoTunnelControl *handle) {
-    gCtrlDestroyCalls++;
     if (atomic_load(&gSyncActiveCount) > 0) {
         gDestroyedWhileSyncActive = YES;
     }
@@ -407,6 +430,7 @@ void dingo_tunnel_control_destroy(DingoTunnelControl *handle) {
         }
         free(handle);
     }
+    gCtrlDestroyCalls++;
 }
 
 void dingo_tunnel_control_free_string(char *s) {
@@ -424,6 +448,132 @@ void dingo_tunnel_control_free_string(char *s) {
 - (void)readPacketsWithCompletionHandler:(void (^)(NSArray<NSData *> *, NSArray<NSNumber *> *))h { (void)h; }
 - (BOOL)writePackets:(NSArray<NSData *> *)p withProtocols:(NSArray<NSNumber *> *)pr { (void)p; (void)pr; return YES; }
 @end
+
+@interface BurstPacketFlow : NSObject <DingoPacketFlow>
+@property (nonatomic, copy) void (^reader)(NSArray<NSData *> *, NSArray<NSNumber *> *);
+@property (nonatomic, strong) dispatch_semaphore_t firstWrite;
+@property (nonatomic, strong) dispatch_semaphore_t resumeWrite;
+@property (nonatomic) NSUInteger calls;
+@property (nonatomic) NSUInteger received;
+@property (nonatomic) NSUInteger rejected;
+@property (nonatomic) NSUInteger maxBatch;
+@property (nonatomic) BOOL invalid;
+@end
+
+@implementation BurstPacketFlow
+- (void)readPacketsWithCompletionHandler:(void (^)(NSArray<NSData *> *, NSArray<NSNumber *> *))handler {
+    if (self.reader) self.invalid = YES;
+    self.reader = handler;
+}
+
+- (BOOL)writePackets:(NSArray<NSData *> *)packets withProtocols:(NSArray<NSNumber *> *)protocols {
+    self.calls++;
+    if (self.calls == 1) {
+        dispatch_semaphore_signal(self.firstWrite);
+        if (dispatch_semaphore_wait(self.resumeWrite, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
+            self.invalid = YES;
+        }
+    }
+    self.maxBatch = MAX(self.maxBatch, packets.count);
+    if (!packets.count || packets.count != protocols.count) {
+        self.invalid = YES;
+        return NO;
+    }
+    NSUInteger bytes = 0;
+    for (NSUInteger i = 0; i < packets.count; i++) {
+        NSData *packet = packets[i];
+        bytes += packet.length;
+        uint32_t sequence = 0;
+        [packet getBytes:&sequence range:NSMakeRange(4, sizeof(sequence))];
+        int family = sequence % 2 ? AF_INET6 : AF_INET;
+        if (sequence != self.received || protocols[i].intValue != family) self.invalid = YES;
+        self.received++;
+    }
+    if (bytes > 64 * 1024) self.invalid = YES;
+    if (self.calls == 2) {
+        self.rejected = packets.count;
+        return NO;
+    }
+    return YES;
+}
+@end
+
+static void TestMobilePacketBurstsAndBackpressure(void) {
+    ResetMockEngineFFI();
+    NSString *home = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    BurstPacketFlow *flow = [[BurstPacketFlow alloc] init];
+    flow.firstWrite = dispatch_semaphore_create(0);
+    flow.resumeWrite = dispatch_semaphore_create(0);
+    DingoTunnelEngine *engine = [[DingoTunnelEngine alloc] initWithPacketFlow:flow homeDirectory:home];
+    engine.mobileMode = YES;
+    engine.useExternalPathMonitor = YES;
+    NSString *yaml = @"proxies: []\n";
+    CHECK([engine startWithYAML:yaml revision:1 ipv6Enabled:YES error:nil], "mobile engine started");
+    CHECK(gWriteCallback && gWriteContext && flow.reader, "both packet directions armed");
+    DingoPacketWriter *writer = (__bridge DingoPacketWriter *)gWriteContext;
+
+    // Stall the first write. Exactly one further batch can queue behind it.
+    uint8_t first[1400] = {0x45};
+    gWriteCallback(gWriteContext, first, sizeof(first));
+    CHECK(dispatch_semaphore_wait(flow.firstWrite, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0,
+          "a sparse packet flushes immediately");
+    const uint32_t total = 100000;
+    dispatch_semaphore_t full = dispatch_semaphore_create(0);
+    dispatch_semaphore_t pastLimit = dispatch_semaphore_create(0);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint8_t packet[9000] = {0};
+        for (uint32_t i = 1; i < total; i++) {
+            packet[0] = i % 2 ? 0x60 : 0x45;
+            memcpy(packet + 4, &i, sizeof(i));
+            gWriteCallback(gWriteContext, packet, i % 64 < 16 && i > 32 ? sizeof(packet) : 1400);
+            if (i == 32) dispatch_semaphore_signal(full);
+            if (i == 33) dispatch_semaphore_signal(pastLimit);
+        }
+        dispatch_semaphore_signal(done);
+    });
+    BOOL filled = dispatch_semaphore_wait(full, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0;
+    BOOL blocked = dispatch_semaphore_wait(pastLimit, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC)) != 0;
+    dispatch_semaphore_signal(flow.resumeWrite);
+    CHECK(filled && blocked, "producer waits on a full batch");
+
+    NSMutableArray *packets = [NSMutableArray array];
+    NSMutableArray *protocols = [NSMutableArray array];
+    for (int i = 0; i < 32; i++) {
+        [packets addObject:[NSData dataWithBytes:first length:sizeof(first)]];
+        [protocols addObject:@(AF_INET)];
+    }
+    for (int i = 0; i < 3125; i++) {
+        CHECK(flow.reader, "ingress rearmed");
+        void (^reader)(NSArray *, NSArray *) = flow.reader;
+        flow.reader = nil;
+        reader(packets, protocols);
+    }
+    CHECK(gIngestCalls == total && engine.ingressPackets == total, "single ingress chain");
+    CHECK(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0,
+          "producer completed after release");
+    CHECK([engine restartCurrentConfigWithError:nil], "restart drains pending packets");
+    CHECK(!flow.invalid && flow.received == total && flow.maxBatch == 32 && flow.rejected == 32,
+          "ordered bounded batches preserve protocols, buffer ownership and failed batch");
+    CHECK(writer.backpressureWaits > 0 && writer.failedWrites == 1 &&
+          writer.egressPackets == (int64_t)(total - flow.rejected),
+          "failed batch excluded from successes without duplicate delivery");
+    printf("  simulated ingress=%d egress=%lu writeCalls=%lu peakBatch=%lu failedWrites=%lld\n",
+           gIngestCalls, flow.received, flow.calls, flow.maxBatch, writer.failedWrites);
+    void (^reader)(NSArray *, NSArray *) = flow.reader;
+    flow.reader = nil;
+    reader(@[[NSData data], [NSMutableData dataWithLength:20]], @[@(AF_INET), @(AF_INET)]);
+    CHECK(gIngestCalls == total + 1 && engine.ingressPackets == total && flow.reader,
+          "empty and rejected input excluded, ingress still rearmed");
+    uint32_t tail = total;
+    memcpy(first + 4, &tail, sizeof(tail));
+    gWriteCallback(gWriteContext, first, sizeof(first));
+    [engine stop];
+    CHECK(flow.received == total + 1 && !flow.invalid, "stop flushed final packet");
+    flow.reader(packets, protocols);
+    CHECK(gIngestCalls == total + 1, "late read callback ignored");
+    [[NSFileManager defaultManager] removeItemAtPath:home error:nil];
+}
 
 @interface FakeNWPath : NSObject
 @property (nonatomic, assign) NWPathStatus status;
@@ -455,7 +605,9 @@ void dingo_tunnel_control_free_string(char *s) {
 - (nullable NSString *)embeddedServerURL;
 - (nullable NSString *)embeddedServerKey;
 - (nullable NSString *)productVersionString;
+- (void)runSyncOnControlQueue:(void (^)(void))block;
 - (void)handleDefaultPathChange:(nullable NWPath *)newPath;
+- (void)handlePhysicalNetworkKindTransitionSatisfied:(BOOL)satisfied kind:(int)kind;
 @end
 
 @interface TestIOSPacketTunnelProvider : DingoPacketTunnelProvider
@@ -502,6 +654,18 @@ void dingo_tunnel_control_free_string(char *s) {
 
 - (NWPath *)defaultPath {
     return (NWPath *)self.mockDefaultPath;
+}
+
+- (void)handlePhysicalNetworkKindTransitionSatisfied:(BOOL)satisfied kind:(int)kind {
+    // Host network changes must not affect simulated handoffs.
+    (void)satisfied;
+    (void)kind;
+}
+
+- (void)simulateNetworkKind:(int)kind {
+    [self runSyncOnControlQueue:^{
+        [super handlePhysicalNetworkKindTransitionSatisfied:kind != MEOW_NETWORK_KIND_NONE kind:kind];
+    }];
 }
 
 - (BOOL)reasserting {
@@ -684,7 +848,8 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
 
     // Stop MUST stop Rust control BEFORE stopping engine so final get_stats sees running engine.
     StopProviderSync(provider);
-    CHECK(gCtrlStopCalls == 1 && gCtrlDestroyCalls == 1 && gEngineStops >= 1, "control & engine stopped");
+    CHECK(gCtrlStopCalls == 1 && gEngineStops >= 1 && WaitUntil(2, ^BOOL { return gCtrlDestroyCalls == 1; }),
+          "control & engine stopped after sync released its handle");
     CHECK(gCtrlStopSawEngineRunning && gCtrlStopGotStats && gCtrlStopStats.uploaded == 1234,
           "control stopped before engine teardown so final aggregate stats were readable");
 
@@ -707,8 +872,9 @@ static void TestSettingsOnDemandPrepareStartConfig(void) {
     // Case A: prepare_start_config returns error.
     gMockPrepareError = "Signed configuration signature invalid";
     NSError *errA = StartProviderSync(provider, nil);
+    // ARC can release the local control handle after calling completion.
     CHECK(errA != nil && errA.code == 3003 && gCtrlPrepareCalls == 1 &&
-          gCtrlStartConfigFrees == 1 && gCtrlDestroyCalls == 1 && gEngineStarts == 0,
+          gCtrlStartConfigFrees == 1 && WaitUntil(2, ^BOOL { return gCtrlDestroyCalls == 1; }) && gEngineStarts == 0,
           "Settings start rejects invalid signed config cleanly (code=%ld)", (long)errA.code);
 
     // Case B: prepare_start_config returns already-expired config.
@@ -718,7 +884,8 @@ static void TestSettingsOnDemandPrepareStartConfig(void) {
     gMockPrepareRev = 9;
     gMockPrepareExp = 1000;
     NSError *errB = StartProviderSync(provider, nil);
-    CHECK(errB != nil && errB.code == 3010 && gEngineStarts == 0 && gCtrlDestroyCalls == 1,
+    CHECK(errB != nil && errB.code == 3010 && gEngineStarts == 0 &&
+          WaitUntil(2, ^BOOL { return gCtrlDestroyCalls == 1; }),
           "Settings start rejects expired config before starting engine");
 
     // Case C: prepare_start_config returns valid config.
@@ -822,6 +989,7 @@ static void TestPathChangesRecoveryWakeAndMemoryPressure(void) {
         DingoTunnelOptionExpiresAtKey: @(futureExp),
     }) == nil, "start succeeded");
 
+    [provider simulateNetworkKind:MEOW_NETWORK_KIND_WIFI_ETHERNET];
     // 1. Underlying path unsatisfied -> reasserting=YES, network kind NONE, state=connecting.
     FakeNWPath *offlinePath = [[FakeNWPath alloc] initWithStatus:NWPathStatusUnsatisfied pathID:@"none"];
     provider.mockDefaultPath = offlinePath;
@@ -840,27 +1008,39 @@ static void TestPathChangesRecoveryWakeAndMemoryPressure(void) {
     CHECK([reassertSnap[DingoIPCFieldState] isEqualToString:DingoStateConnecting],
           "status IPC reflects reasserting as connecting");
 
-    // 2. Underlying path restored (Cellular) with healthy probe -> sheds stale TCP flows, clears reasserting, notifies wake.
-    gHealthProbeRC = 0;
-    FakeNWPath *cellPath = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"cell-1"];
-    provider.mockDefaultPath = cellPath;
-    [provider handleDefaultPathChange:(NWPath *)cellPath];
+    // 2. A brief outage and one lost probe on the same interface.
+    int startsBefore = gEngineStarts;
+    [provider simulateNetworkKind:MEOW_NETWORK_KIND_NONE];
+    [provider simulateNetworkKind:MEOW_NETWORK_KIND_WIFI_ETHERNET];
+    gProbeTimeouts = 1;
+    provider.mockDefaultPath = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"wifi-1"];
+    [provider handleDefaultPathChange:(NWPath *)provider.mockDefaultPath];
     CHECK(WaitUntil(2.0, ^BOOL { return provider.reasserting == NO && gCtrlWakeCalls == 1; }),
           "restored path clears reasserting and notifies control wake");
-    CHECK(gCloseTCPCalls >= 1 && gHealthProbeCalls >= 1,
-          "restored path shed stale TCP flows (%d) and ran health probe (%d)",
-          gCloseTCPCalls, gHealthProbeCalls);
+    CHECK(gCloseTCPCalls == 0 && gHealthProbeCalls == 2 && gEngineStarts == startsBefore,
+          "one timeout on recovery preserves flows and engine");
 
-    // 3. Satisfied path handoff (Cellular -> Wi-Fi 2) where health probe FAILS -> triggers in-place recovery restart!
-    int startsBefore = gEngineStarts;
-    gHealthProbeRC = -1;
+    // 3. Satisfied KVO metadata change, followed by both observers reporting one handoff.
     FakeNWPath *wifi2Path = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"wifi-2"];
     provider.mockDefaultPath = wifi2Path;
     [provider handleDefaultPathChange:(NWPath *)wifi2Path];
-    CHECK(WaitUntil(3.0, ^BOOL { return gEngineStarts == startsBefore + 1 && provider.reasserting == NO; }),
+    CHECK(WaitUntil(2.0, ^BOOL { return gCtrlWakeCalls == 2; }), "metadata change checked");
+    CHECK(!provider.reasserting && gCloseTCPCalls == 0 && gEngineStarts == startsBefore,
+          "satisfied path change alone preserves connections");
+    [provider simulateNetworkKind:MEOW_NETWORK_KIND_CELLULAR];
+    [provider simulateNetworkKind:MEOW_NETWORK_KIND_CELLULAR];
+    FakeNWPath *cellPath = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"cell-1"];
+    [provider handleDefaultPathChange:(NWPath *)cellPath];
+    CHECK(WaitUntil(2.0, ^BOOL { return gCtrlWakeCalls == 4; }) && gCloseTCPCalls == 1,
+          "one confirmed handoff sheds stale connections exactly once");
+
+    int probesBefore = gHealthProbeCalls;
+    gProbeTimeouts = 2;
+    [provider handleDefaultPathChange:(NWPath *)wifi2Path];
+    CHECK(WaitUntil(3.0, ^BOOL { return gCtrlWakeCalls == 5 && gEngineStarts == startsBefore + 1 && !provider.reasserting; }),
           "failed health probe on path change triggered recovery restart and cleared reasserting");
-    CHECK(provider.cancelCount == 0 && gCtrlWakeCalls == 2,
-          "tunnel recovered cleanly without cancelling");
+    CHECK(provider.cancelCount == 0 && gCtrlWakeCalls == 5 && gHealthProbeCalls == probesBefore + 2,
+          "two timeouts trigger one recovery without cancelling");
 
     // 4. Sleep / Wake lifecycle.
     gHealthProbeRC = 0;
@@ -872,8 +1052,23 @@ static void TestPathChangesRecoveryWakeAndMemoryPressure(void) {
           "sleep completion fired");
     CHECK(gEngineRunning == 1, "engine preserved across sleep");
     [provider wake];
-    CHECK(WaitUntil(2.0, ^BOOL { return gCtrlWakeCalls == 3; }),
+    CHECK(WaitUntil(2.0, ^BOOL { return gCtrlWakeCalls == 6; }),
           "wake notified control plane and checked data path");
+
+    // A path loss during a failing probe invalidates the result before recovery.
+    int startsAfterRecovery = gEngineStarts;
+    gHealthProbeRC = -1;
+    gDuringProbe = ^{
+        [provider handleDefaultPathChange:(NWPath *)offlinePath];
+    };
+    [provider handleDefaultPathChange:(NWPath *)cellPath];
+    CHECK(WaitUntil(2, ^BOOL { return provider.reasserting && gLastNetworkKind == MEOW_NETWORK_KIND_NONE; }),
+          "path loss won over stale probe");
+    gDuringProbe = nil;
+    gHealthProbeRC = 0;
+    [provider handleDefaultPathChange:(NWPath *)cellPath];
+    CHECK(WaitUntil(2, ^BOOL { return gCtrlWakeCalls == 7; }) && gEngineStarts == startsAfterRecovery,
+          "stale probe did not restart engine");
 
     // 5. Memory pressure shedding threshold on DingoTunnelEngine directly.
     DingoTunnelEngine *eng = [[DingoTunnelEngine alloc] initWithPacketFlow:provider.packetFlow
@@ -973,6 +1168,7 @@ static void TestValidateReloadRollbackAndConcurrentSyncStop(void) {
 
 int main(void) {
     @autoreleasepool {
+        RUN_TEST(TestMobilePacketBurstsAndBackpressure);
         RUN_TEST(TestInlineStartLocalFlowsPrivacyAndStopOrder);
         RUN_TEST(TestSettingsOnDemandPrepareStartConfig);
         RUN_TEST(TestControlReloadIPv6RenewAndTerminate);

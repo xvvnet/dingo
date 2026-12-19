@@ -28,11 +28,18 @@ NS_ASSUME_NONNULL_BEGIN
 @interface DingoPacketWriter : NSObject
 
 @property (nonatomic, readonly) int64_t egressPackets;
+@property (nonatomic, readonly) int64_t failedWrites;
+@property (nonatomic, readonly) int64_t backpressureWaits;
 
-- (instancetype)initWithFlow:(id<DingoPacketFlow>)flow NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithFlow:(id<DingoPacketFlow>)flow;
+- (instancetype)initWithFlow:(id<DingoPacketFlow>)flow
+                     batched:(BOOL)batched NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 - (void)writeData:(const uint8_t *)data length:(NSUInteger)length;
+
+/** Call on the control queue after meow_tun_stop_blocking(), before reuse or release. */
+- (void)drain;
 
 @end
 

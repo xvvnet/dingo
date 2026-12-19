@@ -356,6 +356,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     _Atomic BOOL _ingressRunning;
     _Atomic uint64_t _ingressEpoch;
     _Atomic int64_t _ingressPackets;
+    _Atomic uint64_t _ingressErrorBatches;
 
     nw_path_monitor_t _pathMonitor;
     int _lastObservedNetworkKind;
@@ -395,6 +396,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
         atomic_init(&_ingressRunning, NO);
         atomic_init(&_ingressEpoch, 0);
         atomic_init(&_ingressPackets, 0);
+        atomic_init(&_ingressErrorBatches, 0);
     }
     return self;
 }
@@ -786,20 +788,43 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
 }
 
 - (void)handleMemoryPressureCritical:(BOOL)critical {
-    BOOL running = self.isStarted;
     int aborted = 0;
-    int64_t activeTcp = running ? meow_active_tcp_conns() : 0;
-    if (critical && running && activeTcp > kCriticalMemoryShedTCPThreshold) {
-        aborted = meow_tun_close_all_tcp_flows();
+    int64_t activeTcp = 0;
+    @synchronized (_diagnosticsLock) {
+        if (!_restarting && self.isStarted) {
+            activeTcp = meow_active_tcp_conns();
+            if (critical && activeTcp > kCriticalMemoryShedTCPThreshold) {
+                aborted = meow_tun_close_all_tcp_flows();
+            }
+        }
     }
     malloc_zone_pressure_relief(NULL, 0);
-    uint64_t footprintMB = DingoCurrentPhysFootprintMB();
-    os_log_info(DingoEngineLog(),
-                "Memory pressure handled (critical=%d, footprintMB=%llu, activeTcp=%lld, abortedTcp=%d)",
-                critical ? 1 : 0, footprintMB, activeTcp, aborted);
+    os_log(DingoEngineLog(),
+           "Memory pressure handled (critical=%d, activeTcp=%lld, abortedTcp=%d)",
+           critical ? 1 : 0, activeTcp, aborted);
+    [self logPacketPressure];
+}
+
+- (void)logPacketPressure {
+    DingoPacketWriter *writer;
+    @synchronized (self) {
+        writer = _writer;
+    }
+    os_log(DingoEngineLog(),
+           "Tunnel pressure footprintMB=%llu writeWaits=%lld failedWrites=%lld ingressErrorBatches=%llu",
+           DingoCurrentPhysFootprintMB(), writer.backpressureWaits, writer.failedWrites,
+           atomic_load_explicit(&_ingressErrorBatches, memory_order_relaxed));
 }
 
 #pragma mark - Start / Runtime Helpers
+
+- (void)stopTunAndDrainWriter {
+    // Quiesce Rust callbacks first. No pending batch may cross a restart
+    // or outlive the packet flow on terminal stop.
+    meow_tun_stop_blocking();
+    [_writer drain];
+    _tunStarted = NO;
+}
 
 - (void)releaseWriterContextLocked {
     if (_writerCtx) {
@@ -895,12 +920,9 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
         return NO;
     }
 
-    os_log_info(DingoEngineLog(),
-                "Starting meow engine (revision=%lld, ipv6=%d, diag=%d, mobile=%d, expiresAt=%lld, mixed=127.0.0.1:%d, dns=127.0.0.1:%d)",
-                revision, ipv6Enabled ? 1 : 0, effectiveDiag ? 1 : 0, self.mobileMode ? 1 : 0,
-                expiresAt, mixedPort, dnsPort);
+    os_log_info(DingoEngineLog(), "Starting meow engine");
 
-    DingoPacketWriter *writer = [[DingoPacketWriter alloc] initWithFlow:_flow];
+    DingoPacketWriter *writer = [[DingoPacketWriter alloc] initWithFlow:_flow batched:self.mobileMode];
     @synchronized (self) {
         _writer = writer;
         _writerCtx = (void *)CFBridgingRetain(writer);
@@ -1054,16 +1076,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
         }
 
         unlink(reloadPath.fileSystemRepresentation);
-        if (isMobile) {
-            os_log_error(DingoEngineLog(),
-                         "Hot reload failed; falling back to in-place engine restart (revision=%lld)",
-                         revision);
-        } else {
-            NSString *reloadErrMsg = DingoLastRustError() ?: @"hot reload returned error";
-            os_log_error(DingoEngineLog(),
-                         "Hot reload failed (%{public}@); falling back to in-place engine restart (revision=%lld)",
-                         reloadErrMsg, revision);
-        }
+        os_log_error(DingoEngineLog(), "Hot reload failed, attempting in-place restart");
         meow_core_log(1, "Dingo: hot reload failed, falling back to in-place restart");
     } else {
         os_log_info(DingoEngineLog(),
@@ -1097,8 +1110,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     }
 
     if (_tunStarted) {
-        meow_tun_stop_blocking();
-        _tunStarted = NO;
+        [self stopTunAndDrainWriter];
     }
     meow_engine_stop();
 
@@ -1131,15 +1143,8 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     }
 
     // New config failed to start after validation: attempt safe rollback to previous known-good config.
-    if (isMobile) {
-        os_log_error(DingoEngineLog(),
-                     "In-place restart failed (code=%ld); rolling back to revision=%lld",
-                     (long)newStartErr.code, prevRevision);
-    } else {
-        os_log_error(DingoEngineLog(),
-                     "In-place restart failed (%{public}@); rolling back to revision=%lld",
-                     newStartErr.localizedDescription ?: @"unknown error", prevRevision);
-    }
+    os_log_error(DingoEngineLog(), "In-place restart failed (code=%ld), rolling back",
+                 (long)newStartErr.code);
     meow_core_log(1, "Dingo: restart failed, rolling back to previous config");
 
     BOOL rolledBack = NO;
@@ -1179,15 +1184,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     }
 
     // Rollback also failed: tear down cleanly so provider cancels tunnel.
-    if (isMobile) {
-        os_log_error(DingoEngineLog(),
-                     "Rollback to revision=%lld failed (code=%ld); stopping engine",
-                     prevRevision, (long)rbErr.code);
-    } else {
-        os_log_error(DingoEngineLog(),
-                     "Rollback to revision=%lld failed (%{public}@); stopping engine",
-                     prevRevision, rbErr.localizedDescription ?: @"unknown error");
-    }
+    os_log_error(DingoEngineLog(), "Rollback failed (code=%ld), stopping engine", (long)rbErr.code);
     atomic_store_explicit(&_ingressRunning, NO, memory_order_relaxed);
     atomic_fetch_add_explicit(&_ingressEpoch, 1, memory_order_relaxed);
     [self stopPathMonitor];
@@ -1252,8 +1249,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     }
 
     if (_tunStarted) {
-        meow_tun_stop_blocking();
-        _tunStarted = NO;
+        [self stopTunAndDrainWriter];
     }
     meow_engine_stop();
 
@@ -1331,10 +1327,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     [self stopPathMonitor];
     [self stopTimeZoneObserver];
 
-    // Blocking stop MUST complete before releasing _writerCtx so Rust's egress
-    // thread cannot invoke DingoPacketWriterCallback after deallocation.
-    meow_tun_stop_blocking();
-    _tunStarted = NO;
+    [self stopTunAndDrainWriter];
     meow_engine_stop();
 
     @synchronized (self) {
@@ -1606,9 +1599,11 @@ static int64_t DingoEngineExtractNonNegativeInt64(id _Nullable obj) {
     if (!self.isStarted) {
         return -1;
     }
-    return meow_tun_health_probe(DingoTunnelClientIPv4Address.UTF8String,
-                                 DingoTunnelDNSServerIPv4Address.UTF8String,
-                                 timeoutMs);
+    int result = meow_tun_health_probe(DingoTunnelClientIPv4Address.UTF8String,
+                                       DingoTunnelDNSServerIPv4Address.UTF8String,
+                                       timeoutMs);
+    if (result != 0) [self logPacketPressure];
+    return result;
 }
 
 #pragma mark - Packet Ingress Loop
@@ -1633,10 +1628,24 @@ static int64_t DingoEngineExtractNonNegativeInt64(id _Nullable obj) {
             if (!atomic_load_explicit(&self->_ingressRunning, memory_order_relaxed)) return;
             if (atomic_load_explicit(&self->_ingressEpoch, memory_order_relaxed) != epoch) return;
 
+            // Keep a single outstanding read. A zero result can include
+            // backpressure drops inside Rust, so this counts submissions only.
+            int64_t submitted = 0;
+            BOOL failed = NO;
             for (NSData *pkt in packets) {
-                if (pkt.length > 0) {
-                    meow_tun_ingest((const uint8_t *)pkt.bytes, (uintptr_t)pkt.length);
-                    atomic_fetch_add_explicit(&self->_ingressPackets, 1, memory_order_relaxed);
+                if (pkt.length == 0) continue;
+                if (meow_tun_ingest(pkt.bytes, pkt.length) == 0) {
+                    submitted++;
+                } else {
+                    failed = YES;
+                }
+            }
+            atomic_fetch_add_explicit(&self->_ingressPackets, submitted, memory_order_relaxed);
+            if (failed) {
+                uint64_t errors = atomic_fetch_add_explicit(&self->_ingressErrorBatches, 1,
+                                                            memory_order_relaxed) + 1;
+                if ((errors & (errors - 1)) == 0) {
+                    os_log_error(DingoEngineLog(), "Ingress batches with FFI errors=%llu", errors);
                 }
             }
             [self readNextPackets];
@@ -1658,45 +1667,47 @@ static int64_t DingoEngineExtractNonNegativeInt64(id _Nullable obj) {
     nw_path_monitor_set_queue(monitor,
                               dispatch_queue_create("net.xvv.dingo.tunnel.path", DISPATCH_QUEUE_SERIAL));
     __weak __typeof__(self) weak = self;
+    __weak nw_path_monitor_t weakMonitor = monitor;
     nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
         BOOL satisfied = (nw_path_get_status(path) == nw_path_status_satisfied);
         int kind = DingoNetworkKindForPath(path);
-        meow_engine_set_network_kind(kind);
 
         __strong __typeof__(weak) self = weak;
         if (!self) return;
-        BOOL notify = NO;
         void (^cb)(BOOL, int) = nil;
         @synchronized (self) {
-            if (!self->_hasObservedPath ||
-                self->_lastObservedSatisfied != satisfied ||
-                self->_lastObservedNetworkKind != kind) {
-                self->_hasObservedPath = YES;
-                self->_lastObservedSatisfied = satisfied;
-                self->_lastObservedNetworkKind = kind;
-                notify = YES;
-                cb = self->_onNetworkPathChanged;
+            if (!self->_pathMonitor || self->_pathMonitor != weakMonitor) return;
+            cb = self->_onNetworkPathChanged;
+            if (!cb) {
+                meow_engine_set_network_kind(kind);
+                return;
             }
+            if (self->_hasObservedPath && self->_lastObservedSatisfied == satisfied &&
+                self->_lastObservedNetworkKind == kind) return;
+            self->_hasObservedPath = YES;
+            self->_lastObservedSatisfied = satisfied;
+            self->_lastObservedNetworkKind = kind;
         }
-        if (notify && cb) {
-            cb(satisfied, kind);
-        }
+        cb(satisfied, kind);
     });
+    @synchronized (self) {
+        _pathMonitor = monitor;
+    }
     nw_path_monitor_start(monitor);
-    _pathMonitor = monitor;
 }
 
 - (void)stopPathMonitor {
     if (!_pathMonitor) {
         return;
     }
-    nw_path_monitor_cancel(_pathMonitor);
-    _pathMonitor = nil;
+    nw_path_monitor_t monitor = _pathMonitor;
     @synchronized (self) {
+        _pathMonitor = nil;
         _hasObservedPath = NO;
         _lastObservedSatisfied = NO;
         _lastObservedNetworkKind = MEOW_NETWORK_KIND_NONE;
     }
+    nw_path_monitor_cancel(monitor);
     meow_engine_set_network_kind(MEOW_NETWORK_KIND_NONE);
 }
 

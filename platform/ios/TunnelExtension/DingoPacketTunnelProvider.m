@@ -296,7 +296,9 @@ static void DingoIOSControlTerminateCB(void *ctx,
     BOOL _stopping;
     BOOL _pathUnsatisfied;
     BOOL _observingDefaultPath;
+    uint64_t _pathGeneration;
     int _lastPhysicalNetworkKind;
+    BOOL _physicalPathUnavailable;
     NWPath *_lastDefaultPath;
 }
 
@@ -515,6 +517,9 @@ static void DingoIOSControlTerminateCB(void *ctx,
     @synchronized (self) {
         wasObserving = _observingDefaultPath;
         _observingDefaultPath = NO;
+        _pathGeneration++;
+        _lastPhysicalNetworkKind = MEOW_NETWORK_KIND_NONE;
+        _physicalPathUnavailable = NO;
         _lastDefaultPath = nil;
         _pathUnsatisfied = NO;
     }
@@ -542,42 +547,15 @@ static void DingoIOSControlTerminateCB(void *ctx,
 }
 
 - (void)handleDefaultPathChange:(nullable NWPath *)newPath {
-    BOOL shouldHandle = NO;
-    BOOL becameUnsatisfied = NO;
-    BOOL becameSatisfied = NO;
-    BOOL pathChangedWhileSatisfied = NO;
-
+    if (!newPath) return;
+    BOOL satisfied = newPath.status == NWPathStatusSatisfied;
+    uint64_t generation;
     @synchronized (self) {
-        if (!_tunnelEstablished || _stopping || !_engine) {
-            return;
-        }
-        if (newPath == nil) {
-            return;
-        }
-        BOOL isSatisfied = (newPath.status == NWPathStatusSatisfied);
-        BOOL wasUnsatisfied = _pathUnsatisfied;
-        BOOL equalToPrev = (_lastDefaultPath != nil && [newPath isEqualToPath:_lastDefaultPath]);
-
-        if (!isSatisfied) {
-            _pathUnsatisfied = YES;
-            _lastDefaultPath = newPath;
-            becameUnsatisfied = !wasUnsatisfied;
-            shouldHandle = becameUnsatisfied;
-        } else {
-            _pathUnsatisfied = NO;
-            _lastDefaultPath = newPath;
-            if (wasUnsatisfied) {
-                becameSatisfied = YES;
-                shouldHandle = YES;
-            } else if (!equalToPrev) {
-                pathChangedWhileSatisfied = YES;
-                shouldHandle = YES;
-            }
-        }
-    }
-
-    if (!shouldHandle) {
-        return;
+        if (!_tunnelEstablished || _stopping || !_engine) return;
+        if (satisfied ? [_lastDefaultPath isEqualToPath:newPath] : _pathUnsatisfied) return;
+        _lastDefaultPath = newPath;
+        _pathUnsatisfied = !satisfied;
+        generation = ++_pathGeneration;
     }
 
     __weak __typeof__(self) weak = self;
@@ -585,115 +563,85 @@ static void DingoIOSControlTerminateCB(void *ctx,
         __strong __typeof__(weak) self = weak;
         if (!self) return;
 
-        DingoTunnelEngine *engine = nil;
-        DingoIOSControlHandle *ctrlHandle = nil;
-        BOOL active = NO;
+        DingoTunnelEngine *engine;
+        int kind;
         @synchronized (self) {
-            active = (self->_tunnelEstablished && !self->_stopping);
+            if (!self->_tunnelEstablished || self->_stopping || generation != self->_pathGeneration) return;
             engine = self->_engine;
-            ctrlHandle = self->_controlHandle;
+            kind = self->_physicalPathUnavailable ? MEOW_NETWORK_KIND_NONE : self->_lastPhysicalNetworkKind;
         }
-        if (!active || !engine || !engine.isStarted) {
-            return;
-        }
-
-        if (becameUnsatisfied) {
-            os_log_info(DingoIOSProviderLog(), "Underlying network path unsatisfied; entering reasserting state");
+        if (!engine.isStarted) return;
+        if (!satisfied) {
+            os_log_info(DingoIOSProviderLog(), "Underlying network path unavailable");
             [self updateReassertingIfEstablished:YES];
             [engine updateNetworkKind:MEOW_NETWORK_KIND_NONE];
             malloc_zone_pressure_relief(NULL, 0);
             return;
         }
 
-        if (becameSatisfied || pathChangedWhileSatisfied) {
-            os_log_info(DingoIOSProviderLog(),
-                        "Underlying network path %s; verifying tunnel data path",
-                        becameSatisfied ? "restored" : "changed");
-
-            [self updateReassertingIfEstablished:YES];
-            // Shed stale TCP flows pinned to the prior physical interface so apps
-            // fail over promptly onto the new/restored interface without waiting for idle TTL.
-            int aborted = [engine closeAllTCPFlows];
-            os_log_info(DingoIOSProviderLog(),
-                        "Physical path transition closed %d stale TCP flow(s)", aborted);
-
-            if (![self verifyOrRecoverEngineOnControlQueue:engine]) {
-                return;
-            }
-
-            BOOL stillUnsatisfied = NO;
-            @synchronized (self) {
-                stillUnsatisfied = self->_pathUnsatisfied;
-            }
-            if (!stillUnsatisfied) {
-                [self updateReassertingIfEstablished:NO];
-            }
-
-            [engine evaluateExpiryIfNeeded];
-            if (ctrlHandle.rawHandle) {
-                dingo_tunnel_control_notify_wake(ctrlHandle.rawHandle);
-            }
+        // KVO can report changed path properties on the same working
+        // interface. Only the physical monitor can establish a handoff.
+        if (kind != MEOW_NETWORK_KIND_NONE) {
+            [engine updateNetworkKind:kind];
+        }
+        if (![self verifyOrRecoverEngineOnControlQueue:engine generation:generation]) return;
+        [self updateReassertingIfEstablished:NO];
+        [engine evaluateExpiryIfNeeded];
+        DingoIOSControlHandle *handle = self->_controlHandle;
+        if (handle.rawHandle) {
+            dingo_tunnel_control_notify_wake(handle.rawHandle);
         }
     });
 }
 
 - (void)handlePhysicalNetworkKindTransitionSatisfied:(BOOL)satisfied kind:(int)kind {
-    BOOL shouldShedFlows = NO;
+    // Both observers publish on the control queue. Keep the last known
+    // interface through an outage to distinguish a return from a handoff.
+    DingoTunnelEngine *engine;
+    BOOL handoff;
+    int effectiveKind;
     @synchronized (self) {
-        if (!_tunnelEstablished || _stopping) {
-            _lastPhysicalNetworkKind = satisfied ? kind : MEOW_NETWORK_KIND_NONE;
-            return;
-        }
-        int prevKind = _lastPhysicalNetworkKind;
-        int nextKind = satisfied ? kind : MEOW_NETWORK_KIND_NONE;
-        _lastPhysicalNetworkKind = nextKind;
-        if (prevKind != MEOW_NETWORK_KIND_NONE &&
-            nextKind != MEOW_NETWORK_KIND_NONE &&
-            prevKind != nextKind) {
-            shouldShedFlows = YES;
-        }
+        if (!_tunnelEstablished || _stopping) return;
+        engine = _engine;
+        _physicalPathUnavailable = !satisfied || kind == MEOW_NETWORK_KIND_NONE;
+        handoff = !_physicalPathUnavailable && _lastPhysicalNetworkKind != MEOW_NETWORK_KIND_NONE &&
+                  _lastPhysicalNetworkKind != kind;
+        if (!_physicalPathUnavailable) _lastPhysicalNetworkKind = kind;
+        effectiveKind = _physicalPathUnavailable || _pathUnsatisfied ? MEOW_NETWORK_KIND_NONE : kind;
     }
-
-    if (!shouldShedFlows) {
-        return;
+    [engine updateNetworkKind:effectiveKind];
+    if (!handoff) return;
+    int aborted = [engine closeAllTCPFlows];
+    os_log(DingoIOSProviderLog(), "Physical interface handoff, abortedTcp=%d", aborted);
+    DingoIOSControlHandle *handle = _controlHandle;
+    if (handle.rawHandle) {
+        dingo_tunnel_control_notify_wake(handle.rawHandle);
     }
-
-    __weak __typeof__(self) weak = self;
-    dispatch_async(_controlQueue, ^{
-        __strong __typeof__(weak) self = weak;
-        if (!self) return;
-        DingoTunnelEngine *engine = nil;
-        DingoIOSControlHandle *ctrlHandle = nil;
-        BOOL active = NO;
-        @synchronized (self) {
-            active = (self->_tunnelEstablished && !self->_stopping);
-            engine = self->_engine;
-            ctrlHandle = self->_controlHandle;
-        }
-        if (!active || !engine || !engine.isStarted) {
-            return;
-        }
-        os_log_info(DingoIOSProviderLog(),
-                    "Physical network kind transitioned to %d; shedding stale TCP flows", kind);
-        [engine closeAllTCPFlows];
-        if (ctrlHandle.rawHandle) {
-            dingo_tunnel_control_notify_wake(ctrlHandle.rawHandle);
-        }
-    });
 }
 
-- (BOOL)verifyOrRecoverEngineOnControlQueue:(DingoTunnelEngine *)engine {
-    int probeRC = [engine runHealthProbeWithTimeoutMs:kIOSHealthProbeTimeoutMs];
-    if (probeRC == 0) {
-        return YES;
+- (BOOL)verifyOrRecoverEngineOnControlQueue:(DingoTunnelEngine *)engine generation:(uint64_t)generation {
+    // The synthetic DNS request shares the data queues. Confirm a timeout
+    // once before tearing down active connections under load.
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int rc = [engine runHealthProbeWithTimeoutMs:kIOSHealthProbeTimeoutMs];
+        @synchronized (self) {
+            if (_stopping || !_tunnelEstablished || engine != _engine ||
+                _pathUnsatisfied || generation != _pathGeneration) return NO;
+        }
+        if (rc == 0) return YES;
+        if (rc == -2 && attempt == 0) {
+            os_log(DingoIOSProviderLog(), "In-TUN probe timed out, confirming");
+            continue;
+        }
+        os_log_error(DingoIOSProviderLog(), "In-TUN probe failed (rc=%d), restarting engine", rc);
+        break;
     }
-
-    os_log_error(DingoIOSProviderLog(),
-                 "In-TUN health probe failed (rc=%d); attempting in-place engine recovery", probeRC);
     [self updateReassertingIfEstablished:YES];
     NSError *restartErr = nil;
     if ([engine restartCurrentConfigWithError:&restartErr]) {
-        return YES;
+        @synchronized (self) {
+            return !_stopping && !_pathUnsatisfied && generation == _pathGeneration;
+        }
     }
 
     NSString *msg = @"Tunnel recovery failed after network change.";
@@ -1169,9 +1117,11 @@ static void DingoIOSControlTerminateCB(void *ctx,
                     }
                 };
                 engine.onNetworkPathChanged = ^(BOOL satisfied, int kind) {
-                    __strong __typeof__(weakProvider) provider = weakProvider;
-                    if (!provider) return;
-                    [provider handlePhysicalNetworkKindTransitionSatisfied:satisfied kind:kind];
+                    dispatch_async(controlQueue, ^{
+                        __strong __typeof__(weakProvider) provider = weakProvider;
+                        if (!provider || provider->_engine != weakEngine) return;
+                        [provider handlePhysicalNetworkKindTransitionSatisfied:satisfied kind:kind];
+                    });
                 };
 
                 NSError *startErr = nil;
@@ -1304,14 +1254,13 @@ static void DingoIOSControlTerminateCB(void *ctx,
             dingo_tunnel_control_notify_wake(ctrlHandle.rawHandle);
         }
 
-        BOOL pathUnsatisfied = NO;
+        uint64_t generation;
         @synchronized (self) {
-            pathUnsatisfied = self->_pathUnsatisfied;
+            if (self->_pathUnsatisfied) return;
+            generation = self->_pathGeneration;
         }
-        if (!pathUnsatisfied) {
-            if ([self verifyOrRecoverEngineOnControlQueue:engine]) {
-                [self updateReassertingIfEstablished:NO];
-            }
+        if ([self verifyOrRecoverEngineOnControlQueue:engine generation:generation]) {
+            [self updateReassertingIfEstablished:NO];
         }
     });
 }
