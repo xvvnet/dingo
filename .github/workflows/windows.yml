@@ -1,29 +1,35 @@
 name: Windows x64
 on:
   workflow_call:
-  push:
-    branches: [windows-x64]
-  workflow_dispatch:
+    inputs:
+      runner:
+        type: string
+        required: true
+      gui:
+        type: boolean
+      service:
+        type: boolean
+      installer:
+        type: boolean
 
 permissions:
   contents: read
 
-concurrency:
-  group: windows-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}\target\windows
+  CARGO_INCREMENTAL: "0"
+  LIBCLANG_PATH: C:\Program Files\LLVM\bin
 
 jobs:
   gui:
-    runs-on: windows-2025
+    if: inputs.gui || inputs.installer
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}\target\windows
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_RUNNER_LTO: "off"
       CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "16"
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
       DINGO_API_URL: ${{ vars.DINGO_API_URL }}
       DINGO_CONFIG_KEY: ${{ vars.DINGO_CONFIG_KEY }}
       DINGO_UPDATE_URL: ${{ vars.DINGO_UPDATE_URL }}
@@ -32,52 +38,62 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
+      - id: tools
+        uses: ./.github/actions/windows-tools
+        with:
+          component: gui
+          check: ${{ inputs.gui }}
+          path: .nsh/out/Dingo/
+      - if: steps.tools.outputs.build == 'true'
+        uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
         with:
           version: "0.10.0"
-      - name: Set up Windows tools
-        id: tools
+      - name: Configure the Windows client
+        if: steps.tools.outputs.build == 'true'
+        id: client
         env:
           KIND: release
           RECIPE: ${{ hashFiles('.github/workflows/windows.yml', '.github/actions/rust-cache/keys.py') }}
           NATIVE: ${{ hashFiles('ext/dingo-native/src/**', 'ext/dingo-native/build.rs') }}
           CLIENT_LOCK: ${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.*') }}
         run: |
-          rustup update stable --no-self-update
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          "rust=$(rustc --version)" >> $env:GITHUB_OUTPUT
-          "image=$env:ImageVersion" >> $env:GITHUB_OUTPUT
-          if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw "LLVM with libclang is required" }
           python scripts/release-config.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python .github/actions/rust-cache/keys.py
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - if: steps.tools.outputs.build == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          key: windows-x64-${{ steps.tools.outputs.rust }}-${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.lock') }}
+          key: windows-x64-${{ steps.tools.outputs.toolchain }}-${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.lock') }}
           restore-keys: |
-            windows-x64-${{ steps.tools.outputs.rust }}-
+            windows-x64-${{ steps.tools.outputs.toolchain }}-
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/windows
+            !target/windows/*/nsh-app-*
             !target/windows/**/*.pdb
             !target/windows/**/incremental
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - if: steps.tools.outputs.build == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          key: windows-runner-${{ steps.tools.outputs.toolchain }}-${{ steps.tools.outputs.runner }}-${{ steps.tools.outputs.image }}
+          key: windows-runner-${{ steps.tools.outputs.image }}-${{ steps.client.outputs.runner }}
           path: |
             target/windows/*/nsh-app-*.exe
             .nsh/rust/.built
             .nsh/rust-describe/.built
       - name: Test the Windows native bridge
+        if: steps.tools.outputs.build == 'true'
         run: cargo test --locked --manifest-path ext/dingo-native/Cargo.toml --lib
       - name: Build the Windows GUI
+        if: steps.tools.outputs.build == 'true'
         run: nsh package --target windows
       - name: Collect Windows UI licenses
+        if: steps.tools.outputs.build == 'true'
         run: |
           python -X utf8 scripts/notices.py windows-client | Set-Content .nsh/out/Dingo/ThirdPartyNotices.txt -Encoding utf8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - if: inputs.installer
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-gui
           path: .nsh/out/Dingo/
@@ -85,49 +101,48 @@ jobs:
           retention-days: 2
 
   service:
-    runs-on: windows-2025
+    if: inputs.service || inputs.installer
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}\target\windows
-      CARGO_INCREMENTAL: "0"
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Set up Windows tools
-        id: tools
-        run: |
-          rustup update stable --no-self-update
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          "rust=$(rustc --version)" >> $env:GITHUB_OUTPUT
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - id: tools
+        uses: ./.github/actions/windows-tools
         with:
-          key: windows-service-${{ steps.tools.outputs.rust }}-${{ hashFiles('platform/windows/*/Cargo.lock') }}
+          component: service
+          check: ${{ inputs.service }}
+          path: |
+            target/windows/release/DingoService.exe
+            target/windows/release/DingoUpdate.exe
+            target/windows/release/ServiceNotices.txt
+      - if: steps.tools.outputs.build == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: windows-service-${{ steps.tools.outputs.toolchain }}-${{ hashFiles('platform/windows/Cargo.lock', 'platform/windows/**/Cargo.toml') }}
           restore-keys: |
-            windows-service-${{ steps.tools.outputs.rust }}-
+            windows-service-${{ steps.tools.outputs.toolchain }}-
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/windows/release
             !target/windows/**/*.pdb
       - name: Test and build the tunnel service and update helper
+        if: steps.tools.outputs.build == 'true'
+        working-directory: platform/windows
         run: |
-          foreach ($crate in 'recovery', 'engine', 'service', 'update') {
-            $manifest = "platform/windows/$crate/Cargo.toml"
-            cargo test --release --locked --manifest-path $manifest
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            if ($crate -in 'service', 'update') {
-              cargo build --release --locked --manifest-path $manifest
-              if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            }
-          }
+          cargo test --workspace --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --workspace --release --bins --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:CARGO_TARGET_DIR\release\DingoService.exe" --self-test
       - name: Collect service and installer licenses
+        if: steps.tools.outputs.build == 'true'
         run: |
           python -X utf8 scripts/notices.py windows-service | Set-Content target/windows/release/ServiceNotices.txt -Encoding utf8
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - if: inputs.installer
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-service
           path: |
@@ -139,10 +154,9 @@ jobs:
 
   installer:
     needs: [gui, service]
+    if: inputs.installer
     runs-on: windows-2025
     timeout-minutes: 15
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}\target\windows
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -160,6 +174,7 @@ jobs:
       - name: Package the Windows installer
         env:
           DINGO_UPDATE_URL: ${{ vars.DINGO_UPDATE_URL }}
+          DINGO_UPDATE_KEY: ${{ vars.DINGO_UPDATE_KEY }}
         run: ./scripts/build-windows.ps1
       - name: Verify installation, upgrade and removal
         run: ./scripts/test-windows.ps1

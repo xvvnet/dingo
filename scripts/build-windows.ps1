@@ -50,11 +50,20 @@ $crt = Get-Item "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" |
     Sort-Object { [version]$_.Parent.Parent.Name } -Descending | Select-Object -First 1
 if (!$crt) { throw 'No x64 release CRT was found' }
 Copy-Item "$($crt.FullName)\*.dll" $app
-if ($env:DINGO_UPDATE_URL -and !(Test-Path "$app\nsh\assets\nsh-updater.json")) {
-    throw 'Missing the signed update configuration'
-}
-foreach ($file in @('Dingo.exe', 'DingoService.exe', 'DingoUpdate.exe', 'wintun.dll', 'vcruntime140.dll', 'nsh\app.json', 'nsh\icon.ico')) {
+foreach ($file in @('Dingo.exe', 'DingoService.exe', 'DingoUpdate.exe', 'wintun.dll', 'vcruntime140.dll',
+                    'ThirdPartyNotices.txt', 'ServiceNotices.txt', 'nsh\app.json', 'nsh\icon.ico')) {
     if (!(Test-Path "$app\$file")) { throw "Missing $file" }
+}
+$metadata = Get-Content -Raw "$app\nsh\app.json" | ConvertFrom-Json
+if ($metadata.id -cne $config.id -or $metadata.version -cne $version) {
+    throw 'Windows GUI and installer versions differ'
+}
+if ($env:DINGO_UPDATE_URL) {
+    $feed = Get-Content -Raw "$app\nsh\assets\nsh-updater.json" | ConvertFrom-Json
+    if ($feed.id -cne $config.id -or $feed.version -cne $version -or $feed.build -ne $config.build -or
+        $feed.url -cne $env:DINGO_UPDATE_URL -or $feed.publicKey -cne $env:DINGO_UPDATE_KEY) {
+        throw 'The Windows update configuration does not match this build'
+    }
 }
 & "$tools\inno\ISCC.exe" /Qp "/DAppSource=$app" "/DAppVersion=$version" "/DAppBuild=$($config.build)" "/O$dist" platform\windows\installer\Dingo.iss
 if ($LASTEXITCODE) { throw 'Windows installer compilation failed' }

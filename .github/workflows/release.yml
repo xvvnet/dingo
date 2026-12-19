@@ -1,11 +1,17 @@
 name: Dingo CI and releases
 run-name: >-
   ${{ github.event_name == 'pull_request' && github.event.pull_request.title ||
-      github.event_name == 'workflow_dispatch' && 'Warm Cache' ||
+      github.event_name == 'workflow_dispatch' && format('Warm Cache · {0}', inputs.target) ||
       format('{0} · {1}', github.ref_type == 'tag' && 'Release' || 'Preview', github.ref_name) }}
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Build and warm caches without publishing
+        type: choice
+        default: all
+        options: [all, linux-client, macos, windows, windows-gui, windows-service, windows-installer]
   push:
     branches: [main]
     tags: ['v*.*.*']
@@ -14,62 +20,41 @@ permissions:
   contents: read
 
 concurrency:
-  group: dingo-${{ github.event_name }}-${{ github.ref }}
+  group: dingo-${{ github.event_name }}-${{ github.ref }}-${{ inputs.target }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   scope:
     runs-on: ubuntu-24.04
     outputs:
-      mac_runner: ${{ steps.read.outputs.mac_runner }}
-      version: ${{ steps.read.outputs.version }}
-      image: ${{ steps.read.outputs.image }}
+      mac_runner: ${{ steps.changes.outputs.mac_runner }}
+      win_runner: ${{ steps.changes.outputs.win_runner }}
+      client_runner: ${{ steps.changes.outputs.client_runner }}
+      version: ${{ steps.changes.outputs.version }}
+      image: ${{ steps.changes.outputs.image }}
       client: ${{ steps.changes.outputs.client }}
       engine: ${{ steps.changes.outputs.engine }}
       server: ${{ steps.changes.outputs.server }}
       apple: ${{ steps.changes.outputs.apple }}
-      warm: ${{ steps.changes.outputs.warm }}
-      windows: ${{ steps.changes.outputs.windows }}
+      unsigned: ${{ steps.changes.outputs.unsigned }}
+      win_gui: ${{ steps.changes.outputs.win_gui }}
+      win_service: ${{ steps.changes.outputs.win_service }}
+      installer: ${{ steps.changes.outputs.installer }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           fetch-depth: 0
-      - id: read
-        env:
-          USE_BLACKSMITH: ${{ vars.DINGO_USE_BLACKSMITH }}
-        run: |
-          python3 - <<'PY'
-          import json, os, re, subprocess, tomllib
-          version = json.load(open("nsh.json"))["version"]
-          assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
-          push = os.environ["GITHUB_EVENT_NAME"] == "push"
-          if push and os.environ["GITHUB_REF_TYPE"] == "tag":
-              assert os.environ["GITHUB_REF_NAME"] == "v" + version
-          assert tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"] == version
-          main = os.environ["GITHUB_REF"] == "refs/heads/main"
-          trusted = (push and (main or os.environ["GITHUB_REF_TYPE"] == "tag")) or (
-              main and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-          )
-          runner = "macos-26"
-          if trusted and os.environ["GITHUB_REPOSITORY"] == "xvvnet/dingo" and os.environ["USE_BLACKSMITH"] == "true":
-              runner = "blacksmith-6vcpu-macos-26"
-          # An atomic branch + release push has two events. The tag owns the build.
-          tags = subprocess.check_output(["git", "tag", "--points-at", "HEAD"], text=True).splitlines()
-          duplicate = push and os.environ["GITHUB_REF_TYPE"] == "branch" and "v" + version in tags
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print(f"mac_runner={runner}", file=out)
-              print("tagged=" + str(duplicate).lower(), file=out)
-              print(f"version={version}", file=out)
-              print("image=ghcr.io/" + os.environ["GITHUB_REPOSITORY_OWNER"].lower() + "/dingo-server", file=out)
-          PY
       - id: changes
-        if: steps.read.outputs.tagged != 'true'
         env:
+          DINGO_CI_LINUX: ${{ vars.DINGO_CI_LINUX }}
+          DINGO_CI_WINDOWS: ${{ vars.DINGO_CI_WINDOWS }}
+          DINGO_CI_MACOS: ${{ vars.DINGO_CI_MACOS }}
+          TARGET: ${{ inputs.target }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 .github/changes.py
       - name: Scan the checkout for secrets
-        if: steps.read.outputs.tagged != 'true'
+        if: steps.changes.outputs.duplicate != 'true'
         run: |
           docker run --rm -v "$PWD:/src:ro" ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
             dir --config=/src/.gitleaks.toml --redact --no-banner /src
@@ -104,7 +89,7 @@ jobs:
   client:
     needs: scope
     if: needs.scope.outputs.client == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.scope.outputs.client_runner }}
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/nsh
@@ -143,111 +128,6 @@ jobs:
             }'
       - run: python3 scripts/local.py --test
       - run: cargo clippy --locked --manifest-path ext/dingo-native/Cargo.toml --all-targets -- -D warnings
-
-  engine:
-    name: Apple checks
-    needs: scope
-    if: needs.scope.outputs.engine == 'true' || needs.scope.outputs.apple == 'true'
-    runs-on: ${{ needs.scope.outputs.mac_runner }}
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/nsh
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - run: rustup update stable --no-self-update
-      - if: needs.scope.outputs.apple == 'true'
-        uses: ./.github/actions/rust-cache
-        with:
-          kind: apple
-      - name: Test Apple-specific Rust code
-        if: needs.scope.outputs.apple == 'true'
-        run: |
-          cargo test --locked --manifest-path ext/dingo-native/Cargo.toml --lib
-          cargo clippy --locked --manifest-path ext/dingo-native/Cargo.toml --all-targets -- -D warnings
-      - id: toolchain
-        if: needs.scope.outputs.engine == 'true'
-        run: echo "id=$(rustc -V)-$(xcodebuild -version | xargs)-$(xcrun --sdk macosx --show-sdk-version)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        id: engine
-        if: needs.scope.outputs.engine == 'true'
-        with:
-          key: engine-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('engine/pin.env', 'engine/patches/**', 'engine/diagnostics.rs', 'scripts/build-engine.sh', 'scripts/notices.py') }}
-          path: |
-            target/engine/libmeow_core.a
-            target/engine/meow_core.h
-            target/engine/link-flags.txt
-            target/engine/notices.txt
-      - if: needs.scope.outputs.engine == 'true' && steps.engine.outputs.cache-hit != 'true'
-        run: |
-          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder"
-          ./scripts/build-engine.sh
-          python3 scripts/notices.py engine > target/engine/notices.txt
-      - if: needs.scope.outputs.engine == 'true'
-        run: |
-          ./engine/smoke/run.sh
-          ./scripts/test-macos.sh
-
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: github.event_name == 'push' && github.ref_type == 'tag' && vars.DINGO_SIGN_MACOS == 'true'
-        with:
-          name: tested-engine
-          retention-days: 3
-          if-no-files-found: error
-          path: |
-            target/engine/libmeow_core.a
-            target/engine/meow_core.h
-            target/engine/link-flags.txt
-            target/engine/notices.txt
-
-  unsigned:
-    needs: scope
-    if: >-
-      vars.DINGO_SIGN_MACOS == 'true' &&
-      needs.scope.outputs.warm == 'true' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
-    runs-on: ${{ needs.scope.outputs.mac_runner }}
-    timeout-minutes: 90
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/nsh
-      CARGO_INCREMENTAL: "0"
-      DINGO_API_URL: ${{ vars.DINGO_API_URL }}
-      DINGO_CONFIG_KEY: ${{ vars.DINGO_CONFIG_KEY }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
-        with:
-          version: "0.10.0"
-      - run: rustup update stable --no-self-update
-      - name: Prepare public defaults
-        env:
-          DINGO_UPDATE_URL: ${{ vars.DINGO_UPDATE_URL }}
-          DINGO_UPDATE_KEY: ${{ vars.DINGO_UPDATE_KEY }}
-        run: |
-          python3 scripts/release-config.py
-          echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/rust-cache
-        with:
-          kind: release
-      - name: Build unsigned application and control service
-        run: |
-          cargo build --locked --release --manifest-path server/Cargo.toml --target-dir server/target
-          nsh package --target macos
-          python3 scripts/notices.py client > client-notices.txt
-          python3 scripts/notices.py server > server-notices.txt
-          COPYFILE_DISABLE=1 tar -cf unsigned.tar .nsh/out/Dingo.app server/target/release/dingo-server nsh.json client-notices.txt server-notices.txt
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        with:
-          name: unsigned-client
-          retention-days: 3
-          path: unsigned.tar
-          if-no-files-found: error
 
   linux:
     needs: [scope, server]
@@ -293,17 +173,37 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE:sha-$GITHUB_SHA-$ARCH"
 
+  apple:
+    needs: scope
+    if: >-
+      needs.scope.outputs.apple == 'true' || needs.scope.outputs.engine == 'true' ||
+      (needs.scope.outputs.unsigned == 'true' && github.event_name != 'pull_request')
+    uses: ./.github/workflows/apple.yml
+    with:
+      runner: ${{ needs.scope.outputs.mac_runner }}
+      native: ${{ needs.scope.outputs.apple == 'true' }}
+      engine: ${{ needs.scope.outputs.engine == 'true' }}
+      unsigned: ${{ needs.scope.outputs.unsigned == 'true' }}
+
   windows:
     needs: scope
-    if: needs.scope.outputs.windows == 'true'
+    if: >-
+      needs.scope.outputs.win_gui == 'true' || needs.scope.outputs.win_service == 'true' ||
+      needs.scope.outputs.installer == 'true'
     uses: ./.github/workflows/windows.yml
+    with:
+      runner: ${{ needs.scope.outputs.win_runner }}
+      gui: ${{ needs.scope.outputs.win_gui == 'true' }}
+      service: ${{ needs.scope.outputs.win_service == 'true' }}
+      installer: ${{ needs.scope.outputs.installer == 'true' }}
 
-  macos:
-    needs: [scope, client, engine, unsigned, windows]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.DINGO_SIGN_MACOS == 'true'
-    runs-on: ${{ needs.scope.outputs.mac_runner }}
+  updates:
+    needs: [scope, apple, windows]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      vars.DINGO_SIGN_MACOS == 'true' && vars.DINGO_UPDATE_URL != ''
+    runs-on: ubuntu-24.04
     environment: macos-release
-    timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -314,42 +214,39 @@ jobs:
           cache: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: tested-engine
-          path: target/engine
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: unsigned-client
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: windows
-          path: target/windows-dist
-      - name: Assemble tested inputs
-        run: |
-          tar -xf unsigned.tar
-          test -s server-notices.txt
-          cat client-notices.txt target/engine/notices.txt > "$RUNNER_TEMP/notices.txt"
-          ./scripts/package-macos.sh --unsigned --app .nsh/out/Dingo.app --skip-engine-build
-      - name: Sign, notarize, staple and archive
+          pattern: '{macos,windows}'
+          merge-multiple: true
+          path: dist
+      - name: Prepare update configuration
         env:
-          DINGO_RUST_NOTICES: ${{ runner.temp }}/notices.txt
-          DINGO_SERVER_NOTICES: server-notices.txt
-          DINGO_CERT_P12: ${{ secrets.DINGO_CERT_P12 }}
-          DINGO_CERT_PASSWORD: ${{ secrets.DINGO_CERT_PASSWORD }}
-          DINGO_APP_PROFILE: ${{ secrets.DINGO_APP_PROFILE }}
-          DINGO_EXT_PROFILE: ${{ secrets.DINGO_EXT_PROFILE }}
-          DINGO_NOTARY_KEY: ${{ secrets.DINGO_NOTARY_KEY }}
-          DINGO_NOTARY_KEY_ID: ${{ secrets.DINGO_NOTARY_KEY_ID }}
-          DINGO_NOTARY_ISSUER: ${{ secrets.DINGO_NOTARY_ISSUER }}
+          DINGO_UPDATE_URL: ${{ vars.DINGO_UPDATE_URL }}
+          DINGO_UPDATE_KEY: ${{ vars.DINGO_UPDATE_KEY }}
+        run: python3 scripts/release-config.py
+      - name: Sign the cross-platform update manifest
+        env:
           DINGO_UPDATE_SECRET: ${{ secrets.DINGO_UPDATE_SECRET }}
-        run: ./scripts/release-macos.sh
+          VERSION: ${{ needs.scope.outputs.version }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$DINGO_UPDATE_SECRET" | base64 --decode > "$key"
+          unset DINGO_UPDATE_SECRET
+          test -s "$key"
+          nsh update-manifest --key "$key" --out feed \
+            --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
+            "dist/Dingo-$VERSION-macos-aarch64.tar.gz" "dist/Dingo-$VERSION-windows-x86_64.zip"
+          test -s feed/latest.json
+          test -s feed/latest.json.sig
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: macos
-          path: target/release-feed/
+          name: updates
+          path: feed/latest.json*
           if-no-files-found: error
 
   edge:
-    needs: [scope, linux, client, engine, unsigned]
+    needs: [scope, linux, client, apple, windows]
     if: >-
       !cancelled() && !failure() && github.event_name == 'push' &&
       github.ref == 'refs/heads/main' && needs.linux.result == 'success'
@@ -367,13 +264,14 @@ jobs:
             "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
 
   publish:
-    needs: [scope, linux, client, engine, windows, macos]
+    needs: [scope, linux, client, apple, windows, updates]
     if: >-
       !cancelled() && github.event_name == 'push' &&
-      needs.client.result == 'success' && needs.engine.result == 'success' &&
+      needs.client.result == 'success' && needs.apple.result == 'success' &&
       needs.windows.result == 'success' &&
       github.ref_type == 'tag' && needs.linux.result == 'success' &&
-      (needs.macos.result == 'success' || (needs.macos.result == 'skipped' && vars.DINGO_SIGN_MACOS != 'true'))
+      (needs.updates.result == 'success' || (needs.updates.result == 'skipped' &&
+      (vars.DINGO_SIGN_MACOS != 'true' || vars.DINGO_UPDATE_URL == '')))
     permissions:
       contents: write
       packages: write
@@ -384,7 +282,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: '{linux-amd64,linux-arm64,macos,windows}'
+          pattern: '{linux-amd64,linux-arm64,macos,windows,updates}'
           merge-multiple: true
           path: dist
       - name: Publish multi-architecture image and release
@@ -396,10 +294,14 @@ jobs:
           test -s "dingo-server-$VERSION-linux-arm64.tar.gz"
           test -s "Dingo-$VERSION-windows-x64-setup.exe"
           test -s "Dingo-$VERSION-windows-x86_64.zip"
-          if [[ "${{ needs.macos.result }}" == success ]]; then
+          if [[ "${{ vars.DINGO_SIGN_MACOS == 'true' }}" == true ]]; then
             test -s "Dingo-$VERSION-macos-arm64.dmg"
             test -s "Dingo-$VERSION-macos-aarch64.tar.gz"
             test -s "dingo-server-$VERSION-darwin-arm64.tar.gz"
+          fi
+          if [[ "${{ needs.updates.result }}" == success ]]; then
+            test -s latest.json
+            test -s latest.json.sig
           fi
           sha256sum ./* > SHA256SUMS
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
@@ -413,4 +315,3 @@ jobs:
             -t "$IMAGE:sha-$GITHUB_SHA" -t "$IMAGE:latest" \
             "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
           gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*
-
