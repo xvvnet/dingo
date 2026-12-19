@@ -344,6 +344,15 @@ fi
 
 # Step 3: Build iOS Rust staticlibs (App Runtime + Tunnel Control).
 if [[ "$DINGO_SKIP_RUST_BUILD" != "1" ]]; then
+    RUNTIME_STAGE_DIR="$IOS_TARGET_ROOT/runtime-stage"
+    echo "==> Staging iOS-only patched nsh-platform-apple runtime ($RUST_TARGET)"
+    RUNTIME_MANIFEST="$(
+        python3 "$REPO_ROOT/platform/ios/Patches/stage-ios-runtime.py" \
+            --repo-root "$REPO_ROOT" \
+            --stage-dir "$RUNTIME_STAGE_DIR" \
+            --target "$RUST_TARGET"
+    )"
+
     echo "==> Building iOS NSH + dingo-native Rust runtime ($RUST_TARGET)"
     # Never leak ambient DINGO_API_URL/DINGO_CONFIG_KEY into Rust compile-time env on iOS;
     # embedded server config on iOS is read exclusively from Info.plist when gated by DINGO_IOS_EMBED_SERVER=true.
@@ -351,7 +360,7 @@ if [[ "$DINGO_SKIP_RUST_BUILD" != "1" ]]; then
         CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
         IPHONEOS_DEPLOYMENT_TARGET="17.0" \
         cargo build --release --locked \
-            --manifest-path "$REPO_ROOT/platform/ios/DingoIOSRuntime/Cargo.toml" \
+            --manifest-path "$RUNTIME_MANIFEST" \
             --target "$RUST_TARGET"
 
     RUNTIME_LIB="$CARGO_TARGET_DIR/$RUST_TARGET/release/libdingo_ios_runtime.a"
@@ -359,6 +368,21 @@ if [[ "$DINGO_SKIP_RUST_BUILD" != "1" ]]; then
         echo "error: expected runtime staticlib at $RUNTIME_LIB" >&2
         exit 1
     fi
+    python3 - "$RUNTIME_LIB" <<'PY'
+import sys
+from pathlib import Path
+
+data = Path(sys.argv[1]).read_bytes()
+forbidden = (
+    b"AppleICUDateFormatStrings",
+    b"standardUserDefaults",
+    b"NSUserDefaults",
+    b"CFPreferences",
+)
+hits = [tok.decode("ascii") for tok in forbidden if tok in data]
+if hits:
+    raise SystemExit(f"error: iOS runtime staticlib unexpectedly references forbidden UserDefaults APIs: {hits}")
+PY
     cp "$RUNTIME_LIB" "$RUNTIME_OUT_DIR/libdingo_ios_runtime.a"
 
     if [[ -f "$REPO_ROOT/crates/dingo-tunnel-control/Cargo.toml" ]]; then

@@ -40,6 +40,8 @@ class CacheKeysTests(unittest.TestCase):
             "crates/dingo-tunnel-control/Cargo.toml": "[package]\nname='dingo-tunnel-control'\n",
             "platform/ios/DingoIOSRuntime/Cargo.toml": "[package]\nname='dingo-ios-runtime'\n",
             "platform/ios/DingoIOSRuntime/Cargo.lock": "lock-runtime\n",
+            "platform/ios/Patches/nsh-platform-apple-ios-locale.patch": "--- a/src/locale.rs\n",
+            "platform/ios/Patches/stage-ios-runtime.py": "# stage\n",
             "platform/ios/App/AppDelegate.swift": "// swift\n",
         }
         for rel, content in files.items():
@@ -111,6 +113,14 @@ class CacheKeysTests(unittest.TestCase):
             self.assertEqual(k_dev_after_engine["engine_key"], k_dev_lock["engine_key"])
             self.assertNotEqual(k_dev_after_engine["rust_key"], k_dev_lock["rust_key"])
             self.assertNotEqual(k_dev_after_engine["cargo_downloads_key"], k_dev_lock["cargo_downloads_key"])
+
+            # Editing platform/ios/Patches/** invalidates rust_key, NOT engine_key.
+            (Path(tmp) / "platform/ios/Patches/nsh-platform-apple-ios-locale.patch").write_text(
+                "--- a/src/locale.rs\n# v2\n", encoding="utf-8"
+            )
+            k_dev_patch = self.mod.compute_keys(env_dev, root=tmp, command_runner=self._fake_cmd())
+            self.assertEqual(k_dev_lock["engine_key"], k_dev_patch["engine_key"])
+            self.assertNotEqual(k_dev_lock["rust_key"], k_dev_patch["rust_key"])
 
     def test_ios_build_and_embed_vars_do_not_bust_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

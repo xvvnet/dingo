@@ -24,6 +24,15 @@ REQUIRED_MAIN_BUNDLE_NOTICES = (
     "EngineNotices.txt",
 )
 
+# Neither Dingo.app nor DingoTunnel.appex declares NSPrivacyAccessedAPICategoryUserDefaults;
+# fail verification if any compiled Mach-O executable retains UserDefaults/CFPreferences references.
+FORBIDDEN_USER_DEFAULTS_TOKENS = (
+    b"AppleICUDateFormatStrings",
+    b"standardUserDefaults",
+    b"NSUserDefaults",
+    b"CFPreferences",
+)
+
 # Authoritative Apple PrivacyInfo.xcprivacy schema (matches Xcode DVTCorePlistStructDefs).
 PRIVACY_TOP_LEVEL_KEYS = frozenset(
     {
@@ -351,6 +360,23 @@ def verify_privacy_manifest(
     return errors
 
 
+def verify_no_user_defaults_binary(bundle_path, plist_data, label):
+    """Verify compiled bundle executable (when present) contains zero UserDefaults/CFPreferences references."""
+    exe_name = (plist_data or {}).get("CFBundleExecutable")
+    if not isinstance(exe_name, str) or not exe_name.strip():
+        return []
+    exe_path = Path(bundle_path) / exe_name.strip()
+    if not exe_path.is_file():
+        return []
+    raw = exe_path.read_bytes()
+    hits = [tok.decode("ascii") for tok in FORBIDDEN_USER_DEFAULTS_TOKENS if tok in raw]
+    if hits:
+        return [
+            f"{label} executable ({exe_path.name}) references undeclared UserDefaults/CFPreferences APIs: {hits}"
+        ]
+    return []
+
+
 def verify_bundle(
     app_path,
     *,
@@ -430,6 +456,7 @@ def verify_bundle(
             expected_collected_data_types=EXPECTED_APP_COLLECTED_DATA_TYPES,
         )
     )
+    errors.extend(verify_no_user_defaults_binary(app_path, app_info, "App"))
 
     # Locate and verify Packet Tunnel Extension inside PlugIns/.
     plugins_dir = app_path / "PlugIns"
@@ -475,6 +502,7 @@ def verify_bundle(
                     errors.append(f"Extension MinimumOSVersion {ext_min} is below required {min_ios}")
             except ValueError as exc:
                 errors.append(f"Extension {exc}")
+            errors.extend(verify_no_user_defaults_binary(ext_path, ext_info, "Extension"))
 
     # Verify embedded server config policy on BOTH App and Extension Info.plists.
     for label, plist_data in (("App", app_info), ("Extension", ext_info)):

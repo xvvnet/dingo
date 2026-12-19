@@ -312,6 +312,32 @@ class VerifyBundleTests(unittest.TestCase):
                     expected_product_version="1.6.1", embed_server=False,
                 )
 
+    def test_rejects_user_defaults_references_in_compiled_executables(self):
+        # Clean executables pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(
+                tmp,
+                app_overrides={"CFBundleExecutable": "Dingo"},
+                ext_overrides={"CFBundleExecutable": "DingoTunnel"},
+            )
+            (app / "Dingo").write_bytes(b"\xcf\xfa\xed\xfeNSDateFormatter\x00")
+            (app / "PlugIns" / "DingoTunnel.appex" / "DingoTunnel").write_bytes(b"\xcf\xfa\xed\xfe")
+            summary = self.mod.verify_bundle(
+                app, expected_apple_version="0.1.0", expected_build="42",
+                expected_product_version="1.6.1", embed_server=False,
+            )
+            self.assertEqual(summary["app_id"], "net.xvv.dingo.ios")
+
+        # App executable retaining AppleICUDateFormatStrings / NSUserDefaults fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp, app_overrides={"CFBundleExecutable": "Dingo"})
+            (app / "Dingo").write_bytes(b"\xcf\xfa\xed\xfeAppleICUDateFormatStrings\x00NSUserDefaults\x00")
+            with self.assertRaisesRegex(ValueError, "undeclared UserDefaults/CFPreferences APIs"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
 
 class ParseProfileTests(unittest.TestCase):
     @classmethod

@@ -34,6 +34,7 @@ LOCK_FILES = (
     "crates/dingo-tunnel-control/Cargo.lock",
     "platform/ios/DingoIOSRuntime/Cargo.toml",
     "platform/ios/DingoIOSRuntime/Cargo.lock",
+    "platform/ios/Patches",
 )
 
 
