@@ -16,11 +16,11 @@ regexTarget = "line"
 regexes = ['''let secret_pw = "ultra-secret-operator-pw-99";''']
 
 [[allowlists]]
-description = "Setup test public key made from sequential bytes 0 through 31"
+description = "Test public key made from sequential bytes 0 through 31"
 condition = "AND"
-paths = ['''(^|/)((Setup|Mobile)\.test\.tsx|admin/qr\.test\.mjs)$''']
+paths = ['''(^|/)((Setup|Mobile|MobileLayout|MobileNavigation|Wave)\.test\.tsx|admin/qr\.test\.mjs)$''']
 regexTarget = "line"
-regexes = ['''const KEY(_A)? = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";''']
+regexes = ['''(const KEY(_A)? = |serverKey: )"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="[;,]''']
 
 [[allowlists]]
 description = "Synthetic service discovery compatibility test login"
