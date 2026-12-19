@@ -4,7 +4,7 @@ useDefault = true
 [[allowlists]]
 description = "Fixed, synthetic tunnel controller fixture"
 condition = "AND"
-paths = ['''(^|/)platform/macos/Tests/Dingo(MacOS|Provider)Tests\.m$''']
+paths = ['''(^|/)platform/(macos/Tests/Dingo(MacOS|Provider)|ios/TunnelExtension/Tests/DingoIOSProvider)Tests\.m$''']
 regexTarget = "line"
 regexes = ['''"secret: (0123456789abcdef){4}\\n"''']
 
@@ -18,6 +18,13 @@ regexes = ['''let secret_pw = "ultra-secret-operator-pw-99";''']
 [[allowlists]]
 description = "Setup test public key made from sequential bytes 0 through 31"
 condition = "AND"
-paths = ['''(^|/)Setup\.test\.tsx$''']
+paths = ['''(^|/)((Setup|Mobile)\.test\.tsx|admin/qr\.test\.mjs)$''']
 regexTarget = "line"
-regexes = ['''const KEY_A = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";''']
+regexes = ['''const KEY(_A)? = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";''']
+
+[[allowlists]]
+description = "Synthetic service discovery compatibility test login"
+condition = "AND"
+paths = ['''(^|/)server/tests/integration\.rs$''']
+regexTarget = "line"
+regexes = ['''"password": "svc-compat-pw-123",''']
