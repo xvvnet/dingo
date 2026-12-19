@@ -153,7 +153,7 @@ class AscJwtAndPostUploadTests(unittest.TestCase):
             )
             self.assertEqual(verify.returncode, 0, verify.stderr.decode("utf-8", errors="replace"))
 
-    def test_upload_only_waits_for_valid_disables_auto_notify_and_never_touches_external(self):
+    def test_upload_only_waits_for_valid_and_leaves_external_settings_alone(self):
         asc = FakePostUploadAsc(
             build_sequence=[
                 [],  # initial propagation delay
@@ -184,14 +184,43 @@ class AscJwtAndPostUploadTests(unittest.TestCase):
             log_fn=lambda _: None,
         )
         self.assertEqual(res["processing_state"], "VALID")
-        self.assertEqual(res["auto_notify_enabled"], "false")
+        self.assertEqual(res["auto_notify_enabled"], "true")
         self.assertEqual(res["review_submitted"], "false")
         self.assertEqual(res["external_group_attached"], "")
-        self.assertIn(("patch_build_beta_detail", "detail-1", False), asc.calls)
+        self.assertNotIn("patch_build_beta_detail", [c[0] for c in asc.calls])
         self.assertIn(("upsert_what_to_test", "b1", "en-US", "Dingo 1.6.1 (Build 7)\n\nTest notes"), asc.calls)
         call_names = [c[0] for c in asc.calls]
         self.assertNotIn("add_build_to_beta_group", call_names)
         self.assertNotIn("submit_beta_app_review", call_names)
+
+    def test_internal_group_compliance_retry_and_idempotency(self):
+        group = {"id": "ig", "attributes": {"isInternalGroup": True}}
+        asc = FakePostUploadAsc(
+            build_sequence=[[{"id": "b", "attributes": {"processingState": "VALID", "version": "2"}}]],
+            groups={"Dingo Internal": group},
+        )
+
+        def distribute():
+            self.post.process_and_distribute(
+                asc, app_id="a", apple_version="0.1.0", product_version="1.6.1",
+                build_number="2", distribution="internal-only", log_fn=lambda _: None,
+            )
+
+        detail = asc.detail_sequence[0]["attributes"]
+        detail["internalBuildState"] = "MISSING_EXPORT_COMPLIANCE"
+        with self.assertRaisesRegex(RuntimeError, "export compliance"):
+            distribute()
+        self.assertFalse(asc.group_build_ids)
+        detail["internalBuildState"] = "READY_FOR_BETA_TESTING"
+        group["attributes"]["isInternalGroup"] = False
+        with self.assertRaises(ValueError):
+            distribute()
+        group["attributes"]["isInternalGroup"] = True
+        distribute()
+        distribute()
+        self.assertEqual(asc.calls.count(("add_build_to_beta_group", "ig", "b")), 1)
+        self.assertNotIn("patch_build_beta_detail", [c[0] for c in asc.calls])
+        self.assertNotIn("submit_beta_app_review", [c[0] for c in asc.calls])
 
     def test_failed_and_invalid_builds_fail_immediately(self):
         for bad_state in ("FAILED", "INVALID"):

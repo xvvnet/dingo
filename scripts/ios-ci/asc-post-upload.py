@@ -145,11 +145,11 @@ def process_and_distribute(
     text = f"{heading}\n\n{notes}" if notes else heading
     asc_client.upsert_what_to_test(build_id, what_to_test_locale, text)
 
-    # Explicitly enforce autoNotifyEnabled (false unless explicitly opted in with external-group).
+    # Only external distribution needs permission to change external notifications.
     desired_auto_notify = bool(distribution == "external-group" and auto_notify_external)
     detail = asc_client.get_build_beta_detail(build_id)
     detail_attrs = detail.get("attributes") or {}
-    if bool(detail_attrs.get("autoNotifyEnabled")) != desired_auto_notify:
+    if distribution == "external-group" and bool(detail_attrs.get("autoNotifyEnabled")) != desired_auto_notify:
         log_fn(f"Setting buildBetaDetail.autoNotifyEnabled={desired_auto_notify}")
         updated = asc_client.patch_build_beta_detail(detail["id"], auto_notify_enabled=desired_auto_notify)
         if updated:
@@ -160,11 +160,22 @@ def process_and_distribute(
     review_submitted = False
     note_lines = []
 
-    if distribution in ("upload-only", "internal-only"):
-        note_lines.append("External beta groups, Beta App Review, and external tester notifications were NOT triggered.")
-    else:
+    if distribution == "internal-only":
+        group = asc_client.find_beta_group(app_id, "Dingo Internal")
+        if (group.get("attributes") or {}).get("isInternalGroup") is not True:
+            raise ValueError("Dingo Internal must be an internal TestFlight group")
+        if build_id not in asc_client.list_beta_group_build_ids(group["id"]):
+            if detail_attrs.get("internalBuildState") == "MISSING_EXPORT_COMPLIANCE":
+                raise RuntimeError(
+                    f"Build {build_number} uploaded and VALID. Complete export compliance in "
+                    "App Store Connect, then rerun only the failed distribution job."
+                )
+            asc_client.add_build_to_beta_group(group["id"], build_id)
+        note_lines.append("Internal group: Dingo Internal.")
+        detail = asc_client.get_build_beta_detail(build_id)
+    elif distribution == "external-group":
         group = asc_client.find_beta_group(app_id, external_group.strip())
-        if (group.get("attributes") or {}).get("isInternalGroup", False):
+        if (group.get("attributes") or {}).get("isInternalGroup") is not False:
             raise ValueError(
                 f"Beta group '{external_group}' is marked as internal in App Store Connect; refusing external distribution"
             )
@@ -220,7 +231,7 @@ def process_and_distribute(
         "processing_state": "VALID",
         "internal_state": str(internal_state),
         "external_state": str(external_state),
-        "auto_notify_enabled": str(desired_auto_notify).lower(),
+        "auto_notify_enabled": str(bool(detail["attributes"].get("autoNotifyEnabled"))).lower(),
         "external_group_attached": group_attached,
         "review_submitted": str(review_submitted).lower(),
         "notes": note_lines,

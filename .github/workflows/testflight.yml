@@ -8,7 +8,7 @@ on:
       distribution:
         description: Post-processing TestFlight distribution (never invites external testers unless external-group is chosen)
         type: choice
-        default: upload-only
+        default: internal-only
         options:
           - upload-only
           - internal-only

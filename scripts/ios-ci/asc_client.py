@@ -321,7 +321,7 @@ class AscClient:
     def find_beta_group(self, app_id, name):
         groups = self.paginate(
             f"/v1/apps/{app_id}/betaGroups",
-            params={"filter[name]": name, "fields[betaGroups]": "name,isInternalGroup", "limit": "50"},
+            params={"fields[betaGroups]": "name,isInternalGroup", "limit": "50"},
         )
         matches = [g for g in groups if (g.get("attributes") or {}).get("name") == name]
         if len(matches) != 1:
