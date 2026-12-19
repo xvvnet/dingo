@@ -187,15 +187,17 @@ describe("rates from counters", () => {
     expect(rates(T0)).toEqual({ up: 0, down: 0, peak: 0 });
   });
 
-  test("a waveform point is raw while the display rate transitions to its average", () => {
+  test("a waveform point is raw while the display rate transitions to its stable target", () => {
     record(sample(0, 0), T0);
     record(sample(2000, 10000), T0 + 2000);
     expect(series()).toEqual([{ at: T0 + 2000, up: 1000, down: 5000 }]);
     expect(rates(T0 + 2000)).toEqual({ up: 0, down: 0, peak: 5000 });
     record(sample(2000, 12000), T0 + 4000);
     expect(series().map((p) => p.down)).toEqual([5000, 1000]);
-    expect(rates(T0 + 4000).down).toBe(5000);
-    expect(rates(T0 + 6000).down).toBe(3000);
+    expect(rates(T0 + 4000).down).toBeGreaterThan(3500);
+    expect(rates(T0 + 4000).down).toBeLessThan(4500);
+    expect(rates(T0 + 6000).down).toBeGreaterThan(1000);
+    expect(rates(T0 + 6000).down).toBeLessThan(2500);
     expect(rates(T0 + 6000).peak).toBe(5000);
   });
 

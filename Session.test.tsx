@@ -2,7 +2,7 @@
 // each new session (`connectedAt`), while the hour history stays. Nothing touches the network or the VPN.
 
 import { beforeEach, describe, expect, test } from "nsh/test";
-import { hourly, rates, record, resetTelemetry, series } from "./src/telemetry";
+import { hourly, rateFrameDue, rateUnit, rates, record, resetTelemetry, series } from "./src/telemetry";
 
 const T0 = Date.UTC(2026, 2, 18, 10, 0, 0);
 
@@ -50,7 +50,9 @@ describe("a tunnel session", () => {
 
     record(sample(500, 1600, { connectedAt: next }), next + 3000);
     expect(series()).toEqual([{ at: next + 3000, up: 100, down: 500 }]);
-    expect(rates(next + 5000)).toEqual({ up: 100, down: 500, peak: 500 });
+    expect(rates(next + 7000).up).toBeGreaterThan(90);
+    expect(rates(next + 7000).down).toBeGreaterThan(450);
+    expect(rates(next + 7000).peak).toBe(500);
   });
 
   test("a new session replaces a still running one that was never seen to stop", () => {
@@ -75,29 +77,34 @@ describe("a tunnel session", () => {
 
     expect(series()).toEqual([{ at: T0 + 2000, up: 0, down: 5000 }]);
     expect(rates(T0 + 2000).down).toBe(0);
-    expect(rates(T0 + 3000).down).toBe(2500);
-    expect(rates(T0 + 4000).down).toBe(5000);
+    expect(rates(T0 + 3000).down).toBeGreaterThan(2000);
+    expect(rates(T0 + 3000).down).toBeLessThan(3500);
+    expect(rates(T0 + 4000).down).toBeGreaterThan(3500);
+    expect(rates(T0 + 4000).down).toBeLessThan(4500);
 
     record(sample(0, 10000), T0 + 4000);
     expect(series().map((p) => p.down)).toEqual([5000, 0]);
-    expect(rates(T0 + 5000).down).toBe(3750);
-    expect(rates(T0 + 6000).down).toBe(2500);
+    expect(rates(T0 + 5000).down).toBeGreaterThan(0);
+    expect(rates(T0 + 5000).down).toBeLessThan(2000);
+    expect(rates(T0 + 6000).down).toBeGreaterThan(0);
+    expect(rates(T0 + 6000).down).toBeLessThan(rates(T0 + 5000).down);
     expect(rates(T0 + 6000).peak).toBe(5000);
   });
 
   test("stable traffic settles on the measured rate", () => {
     record(sample(0, 0), T0);
     record(sample(0, 10000), T0 + 2000);
-    expect(rates(T0 + 3000).down).toBe(2500);
-    expect(rates(T0 + 4000).down).toBe(5000);
+    expect(rates(T0 + 3000).down).toBeGreaterThan(2000);
+    expect(rates(T0 + 3000).down).toBeLessThan(3500);
 
     record(sample(0, 20000), T0 + 4000);
-    expect(rates(T0 + 4000).down).toBe(5000);
+    expect(rates(T0 + 4000).down).toBeGreaterThan(3500);
+    expect(rates(T0 + 4000).down).toBeLessThan(4500);
 
     record(sample(0, 30000), T0 + 6000);
 
     expect(series().map((p) => p.down)).toEqual([5000, 5000, 5000]);
-    expect(rates(T0 + 7000).down).toBe(5000);
+    expect(rates(T0 + 8000).down).toBeGreaterThan(4900);
   });
 
   test("stopping drops the display rate quickly without adding a waveform point", () => {
@@ -106,8 +113,10 @@ describe("a tunnel session", () => {
     record(sample(0, 10000, { state: "disconnected", connectedAt: null }), T0 + 4000);
 
     expect(series()).toEqual([{ at: T0 + 2000, up: 0, down: 5000 }]);
-    expect(rates(T0 + 4000).down).toBe(5000);
-    expect(rates(T0 + 4175).down).toBe(2500);
+    expect(rates(T0 + 4000).down).toBeGreaterThan(3500);
+    expect(rates(T0 + 4000).down).toBeLessThan(4500);
+    expect(rates(T0 + 4175).down).toBeGreaterThan(0);
+    expect(rates(T0 + 4175).down).toBeLessThan(3000);
     expect(rates(T0 + 4400).down).toBe(0);
   });
 
@@ -115,7 +124,8 @@ describe("a tunnel session", () => {
     record(sample(0, 0), T0);
     record(sample(0, 10000), T0 + 2000);
 
-    expect(rates(T0 + 4600).down).toBe(5000);
+    expect(rates(T0 + 4600).down).toBeGreaterThan(0);
+    expect(rates(T0 + 4600).down).toBeLessThan(5000);
     expect(rates(T0 + 4950).down).toBe(0);
   });
 
@@ -124,12 +134,53 @@ describe("a tunnel session", () => {
     record(sample(2000, 10000), T0 + 2000);
     const before = hourly();
 
-    expect(rates(T0 + 2500).down).toBe(1250);
-    expect(rates(T0 + 3000).down).toBe(2500);
+    expect(rates(T0 + 2500).down).toBeGreaterThan(0);
+    expect(rates(T0 + 2500).down).toBeLessThan(2500);
+    expect(rates(T0 + 3000).down).toBeGreaterThan(rates(T0 + 2500).down);
     expect(hourly()).toEqual(before);
 
     record(sample(2000, 10000), T0 + 4000);
     expect(hourly()).toEqual(before);
     expect(series().map((p) => p.down)).toEqual([5000, 0]);
+  });
+
+  test("one raw spike stays visible in the waveform without moving the stable target", () => {
+    record(sample(0, 0), T0);
+    for (let i = 1; i <= 4; i += 1) record(sample(0, i * 10000), T0 + i * 2000);
+    record(sample(0, 90000), T0 + 10000);
+
+    expect(series().map((p) => p.down)).toEqual([5000, 5000, 5000, 5000, 25000]);
+    expect(rates(T0 + 10000).down).toBeGreaterThan(4900);
+    expect(rates(T0 + 10000).peak).toBe(25000);
+  });
+
+  test("continuous high throughput becomes the stable target after enough intervals", () => {
+    record(sample(0, 0), T0);
+    for (let i = 1; i <= 4; i += 1) record(sample(0, i * 10000), T0 + i * 2000);
+
+    record(sample(0, 80000), T0 + 10000);
+    record(sample(0, 120000), T0 + 12000);
+    expect(rates(T0 + 12000).down).toBeLessThan(10000);
+    record(sample(0, 160000), T0 + 14000);
+    expect(rates(T0 + 14000).down).toBeGreaterThanOrEqual(4900);
+    expect(rates(T0 + 16000).down).toBeGreaterThan(15000);
+  });
+
+  test("rate units hold their unit through a boundary and switch after hysteresis", () => {
+    let unit = rateUnit(1.05 * 1024 * 1024);
+    expect(unit).toBe("MB/s");
+    unit = rateUnit(0.95 * 1024 * 1024, unit);
+    expect(unit).toBe("MB/s");
+    unit = rateUnit(0.85 * 1024 * 1024, unit);
+    expect(unit).toBe("KB/s");
+    unit = rateUnit(1.02 * 1024 * 1024, unit);
+    expect(unit).toBe("KB/s");
+    expect(rateUnit(1.06 * 1024 * 1024, unit)).toBe("MB/s");
+  });
+
+  test("visual rate updates are capped while moving", () => {
+    expect(rateFrameDue(null, T0)).toBe(true);
+    expect(rateFrameDue(T0, T0 + 49)).toBe(false);
+    expect(rateFrameDue(T0, T0 + 50)).toBe(true);
   });
 });
