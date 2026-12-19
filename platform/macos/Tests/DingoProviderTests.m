@@ -156,6 +156,11 @@ int meow_engine_set_network_kind(int kind) { (void)kind; return 0; }
 void meow_traffic_set_time_zone(int32_t o, int64_t n, int32_t no) { (void)o; (void)n; (void)no; }
 int meow_tun_set_block_http3(int e) { (void)e; return 0; }
 int meow_tun_set_ipv6_enabled(int e) { gIpv6Flag = e; return 0; }
+int64_t meow_active_tcp_conns(void) { return 0; }
+int meow_tun_close_all_tcp_flows(void) { return 0; }
+int meow_tun_set_tcp_first_payload_wait_ms(int ms) { (void)ms; return 0; }
+int meow_tun_set_udp_first_reply_deadline_ms(int ms) { (void)ms; return 0; }
+int meow_tun_set_tcp_idle_ttl_ms(int ms) { (void)ms; return 0; }
 int meow_tun_start(void *ctx, MeowWritePacket cb) { (void)ctx; (void)cb; return 0; }
 int meow_tun_ingest(const uint8_t *d, uintptr_t l) { (void)d; (void)l; return 0; }
 void meow_tun_stop_blocking(void) {}

@@ -300,6 +300,11 @@ void meow_traffic_set_time_zone(int32_t offset, int64_t next_at, int32_t next_of
 
 int meow_tun_set_block_http3(int enabled) { gBlockHttp3Flag = enabled; return 0; }
 int meow_tun_set_ipv6_enabled(int enabled) { gIpv6Flag = enabled; return 0; }
+int64_t meow_active_tcp_conns(void) { return 0; }
+int meow_tun_close_all_tcp_flows(void) { return 0; }
+int meow_tun_set_tcp_first_payload_wait_ms(int ms) { (void)ms; return 0; }
+int meow_tun_set_udp_first_reply_deadline_ms(int ms) { (void)ms; return 0; }
+int meow_tun_set_tcp_idle_ttl_ms(int ms) { (void)ms; return 0; }
 
 int meow_tun_start(void *ctx, MeowWritePacket write_cb) {
     gTunStartCalls++;

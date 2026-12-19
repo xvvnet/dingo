@@ -1,0 +1,175 @@
+diff --git a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
+index 85160ca..ea9d78f 100644
+--- a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
++++ b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
+@@ -74,22 +74,22 @@ const MAX_ROUTE_LABEL_CHARS: usize = 64;
+ const SEEN_ID_CAPACITY: usize = 2048;
+ const EMPTY_PAYLOAD: &str = r#"{"connections":[]}"#;
+ 
+-// Local flow statistics limits (host IPC + live stream, never written to disk).
+-const FLOW_MAX_ROWS_PER_CALL: usize = 128;
+-const FLOW_RESERVED_CLOSED_SLOTS: usize = 32;
+-const FLOW_MAX_PAYLOAD_BYTES: usize = 192 * 1024;
+-const FLOW_CLOSED_BUFFER_CAPACITY: usize = 2048;
+-const FLOW_SEEN_CLOSED_CAPACITY: usize = 4096;
+-const FLOW_SAMPLER_IDLE_MS: u64 = 1000;
+-const FLOW_SAMPLER_ACTIVE_MS: u64 = 100;
+-const FLOW_SAMPLER_BURST_MS: u64 = 25;
+-const FLOW_SAMPLER_BURST_THRESHOLD: usize = 32;
++// Bounded mobile local flow statistics limits (on-demand local IPC only, never remote/disk).
++const FLOW_MAX_ROWS_PER_CALL: usize = 64;
++const FLOW_RESERVED_CLOSED_SLOTS: usize = 16;
++const FLOW_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
++const FLOW_CLOSED_BUFFER_CAPACITY: usize = 256;
++const FLOW_SEEN_CLOSED_CAPACITY: usize = 512;
++const FLOW_SAMPLER_IDLE_MS: u64 = 2000;
++const FLOW_SAMPLER_ACTIVE_MS: u64 = 250;
++const FLOW_SAMPLER_BURST_MS: u64 = 100;
++const FLOW_SAMPLER_BURST_THRESHOLD: usize = 16;
+ const FLOW_SAMPLER_IDLE_TICKS: u8 = 10;
+ const EMPTY_FLOWS_PAYLOAD: &str = r#"{"activeTcp":0,"flows":[],"partial":false}"#;
+ 
+-// Bounded UDP flow tracker limits (mirrors TCP ring & caps memory under churn).
+-const UDP_ACTIVE_CAPACITY: usize = 2048;
+-const UDP_RECENTLY_CLOSED_CAPACITY: usize = 256;
++// Bounded mobile UDP flow tracker limits (matches UDP_BURST_CAP inside 50 MiB NE budget).
++const UDP_ACTIVE_CAPACITY: usize = 256;
++const UDP_RECENTLY_CLOSED_CAPACITY: usize = 128;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+ #[serde(rename_all = "lowercase")]
+@@ -2813,38 +2813,17 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+ /// exported. Disabling stops diagnostic export and resets diagnostics collector
+ /// state without disrupting local flow statistics.
+ #[no_mangle]
+-pub extern "C" fn dingo_enable_diagnostics(enabled: c_int) {
+-    let _ = std::panic::catch_unwind(|| {
+-        let tunnel = crate::engine::tunnel();
+-        let mut guard = collector().lock();
+-        guard.set_enabled(enabled != 0, tunnel.as_ref(), now_unix_ms());
+-    });
++pub extern "C" fn dingo_enable_diagnostics(_enabled: c_int) {
++    // Dingo iOS: remote connection diagnostic uploads are permanently disabled.
++    // Local on-demand flow details remain available via `dingo_recent_flows()`.
+ }
+ 
+-/// Return up to 32 newly ended TCP/UDP connection diagnostic samples as a UTF-8
+-/// JSON object `{"connections":[...]}`. Returns `{"connections":[]}` when
+-/// diagnostics are disabled or no new eligible samples are available.
+-///
+-/// Never returns NULL. Caller MUST free the returned string with
+-/// `meow_string_free`.
++/// Dingo iOS: remote connection diagnostic samples are never exported.
++/// Always returns `{"connections":[]}`. Caller MUST free with `meow_string_free`.
+ #[no_mangle]
+ pub extern "C" fn dingo_recent_diagnostics() -> *mut c_char {
+-    let json = std::panic::catch_unwind(|| {
+-        let tunnel = crate::engine::tunnel();
+-        let connections = {
+-            let mut guard = collector().lock();
+-            guard.collect_recent(tunnel.as_ref())
+-        };
+-        if connections.is_empty() {
+-            return EMPTY_PAYLOAD.to_string();
+-        }
+-        serde_json::to_string(&DiagnosticsPayload { connections })
+-            .unwrap_or_else(|_| EMPTY_PAYLOAD.to_string())
+-    })
+-    .unwrap_or_else(|_| EMPTY_PAYLOAD.to_string());
+-
+-    CString::new(json)
+-        .unwrap_or_else(|_| CString::new(EMPTY_PAYLOAD).expect("static empty JSON has no NUL"))
++    CString::new(EMPTY_PAYLOAD)
++        .expect("static empty JSON has no NUL")
+         .into_raw()
+ }
+ 
+@@ -3911,21 +3890,29 @@ mod tests {
+             ));
+         }
+ 
+-        let p1 = fc.collect_from_parts(tid, &[], &burst_newest_first);
+-        assert_eq!(p1.flows.len(), FLOW_MAX_ROWS_PER_CALL);
+-        assert!(!p1.partial);
+-        assert_eq!(p1.flows[0].domain, "burst-149.example.com");
+-
+-        let p2 = fc.collect_from_parts(tid, &[], &burst_newest_first);
+-        assert_eq!(p2.flows.len(), 150 - FLOW_MAX_ROWS_PER_CALL);
+-        assert!(!p2.partial);
+-        assert_eq!(p2.flows.last().unwrap().domain, "burst-0.example.com");
+-
+-        // All 150 unique IDs delivered, zero duplicates
++        // Paginate across as many FLOW_MAX_ROWS_PER_CALL pages as needed without partial.
+         let mut all_ids = HashSet::new();
+-        for r in p1.flows.iter().chain(p2.flows.iter()) {
+-            assert!(all_ids.insert(r.id.clone()), "duplicate flow id {}", r.id);
++        let mut last_domain = String::new();
++        let mut first_domain = String::new();
++        for page in 0..4 {
++            let p = fc.collect_from_parts(tid, &[], &burst_newest_first);
++            assert!(!p.partial);
++            if page == 0 {
++                assert_eq!(p.flows.len(), FLOW_MAX_ROWS_PER_CALL);
++                first_domain = p.flows[0].domain.clone();
++            }
++            if let Some(last) = p.flows.last() {
++                last_domain = last.domain.clone();
++            }
++            for r in &p.flows {
++                assert!(all_ids.insert(r.id.clone()), "duplicate flow id {}", r.id);
++            }
++            if all_ids.len() == 150 {
++                break;
++            }
+         }
++        assert_eq!(first_domain, "burst-149.example.com");
++        assert_eq!(last_domain, "burst-0.example.com");
+         assert_eq!(all_ids.len(), 150);
+ 
+         // 2. Upstream 256-entry ring wrap (previous head UUID missing & len == 256) -> MUST signal partial!
+@@ -3949,12 +3936,14 @@ mod tests {
+         let wrap_poll = fc.collect_from_parts(tid, &[], &wrapped_newest_first);
+         assert_eq!(wrap_poll.flows.len(), FLOW_MAX_ROWS_PER_CALL);
+         assert!(wrap_poll.partial, "ring wrap must signal partial=true");
+-        // Drain remaining buffered rows from wrapped_newest_first
+-        let wrap_poll2 = fc.collect_from_parts(tid, &[], &wrapped_newest_first);
+-        assert_eq!(
+-            wrap_poll2.flows.len(),
+-            RECENTLY_CLOSED_CAPACITY - FLOW_MAX_ROWS_PER_CALL
+-        );
++        // Drain remaining buffered rows from wrapped_newest_first across mobile pages.
++        let mut drained = wrap_poll.flows.len();
++        while drained < RECENTLY_CLOSED_CAPACITY {
++            let next = fc.collect_from_parts(tid, &[], &wrapped_newest_first);
++            assert!(!next.flows.is_empty());
++            drained += next.flows.len();
++        }
++        assert_eq!(drained, RECENTLY_CLOSED_CAPACITY);
+ 
+         // 3. Active sampling (> 128 active connections + pending closed) -> reports true activeTcp, reserves closed slots, signals partial!
+         let mut many_active = Vec::new();
+@@ -4043,4 +4032,24 @@ mod tests {
+         assert_eq!(snap.flows.len(), FLOW_MAX_ROWS_PER_CALL);
+         assert_eq!(snap.flows[0].domain, "seq-2199.example.com");
+     }
++
++    #[test]
++    fn ios_remote_diagnostics_permanently_disabled_while_local_flows_remain_bounded() {
++        assert_eq!(FLOW_MAX_ROWS_PER_CALL, 64);
++        assert_eq!(FLOW_RESERVED_CLOSED_SLOTS, 16);
++        assert_eq!(FLOW_MAX_PAYLOAD_BYTES, 64 * 1024);
++        assert_eq!(FLOW_CLOSED_BUFFER_CAPACITY, 256);
++        assert_eq!(UDP_ACTIVE_CAPACITY, 256);
++        assert_eq!(UDP_RECENTLY_CLOSED_CAPACITY, 128);
++
++        dingo_enable_diagnostics(1);
++        let ptr = dingo_recent_diagnostics();
++        assert!(!ptr.is_null());
++        let payload = unsafe { std::ffi::CStr::from_ptr(ptr) }
++            .to_str()
++            .expect("valid utf8")
++            .to_string();
++        unsafe { drop(CString::from_raw(ptr)) };
++        assert_eq!(payload, r#"{"connections":[]}"#);
++    }
+ }

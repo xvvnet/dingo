@@ -1,0 +1,362 @@
+diff --git a/core/rust/meow-ios-ffi/src/engine.rs b/core/rust/meow-ios-ffi/src/engine.rs
+index fa1d5cd..ba25c48 100644
+--- a/core/rust/meow-ios-ffi/src/engine.rs
++++ b/core/rust/meow-ios-ffi/src/engine.rs
+@@ -15,8 +15,6 @@
+ //! (`EADDRINUSE`).
+ use anyhow::{Context, Result};
+ use dashmap::DashMap;
+-use meow_api::log_stream::{LogBroadcastLayer, LogMessage};
+-use meow_api::ApiServer;
+ use meow_common::TunnelMode;
+ use meow_config::proxy_provider::ProxyProvider;
+ use meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor;
+@@ -33,10 +31,8 @@ use std::collections::HashMap;
+ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+ use std::path::PathBuf;
+ use std::sync::{Arc, Once, OnceLock};
+-use tokio::sync::broadcast;
+ use tokio::task::JoinHandle;
+ use tracing::{error, info};
+-use tracing_subscriber::filter::LevelFilter;
+ use tracing_subscriber::prelude::*;
+ 
+ use crate::logging::LogForwardLayer;
+@@ -309,52 +305,17 @@ fn strip_for_validation(yaml: &str) -> Result<String> {
+     serde_yaml::to_string(&doc).context("serializing validation YAML")
+ }
+ 
+-/// Process-wide log broadcast channel. Registered into the tracing subscriber
+-/// on first `start()` and handed to every subsequent `ApiServer::new` —
+-/// tracing's global default can only be set once, so the channel (and the
+-/// registry that feeds it) outlive individual engine lifetimes.
+-fn log_broadcast_tx() -> &'static broadcast::Sender<LogMessage> {
+-    static TX: OnceLock<broadcast::Sender<LogMessage>> = OnceLock::new();
+-    TX.get_or_init(|| {
+-        let (tx, _rx) = broadcast::channel(128);
+-        tx
+-    })
+-}
+-
+ /// Install the tracing subscriber once per process. Subsequent calls are
+ /// no-ops — re-invoking `set_global_default` after start/stop/start would
+ /// panic with `SetGlobalDefaultError`.
+ fn install_tracing_subscriber() {
+     static INIT: Once = Once::new();
+     INIT.call_once(|| {
+-        // INFO, not TRACE. serde emits per-`deserialize_any` / `deserialize_option`
+-        // spans at TRACE; under burst load (video streaming + simultaneous
+-        // `/configs` or `/providers` hits from the main app) this flooded the
+-        // broadcast channel with thousands of events per second. Each event is
+-        // processed synchronously on the emitting tokio worker via `on_event`,
+-        // starving the 2-worker runtime until TCP flow handling stalled. The
+-        // /logs WebSocket consumers never wanted serde trace spans anyway.
+-        let log_layer = LogBroadcastLayer {
+-            tx: log_broadcast_tx().clone(),
+-        }
+-        .with_filter(LevelFilter::INFO);
+-        // Use `set_global_default` directly instead of
+-        // `SubscriberInitExt::try_init`: the latter has a `tracing-log` side
+-        // effect that installs `tracing_log::LogTracer` as the global
+-        // `log::Logger`. Combined with our `LogForwardLayer` (tracing → log
+-        // bridge for oslog), that creates a tracing → log → LogTracer →
+-        // tracing cycle that blows the stack on the first event. We want
+-        // exactly one direction: tracing → log. The `log` global stays
+-        // owned by `oslog::OsLogger` (installed in `meow_core_init`).
+-        // Always-on DEBUG ring teed to <app-group>/logs/meow-tunnel.log so the
+-        // in-app log export can include the tunnel's own output (the engine and
+-        // NE host run in a different process than the app, whose OSLogStore can
+-        // only read its own PID). `Option<Layer>` is itself a `Layer`, so this
+-        // is a no-op when no home dir is set yet or the file won't open.
+-        let subscriber = tracing_subscriber::registry()
+-            .with(LogForwardLayer)
+-            .with(log_layer)
+-            .with(crate::file_log::layer());
++        // Dingo iOS mobile build: forward only Warn/Error events via oslog
++        // (filtered in `logging::init_os_logger`), omitting the 8 MiB on-disk
++        // `file_log` debug ring and REST log broadcast channel to avoid
++        // persisting sensitive domains/queries and to preserve NE memory budget.
++        let subscriber = tracing_subscriber::registry().with(LogForwardLayer);
+         let _ = tracing::subscriber::set_global_default(subscriber);
+     });
+ }
+@@ -369,15 +330,15 @@ pub fn start(config_path: &str) -> Result<()> {
+ 
+     install_tracing_subscriber();
+ 
+-    // The logbook opens under the engine home (`$XDG_CONFIG_HOME/meow`, see
+-    // `meow_core_set_home_dir`) before the load, so the load's own events —
+-    // a provider that fails to fetch — are recorded.
+-    let profile = std::fs::read_to_string(config_path).unwrap_or_default();
+-    meow_common::logbook::apply(logbook_enabled(&profile));
+-    // The traffic ledger behind the Traffic page, in the same home
+-    // (`traffic/`): it counts what the tunnel this start builds carries.
+-    let (ledger_enabled, ledger_options) = traffic_ledger(&profile);
+-    meow_common::traffic_ledger::apply(ledger_enabled, ledger_options);
++    // Dingo iOS mobile build: disable on-disk logbook and per-host traffic
++    // ledger persistence (saves SQLite memory/I/O and avoids writing visited
++    // hostnames or private connection metadata to disk).
++    meow_common::logbook::apply(false);
++    let ledger_off = meow_common::traffic_ledger::Options {
++        hosts: false,
++        apps: false,
++    };
++    meow_common::traffic_ledger::apply(false, ledger_off);
+ 
+     let cfg = load_stripped_config(config_path)?;
+     let raw_config = Arc::new(RwLock::new(cfg.raw.clone()));
+@@ -590,52 +551,15 @@ pub fn start(config_path: &str) -> Result<()> {
+         proxy_provider_refresh,
+         provider_dialer_registry: cfg.provider_dialer_registry,
+     };
+-    let listeners = cfg.listeners.named.clone();
+-    let log_tx = log_broadcast_tx().clone();
++    let _ = &cfg.listeners.named;
+ 
+     // No FFI-side fake-IP pool, no FFI-side CN-IP table, no resolver hand-off:
+     // meow's own fake-IP pool owns synthesis + reverse mapping behind the DNS
+     // listener that tun2socks dials.
+ 
+-    let api_task = cfg.api.external_controller.map(|addr| {
+-        let api_server = ApiServer::new(
+-            tunnel.clone(),
+-            addr,
+-            cfg.api.secret.clone(),
+-            Some(config_path.to_string()),
+-            Arc::clone(&live.raw_config),
+-            log_tx,
+-            Arc::clone(&live.proxy_providers),
+-            Arc::clone(&live.rule_providers),
+-            Arc::clone(&live.rule_provider_refresh),
+-            Arc::clone(&live.proxy_provider_refresh),
+-            listeners,
+-            // external_ui (0.16.0): directory for the /ui web frontend.
+-            // The NE serves no web UI — the iOS app is the frontend.
+-            None,
+-            // No DNS server handle: the DNS listener task is owned by
+-            // `listener_tasks` (engine runtime, aborted by `stop`). The host
+-            // app's only config mutation is `PATCH /configs` with `mode`, never
+-            // a config body that would make meow-api swap this listener's
+-            // resolver or rebind it.
+-            Arc::new(RwLock::new(None)),
+-            live.provider_dialer_registry.clone(),
+-        );
+-        // Spawn on the dedicated API runtime, NOT the engine runtime: a burst
+-        // of REST calls (e.g. the host app's per-stage `/proxies` + `/configs`
+-        // wave) must not be able to starve the data-path relay / DNS tasks that
+-        // share the engine workers. See `get_api_runtime`.
+-        crate::get_api_runtime().spawn(async move {
+-            if let Err(e) = api_server.run().await {
+-                error!("API server error: {}", e);
+-            }
+-        })
+-    });
+-
+-    info!(
+-        "meow-rs engine running (mixed={:?}, dns={:?})",
+-        mixed_dial_addr, dns_dial_addr
+-    );
++    // Dingo iOS controls the engine exclusively through C FFI: skip spawning
++    // the loopback REST API server and its dedicated tokio runtime.
++    let api_task: Option<JoinHandle<()>> = None;
+ 
+     *slot().lock() = Some(EngineState {
+         stats,
+@@ -807,11 +731,12 @@ pub fn reload(config_path: &str) -> Result<()> {
+         );
+         live.tunnel.reconcile_health_checks(&health_specs);
+         dropped_providers.record();
+-        meow_common::logbook::reconfigure(meow_config::raw::RawLogbook::enabled(
+-            raw.logbook.as_ref(),
+-        ));
+-        let (ledger_enabled, ledger_options) = ledger_settings(raw.traffic_ledger.as_ref());
+-        meow_common::traffic_ledger::reconfigure(ledger_enabled, ledger_options);
++        meow_common::logbook::reconfigure(false);
++        let ledger_off = meow_common::traffic_ledger::Options {
++            hosts: false,
++            apps: false,
++        };
++        meow_common::traffic_ledger::reconfigure(false, ledger_off);
+         *live.raw_config.write() = raw;
+         anyhow::Ok(())
+     })?;
+diff --git a/core/rust/meow-ios-ffi/src/lib.rs b/core/rust/meow-ios-ffi/src/lib.rs
+index 3744303..ce4faa5 100644
+--- a/core/rust/meow-ios-ffi/src/lib.rs
++++ b/core/rust/meow-ios-ffi/src/lib.rs
+@@ -56,6 +56,7 @@ static TUN2SOCKS_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+ static API_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+ 
+ const TOKIO_RUNTIME_WORKERS: usize = 2;
++const TOKIO_TUN2SOCKS_WORKERS: usize = 1;
+ /// The REST control API serves a bursty, host-app-driven workload (a wave of
+ /// `/proxies` + `/configs` requests on every connection-stage transition) and
+ /// is otherwise idle. One worker is plenty — its only job is to keep that
+@@ -63,6 +64,7 @@ const TOKIO_RUNTIME_WORKERS: usize = 2;
+ /// cannot starve the data-path relay / DNS tasks.
+ const TOKIO_API_RUNTIME_WORKERS: usize = 1;
+ const TOKIO_RUNTIME_STACK_SIZE: usize = 1024 * 1024;
++const TOKIO_TUN2SOCKS_STACK_SIZE: usize = 512 * 1024;
+ 
+ fn build_runtime(
+     name: &'static str,
+@@ -97,6 +99,7 @@ pub(crate) fn get_engine_runtime() -> &'static tokio::runtime::Runtime {
+     })
+ }
+ 
++#[allow(dead_code)]
+ pub(crate) fn get_api_runtime() -> &'static tokio::runtime::Runtime {
+     API_RUNTIME.get_or_init(|| {
+         // The REST/external-controller server runs on its OWN runtime, isolated
+@@ -123,8 +126,8 @@ pub(crate) fn get_tun2socks_runtime() -> &'static tokio::runtime::Runtime {
+         // dials or REST/API tasks.
+         build_runtime(
+             "meow-tun2socks",
+-            TOKIO_RUNTIME_WORKERS,
+-            TOKIO_RUNTIME_STACK_SIZE,
++            TOKIO_TUN2SOCKS_WORKERS,
++            TOKIO_TUN2SOCKS_STACK_SIZE,
+         )
+     })
+ }
+@@ -240,7 +243,6 @@ pub unsafe extern "C" fn meow_core_set_home_dir(dir: *const c_char) {
+     let parsed = cstr_to_str(dir)
+         .map(str::to_owned)
+         .filter(|s| !s.is_empty());
+-    logging::bridge_log(&format!("meow_core_set_home_dir: {:?}", parsed));
+     if let Some(ref d) = parsed {
+         // SAFETY: `std::env::set_var` is safe in edition 2021 (the unsafe-by-default
+         // shift is edition 2024 only, see rust-lang/rust#124636). Callers invoke
+@@ -1342,7 +1344,7 @@ pub unsafe extern "C" fn meow_patch_config(
+             serde_yaml::Value::String(format!("{bind_addr}:{dns_port}")),
+         ),
+         ("enhanced-mode", serde_yaml::Value::String("fake-ip".into())),
+-        ("store-fake-ip", serde_yaml::Value::Bool(true)),
++        ("store-fake-ip", serde_yaml::Value::Bool(false)),
+         (
+             "fake-ip-range",
+             serde_yaml::Value::String("28.0.0.0/8".into()),
+diff --git a/core/rust/meow-ios-ffi/src/logging.rs b/core/rust/meow-ios-ffi/src/logging.rs
+index a367dc6..c23cabc 100644
+--- a/core/rust/meow-ios-ffi/src/logging.rs
++++ b/core/rust/meow-ios-ffi/src/logging.rs
+@@ -18,9 +18,10 @@ pub fn init_os_logger() {
+         // The subsystem is the extension's bundle id. Logs flow to Apple's
+         // unified logging and can be viewed via `log stream` on macOS or the
+         // Console app while a device is attached.
+-        let subsystem = "com.tangzixiang.meow.PacketTunnel";
++        // Dingo iOS: use Warn filter so DEBUG/INFO traffic/domain lines never hit unified logs.
++        let subsystem = "net.xvv.dingo.ios.tunnel";
+         if let Err(e) = oslog::OsLogger::new(subsystem)
+-            .level_filter(log::LevelFilter::Debug)
++            .level_filter(log::LevelFilter::Warn)
+             .init()
+         {
+             eprintln!("oslog init failed: {}", e);
+diff --git a/core/rust/meow-ios-ffi/src/tun2socks.rs b/core/rust/meow-ios-ffi/src/tun2socks.rs
+index 8b5e714..c7c6115 100644
+--- a/core/rust/meow-ios-ffi/src/tun2socks.rs
++++ b/core/rust/meow-ios-ffi/src/tun2socks.rs
+@@ -300,7 +300,7 @@ pub fn ipv6_enabled() -> bool {
+ // after-hours-idle failure mode above) well inside the time it would take to
+ // accumulate ~256 of them against the accept cap. Tunable at runtime via
+ // [`set_tcp_idle_ttl_ms`] / `meow_tun_set_tcp_idle_ttl_ms`; 0 disables.
+-const TCP_IDLE_TTL_MS_DEFAULT: u64 = 600_000;
++const TCP_IDLE_TTL_MS_DEFAULT: u64 = 300_000;
+ static TCP_IDLE_TTL_MS: AtomicU64 = AtomicU64::new(TCP_IDLE_TTL_MS_DEFAULT);
+ 
+ const TCP_IDLE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+@@ -339,7 +339,10 @@ pub fn tcp_idle_ttl_ms() -> u64 {
+ // ASSOCIATEs * (session + 4 KiB reader buffer) fits the ~50 MB NE jetsam
+ // budget; once full, new *sources* are dropped (UDP is lossy) rather than
+ // evicting working ones.
+-const UDP_BURST_CAP: usize = 512;
++const TCP_ACTIVE_CAP: usize = 256;
++static TCP_CAP_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
++
++const UDP_BURST_CAP: usize = 256;
+ 
+ // In-TUN UDP/53 handler fan-out cap. Each UDP/53 packet spawns an async
+ // task that may block on a real DNS round-trip (forward_dns_to_upstream
+@@ -348,7 +351,7 @@ const UDP_BURST_CAP: usize = 512;
+ // produces unbounded `tokio::spawn` calls each holding the inbound IP
+ // frame plus its upstream socket. 256 is sized to match the UDP burst
+ // cap above — DNS is conceptually a slice of UDP, not a separate budget.
+-const DNS_BURST_CAP: usize = 256;
++const DNS_BURST_CAP: usize = 128;
+ static DNS_CAP_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+ 
+ // Per-DNS-task wall-clock cap. Belt-and-suspenders for DNS_BURST_CAP: the
+@@ -571,7 +574,7 @@ pub fn start(ctx: *mut c_void, cb: WritePacketFn) -> Result<(), String> {
+     info!("tun2socks starting (direct-callback ingest, gen {my_gen})");
+     REQUESTS.store(0, Ordering::Relaxed);
+ 
+-    let (ingress_tx, ingress_rx) = mpsc::channel::<Vec<u8>>(256);
++    let (ingress_tx, ingress_rx) = mpsc::channel::<Vec<u8>>(128);
+     *ingress_slot().lock() = Some(ingress_tx);
+ 
+     // Take the previous instance's handle so the new task can wait for its
+@@ -917,7 +920,7 @@ async fn run_tun2socks(
+     logging::bridge_log("tun2socks: building lwip netstack");
+ 
+     let (mut stack, mut tcp_listener, udp_socket) =
+-        lwip::NetStack::with_buffer_size(1024, 256).map_err(|e| io::Error::other(e.to_string()))?;
++        lwip::NetStack::with_buffer_size(512, 128).map_err(|e| io::Error::other(e.to_string()))?;
+ 
+     // Flips once the single-owner lwip core task has finished its
+     // deterministic teardown (every pcb closed, hooks cleared). Awaited at
+@@ -928,15 +931,16 @@ async fn run_tun2socks(
+ 
+     let (udp_write, mut udp_read) = udp_socket.split();
+ 
+-    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpMsg>(256);
++    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpMsg>(128);
+     let udp_nat = UdpNat::new();
+     // Publish a weak handle so `debug_counts()` (harness RSS monitor) can
+     // sample this set's size without owning it.
+     *reply_readers_slot().lock() = Some(Arc::downgrade(&udp_nat.sessions));
+ 
+-    let (stack_ingress_tx, mut stack_ingress_rx) = mpsc::channel::<AnyIpPktFrame>(256);
+-    let (egress_tx, mut egress_rx) = mpsc::channel::<Vec<u8>>(1024);
++    let (stack_ingress_tx, mut stack_ingress_rx) = mpsc::channel::<AnyIpPktFrame>(128);
++    let (egress_tx, mut egress_rx) = mpsc::channel::<Vec<u8>>(512);
+ 
++    let tcp_sem = Arc::new(Semaphore::new(TCP_ACTIVE_CAP));
+     let udp_sem = Arc::new(Semaphore::new(UDP_BURST_CAP));
+     let dns_sem = Arc::new(Semaphore::new(DNS_BURST_CAP));
+     let tcp_flow_tasks = TaskTracker::new();
+@@ -992,6 +996,7 @@ async fn run_tun2socks(
+         }
+     });
+ 
++    let tcp_sem_accept = tcp_sem.clone();
+     let tcp_flow_tasks_for_accept = tcp_flow_tasks.clone();
+     let engine_handle_for_tcp = crate::get_engine_runtime().handle().clone();
+     let tcp_accept_handle = tokio::spawn(async move {
+@@ -1017,6 +1022,18 @@ async fn run_tun2socks(
+             // dev diagnosis without paying the bytes on prod runs.
+             trace!("tun2socks: TCP {} -> {}", local_addr, remote_addr);
+ 
++            let tcp_permit = match tcp_sem_accept.clone().try_acquire_owned() {
++                Ok(p) => p,
++                Err(_) => {
++                    warn_capped(
++                        &TCP_CAP_LOG_LAST_MS,
++                        "tun2socks: TCP active flow cap reached, dropping connection",
++                    );
++                    drop(stream);
++                    continue;
++                }
++            };
++
+             REQUESTS.fetch_add(1, Ordering::Relaxed);
+             let flow_id = TCP_FLOW_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+             let state = Arc::new(FlowState {
+@@ -1025,6 +1042,7 @@ async fn run_tun2socks(
+             let state_for_task = state.clone();
+             let task = tcp_flow_tasks_for_accept.spawn_on(
+                 async move {
++                    let _permit = tcp_permit;
+                     dispatch_tcp(stream, local_addr, remote_addr, state_for_task).await;
+                     tcp_flows().remove(&flow_id);
+                 },
