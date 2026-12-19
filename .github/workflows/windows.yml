@@ -83,7 +83,10 @@ jobs:
             .nsh/rust-describe/.built
       - name: Test the Windows native bridge
         if: steps.tools.outputs.build == 'true'
-        run: cargo test --locked --manifest-path ext/dingo-native/Cargo.toml --lib
+        run: |
+          cargo test --locked --manifest-path crates/dingo-core/Cargo.toml --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path ext/dingo-native/Cargo.toml --lib
       - name: Build the Windows GUI
         if: steps.tools.outputs.build == 'true'
         run: nsh package --target windows

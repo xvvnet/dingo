@@ -130,6 +130,11 @@ jobs:
                   print seen[message] " occurrences: " substr(message, 1, index(message, ":") - 1)
             }'
       - run: python3 scripts/local.py --test
+      - name: Test and lint the shared client core
+        working-directory: crates
+        run: |
+          cargo test --locked -p dingo-core
+          cargo clippy --locked -p dingo-core --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path ext/dingo-native/Cargo.toml --all-targets -- -D warnings
 
   linux:

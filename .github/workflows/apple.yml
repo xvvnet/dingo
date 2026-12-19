@@ -37,6 +37,8 @@ jobs:
       - name: Test Apple-specific Rust code
         if: inputs.native
         run: |
+          cargo test --locked --manifest-path crates/dingo-core/Cargo.toml --lib
+          cargo clippy --locked --manifest-path crates/dingo-core/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path ext/dingo-native/Cargo.toml --lib
           cargo clippy --locked --manifest-path ext/dingo-native/Cargo.toml --all-targets -- -D warnings
       - id: toolchain
