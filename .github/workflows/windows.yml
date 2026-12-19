@@ -54,8 +54,8 @@ jobs:
         env:
           KIND: release
           RECIPE: ${{ hashFiles('.github/workflows/windows.yml', '.github/actions/rust-cache/keys.py') }}
-          NATIVE: ${{ hashFiles('ext/dingo-native/src/**', 'ext/dingo-native/build.rs') }}
-          CLIENT_LOCK: ${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.*') }}
+          NATIVE: ${{ hashFiles('ext/dingo-native/src/**', 'ext/dingo-native/build.rs', 'crates/dingo-core/src/**', 'crates/dingo-core/build.rs') }}
+          CLIENT_LOCK: ${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.*', 'crates/Cargo.*', 'crates/dingo-core/Cargo.*') }}
         run: |
           python scripts/release-config.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -63,7 +63,7 @@ jobs:
       - if: steps.tools.outputs.build == 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          key: windows-x64-${{ steps.tools.outputs.toolchain }}-${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.lock') }}
+          key: windows-x64-${{ steps.tools.outputs.toolchain }}-${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.lock', 'crates/Cargo.*', 'crates/dingo-core/Cargo.*') }}
           restore-keys: |
             windows-x64-${{ steps.tools.outputs.toolchain }}-
           path: |

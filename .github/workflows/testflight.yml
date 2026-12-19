@@ -1,0 +1,192 @@
+name: iOS TestFlight
+run-name: >-
+  iOS TestFlight · ${{ inputs.distribution }}${{ vars.DINGO_IOS_EMBED_SERVER == 'true' && ' · embedded' || '' }}${{ inputs.submit_external_review && ' · external review' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      distribution:
+        description: Post-processing TestFlight distribution (never invites external testers unless external-group is chosen)
+        type: choice
+        default: upload-only
+        options:
+          - upload-only
+          - internal-only
+          - external-group
+      external_group:
+        description: External TestFlight beta group name (required only when distribution is external-group)
+        type: string
+        default: ""
+      submit_external_review:
+        description: Explicitly submit build for Beta App Review (only valid with external-group)
+        type: boolean
+        default: false
+      auto_notify_external:
+        description: Explicitly notify external testers once approved (only valid with external-group)
+        type: boolean
+        default: false
+      what_to_test:
+        description: Optional TestFlight "What to Test" notes (en-US)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dingo-ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate and reserve build
+    runs-on: ubuntu-24.04
+    environment: ios-testflight
+    permissions:
+      # Scoped strictly to this Linux job to commit refs/notes/dingo-ios-testflight via GitHub API.
+      contents: write
+    timeout-minutes: 10
+    outputs:
+      apple_version: ${{ steps.validate.outputs.apple_version }}
+      product_version: ${{ steps.validate.outputs.product_version }}
+      ios_runner: ${{ steps.validate.outputs.ios_runner }}
+      run_attempt: ${{ steps.reserve.outputs.run_attempt }}
+      build_number: ${{ steps.reserve.outputs.build_number }}
+      app_id: ${{ steps.reserve.outputs.app_id }}
+      embed_server: ${{ steps.validate.outputs.embed_server }}
+    steps:
+      - name: Enforce manual dispatch on main
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$GITHUB_REF" != "refs/heads/main" || "$GITHUB_REF_TYPE" != "branch" ]]; then
+            echo "error: iOS TestFlight workflow is manual-only from refs/heads/main" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - id: validate
+        name: Validate dispatch inputs, versions, and runner policy
+        env:
+          DINGO_CI_MACOS: ${{ vars.DINGO_CI_MACOS }}
+          DINGO_CI_IOS: ${{ vars.DINGO_CI_IOS }}
+          DINGO_IOS_API_URL: ${{ vars.DINGO_IOS_API_URL }}
+          DINGO_IOS_CONFIG_KEY: ${{ vars.DINGO_IOS_CONFIG_KEY }}
+          INPUT_DISTRIBUTION: ${{ inputs.distribution }}
+          INPUT_EXTERNAL_GROUP: ${{ inputs.external_group }}
+          INPUT_SUBMIT_EXTERNAL_REVIEW: ${{ inputs.submit_external_review }}
+          INPUT_AUTO_NOTIFY_EXTERNAL: ${{ inputs.auto_notify_external }}
+          INPUT_EMBED_SERVER: ${{ vars.DINGO_IOS_EMBED_SERVER || 'false' }}
+        run: python3 scripts/ios-ci/validate-dispatch.py
+      - id: reserve
+        name: Reserve monotonic iOS build number
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APPLE_VERSION: ${{ steps.validate.outputs.apple_version }}
+          PRODUCT_VERSION: ${{ steps.validate.outputs.product_version }}
+          DINGO_IOS_MIN_BUILD: ${{ vars.DINGO_IOS_MIN_BUILD }}
+          INPUT_DISTRIBUTION: ${{ inputs.distribution }}
+          INPUT_EXTERNAL_GROUP: ${{ inputs.external_group }}
+          ASC_KEY_ID: ${{ secrets.DINGO_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.DINGO_ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.DINGO_ASC_PRIVATE_KEY }}
+        run: python3 scripts/ios-ci/allocate-build.py
+
+  build:
+    name: Build, sign and upload IPA
+    needs: [prepare]
+    runs-on: ${{ needs.prepare.outputs.ios_runner }}
+    environment: ios-testflight
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ios/cargo
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      IOS_SDK: iphoneos
+    outputs:
+      build_number: ${{ steps.upload.outputs.build_number }}
+      ipa_sha256: ${{ steps.upload.outputs.ipa_sha256 }}
+      delivery_uuid: ${{ steps.upload.outputs.delivery_uuid }}
+    steps:
+      - name: Guard against reusing a reserved build across failed-job reruns
+        env:
+          RESERVED_ATTEMPT: ${{ needs.prepare.outputs.run_attempt }}
+          RESERVED_BUILD: ${{ needs.prepare.outputs.build_number }}
+        run: |
+          if [[ "$RESERVED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "error: build #$RESERVED_BUILD was reserved by attempt $RESERVED_ATTEMPT (current attempt: $GITHUB_RUN_ATTEMPT)." >&2
+            echo "Use 'Re-run all jobs' or start a new TestFlight dispatch so a fresh monotonic build number is reserved." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
+        with:
+          version: "0.10.0"
+      - name: Prepare Rust iOS device toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup target add aarch64-apple-ios
+          echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder" >> "$GITHUB_ENV"
+      - id: cache
+        uses: ./.github/actions/ios-cache
+        with:
+          sdk: iphoneos
+      - name: Build static iOS engine (iphoneos)
+        if: steps.cache.outputs.engine_hit != 'true'
+        run: |
+          env -u CARGO_TARGET_DIR IOS_SDK=iphoneos IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            ./scripts/build-ios-engine.sh --sdk iphoneos
+      - id: upload
+        name: Archive, verify, export signed IPA and upload to App Store Connect
+        env:
+          IOS_BUILD: ${{ needs.prepare.outputs.build_number }}
+          EXPECTED_APPLE_VERSION: ${{ needs.prepare.outputs.apple_version }}
+          EXPECTED_PRODUCT_VERSION: ${{ needs.prepare.outputs.product_version }}
+          DINGO_IOS_EMBED_SERVER: ${{ needs.prepare.outputs.embed_server }}
+          DINGO_IOS_API_URL: ${{ needs.prepare.outputs.embed_server == 'true' && vars.DINGO_IOS_API_URL || '' }}
+          DINGO_IOS_CONFIG_KEY: ${{ needs.prepare.outputs.embed_server == 'true' && vars.DINGO_IOS_CONFIG_KEY || '' }}
+          DINGO_IOS_CERT_P12: ${{ secrets.DINGO_IOS_CERT_P12 }}
+          DINGO_IOS_CERT_PASSWORD: ${{ secrets.DINGO_IOS_CERT_PASSWORD }}
+          DINGO_IOS_APP_PROFILE: ${{ secrets.DINGO_IOS_APP_PROFILE }}
+          DINGO_IOS_TUNNEL_PROFILE: ${{ secrets.DINGO_IOS_TUNNEL_PROFILE }}
+          ASC_KEY_ID: ${{ secrets.DINGO_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.DINGO_ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.DINGO_ASC_PRIVATE_KEY }}
+        run: ./scripts/ios-ci/sign-and-upload.sh
+
+  finalize:
+    name: Wait for ASC processing and TestFlight distribution
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    environment: ios-testflight
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Wait for App Store Connect processing and apply requested distribution
+        env:
+          ASC_APP_ID: ${{ needs.prepare.outputs.app_id }}
+          APPLE_VERSION: ${{ needs.prepare.outputs.apple_version }}
+          PRODUCT_VERSION: ${{ needs.prepare.outputs.product_version }}
+          IOS_BUILD: ${{ needs.build.outputs.build_number }}
+          INPUT_DISTRIBUTION: ${{ inputs.distribution }}
+          INPUT_EXTERNAL_GROUP: ${{ inputs.external_group }}
+          INPUT_SUBMIT_EXTERNAL_REVIEW: ${{ inputs.submit_external_review }}
+          INPUT_AUTO_NOTIFY_EXTERNAL: ${{ inputs.auto_notify_external }}
+          INPUT_WHAT_TO_TEST: ${{ inputs.what_to_test }}
+          DINGO_IOS_USES_NON_EXEMPT_ENCRYPTION: ${{ vars.DINGO_IOS_USES_NON_EXEMPT_ENCRYPTION }}
+          ASC_KEY_ID: ${{ secrets.DINGO_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.DINGO_ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.DINGO_ASC_PRIVATE_KEY }}
+        run: python3 scripts/ios-ci/asc-post-upload.py

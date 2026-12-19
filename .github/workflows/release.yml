@@ -11,7 +11,7 @@ on:
         description: Build and warm caches without publishing
         type: choice
         default: all
-        options: [all, linux-client, macos, windows, windows-gui, windows-service, windows-installer]
+        options: [all, linux-client, macos, ios, windows, windows-gui, windows-service, windows-installer]
   push:
     branches: [main]
     tags: ['v*.*.*']
@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       mac_runner: ${{ steps.changes.outputs.mac_runner }}
+      ios_runner: ${{ steps.changes.outputs.ios_runner }}
       win_runner: ${{ steps.changes.outputs.win_runner }}
       client_runner: ${{ steps.changes.outputs.client_runner }}
       version: ${{ steps.changes.outputs.version }}
@@ -36,6 +37,7 @@ jobs:
       engine: ${{ steps.changes.outputs.engine }}
       server: ${{ steps.changes.outputs.server }}
       apple: ${{ steps.changes.outputs.apple }}
+      ios: ${{ steps.changes.outputs.ios }}
       unsigned: ${{ steps.changes.outputs.unsigned }}
       win_gui: ${{ steps.changes.outputs.win_gui }}
       win_service: ${{ steps.changes.outputs.win_service }}
@@ -50,6 +52,7 @@ jobs:
           DINGO_CI_LINUX: ${{ vars.DINGO_CI_LINUX }}
           DINGO_CI_WINDOWS: ${{ vars.DINGO_CI_WINDOWS }}
           DINGO_CI_MACOS: ${{ vars.DINGO_CI_MACOS }}
+          DINGO_CI_IOS: ${{ vars.DINGO_CI_IOS }}
           TARGET: ${{ inputs.target }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 .github/changes.py
@@ -186,6 +189,13 @@ jobs:
       native: ${{ needs.scope.outputs.apple == 'true' }}
       engine: ${{ needs.scope.outputs.engine == 'true' }}
       unsigned: ${{ needs.scope.outputs.unsigned == 'true' }}
+
+  ios:
+    needs: scope
+    if: needs.scope.outputs.ios == 'true' && github.ref_type != 'tag'
+    uses: ./.github/workflows/ios.yml
+    with:
+      runner: ${{ needs.scope.outputs.ios_runner }}
 
   windows:
     needs: scope

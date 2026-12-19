@@ -11,8 +11,8 @@ runs:
       shell: bash
       env:
         KIND: ${{ inputs.kind }}
-        NATIVE: ${{ hashFiles('ext/dingo-native/src/**', 'ext/dingo-native/build.rs', 'platform/macos/DingoHost.*', 'platform/macos/DingoIPC.h') }}
-        CLIENT_LOCK: ${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.*') }}
+        NATIVE: ${{ hashFiles('ext/dingo-native/src/**', 'ext/dingo-native/build.rs', 'crates/dingo-core/src/**', 'crates/dingo-core/build.rs', 'platform/macos/DingoHost.*', 'platform/macos/DingoIPC.h', 'platform/apple/DingoIPC.h') }}
+        CLIENT_LOCK: ${{ hashFiles('nsh.lock', 'ext/dingo-native/Cargo.*', 'crates/Cargo.*', 'crates/dingo-core/Cargo.*') }}
         RECIPE: ${{ hashFiles('.github/actions/rust-cache/**') }}
       run: python3 "$GITHUB_ACTION_PATH/keys.py"
     - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5

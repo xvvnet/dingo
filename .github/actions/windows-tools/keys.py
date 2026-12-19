@@ -20,7 +20,7 @@ def package_inputs(component):
         paths.extend([
             ".github/actions/rust-cache", "scripts/release-config.py",
             "App.tsx", "src", "assets", "locales", "tsconfig.json", "nsh.json",
-            "nsh.lock", "ext/dingo-native",
+            "nsh.lock", "ext/dingo-native", "crates/Cargo.toml", "crates/Cargo.lock", "crates/dingo-core",
         ])
         defaults = {key: os.getenv(key, "") for key in (
             "DINGO_API_URL", "DINGO_CONFIG_KEY", "DINGO_UPDATE_URL", "DINGO_UPDATE_KEY",

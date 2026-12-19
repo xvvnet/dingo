@@ -1,0 +1,59 @@
+name: Cache iOS engine and Rust builds
+description: Exact SDK-scoped static iOS engine cache and separate iOS Cargo target cache shared across main, PRs, and TestFlight.
+inputs:
+  sdk:
+    description: Target iOS SDK (iphoneos or iphonesimulator)
+    required: false
+    default: iphoneos
+outputs:
+  engine_hit:
+    description: Whether the exact static iOS engine archive was restored from cache
+    value: ${{ steps.engine.outputs.cache-hit }}
+  rust_target:
+    description: Resolved Rust target triple for the selected iOS SDK
+    value: ${{ steps.keys.outputs.rust_target }}
+  engine_key:
+    description: Exact cache key used for the static iOS engine archive
+    value: ${{ steps.keys.outputs.engine_key }}
+  rust_key:
+    description: Cache key used for the separate iOS Cargo target directory
+    value: ${{ steps.keys.outputs.rust_key }}
+runs:
+  using: composite
+  steps:
+    - id: keys
+      shell: bash
+      env:
+        IOS_SDK: ${{ inputs.sdk }}
+      run: python3 scripts/ios-ci/cache-keys.py
+    # Exact key only (no restore-keys): never link a staticlib built with a
+    # different iOS SDK, Xcode, compiler, pin, patch set, or deployment target.
+    - id: engine
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: ${{ steps.keys.outputs.engine_key }}
+        path: |
+          target/ios/engine/${{ inputs.sdk }}/libmeow_core.a
+          target/ios/engine/${{ inputs.sdk }}/meow_core.h
+          target/ios/engine/${{ inputs.sdk }}/link-flags.txt
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: ${{ steps.keys.outputs.cargo_downloads_key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.cargo_downloads_prefix }}
+          ${{ steps.keys.outputs.cargo_downloads_os_prefix }}
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+          ~/.cargo/git/db
+    # Separate target/ios/cargo directory keeps iOS cross-compilation isolated
+    # from desktop target/nsh and engine intermediate target directories.
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: ${{ steps.keys.outputs.rust_key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.rust_restore_prefix }}
+        path: |
+          target/ios/cargo
+          !**/incremental
+          !**/*.dSYM

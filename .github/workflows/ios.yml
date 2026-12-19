@@ -1,0 +1,70 @@
+name: iOS
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: iOS 17+ unsigned device build
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ios/cargo
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      IOS_SDK: iphoneos
+      IOS_BUILD: "1"
+      DINGO_IOS_EMBED_SERVER: "false"
+      DINGO_API_URL: ""
+      DINGO_CONFIG_KEY: ""
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
+        with:
+          version: "0.10.0"
+      - name: Prepare Rust iOS device toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup target add aarch64-apple-ios
+          echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder" >> "$GITHUB_ENV"
+      - id: cache
+        uses: ./.github/actions/ios-cache
+        with:
+          sdk: iphoneos
+      - name: Build static iOS engine (iphoneos)
+        if: steps.cache.outputs.engine_hit != 'true'
+        run: |
+          env -u CARGO_TARGET_DIR IOS_SDK=iphoneos IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            ./scripts/build-ios-engine.sh --sdk iphoneos
+      - name: Test iOS CI tooling
+        run: python3 -m unittest discover -s scripts/ios-ci/tests -v
+      - name: Check iOS extension Rust control crate
+        run: |
+          cargo test --locked --manifest-path crates/dingo-tunnel-control/Cargo.toml --lib
+          cargo clippy --locked --manifest-path crates/dingo-tunnel-control/Cargo.toml --all-targets -- -D warnings
+      - name: Build unsigned iOS 17+ device app and tunnel extension
+        run: |
+          DINGO_SKIP_ENGINE_BUILD=1 \
+          IOS_SDK=iphoneos \
+          IOS_BUILD=1 \
+          DINGO_IOS_EMBED_SERVER=false \
+          env -u DINGO_API_URL -u DINGO_CONFIG_KEY \
+            ./scripts/build-ios.sh build
+      - name: Verify unsigned iOS bundle metadata
+        run: |
+          python3 scripts/ios-ci/verify-bundle.py \
+            --search-root target/ios \
+            --sdk iphoneos \
+            --expected-apple-version 0.1.0 \
+            --expected-build 1 \
+            --embed-server false

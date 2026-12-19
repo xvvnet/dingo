@@ -1,4 +1,4 @@
-"""Select work for a push, PR or manual cache warmup. Tags always test all targets."""
+"""Select work for a push, PR or manual cache warmup. Tags test all desktop targets."""
 
 import json
 import os
@@ -8,16 +8,23 @@ import subprocess
 
 
 MAC = {"apple", "engine", "unsigned"}
+IOS = {"ios"}
 WINDOWS = {"win_gui", "win_service", "installer"}
-ALL = {"client", "server"} | MAC | WINDOWS
+DESKTOP = {"client", "server"} | MAC | WINDOWS
+ALL = DESKTOP | IOS
 WARMUPS = {
-    "all": {"client", "win_gui", "win_service"} | MAC,
+    "all": {"client", "win_gui", "win_service"} | MAC | IOS,
     "linux-client": {"client"},
     "macos": MAC,
+    "ios": IOS,
     "windows": WINDOWS,
     "windows-gui": {"win_gui"},
     "windows-service": {"win_service"},
     "windows-installer": {"installer"},
+}
+MAC_RUNNERS = {
+    "avrea": "avrea-macos-26-8-vcpu",
+    "blacksmith": "blacksmith-6vcpu-macos-26",
 }
 
 
@@ -41,7 +48,7 @@ def workflow_scope(before, after):
         return ALL
     checks = {
         "server": {"server"}, "linux": {"server"}, "client": {"client"},
-        "windows": WINDOWS, "apple": MAC,
+        "windows": WINDOWS, "apple": MAC, "ios": IOS,
     }
     changed = set()
     for name in new:
@@ -51,14 +58,16 @@ def workflow_scope(before, after):
 
 
 def affected(path):
-    if path in ("README.md", ".gitignore", "LICENSE", ".gitleaks.toml"):
+    if path in ("README.md", "PRIVACY.md", ".gitignore", "LICENSE", ".gitleaks.toml"):
         return set()
     if path.startswith(("admin/", "server/")) or path in (
         ".dockerignore", "Dockerfile", "compose.yaml", ".env.example",
         "scripts/check-container.py", "scripts/archive-server.sh",
     ):
         return {"server"}
-    if path.startswith(("src/", "assets/", "locales/")) or path.endswith(".tsx") or path in (
+    if path.startswith(("src/", "assets/", "locales/")) or (
+        path.endswith(".tsx") and not path.startswith("platform/")
+    ) or path in (
         "tsconfig.json", "scripts/local.py",
     ):
         return {"client"}
@@ -70,12 +79,26 @@ def affected(path):
         return {"win_service"}
     if path == ".github/workflows/windows.yml" or path.startswith(".github/actions/windows-tools/"):
         return WINDOWS
+    if path.startswith((
+        "platform/ios/", "engine/ios/", "crates/dingo-tunnel-control/",
+        "scripts/ios-ci/", ".github/actions/ios-cache/",
+    )) or path in (
+        "scripts/build-ios.sh", "scripts/build-ios-engine.sh",
+        ".github/workflows/ios.yml", ".github/workflows/testflight.yml",
+    ):
+        return IOS
     if path == ".github/workflows/apple.yml":
         return MAC
     if path == "engine/pin.env":
-        return {"engine", "win_service"}
-    if path.startswith("engine/") or path == "scripts/build-engine.sh":
+        return {"engine", "win_service", "ios"}
+    if path.startswith("engine/smoke/") or path == "scripts/build-engine.sh":
         return {"engine"}
+    if path.startswith("engine/"):
+        return {"engine", "ios"}
+    if path == "platform/apple/DingoIPC.h":
+        return MAC | IOS
+    if path.startswith("platform/apple/"):
+        return {"engine", "ios"}
     if path.startswith(("platform/macos/DingoHost.", "platform/macos/DingoIPC.h")):
         return MAC
     if path.startswith("platform/macos/") or path in (
@@ -90,25 +113,32 @@ def affected(path):
             return workflow_scope(before, after)
         if app_inputs(before) == app_inputs(after):
             return {"client"}
-        return {"client", "apple", "unsigned", "win_gui"}
-    if path in ("nsh.lock", "ext/dingo-native/Cargo.toml", "ext/dingo-native/Cargo.lock"):
-        return {"client", "apple", "unsigned", "win_gui"}
-    if path.startswith("ext/dingo-native/tests/"):
+        return {"client", "apple", "unsigned", "win_gui", "ios"}
+    if path in (
+        "nsh.lock", "ext/dingo-native/Cargo.toml", "ext/dingo-native/Cargo.lock",
+        "crates/Cargo.toml", "crates/Cargo.lock",
+        "crates/dingo-core/Cargo.toml", "crates/dingo-core/Cargo.lock",
+    ):
+        return {"client", "apple", "unsigned", "win_gui", "ios"}
+    if path.startswith(("ext/dingo-native/tests/", "crates/dingo-core/tests/")):
         return {"client"}
-    if path.startswith("ext/dingo-native/"):
+    if path.startswith(("ext/dingo-native/", "crates/dingo-core/")):
+        rel = path.split("/", 2)[2]
+        if rel.startswith("src/ios"):
+            return {"client", "ios"}
         checks = {"client", "win_gui"}
-        if path == "ext/dingo-native/src/windows_update.rs":
+        if rel == "src/windows_update.rs":
             # The elevated helper compiles this module directly.
             return checks | {"win_service"}
-        if path.startswith("ext/dingo-native/src/windows"):
+        if rel.startswith("src/windows"):
             return checks
-        if path in (
-            "ext/dingo-native/src/device_info.rs", "ext/dingo-native/build.rs",
-            "ext/dingo-native/src/host.rs", "ext/dingo-native/src/lib.rs",
-            "ext/dingo-native/src/storage.rs",
+        if rel.startswith("src/macos"):
+            return {"client", "apple", "unsigned"}
+        if rel in (
+            "src/device_info.rs", "build.rs", "src/host.rs", "src/lib.rs", "src/storage.rs",
         ):
             checks.add("apple")
-        return checks | {"unsigned"}
+        return checks | {"unsigned", "ios"}
     if path == "scripts/release-config.py":
         return {"unsigned", "win_gui"}
     if path.startswith("scripts/test-"):
@@ -119,7 +149,9 @@ def affected(path):
 def select(event, ref_type, base, target):
     if event == "workflow_dispatch":
         return WARMUPS[target]
-    if ref_type == "tag" or not base.strip("0"):
+    if ref_type == "tag":
+        return DESKTOP
+    if not base.strip("0"):
         return ALL
     try:
         diff = subprocess.check_output(
@@ -140,17 +172,17 @@ def runners(env):
         release or (main and event in ("push", "workflow_dispatch"))
     )
     providers = env if trusted else {}
+    mac_provider = (providers.get("DINGO_CI_MACOS") or "").strip()
+    ios_provider = (providers.get("DINGO_CI_IOS") or "").strip() or mac_provider
     return {
         "client_runner": {"blacksmith": "blacksmith-4vcpu-ubuntu-2404"}.get(
-            providers.get("DINGO_CI_LINUX"), "ubuntu-24.04"
+            (providers.get("DINGO_CI_LINUX") or "").strip(), "ubuntu-24.04"
         ),
         "win_runner": {"blacksmith": "blacksmith-8vcpu-windows-2025"}.get(
-            providers.get("DINGO_CI_WINDOWS"), "windows-2025"
+            (providers.get("DINGO_CI_WINDOWS") or "").strip(), "windows-2025"
         ),
-        "mac_runner": {
-            "avrea": "avrea-macos-26-8-vcpu",
-            "blacksmith": "blacksmith-6vcpu-macos-26",
-        }.get(providers.get("DINGO_CI_MACOS"), "macos-26"),
+        "mac_runner": MAC_RUNNERS.get(mac_provider, "macos-26"),
+        "ios_runner": MAC_RUNNERS.get(ios_provider, "macos-26"),
     }
 
 
