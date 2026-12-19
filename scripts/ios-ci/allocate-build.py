@@ -24,7 +24,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from asc_client import AscClient
+from asc_client import AscClient, distribution_group
 
 
 BUNDLE_ID = "net.xvv.dingo.ios"
@@ -159,9 +159,9 @@ class GitHubLedgerClient:
         status, data = self._request(
             "GET",
             f"/repos/{self.repo}/git/ref/{self.ref_suffix}",
-            allow_statuses=(404, 409),
+            allow_statuses=(404,),
         )
-        if status in (404, 409):
+        if status == 404:
             return None, empty_ledger(bundle_id)
 
         ref_obj = None
@@ -284,14 +284,8 @@ def reserve_build(
     app = asc_client.find_app_by_bundle_id(bundle_id)
     app_id = app["id"]
 
-    # Validate external beta group BEFORE consuming a build number or launching macOS.
-    if distribution == "external-group":
-        group = asc_client.find_beta_group(app_id, external_group)
-        if (group.get("attributes") or {}).get("isInternalGroup", False):
-            raise ValueError(
-                f"Beta group '{external_group}' is an internal group; "
-                "use distribution='internal-only' or specify an external beta group"
-            )
+    if distribution in ("internal-only", "external-group"):
+        distribution_group(asc_client, app_id, distribution, external_group)
 
     asc_max, asc_build_count = asc_client.max_build_number(app_id)
     floor = max(0, int(min_build_floor))

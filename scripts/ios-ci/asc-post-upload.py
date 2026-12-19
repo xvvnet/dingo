@@ -14,7 +14,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from asc_client import AscClient
+from asc_client import AscClient, distribution_group
 
 
 VALID_DISTRIBUTIONS = ("upload-only", "internal-only", "external-group")
@@ -161,24 +161,18 @@ def process_and_distribute(
     note_lines = []
 
     if distribution == "internal-only":
-        group = asc_client.find_beta_group(app_id, "Dingo Internal")
-        if (group.get("attributes") or {}).get("isInternalGroup") is not True:
-            raise ValueError("Dingo Internal must be an internal TestFlight group")
+        group = distribution_group(asc_client, app_id, distribution, external_group)
+        if detail_attrs.get("internalBuildState") == "MISSING_EXPORT_COMPLIANCE":
+            raise RuntimeError(
+                f"Build {build_number} uploaded and VALID. Complete export compliance in "
+                "App Store Connect, then rerun only the failed distribution job."
+            )
         if build_id not in asc_client.list_beta_group_build_ids(group["id"]):
-            if detail_attrs.get("internalBuildState") == "MISSING_EXPORT_COMPLIANCE":
-                raise RuntimeError(
-                    f"Build {build_number} uploaded and VALID. Complete export compliance in "
-                    "App Store Connect, then rerun only the failed distribution job."
-                )
             asc_client.add_build_to_beta_group(group["id"], build_id)
         note_lines.append("Internal group: Dingo Internal.")
         detail = asc_client.get_build_beta_detail(build_id)
     elif distribution == "external-group":
-        group = asc_client.find_beta_group(app_id, external_group.strip())
-        if (group.get("attributes") or {}).get("isInternalGroup") is not False:
-            raise ValueError(
-                f"Beta group '{external_group}' is marked as internal in App Store Connect; refusing external distribution"
-            )
+        group = distribution_group(asc_client, app_id, distribution, external_group)
         group_id = group["id"]
         existing_builds = asc_client.list_beta_group_build_ids(group_id)
         if build_id not in existing_builds:

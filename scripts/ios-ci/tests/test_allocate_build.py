@@ -179,6 +179,26 @@ class AllocateBuildTests(unittest.TestCase):
             )
         self.assertEqual(ledger.write_calls, 0)
 
+    def test_group_type_must_be_explicit_before_reserving(self):
+        for mode, flags in [("internal-only", {}), ("internal-only", {"isInternalGroup": False}),
+                            ("external-group", {})]:
+            with self.subTest(mode=mode, flags=flags):
+                ledger = FakeLedger(initial=None)
+                asc = FakeAsc(groups={"Dingo Internal": {"attributes": flags}})
+                with self.assertRaises(ValueError):
+                    self.mod.reserve_build(asc, ledger, distribution=mode, external_group="Dingo Internal")
+                self.assertEqual(ledger.write_calls, 0)
+
+    def test_ledger_conflict_is_not_an_empty_ledger(self):
+        from urllib.error import HTTPError
+
+        def conflict(request, **kwargs):
+            raise HTTPError(request.full_url, 409, "Conflict", {}, None)
+
+        ledger = self.mod.GitHubLedgerClient("xvvnet/dingo", "test", opener=conflict, max_retries=1)
+        with self.assertRaises(self.mod.GitHubApiError):
+            ledger.read_ledger()
+
     def test_ledger_ref_restricted_to_notes_namespace(self):
         with self.assertRaises(ValueError):
             self.mod.GitHubLedgerClient("xvvnet/dingo", "fake-tok", ref="refs/heads/main")

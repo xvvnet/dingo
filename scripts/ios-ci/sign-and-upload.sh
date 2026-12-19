@@ -259,7 +259,8 @@ if rc != 0 or errors:
         for item in errors:
             if isinstance(item, dict):
                 code = item.get("code", "")
-                msg = item.get("message") or item.get("userInfo", {}).get("NSLocalizedDescription", "")
+                info = item.get("user-info") or item.get("userInfo") or {}
+                msg = item.get("message") or info.get("NSLocalizedDescription", "")
                 print(f"altool error {code}: {msg}", file=sys.stderr)
     elif err_path.is_file():
         for line in err_path.read_text(encoding="utf-8", errors="replace").splitlines()[:20]:
@@ -272,7 +273,8 @@ if rc != 0 or errors:
 def find_delivery_uuid(obj):
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in ("delivery-uuid", "deliveryUuid", "delivery-id", "deliveryId") and isinstance(v, str) and v.strip():
+            field = k.lower().replace("-", "").replace("_", "")
+            if field in ("deliveryuuid", "deliveryid") and isinstance(v, str) and v.strip():
                 return v.strip()
             found = find_delivery_uuid(v)
             if found:

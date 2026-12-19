@@ -17,6 +17,15 @@ DEFAULT_BASE_URL = "https://api.appstoreconnect.apple.com"
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 
 
+def distribution_group(client, app_id, distribution, external_group):
+    internal = distribution == "internal-only"
+    name = "Dingo Internal" if internal else external_group.strip()
+    group = client.find_beta_group(app_id, name)
+    if (group.get("attributes") or {}).get("isInternalGroup") is not internal:
+        raise ValueError(f"TestFlight group '{name}' has the wrong or unknown type for {distribution}")
+    return group
+
+
 class AscApiError(RuntimeError):
     """Sanitized App Store Connect API error (never contains tokens or private keys)."""
 

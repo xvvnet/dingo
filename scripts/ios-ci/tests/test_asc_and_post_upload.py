@@ -211,6 +211,10 @@ class AscJwtAndPostUploadTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "export compliance"):
             distribute()
         self.assertFalse(asc.group_build_ids)
+        asc.group_build_ids.add("b")
+        with self.assertRaisesRegex(RuntimeError, "export compliance"):
+            distribute()
+        asc.group_build_ids.clear()
         detail["internalBuildState"] = "READY_FOR_BETA_TESTING"
         group["attributes"]["isInternalGroup"] = False
         with self.assertRaises(ValueError):
