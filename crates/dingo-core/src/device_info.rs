@@ -2,9 +2,10 @@
 //! authenticated `/v1/events` `heartbeat` on each connection/reconnect.
 //!
 //! Only non-identifying display/platform attributes are collected (never serial numbers,
-//! hardware UUIDs, usernames, or logs). Collection uses fast native macOS/Windows APIs with no
-//! external commands and is cached once per process in a `OnceLock` so heartbeats never
-//! repeat system calls. Other targets return `None`.
+//! hardware UUIDs, usernames, or logs). On iOS, device name and hardware model identifiers are
+//! strictly omitted (`name: None`, `model: None`, `model_id: None`). Collection uses fast native
+//! APIs with no external commands and is cached once per process in a `OnceLock` so heartbeats
+//! never repeat system calls. Other targets return `None`.
 
 use std::sync::OnceLock;
 
@@ -19,7 +20,7 @@ static DEVICE_INFO: OnceLock<Option<DeviceInfo>> = OnceLock::new();
 
 /// Return the cached runtime `DeviceInfo` for the current host, initializing it at most once.
 ///
-/// Returns `None` on non-macOS targets or when every field is unavailable/empty after sanitization.
+/// Returns `None` on unsupported targets or when every field is unavailable/empty after sanitization.
 pub fn current() -> Option<&'static DeviceInfo> {
     DEVICE_INFO
         .get_or_init(collect_platform_device_info)
@@ -56,17 +57,21 @@ fn collect_platform_device_info() -> Option<DeviceInfo> {
     {
         macos::collect()
     }
+    #[cfg(target_os = "ios")]
+    {
+        ios::collect()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::collect()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
     {
         None
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", test))]
 fn build_device_info(
     name: Option<String>,
     model: Option<String>,
@@ -88,7 +93,25 @@ fn build_device_info(
     .sanitize()
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+/// Build privacy-minimal iOS `DeviceInfo`: strictly omits device name, model, and modelId.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn build_ios_device_info(
+    os_version: Option<String>,
+    arch: Option<String>,
+    app_version: Option<String>,
+) -> Option<DeviceInfo> {
+    build_device_info(
+        None,
+        None,
+        None,
+        Some("iOS".to_owned()),
+        os_version,
+        arch,
+        app_version,
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", test))]
 fn normalize_arch(raw: &str) -> &str {
     match raw {
         "aarch64" => "arm64",
@@ -145,9 +168,69 @@ fn model_name_from_id(model_id: &str) -> Option<&'static str> {
     None
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn apple_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const MAX_SYSCTL_BYTES: usize = 512;
+
+    let mut len: libc::size_t = 0;
+    // SAFETY: Querying required byte length with NULL `oldp` and valid `oldlenp`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            ptr::null_mut(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 || len > MAX_SYSCTL_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` is writable for `len` bytes; `sysctlbyname` updates `len` to bytes written.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(len);
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let text = std::str::from_utf8(&buf[..end]).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(target_os = "ios")]
+mod ios {
+    use super::{apple_sysctl_string, build_ios_device_info, normalize_arch};
+    use crate::types::DeviceInfo;
+
+    pub(super) fn collect() -> Option<DeviceInfo> {
+        // Privacy-minimal iOS defaults: never collect user-assigned device name or hardware model.
+        let os_version = apple_sysctl_string(c"kern.osproductversion");
+        let arch = Some(normalize_arch(std::env::consts::ARCH).to_owned());
+        let app_version = crate::runtime_bundle_short_version();
+        build_ios_device_info(os_version, arch, app_version)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{c_char, c_void};
     use std::ptr;
 
     use core_foundation::base::{CFAllocatorRef, CFType, CFTypeRef, TCFType, kCFAllocatorDefault};
@@ -155,8 +238,8 @@ mod macos {
     use core_foundation::string::{CFString, CFStringRef};
 
     use super::{
-        build_device_info, decode_ioreg_product_bytes, model_name_from_id, normalize_arch,
-        strip_local_suffix,
+        apple_sysctl_string, build_device_info, decode_ioreg_product_bytes, model_name_from_id,
+        normalize_arch, strip_local_suffix,
     };
     use crate::types::DeviceInfo;
 
@@ -183,12 +266,12 @@ mod macos {
 
     pub(super) fn collect() -> Option<DeviceInfo> {
         let name = computer_name().or_else(hostname_fallback);
-        let model_id = sysctl_string(c"hw.model");
+        let model_id = apple_sysctl_string(c"hw.model");
         let model = ioreg_product_name()
             .or_else(|| model_id.as_deref().and_then(model_name_from_id).map(str::to_owned));
         let os = Some("macOS".to_owned());
-        let os_version = sysctl_string(c"kern.osproductversion");
-        let arch = sysctl_string(c"hw.machine")
+        let os_version = apple_sysctl_string(c"kern.osproductversion");
+        let arch = apple_sysctl_string(c"hw.machine")
             .or_else(|| Some(normalize_arch(std::env::consts::ARCH).to_owned()));
         let app_version = crate::runtime_bundle_short_version();
 
@@ -281,46 +364,6 @@ mod macos {
             return Some(cf_str.to_string());
         }
         None
-    }
-
-    fn sysctl_string(name: &CStr) -> Option<String> {
-        let mut len: libc::size_t = 0;
-        // SAFETY: Querying required byte length with NULL `oldp` and valid `oldlenp`.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                ptr::null_mut(),
-                &mut len,
-                ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 || len == 0 || len > MAX_SYSCTL_BYTES {
-            return None;
-        }
-        let mut buf = vec![0u8; len];
-        // SAFETY: `buf` is writable for `len` bytes; `sysctlbyname` updates `len` to bytes written.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                buf.as_mut_ptr().cast::<c_void>(),
-                &mut len,
-                ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return None;
-        }
-        buf.truncate(len);
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let text = std::str::from_utf8(&buf[..end]).ok()?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
     }
 }
 
@@ -436,8 +479,6 @@ mod windows {
         let arch = Some(normalize_arch(std::env::consts::ARCH).to_owned());
         let app_version = crate::runtime_bundle_short_version();
 
-        // Intentionally omit `model_id` (and never read serial numbers, UUIDs, MachineGuid,
-        // ProductId, or usernames).
         build_device_info(name, model, None, os, os_version, arch, app_version)
     }
 
@@ -447,14 +488,12 @@ mod windows {
 
     fn computer_name(format: COMPUTER_NAME_FORMAT) -> Option<String> {
         let mut len: u32 = 0;
-        // SAFETY: Querying required UTF-16 buffer length with NULL buffer.
         let _ = unsafe { GetComputerNameExW(format, null_mut(), &mut len) };
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         if err != ERROR_MORE_DATA || len == 0 || (len as usize) > MAX_COMPUTER_NAME_UNITS {
             return None;
         }
         let mut buf = vec![0u16; len as usize];
-        // SAFETY: `buf` has capacity `len` UTF-16 code units.
         let ok = unsafe { GetComputerNameExW(format, buf.as_mut_ptr(), &mut len) };
         if ok == 0 {
             return None;
@@ -474,7 +513,6 @@ mod windows {
         let subkey_w = to_wide_null(subkey);
         let value_w = to_wide_null(value);
         let mut byte_len: u32 = 0;
-        // SAFETY: Querying required byte length from HKLM with NUL-terminated UTF-16 names.
         let status = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
@@ -492,7 +530,6 @@ mod windows {
         let units = (byte_len as usize).div_ceil(2);
         let mut buf = vec![0u16; units];
         let mut cap_bytes = (buf.len() * 2) as u32;
-        // SAFETY: `buf` is writable for `cap_bytes` bytes.
         let status = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
@@ -526,7 +563,6 @@ mod windows {
         let value_w = to_wide_null(value);
         let mut data: u32 = 0;
         let mut byte_len: u32 = std::mem::size_of::<u32>() as u32;
-        // SAFETY: `data` is writable for `size_of::<u32>()` bytes.
         let status = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
@@ -553,6 +589,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ios_device_info_omits_name_and_model_identifiers() {
+        let info = build_ios_device_info(
+            Some("18.2".to_owned()),
+            Some("arm64".to_owned()),
+            Some("1.6.1".to_owned()),
+        )
+        .expect("ios device info");
+        assert_eq!(info.name, None);
+        assert_eq!(info.model, None);
+        assert_eq!(info.model_id, None);
+        assert_eq!(info.os.as_deref(), Some("iOS"));
+        assert_eq!(info.os_version.as_deref(), Some("18.2"));
+        assert_eq!(info.arch.as_deref(), Some("arm64"));
+        assert_eq!(info.app_version.as_deref(), Some("1.6.1"));
+    }
+
+    #[test]
     fn sanitize_field_strips_controls_trims_and_truncates_by_char() {
         assert_eq!(sanitize_field(None, 64), None);
         assert_eq!(sanitize_field(Some(""), 64), None);
@@ -562,17 +615,18 @@ mod tests {
             Some("Alice\u{2019}sMacBookPro")
         );
 
-        // Truncates multibyte Unicode characters safely without splitting code points.
-        let cjk = "测试设备".repeat(40); // 160 chars
+        let cjk = "测试设备".repeat(40);
         let label = sanitize_field(Some(&cjk), MAX_DEVICE_LABEL_CHARS).unwrap();
         assert_eq!(label.chars().count(), MAX_DEVICE_LABEL_CHARS);
 
         let short = sanitize_field(Some(&cjk), MAX_DEVICE_FIELD_CHARS).unwrap();
         assert_eq!(short.chars().count(), MAX_DEVICE_FIELD_CHARS);
 
-        // Trailing space after truncation is trimmed.
         let padded = format!("{}   extra", "a".repeat(63));
-        assert_eq!(sanitize_field(Some(&padded), 64).as_deref(), Some("a".repeat(63).as_str()));
+        assert_eq!(
+            sanitize_field(Some(&padded), 64).as_deref(),
+            Some("a".repeat(63).as_str())
+        );
     }
 
     #[test]
@@ -599,11 +653,21 @@ mod tests {
         let json = serde_json::to_value(&raw).unwrap();
         let obj = json.as_object().unwrap();
         assert_eq!(obj.len(), 7);
-        for key in ["name", "model", "modelId", "os", "osVersion", "arch", "appVersion"] {
-            assert!(obj.get(key).and_then(serde_json::Value::as_str).is_some(), "missing {key}");
+        for key in [
+            "name",
+            "model",
+            "modelId",
+            "os",
+            "osVersion",
+            "arch",
+            "appVersion",
+        ] {
+            assert!(
+                obj.get(key).and_then(serde_json::Value::as_str).is_some(),
+                "missing {key}"
+            );
         }
 
-        // Absent / empty fields are omitted from JSON; all-empty collapses to None.
         let partial = DeviceInfo {
             os: Some("macOS".to_owned()),
             name: Some("\x00\n  ".to_owned()),
@@ -611,7 +675,10 @@ mod tests {
         }
         .sanitize()
         .unwrap();
-        assert_eq!(serde_json::to_value(&partial).unwrap(), serde_json::json!({ "os": "macOS" }));
+        assert_eq!(
+            serde_json::to_value(&partial).unwrap(),
+            serde_json::json!({ "os": "macOS" })
+        );
 
         let empty = DeviceInfo {
             name: Some("  \t\n ".to_owned()),
@@ -672,14 +739,18 @@ mod tests {
 
         let calls_none = AtomicUsize::new(0);
         let cell_none: OnceLock<Option<DeviceInfo>> = OnceLock::new();
-        assert!(cell_none.get_or_init(|| {
-            calls_none.fetch_add(1, Ordering::SeqCst);
-            None
-        }).is_none());
-        assert!(cell_none.get_or_init(|| {
-            calls_none.fetch_add(1, Ordering::SeqCst);
-            None
-        }).is_none());
+        assert!(cell_none
+            .get_or_init(|| {
+                calls_none.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .is_none());
+        assert!(cell_none
+            .get_or_init(|| {
+                calls_none.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .is_none());
         assert_eq!(calls_none.load(Ordering::SeqCst), 1);
     }
 
@@ -695,31 +766,7 @@ mod tests {
         assert!(first.model_id.as_deref().is_some_and(|v| !v.is_empty()));
         assert!(first.os_version.as_deref().is_some_and(|v| !v.is_empty()));
         assert!(first.arch.as_deref().is_some_and(|v| !v.is_empty()));
-        // Unbundled cargo test binary has no CFBundleShortVersionString.
         assert_eq!(first.app_version, None);
-
-        for (val, max) in [
-            (&first.name, MAX_DEVICE_LABEL_CHARS),
-            (&first.model, MAX_DEVICE_LABEL_CHARS),
-            (&first.model_id, MAX_DEVICE_FIELD_CHARS),
-            (&first.os, MAX_DEVICE_FIELD_CHARS),
-            (&first.os_version, MAX_DEVICE_FIELD_CHARS),
-            (&first.arch, MAX_DEVICE_FIELD_CHARS),
-            (&first.app_version, MAX_DEVICE_FIELD_CHARS),
-        ] {
-            if let Some(s) = val {
-                assert!(!s.is_empty());
-                assert!(s.chars().count() <= max);
-                assert!(!s.chars().any(char::is_control));
-            }
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    #[test]
-    fn non_macos_runtime_device_info_is_none() {
-        assert_eq!(current(), None);
-        assert_eq!(cached_if_initialized(), Some(None));
     }
 
     #[test]

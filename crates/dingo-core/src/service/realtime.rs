@@ -1,12 +1,14 @@
-//! Authenticated WebSocket realtime client (`GET /v1/events`) for `DingoService`.
+//! Authenticated WebSocket realtime client (`GET /v1/events`) for `DingoService` and
+//! `dingo-tunnel-control`.
 //!
 //! Responsibilities:
 //! - Connects over `wss://` (with strict OS TLS validation via `rustls-platform-verifier`) or
 //!   loopback `ws://`, authenticating exclusively via `Authorization: Bearer <device-token>`.
 //! - Holds only `Weak<DingoService>` so retired services are never kept alive; wakes and exits
 //!   immediately on `DingoService::drop`.
-//! - Tracks monotonic auth session generations so logout, revocation, or account switch aborts
-//!   any in-flight socket immediately without stale sends or cross-account leakage.
+//! - Tracks monotonic auth session generations AND cross-process `ws_yielded` ownership so logout,
+//!   revocation, account switch, or iOS Extension takeover aborts any in-flight socket immediately
+//!   without stale sends, cross-account leakage, or App/Extension WebSocket competition.
 //! - Applies server-pushed `config.updated` via the exact HTTPS signed verification/reload path
 //!   and reports truthful `config.applied` / `config.failed` results (omitting sensitive errors).
 //! - Applies server-pushed `session.revoked` (and HTTP 401 upgrade rejections) immediately.
@@ -28,10 +30,10 @@ use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use url::{Host, Url};
 
@@ -187,11 +189,11 @@ pub fn build_connections_event(
     active_flows: Vec<FlowRow>,
     base_partial: bool,
 ) -> (ClientEvent, String) {
-    // Envelope `{"type":"connections","flows":[],"partial":false}` is 49 bytes.
     const ENVELOPE_BYTES: usize = 50;
 
     let mut partial = base_partial;
-    let mut rows: Vec<FlowRow> = Vec::with_capacity(active_flows.len().min(MAX_LIVE_CONNECTIONS_ROWS));
+    let mut rows: Vec<FlowRow> =
+        Vec::with_capacity(active_flows.len().min(MAX_LIVE_CONNECTIONS_ROWS));
     let mut used_bytes = ENVELOPE_BYTES;
 
     for raw in active_flows {
@@ -318,17 +320,11 @@ pub fn build_platform_tls_config() -> Result<Arc<ClientConfig>, String> {
 /// Result of handling a pushed `config.updated` event or reconnect reconciliation inside `DingoService`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigSyncOutcome {
-    /// Verified and applied (or persisted while disconnected).
     Applied { revision: u64, emit_applied: bool },
-    /// Fetch, signature, anti-rollback, expiry, persistence, or live reload failed.
     Failed { revision: u64 },
-    /// Config fetched/cached while tunnel is mid-connect with an older revision; do not claim applied yet.
     PendingApply,
-    /// Reconnect reconcile found no revision change.
     Unchanged,
-    /// Server rejected device token with HTTP 401 during sync; local session was revoked.
     Revoked,
-    /// Local session changed (logout / account switch) before or during sync; send nothing.
     StaleSession,
 }
 
@@ -344,6 +340,7 @@ struct SignalState {
     auth_generation: u64,
     state_seq: u64,
     session_active: bool,
+    ws_yielded: bool,
     shutdown: bool,
 }
 
@@ -352,6 +349,7 @@ struct SignalState {
 pub(crate) struct RealtimeControl {
     auth_generation: AtomicU64,
     session_active: AtomicBool,
+    ws_yielded: AtomicBool,
     shutdown: AtomicBool,
     tx: watch::Sender<SignalState>,
 }
@@ -362,12 +360,14 @@ impl RealtimeControl {
             auth_generation: initial_generation,
             state_seq: 0,
             session_active,
+            ws_yielded: false,
             shutdown: false,
         };
         let (tx, _rx) = watch::channel(initial);
         Self {
             auth_generation: AtomicU64::new(initial_generation),
             session_active: AtomicBool::new(session_active),
+            ws_yielded: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             tx,
         }
@@ -377,19 +377,35 @@ impl RealtimeControl {
         self.shutdown.load(Ordering::Acquire)
     }
 
-    pub(crate) fn is_session_active(&self) -> bool {
-        !self.shutdown.load(Ordering::Acquire) && self.session_active.load(Ordering::Acquire)
+    pub(crate) fn is_ws_yielded(&self) -> bool {
+        self.ws_yielded.load(Ordering::Acquire)
     }
 
-    /// Fast atomic check guarding every WebSocket send and upgrade against stale sessions.
+    /// Yield or reclaim `/v1/events` WebSocket ownership (used on iOS App so App and Extension
+    /// never compete for WebSockets). Yielding immediately wakes and closes any active App socket.
+    pub(crate) fn set_ws_yielded(&self, yielded: bool) {
+        let prev = self.ws_yielded.swap(yielded, Ordering::AcqRel);
+        if prev != yielded {
+            self.tx.send_modify(|s| {
+                s.ws_yielded = yielded;
+            });
+        }
+    }
+
+    pub(crate) fn is_session_active(&self) -> bool {
+        !self.shutdown.load(Ordering::Acquire)
+            && self.session_active.load(Ordering::Acquire)
+            && !self.ws_yielded.load(Ordering::Acquire)
+    }
+
+    /// Fast atomic check guarding every WebSocket send and upgrade against stale or yielded sessions.
     pub(crate) fn is_session_current(&self, expected_gen: u64) -> bool {
         !self.shutdown.load(Ordering::Acquire)
             && self.session_active.load(Ordering::Acquire)
+            && !self.ws_yielded.load(Ordering::Acquire)
             && self.auth_generation.load(Ordering::Acquire) == expected_gen
     }
 
-    /// Immediately invalidate any active WebSocket session before an auth transition
-    /// (login switch, logout, or revocation) begins.
     pub(crate) fn begin_auth_transition(&self) -> u64 {
         self.session_active.store(false, Ordering::Release);
         let next_gen = self.auth_generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -400,7 +416,6 @@ impl RealtimeControl {
         next_gen
     }
 
-    /// Complete an auth transition, advancing the generation and enabling/disabling the worker.
     pub(crate) fn finish_auth_transition(&self, active: bool) -> u64 {
         let effective = active && !self.shutdown.load(Ordering::Acquire);
         self.session_active.store(effective, Ordering::Release);
@@ -412,10 +427,11 @@ impl RealtimeControl {
         next_gen
     }
 
-    /// Notify an active WebSocket worker that tunnel state or revision changed so it sends
-    /// an immediate heartbeat.
     pub(crate) fn notify_state_changed(&self) {
-        if self.shutdown.load(Ordering::Acquire) || !self.session_active.load(Ordering::Acquire) {
+        if self.shutdown.load(Ordering::Acquire)
+            || !self.session_active.load(Ordering::Acquire)
+            || self.ws_yielded.load(Ordering::Acquire)
+        {
             return;
         }
         self.tx.send_modify(|s| {
@@ -423,7 +439,6 @@ impl RealtimeControl {
         });
     }
 
-    /// Permanently signal shutdown (called from `DingoService::drop`).
     pub(crate) fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.session_active.store(false, Ordering::Release);
@@ -457,8 +472,6 @@ pub(crate) fn spawn_worker(
                 return;
             };
             rt.block_on(worker_main(weak, control, config));
-            // Bound runtime shutdown so a slow libc DNS lookup on an unreachable host never hangs
-            // process or retired-service teardown.
             rt.shutdown_timeout(Duration::from_millis(200));
         });
 }
@@ -471,11 +484,100 @@ pub(crate) fn spawn_worker(
 ) {
 }
 
-enum ConnectOutcome {
+/// Shared low-level authenticated WebSocket connection outcome reused by both `DingoService` and
+/// `crates/dingo-tunnel-control` so TLS, headers, frame bounds, and status classification never drift.
+pub enum WsConnectOutcome {
     Connected(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
     Unauthorized,
     EndpointUnavailable,
     Retryable,
+}
+
+/// Open one authenticated `/v1/events` WebSocket connection enforcing `wss://` (or loopback `ws://`),
+/// `Authorization: Bearer <token>`, shared `User-Agent`, and 64 KiB incoming frame caps.
+pub async fn connect_events_ws_with_timeout(
+    ws_url: &Url,
+    token: &str,
+    tls_config: Option<Arc<ClientConfig>>,
+    connect_timeout: Duration,
+) -> WsConnectOutcome {
+    let connect_fut = async move {
+        let host = match ws_url.host() {
+            Some(Host::Domain(d)) => d.to_owned(),
+            Some(Host::Ipv4(ip)) => ip.to_string(),
+            Some(Host::Ipv6(ip)) => ip.to_string(),
+            None => return WsConnectOutcome::Retryable,
+        };
+        let Some(port) = ws_url.port_or_known_default() else {
+            return WsConnectOutcome::Retryable;
+        };
+
+        let connector = match ws_url.scheme() {
+            "wss" => {
+                let Some(tls) = tls_config else {
+                    return WsConnectOutcome::Retryable;
+                };
+                Connector::Rustls(tls)
+            }
+            "ws" => {
+                let Some(h) = ws_url.host() else {
+                    return WsConnectOutcome::Retryable;
+                };
+                if !is_loopback_host(&h) {
+                    return WsConnectOutcome::Retryable;
+                }
+                Connector::Plain
+            }
+            _ => return WsConnectOutcome::Retryable,
+        };
+
+        let Ok(mut request) = ws_url.as_str().into_client_request() else {
+            return WsConnectOutcome::Retryable;
+        };
+        let Ok(auth_header) = HeaderValue::from_str(&format!("Bearer {token}")) else {
+            return WsConnectOutcome::Retryable;
+        };
+        request
+            .headers_mut()
+            .insert(http::header::AUTHORIZATION, auth_header);
+        request.headers_mut().insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static(crate::user_agent()),
+        );
+
+        let Ok(tcp) = TcpStream::connect((host.as_str(), port)).await else {
+            return WsConnectOutcome::Retryable;
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(MAX_INCOMING_WS_MESSAGE_BYTES);
+        ws_cfg.max_frame_size = Some(MAX_INCOMING_WS_MESSAGE_BYTES);
+
+        match tokio_tungstenite::client_async_tls_with_config(
+            request,
+            tcp,
+            Some(ws_cfg),
+            Some(connector),
+        )
+        .await
+        {
+            Ok((ws, _resp)) => WsConnectOutcome::Connected(Box::new(ws)),
+            Err(WsError::Http(resp)) => match resp.status() {
+                StatusCode::UNAUTHORIZED => WsConnectOutcome::Unauthorized,
+                StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::NOT_IMPLEMENTED => WsConnectOutcome::EndpointUnavailable,
+                _ => WsConnectOutcome::Retryable,
+            },
+            Err(_) => WsConnectOutcome::Retryable,
+        }
+    };
+
+    match tokio::time::timeout(connect_timeout, connect_fut).await {
+        Ok(outcome) => outcome,
+        Err(_) => WsConnectOutcome::Retryable,
+    }
 }
 
 enum SessionExit {
@@ -504,7 +606,6 @@ async fn worker_main(
             return;
         }
 
-        // Wait until a session is active (never call `weak.upgrade()` while signed out or transitioning).
         if !control.is_session_active() {
             backoff_attempt = 0;
             last_connected_gen = None;
@@ -514,7 +615,6 @@ async fn worker_main(
             continue;
         }
 
-        // Briefly upgrade `Weak` to read `(api_url, token, generation)` and immediately drop `Arc`.
         let creds = {
             let Some(svc) = weak.upgrade() else {
                 return;
@@ -535,25 +635,22 @@ async fn worker_main(
             continue;
         }
 
-        // Fresh login / account switch resets backoff and reconnect flag.
         let is_reconnect = last_connected_gen == Some(ws_gen);
         if last_connected_gen.is_some_and(|prev| prev != ws_gen) {
             backoff_attempt = 0;
         }
 
         let Ok(ws_url) = build_events_ws_url(&creds.api_url) else {
-            // Invalid URL cannot succeed on this immutable DingoService; wait for shutdown.
             let _ = wait_until_shutdown(&mut rx, &control).await;
             return;
         };
 
-        // Connect TCP + TLS + WS handshake without holding any `Arc<DingoService>`.
         let connect_res = tokio::select! {
             biased;
             _ = wait_for_session_abort(&mut rx, &control, ws_gen) => {
                 continue;
             }
-            outcome = connect_ws_with_timeout(
+            outcome = connect_events_ws_with_timeout(
                 &ws_url,
                 &creds.token,
                 tls_config.clone(),
@@ -561,11 +658,10 @@ async fn worker_main(
             ) => outcome,
         };
 
-        // Drop token string early once handshake finishes.
         drop(creds);
 
         match connect_res {
-            ConnectOutcome::Connected(mut ws) => {
+            WsConnectOutcome::Connected(mut ws) => {
                 if !control.is_session_current(ws_gen) {
                     close_ws_best_effort(&mut ws).await;
                     continue;
@@ -594,7 +690,8 @@ async fn worker_main(
                         if connected_at.elapsed() >= cfg.stable_reset_duration {
                             backoff_attempt = 0;
                         }
-                        let delay = compute_backoff(backoff_attempt, cfg.backoff_initial, cfg.backoff_max);
+                        let delay =
+                            compute_backoff(backoff_attempt, cfg.backoff_initial, cfg.backoff_max);
                         backoff_attempt = backoff_attempt.saturating_add(1);
                         if sleep_or_abort(&mut rx, &control, ws_gen, delay).await {
                             return;
@@ -602,7 +699,7 @@ async fn worker_main(
                     }
                 }
             }
-            ConnectOutcome::Unauthorized => {
+            WsConnectOutcome::Unauthorized => {
                 if control.is_session_current(ws_gen) {
                     let weak_c = weak.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -613,16 +710,14 @@ async fn worker_main(
                     .await;
                 }
                 backoff_attempt = 0;
-                // Wait for next login or shutdown.
             }
-            ConnectOutcome::EndpointUnavailable => {
-                // Prior 1.2 server without `/v1/events`: stay silent and retry slowly.
+            WsConnectOutcome::EndpointUnavailable => {
                 backoff_attempt = backoff_attempt.saturating_add(1);
                 if sleep_or_abort(&mut rx, &control, ws_gen, cfg.legacy_backoff).await {
                     return;
                 }
             }
-            ConnectOutcome::Retryable => {
+            WsConnectOutcome::Retryable => {
                 let delay = compute_backoff(backoff_attempt, cfg.backoff_initial, cfg.backoff_max);
                 backoff_attempt = backoff_attempt.saturating_add(1);
                 if sleep_or_abort(&mut rx, &control, ws_gen, delay).await {
@@ -633,94 +728,9 @@ async fn worker_main(
     }
 }
 
-async fn connect_ws_with_timeout(
-    ws_url: &Url,
-    token: &str,
-    tls_config: Option<Arc<ClientConfig>>,
-    connect_timeout: Duration,
-) -> ConnectOutcome {
-    let connect_fut = async move {
-        let host = match ws_url.host() {
-            Some(Host::Domain(d)) => d.to_owned(),
-            Some(Host::Ipv4(ip)) => ip.to_string(),
-            Some(Host::Ipv6(ip)) => ip.to_string(),
-            None => return ConnectOutcome::Retryable,
-        };
-        let Some(port) = ws_url.port_or_known_default() else {
-            return ConnectOutcome::Retryable;
-        };
-
-        let connector = match ws_url.scheme() {
-            "wss" => {
-                let Some(tls) = tls_config else {
-                    return ConnectOutcome::Retryable;
-                };
-                Connector::Rustls(tls)
-            }
-            "ws" => {
-                let Some(h) = ws_url.host() else {
-                    return ConnectOutcome::Retryable;
-                };
-                if !is_loopback_host(&h) {
-                    return ConnectOutcome::Retryable;
-                }
-                Connector::Plain
-            }
-            _ => return ConnectOutcome::Retryable,
-        };
-
-        let Ok(mut request) = ws_url.as_str().into_client_request() else {
-            return ConnectOutcome::Retryable;
-        };
-        let Ok(auth_header) = HeaderValue::from_str(&format!("Bearer {token}")) else {
-            return ConnectOutcome::Retryable;
-        };
-        request
-            .headers_mut()
-            .insert(http::header::AUTHORIZATION, auth_header);
-        request.headers_mut().insert(
-            http::header::USER_AGENT,
-            HeaderValue::from_static(crate::user_agent()),
-        );
-
-        let Ok(tcp) = TcpStream::connect((host.as_str(), port)).await else {
-            return ConnectOutcome::Retryable;
-        };
-        let _ = tcp.set_nodelay(true);
-
-        let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.max_message_size = Some(MAX_INCOMING_WS_MESSAGE_BYTES);
-        ws_cfg.max_frame_size = Some(MAX_INCOMING_WS_MESSAGE_BYTES);
-
-        match tokio_tungstenite::client_async_tls_with_config(
-            request,
-            tcp,
-            Some(ws_cfg),
-            Some(connector),
-        )
-        .await
-        {
-            Ok((ws, _resp)) => ConnectOutcome::Connected(Box::new(ws)),
-            Err(WsError::Http(resp)) => match resp.status() {
-                StatusCode::UNAUTHORIZED => ConnectOutcome::Unauthorized,
-                StatusCode::NOT_FOUND
-                | StatusCode::METHOD_NOT_ALLOWED
-                | StatusCode::NOT_IMPLEMENTED => ConnectOutcome::EndpointUnavailable,
-                _ => ConnectOutcome::Retryable,
-            },
-            Err(_) => ConnectOutcome::Retryable,
-        }
-    };
-
-    match tokio::time::timeout(connect_timeout, connect_fut).await {
-        Ok(outcome) => outcome,
-        Err(_) => ConnectOutcome::Retryable,
-    }
-}
-
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 
-async fn send_ws_text(
+pub async fn send_ws_text(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     text: String,
     timeout: Duration,
@@ -731,7 +741,7 @@ async fn send_ws_text(
     )
 }
 
-async fn send_ws_ping(
+pub async fn send_ws_ping(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     timeout: Duration,
 ) -> bool {
@@ -741,14 +751,14 @@ async fn send_ws_ping(
     )
 }
 
-async fn flush_ws(
+pub async fn flush_ws(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     timeout: Duration,
 ) -> bool {
     matches!(tokio::time::timeout(timeout, ws.flush()).await, Ok(Ok(())))
 }
 
-async fn close_ws_best_effort(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) {
+pub async fn close_ws_best_effort(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) {
     let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
 }
 
@@ -761,14 +771,13 @@ async fn run_connected_session(
     is_reconnect: bool,
     cfg: &RealtimeConfig,
 ) -> SessionExit {
-    // Synchronize receiver to current signal state so we only wake on subsequent changes.
     {
         let sig = *rx.borrow_and_update();
         if sig.shutdown {
             close_ws_best_effort(ws).await;
             return SessionExit::Shutdown;
         }
-        if !sig.session_active || sig.auth_generation != ws_gen {
+        if !sig.session_active || sig.ws_yielded || sig.auth_generation != ws_gen {
             close_ws_best_effort(ws).await;
             return SessionExit::SessionChanged;
         }
@@ -776,7 +785,6 @@ async fn run_connected_session(
 
     let write_timeout = cfg.connect_timeout;
 
-    // 1. Send immediate initial heartbeat on connect (carrying optional cached deviceInfo).
     let initial_device_info = resolve_initial_device_info(cfg).await;
     if let Some((hb_json, _state)) =
         collect_heartbeat_json(weak, control, ws_gen, initial_device_info)
@@ -797,7 +805,6 @@ async fn run_connected_session(
         };
     }
 
-    // 2. Reconcile current revision on reconnect (or initial startup connect before first sync).
     let mut config_task: Option<JoinHandle<ConfigSyncOutcome>> = None;
     let mut pending_config_revision: Option<u64> = None;
 
@@ -835,6 +842,16 @@ async fn run_connected_session(
     );
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let yields_ws = weak
+        .upgrade()
+        .is_some_and(|svc| svc.yields_ws_to_extension());
+    let lease_poll_period = Duration::from_secs(1).min(cfg.heartbeat_interval.max(Duration::from_millis(25)));
+    let mut lease_poll_interval = tokio::time::interval_at(
+        (Instant::now() + lease_poll_period).into(),
+        lease_poll_period,
+    );
+    lease_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     let heartbeat_refresh_age = cfg.heartbeat_interval / 2;
     let watch_refresh_age = (cfg.watch_interval * 3) / 4;
 
@@ -861,11 +878,10 @@ async fn run_connected_session(
                     close_ws_best_effort(ws).await;
                     return SessionExit::Shutdown;
                 }
-                if !sig.session_active || sig.auth_generation != ws_gen {
+                if !sig.session_active || sig.ws_yielded || sig.auth_generation != ws_gen {
                     close_ws_best_effort(ws).await;
                     return SessionExit::SessionChanged;
                 }
-                // State/revision changed within the same active session -> send immediate heartbeat.
                 if let Some((hb_json, state)) = collect_heartbeat_json(weak, control, ws_gen, None) {
                     if !control.is_session_current(ws_gen) {
                         close_ws_best_effort(ws).await;
@@ -927,6 +943,14 @@ async fn run_connected_session(
                                 }
                             }
                             Some(ServerEvent::Watch { enabled }) => {
+                                let allowed = weak
+                                    .upgrade()
+                                    .is_some_and(|svc| svc.allows_live_watch_flows());
+                                if !allowed {
+                                    watch_enabled = false;
+                                    send_connections_after_refresh = false;
+                                    continue;
+                                }
                                 let turned_on = enabled && !watch_enabled;
                                 watch_enabled = enabled;
                                 if turned_on {
@@ -944,15 +968,12 @@ async fn run_connected_session(
                                     send_connections_after_refresh = false;
                                 }
                             }
-                            None => {
-                                // Safely ignore unknown/malformed frames (no arbitrary commands).
-                            }
+                            None => {}
                         }
                     }
                     Some(Ok(Message::Ping(_))) => {
                         last_rx_at = Instant::now();
                         awaiting_pong_since = None;
-                        // Tungstenite automatically queued the matching Pong; flush it now.
                         if !flush_ws(ws, write_timeout).await {
                             return SessionExit::Disconnected;
                         }
@@ -1100,7 +1121,18 @@ async fn run_connected_session(
                 }
             }
 
+            _ = lease_poll_interval.tick(), if yields_ws => {
+                if weak.upgrade().is_some_and(|svc| svc.should_yield_ws_now()) {
+                    close_ws_best_effort(ws).await;
+                    return SessionExit::SessionChanged;
+                }
+            }
+
             _ = heartbeat_interval.tick() => {
+                if yields_ws && weak.upgrade().is_some_and(|svc| svc.should_yield_ws_now()) {
+                    close_ws_best_effort(ws).await;
+                    return SessionExit::SessionChanged;
+                }
                 if !control.is_session_current(ws_gen) {
                     close_ws_best_effort(ws).await;
                     return SessionExit::SessionChanged;
@@ -1192,7 +1224,7 @@ fn host_observation_stale(weak: &Weak<DingoService>, ws_gen: u64, max_age: Durat
     svc.realtime_host_stale(ws_gen, max_age)
 }
 
-async fn resolve_initial_device_info(cfg: &RealtimeConfig) -> Option<DeviceInfo> {
+pub async fn resolve_initial_device_info(cfg: &RealtimeConfig) -> Option<DeviceInfo> {
     if let Some(override_info) = &cfg.device_info_override {
         return override_info.clone().and_then(DeviceInfo::sanitize);
     }
@@ -1248,7 +1280,6 @@ fn collect_connections_json(
     Some(json)
 }
 
-/// Wait until `session_active` becomes true or shutdown occurs. Returns `true` on shutdown.
 async fn wait_until_active_or_shutdown(
     rx: &mut watch::Receiver<SignalState>,
     control: &RealtimeControl,
@@ -1267,7 +1298,7 @@ async fn wait_until_active_or_shutdown(
         if sig.shutdown {
             return true;
         }
-        if sig.session_active {
+        if sig.session_active && !sig.ws_yielded {
             return false;
         }
     }
@@ -1316,14 +1347,12 @@ async fn wait_for_session_abort(
             return;
         }
         let sig = *rx.borrow_and_update();
-        if sig.shutdown || !sig.session_active || sig.auth_generation != ws_gen {
+        if sig.shutdown || !sig.session_active || sig.ws_yielded || sig.auth_generation != ws_gen {
             return;
         }
     }
 }
 
-/// Sleep for `delay`, waking early if shutdown or session change occurs.
-/// Returns `true` if shutdown was signaled.
 async fn sleep_or_abort(
     rx: &mut watch::Receiver<SignalState>,
     control: &RealtimeControl,
@@ -1349,7 +1378,6 @@ pub fn compute_backoff(attempt: u32, initial: Duration, max: Duration) -> Durati
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
-    // Jitter factor in [0.80, 1.20], clamped to [1, max_ms].
     let pct = 80 + (nanos % 41);
     let jittered = base_ms.saturating_mul(pct) / 100;
     Duration::from_millis(jittered.clamp(1, max_ms))

@@ -1,17 +1,22 @@
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
+use crate::config::{decode_public_key, normalize_discovery_url};
 use crate::types::{
     ApiErrorBody, ConfigApiResponse, DeviceInfo, DiagnosticConnection, DiagnosticsApiRequest,
-    LoginApiRequest, LoginApiResponse, TrafficReport,
+    DiscoveredService, LoginApiRequest, LoginApiResponse, TrafficReport,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_RESPONSE_BODY_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_DISCOVERY_BODY_BYTES: u64 = 16 * 1024;
 
 /// Errors returned by the control-plane HTTP client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +77,20 @@ pub trait ControlApi: Send + Sync {
     fn logout(&self, api_url: &str, token: &str) -> Result<(), ApiError>;
 }
 
+/// Abstract unauthenticated pre-trust service discovery client (`GET /v1/service`).
+///
+/// Always operates without bearer tokens, passwords, or cookies so no credentials are ever sent
+/// prior to explicit user trust confirmation.
+pub trait ServiceDiscovery: Send + Sync {
+    fn discover_service(&self, raw_url: &str) -> Result<DiscoveredService, ApiError>;
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ServiceApiResponse {
+    public_key: String,
+}
+
 /// Real HTTPS/loopback-HTTP control-plane client backed by `ureq` + `rustls-platform-verifier`.
 ///
 /// Explicitly disables redirects and proxy leakage for security, enforces timeouts, and never logs
@@ -85,25 +104,49 @@ pub struct UreqApiClient {
 
 impl UreqApiClient {
     pub fn new() -> Self {
-        Self::new_inner(None)
+        Self::new_inner(None, RootCerts::PlatformVerifier, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
     }
 
     /// Construct a client with an explicit `deviceInfo` payload (sanitized) for automated tests.
     pub fn with_device_info(device_info: Option<DeviceInfo>) -> Self {
-        Self::new_inner(Some(device_info.and_then(DeviceInfo::sanitize)))
+        Self::new_inner(
+            Some(device_info.and_then(DeviceInfo::sanitize)),
+            RootCerts::PlatformVerifier,
+            CONNECT_TIMEOUT,
+            REQUEST_TIMEOUT,
+        )
     }
 
-    fn new_inner(device_info_override: Option<Option<DeviceInfo>>) -> Self {
-        let tls = TlsConfig::builder()
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
+    /// Construct a client with custom bounded timeouts (e.g. short shutdown flush inside iOS
+    /// Packet Tunnel Extension).
+    pub fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
+        Self::new_inner(
+            None,
+            RootCerts::PlatformVerifier,
+            connect_timeout,
+            request_timeout,
+        )
+    }
+
+    /// Construct a client trusting explicit root certificates (for local HTTPS integration tests).
+    pub fn with_root_certs(root_certs: RootCerts) -> Self {
+        Self::new_inner(None, root_certs, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+    }
+
+    fn new_inner(
+        device_info_override: Option<Option<DeviceInfo>>,
+        root_certs: RootCerts,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
+        let tls = TlsConfig::builder().root_certs(root_certs).build();
 
         let config = Agent::config_builder()
             .tls_config(tls)
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(REQUEST_TIMEOUT))
+            .timeout_connect(Some(connect_timeout))
+            .timeout_global(Some(request_timeout))
             .user_agent(crate::user_agent())
             .build();
 
@@ -138,15 +181,22 @@ impl UreqApiClient {
         }
     }
 
-    fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Result<(u16, String), ApiError> {
+    fn read_body_limited(
+        mut response: ureq::http::Response<ureq::Body>,
+        limit: u64,
+    ) -> Result<(u16, String), ApiError> {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
             .with_config()
-            .limit(MAX_RESPONSE_BODY_BYTES)
+            .limit(limit)
             .read_to_string()
             .map_err(|e| ApiError::Network(format!("Failed to read server response: {e}")))?;
         Ok((status, body))
+    }
+
+    fn read_body(response: ureq::http::Response<ureq::Body>) -> Result<(u16, String), ApiError> {
+        Self::read_body_limited(response, MAX_RESPONSE_BODY_BYTES)
     }
 
     fn handle_json_response<T: DeserializeOwned>(
@@ -194,6 +244,39 @@ impl UreqApiClient {
 impl Default for UreqApiClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl ServiceDiscovery for UreqApiClient {
+    fn discover_service(&self, raw_url: &str) -> Result<DiscoveredService, ApiError> {
+        let normalized_url = normalize_discovery_url(raw_url).map_err(ApiError::Protocol)?;
+        let url = Self::endpoint(&normalized_url, "/v1/service");
+        let resp = self
+            .agent
+            .get(&url)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(Self::map_transport_err)?;
+        let (status, body) = Self::read_body_limited(resp, MAX_DISCOVERY_BODY_BYTES)?;
+        if (300..400).contains(&status) {
+            return Err(ApiError::Protocol(
+                "Service discovery endpoint returned an unexpected redirect.".to_owned(),
+            ));
+        }
+        if !(200..300).contains(&status) {
+            return Err(ApiError::HttpStatus {
+                status,
+                message: Self::extract_error_message(&body, status),
+            });
+        }
+        let parsed: ServiceApiResponse = serde_json::from_str(&body).map_err(|e| {
+            ApiError::Protocol(format!("Invalid service discovery response from server: {e}"))
+        })?;
+        let key_bytes = decode_public_key(&parsed.public_key).map_err(ApiError::Protocol)?;
+        Ok(DiscoveredService {
+            url: normalized_url,
+            key: STANDARD.encode(key_bytes),
+        })
     }
 }
 

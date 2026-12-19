@@ -272,7 +272,7 @@ enum FlowSessionState {
 /// Bounded in-memory local TCP flow history tracker.
 ///
 /// Merges cumulative per-connection counters by stable UUID from `HostResponse.flows`,
-/// reconciles live (`endedAt == 0`) → closed (`endedAt > 0`) transitions without double counting,
+/// reconciles live (`endedAt == 0`) -> closed (`endedAt > 0`) transitions without double counting,
 /// compacts older closed rows into `(minute, domain, rule, policy, outbound)` groups when needed
 /// to stay within `MAX_SNAPSHOT_FLOWS`, and signals `partial` on engine sampling or native truncation.
 ///
@@ -320,13 +320,6 @@ impl FlowTracker {
     }
 
     /// Track connected tunnel session boundaries by lifecycle and `connected_at`.
-    ///
-    /// Clears prior session flows, deduplication state (`compacted_ids`), and `partial` flags
-    /// whenever a genuinely new tunnel session starts (after a prior session disconnected, or when
-    /// `connected_at` changes to a new non-zero timestamp). Preserves state across config reloads
-    /// or transient status query errors belonging to the same tunnel session.
-    ///
-    /// Returns `true` if a new tunnel session started and previous flow state was cleared.
     pub fn observe_connected_session(&mut self, connected_at: Option<u64>) -> bool {
         let normalized = connected_at.filter(|&ts| ts > 0);
         match self.session_state {
@@ -394,8 +387,8 @@ impl FlowTracker {
         self.engine_partial || self.active_truncated
     }
 
-    /// Finalize all currently tracked active flows as closed (e.g. on disconnect or new session)
-    /// while retaining closed flows for the signed-in account's local history view.
+    /// Finalize all currently tracked active flows as closed while retaining closed flows for the
+    /// signed-in account's local history view.
     pub fn finalize_active(&mut self, now_ms: u64) {
         self.active_tcp = 0;
         if self.active.is_empty() {
@@ -436,7 +429,6 @@ impl FlowTracker {
             };
             if row.is_active() {
                 active_rows_in_poll = active_rows_in_poll.saturating_add(1);
-                // Ignore stale active update if this UUID was already closed or compacted.
                 if self.closed.contains_key(&row.id) || self.compacted_ids.contains(&row.id) {
                     continue;
                 }
@@ -453,7 +445,6 @@ impl FlowTracker {
                     self.active.insert(id, row);
                 }
             } else {
-                // Closed flow: promote out of `active` if previously live, then merge into `closed`.
                 if self.compacted_ids.contains(&row.id) {
                     self.active.remove(&row.id);
                     self.active_last_poll.remove(&row.id);
@@ -471,9 +462,7 @@ impl FlowTracker {
             }
         }
 
-        // Reconcile previously-active flows that disappeared from this poll.
         if !engine_partial {
-            // Engine sent an un-truncated active set: any active ID absent from this poll has closed.
             let missing: Vec<String> = self
                 .active
                 .keys()
@@ -493,8 +482,6 @@ impl FlowTracker {
         } else if reported_active_tcp == 0 && active_rows_in_poll == 0 {
             self.finalize_active(now_ms);
         } else {
-            // Under engine sampling, keep unseen active rows up to the reported active cap,
-            // closing the oldest-unseen excess so stale connections don't linger indefinitely.
             let cap = (reported_active_tcp as usize)
                 .max(active_rows_in_poll as usize)
                 .min(MAX_SNAPSHOT_FLOWS);
@@ -538,13 +525,7 @@ impl FlowTracker {
         }
     }
 
-    /// Enforce `active.len() + closed.len() + grouped.len() <= MAX_SNAPSHOT_FLOWS`.
-    ///
-    /// First compacts older individual closed rows into per-minute tuple groups (preserving
-    /// all byte totals and connection counts); if still over budget, evicts oldest grouped rows
-    /// (or oldest active rows if active alone exceeds cap) and marks `truncated = true`.
     fn enforce_bounds(&mut self) {
-        // Stage 0: if active alone exceeds MAX_SNAPSHOT_FLOWS, drop oldest active rows & mark truncated.
         if self.active.len() > MAX_SNAPSHOT_FLOWS {
             let mut by_age: Vec<(String, u64)> = self
                 .active
@@ -566,19 +547,17 @@ impl FlowTracker {
             return;
         }
 
-        // Stage 1: compact oldest individual closed rows into grouped buckets until within budget
-        // (or until no individual closed rows remain).
         if !self.closed.is_empty() {
             let mut closed_by_age: Vec<(String, u64)> = self
                 .closed
                 .iter()
                 .map(|(id, r)| (id.clone(), r.recency_ts()))
                 .collect();
-            // Oldest first so newest individual connections stay ungrouped.
             closed_by_age.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
             for (id, _) in closed_by_age {
-                if self.active.len() + self.closed.len() + self.grouped.len() <= MAX_SNAPSHOT_FLOWS {
+                if self.active.len() + self.closed.len() + self.grouped.len() <= MAX_SNAPSHOT_FLOWS
+                {
                     break;
                 }
                 if let Some(row) = self.closed.remove(&id) {
@@ -594,7 +573,6 @@ impl FlowTracker {
                         group.uploaded = group.uploaded.saturating_add(row.uploaded);
                         group.downloaded = group.downloaded.saturating_add(row.downloaded);
                         group.count = group.count.saturating_add(row.count.max(1));
-                        // Do not fabricate an averaged latency across grouped connections.
                         group.latency_ms = None;
                     } else {
                         let group_id = key.stable_id();
@@ -622,8 +600,6 @@ impl FlowTracker {
             }
         }
 
-        // Stage 2: if still over MAX_SNAPSHOT_FLOWS, drop oldest grouped rows (keeping recent timestamps)
-        // and mark `truncated = true`.
         let total = self.active.len() + self.closed.len() + self.grouped.len();
         if total > MAX_SNAPSHOT_FLOWS {
             let excess = total - MAX_SNAPSHOT_FLOWS;
@@ -666,9 +642,8 @@ impl FlowTracker {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let mut out = Vec::with_capacity(
-            (active_rows.len() + closed_rows.len()).min(MAX_SNAPSHOT_FLOWS),
-        );
+        let mut out =
+            Vec::with_capacity((active_rows.len() + closed_rows.len()).min(MAX_SNAPSHOT_FLOWS));
         out.extend(active_rows);
         out.extend(closed_rows);
         out.truncate(MAX_SNAPSHOT_FLOWS);
@@ -683,12 +658,14 @@ fn merge_flow_in_place(existing: &mut FlowRow, incoming: &FlowRow, closed: bool)
         existing.started_at = incoming.started_at;
     }
     if closed {
-        let best_end = existing.ended_at.max(incoming.ended_at).max(existing.started_at);
+        let best_end = existing
+            .ended_at
+            .max(incoming.ended_at)
+            .max(existing.started_at);
         existing.ended_at = best_end.max(1);
     } else {
         existing.ended_at = 0;
     }
-    // Engine counters are cumulative per connection UUID: monotonic max prevents double counting.
     existing.uploaded = existing.uploaded.max(incoming.uploaded);
     existing.downloaded = existing.downloaded.max(incoming.downloaded);
     if !incoming.domain.is_empty() {

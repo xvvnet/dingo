@@ -4,6 +4,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::Digest as _;
 use url::{Host, Url};
 
+use crate::storage::PinSource;
 use crate::types::{ConfigApiResponse, VerifiedConfig};
 
 /// Canonical signing payload prefix specified by the Dingo wire contract.
@@ -100,6 +101,57 @@ impl OperatorConfigState {
     }
 }
 
+/// Decision produced when comparing a newly discovered `(url, public_key)` against an existing
+/// pinned server configuration. Enforces explicit first-trust and prevents silent overwrite of
+/// existing (especially manual/link) pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinDecision {
+    /// Exact `(url, public_key)` is already pinned and trusted.
+    AlreadyTrusted,
+    /// No pin exists yet for this server URL; user must explicitly confirm trust before sending
+    /// credentials.
+    RequiresFirstTrust { url: String, public_key: String },
+    /// A pin already exists for the same server URL with a DIFFERENT public key. Never overwrite
+    /// automatically; require explicit user confirmation of the key change.
+    KeyMismatch {
+        url: String,
+        pinned_key: String,
+        pinned_source: PinSource,
+        discovered_key: String,
+    },
+}
+
+/// Evaluate how a discovered `(url, key)` relates to the currently pinned operator configuration.
+///
+/// Both URLs and keys are validated/canonicalized before comparison so formatting differences
+/// (uppercase host, default `:443`, surrounding whitespace) never cause false mismatches.
+pub fn evaluate_pin_decision(
+    current: Option<(&OperatorConfig, PinSource)>,
+    discovered_url: &str,
+    discovered_key_b64: &str,
+) -> Result<PinDecision, String> {
+    let discovered = parse_operator_pair(discovered_url, discovered_key_b64)?;
+    let discovered_key = discovered.config_key_b64();
+    match current {
+        Some((pinned, source)) if pinned.api_url == discovered.api_url => {
+            if pinned.config_key == discovered.config_key {
+                Ok(PinDecision::AlreadyTrusted)
+            } else {
+                Ok(PinDecision::KeyMismatch {
+                    url: discovered.api_url,
+                    pinned_key: pinned.config_key_b64(),
+                    pinned_source: source,
+                    discovered_key,
+                })
+            }
+        }
+        _ => Ok(PinDecision::RequiresFirstTrust {
+            url: discovered.api_url,
+            public_key: discovered_key,
+        }),
+    }
+}
+
 /// Parse and validate the operator default pair from runtime env vars with compile-time env
 /// fallbacks. Runtime and build-time values are resolved strictly as pairs so a partial runtime
 /// env setting never silently mixes with a compile-time default.
@@ -120,16 +172,32 @@ pub fn resolve_default_operator_config(
     parse_operator_config(b_url, b_key)
 }
 
-/// Parse and validate operator configuration from runtime env vars with compile-time env fallbacks.
+/// Parse and validate operator configuration defaults for the current platform.
+///
+/// - On desktop (`macos`, `windows`, `linux`): runtime `DINGO_API_URL`/`DINGO_CONFIG_KEY` env vars
+///   with compile-time `option_env!` pair fallback.
+/// - On iOS (`target_os = "ios"`): **never** reads compile-time desktop defaults; reads embedded
+///   configuration ONLY from main bundle `Info.plist` keys `DingoServerURL` / `DingoServerKey`
+///   (which are populated exclusively when `DINGO_IOS_EMBED_SERVER=true`).
 pub fn resolve_operator_config() -> OperatorConfigState {
-    let runtime_url = std::env::var("DINGO_API_URL").ok();
-    let runtime_key = std::env::var("DINGO_CONFIG_KEY").ok();
-    resolve_default_operator_config(
-        runtime_url.as_deref(),
-        runtime_key.as_deref(),
-        option_env!("DINGO_API_URL"),
-        option_env!("DINGO_CONFIG_KEY"),
-    )
+    #[cfg(target_os = "ios")]
+    {
+        let plist_url = crate::apple_bundle::main_bundle_info_string("DingoServerURL");
+        let plist_key = crate::apple_bundle::main_bundle_info_string("DingoServerKey");
+        resolve_default_operator_config(plist_url.as_deref(), plist_key.as_deref(), None, None)
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let runtime_url = std::env::var("DINGO_API_URL").ok();
+        let runtime_key = std::env::var("DINGO_CONFIG_KEY").ok();
+        resolve_default_operator_config(
+            runtime_url.as_deref(),
+            runtime_key.as_deref(),
+            option_env!("DINGO_API_URL"),
+            option_env!("DINGO_CONFIG_KEY"),
+        )
+    }
 }
 
 /// Validate a required `(url, public_key)` pair, rejecting empty values, invalid URLs,
@@ -192,6 +260,38 @@ pub fn parse_operator_config(
         api_url: normalized_url,
         config_key: key_bytes,
     })
+}
+
+/// Normalize a user-supplied server URL for unauthenticated service discovery (`GET /v1/service`).
+///
+/// Accepts optional trailing slash(es) on the path (stripping them before running the full
+/// `validate_api_url` checks), while strictly enforcing HTTPS (or loopback HTTP), no credentials,
+/// no query parameters or fragments, no control characters, and max length bounds.
+pub fn normalize_discovery_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("DINGO_API_URL cannot be empty.".to_owned());
+    }
+    if trimmed.len() > MAX_API_URL_BYTES {
+        return Err("DINGO_API_URL exceeds the maximum allowed length.".to_owned());
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err("DINGO_API_URL must not contain control characters.".to_owned());
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("DINGO_API_URL must not contain query parameters or fragments.".to_owned());
+    }
+    let without_trailing = match trimmed.split_once("://") {
+        Some((scheme, rest)) => {
+            let clean_rest = rest.trim_end_matches('/');
+            if clean_rest.is_empty() {
+                return Err("DINGO_API_URL must specify a host.".to_owned());
+            }
+            format!("{scheme}://{clean_rest}")
+        }
+        None => trimmed.to_owned(),
+    };
+    validate_api_url(&without_trailing)
 }
 
 /// Validate `DINGO_API_URL`: must be `https://`, except `http://` is permitted for loopback hosts

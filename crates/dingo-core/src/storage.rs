@@ -12,10 +12,41 @@ use crate::config::{OperatorConfigState, sha256};
 use crate::types::{Hour, TrafficReport, VerifiedConfig};
 
 const DEFAULT_BUNDLE_ID: &str = "net.xvv.dingo";
+const DEFAULT_IOS_BUNDLE_ID: &str = "net.xvv.dingo.ios";
 const TOKEN_KEY: &str = "device-token";
 const CONFIG_KEY: &str = "verified-config";
 const OPERATOR_OVERRIDE_VERSION: u32 = 1;
 const MAX_OPERATOR_OVERRIDE_BYTES: u64 = 8 * 1024;
+const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HOURS_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_IOS_KEYCHAIN_ITEM_BYTES: usize = 8 * 1024 * 1024;
+
+/// How an explicit server override pin was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinSource {
+    /// Typed manually by the user or imported via a legacy override file without `pinnedBy`.
+    #[default]
+    Manual,
+    /// Imported from an explicit `dingo://setup?...` link or QR code.
+    Link,
+    /// Discovered via `GET /v1/service` and explicitly confirmed by the user on first trust.
+    Discovered,
+}
+
+impl PinSource {
+    pub fn parse_optional(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("link") => Self::Link,
+            Some("discovered") => Self::Discovered,
+            _ => Self::Manual,
+        }
+    }
+
+    pub fn is_manual(&self) -> bool {
+        matches!(self, Self::Manual)
+    }
+}
 
 /// Isolation boundary for persisted state and credentials: scoped by both app bundle ID
 /// and operator identity (`DINGO_API_URL` + raw 32-byte Ed25519 public key).
@@ -31,7 +62,7 @@ impl StorageScope {
         let raw_bundle = bundle_id.into();
         let trimmed = raw_bundle.trim();
         let bundle_id = if trimmed.is_empty() {
-            DEFAULT_BUNDLE_ID.to_owned()
+            default_bundle_id_for_target().to_owned()
         } else {
             trimmed.to_owned()
         };
@@ -41,8 +72,7 @@ impl StorageScope {
         }
     }
 
-    /// Build a scope using the current process's bundle ID (from `DINGO_BUNDLE_ID` env override,
-    /// macOS `CFBundleIdentifier`, or default `net.xvv.dingo`) and operator configuration.
+    /// Build a scope using the current process's canonical app bundle ID and operator configuration.
     pub fn current(operator: &OperatorConfigState) -> Self {
         Self::new(resolve_bundle_id(), operator)
     }
@@ -55,7 +85,7 @@ impl StorageScope {
         self.operator_fingerprint.as_deref()
     }
 
-    fn scope_tag(&self) -> &str {
+    pub fn scope_tag(&self) -> &str {
         self.operator_fingerprint
             .as_deref()
             .unwrap_or("unconfigured")
@@ -85,26 +115,73 @@ impl StorageScope {
     }
 }
 
-/// Resolve the current application bundle identifier (`DINGO_BUNDLE_ID` env override,
-/// macOS main bundle `CFBundleIdentifier`, or default `net.xvv.dingo`).
+fn default_bundle_id_for_target() -> &'static str {
+    if cfg!(target_os = "ios") {
+        DEFAULT_IOS_BUNDLE_ID
+    } else {
+        DEFAULT_BUNDLE_ID
+    }
+}
+
+/// Normalize an iOS bundle identifier so both the containing App (`net.xvv.dingo.ios`) and the
+/// Packet Tunnel Extension (`net.xvv.dingo.ios.tunnel`) derive the exact same canonical shared app
+/// bundle identifier for `StorageScope`, Keychain service names, and App Group filenames.
+pub fn normalize_ios_app_bundle_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_IOS_BUNDLE_ID.to_owned();
+    }
+    if let Some(stripped) = trimmed.strip_suffix(".tunnel")
+        && !stripped.is_empty()
+    {
+        return stripped.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Resolve the current application bundle identifier:
+/// - `DINGO_BUNDLE_ID` env override
+/// - On iOS: Info.plist `DingoAppBundleIdentifier` -> `CFBundleIdentifier` (stripping `.tunnel`)
+///   -> default `net.xvv.dingo.ios`
+/// - On macOS: main bundle `CFBundleIdentifier` -> default `net.xvv.dingo`
+/// - On Windows/other: default `net.xvv.dingo`
 pub fn resolve_bundle_id() -> String {
     if let Ok(override_id) = std::env::var("DINGO_BUNDLE_ID") {
         let trimmed = override_id.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_owned();
+            return if cfg!(target_os = "ios") {
+                normalize_ios_app_bundle_id(trimmed)
+            } else {
+                trimmed.to_owned()
+            };
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(explicit) =
+            crate::apple_bundle::main_bundle_info_string("DingoAppBundleIdentifier")
+        {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return normalize_ios_app_bundle_id(trimmed);
+            }
+        }
+        if let Some(id) = apple_main_bundle_id() {
+            return normalize_ios_app_bundle_id(&id);
         }
     }
 
     #[cfg(target_os = "macos")]
-    if let Some(id) = macos_main_bundle_id() {
+    if let Some(id) = apple_main_bundle_id() {
         return id;
     }
 
-    DEFAULT_BUNDLE_ID.to_owned()
+    default_bundle_id_for_target().to_owned()
 }
 
-#[cfg(target_os = "macos")]
-fn macos_main_bundle_id() -> Option<String> {
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn apple_main_bundle_id() -> Option<String> {
     use std::ffi::{CStr, c_char, c_void};
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -150,6 +227,36 @@ fn macos_main_bundle_id() -> Option<String> {
         } else {
             Some(s.to_owned())
         }
+    }
+}
+
+/// Resolve the shared iOS App Group directory (`<container>/dingo`) via the C ABI symbol
+/// `dingo_ios_app_group_dir()` provided by `platform/ios/Shared/DingoSharedKeychain.m`.
+#[cfg(target_os = "ios")]
+pub fn ios_app_group_data_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+
+    unsafe extern "C" {
+        fn dingo_ios_app_group_dir() -> *mut libc::c_char;
+        fn dingo_host_free(ptr: *mut libc::c_char);
+    }
+
+    // SAFETY: `dingo_ios_app_group_dir` returns NULL or a heap-allocated NUL-terminated UTF-8
+    // C string owned by the caller and freed via `dingo_host_free`.
+    let raw = unsafe { dingo_ios_app_group_dir() };
+    if raw.is_null() {
+        return None;
+    }
+    let path_str = unsafe {
+        let s = CStr::from_ptr(raw).to_string_lossy().into_owned();
+        dingo_host_free(raw);
+        s
+    };
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed).join("dingo"))
     }
 }
 
@@ -209,8 +316,8 @@ pub struct PersistedState {
     pub device_id: String,
     pub account: Option<String>,
     pub reporting: bool,
-    /// Automatically enabled for newly signed-in managed accounts; defaults to `false` so
-    /// legacy stored sessions preserve their prior opt-out state.
+    /// Automatically enabled for newly signed-in managed desktop accounts; defaults to `false` on
+    /// iOS and for legacy stored sessions.
     #[serde(default)]
     pub diagnostics_auto: bool,
     pub min_revision: u64,
@@ -291,16 +398,24 @@ impl FileStateStore {
             .join(format!("hours-{}.json", account_hours_fingerprint(account)))
     }
 
-    /// Resolve the base app data directory, preferring `DINGO_DATA_DIR`, then an engine-thread
-    /// `nsh_data_dir` captured before offloading work, then platform data dir + bundle ID.
+    /// Resolve the base app data directory:
+    /// - `DINGO_DATA_DIR` env override (tests/isolation)
+    /// - On iOS: App Group shared container (`<group.net.xvv.dingo.ios>/dingo`) so both the App
+    ///   and the Tunnel Extension share atomic non-secret metadata
+    /// - Otherwise `nsh_data_dir` captured on the engine thread, then platform data dir + bundle ID
     ///
     /// On Windows, uses `%LOCALAPPDATA%` (`dirs::data_local_dir`) rather than roaming `%APPDATA%`
     /// so machine-bound device IDs and DPAPI-protected secrets stay local to the user profile.
     pub fn default_app_dir_with_nsh(nsh_data_dir: Option<PathBuf>) -> PathBuf {
         let override_dir = std::env::var("DINGO_DATA_DIR").ok();
+        #[cfg(target_os = "ios")]
+        let ios_group_dir = ios_app_group_data_dir();
+        #[cfg(not(target_os = "ios"))]
+        let ios_group_dir: Option<PathBuf> = None;
+
         resolve_app_dir(
             override_dir.as_deref(),
-            nsh_data_dir,
+            ios_group_dir.or(nsh_data_dir),
             dirs::data_local_dir(),
             dirs::data_dir(),
             &resolve_bundle_id(),
@@ -309,23 +424,23 @@ impl FileStateStore {
     }
 
     pub fn default_app_dir() -> PathBuf {
-        Self::default_app_dir_with_nsh(nsh_core::data_dir())
+        Self::default_app_dir_with_nsh(None)
     }
 }
 
 impl StateStore for FileStateStore {
     fn load(&self) -> Result<PersistedState, String> {
-        if !self.path.exists() {
+        let Some(raw_bytes) = read_bounded_regular_file(&self.path, MAX_STATE_FILE_BYTES)? else {
             let state = PersistedState::default();
             // Best-effort persist newly minted deviceId so it stays stable across restarts.
             let _ = self.save(&state);
             return Ok(state);
-        }
+        };
 
-        let raw = fs::read_to_string(&self.path)
+        let raw = std::str::from_utf8(&raw_bytes)
             .map_err(|e| format!("Failed to read local state: {e}"))?;
         let mut parsed: PersistedState =
-            serde_json::from_str(&raw).map_err(|e| format!("Failed to parse local state: {e}"))?;
+            serde_json::from_str(raw).map_err(|e| format!("Failed to parse local state: {e}"))?;
 
         // Ensure device_id is always a valid non-empty UUID.
         if Uuid::parse_str(parsed.device_id.trim()).is_err() {
@@ -346,12 +461,12 @@ impl StateStore for FileStateStore {
             return Ok(Vec::new());
         }
         let path = self.hours_path_for_account(account);
-        if !path.exists() {
+        let Some(raw_bytes) = read_bounded_regular_file(&path, MAX_HOURS_FILE_BYTES)? else {
             return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&path)
+        };
+        let raw = std::str::from_utf8(&raw_bytes)
             .map_err(|e| format!("Failed to read hourly traffic history: {e}"))?;
-        let parsed: Vec<Hour> = serde_json::from_str(&raw)
+        let parsed: Vec<Hour> = serde_json::from_str(raw)
             .map_err(|e| format!("Failed to parse hourly traffic history: {e}"))?;
         Ok(parsed)
     }
@@ -367,11 +482,282 @@ impl StateStore for FileStateStore {
     }
 }
 
-/// macOS Keychain-backed secret store using `Security.framework`.
+/// Abstract Keychain backend trait for iOS shared Keychain (`DingoSharedKeychain.m` C ABI in
+/// production and deterministic in-memory fake in unit/integration tests).
+pub trait KeychainBackend: Send + Sync {
+    fn get_item(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String>;
+    fn set_item(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String>;
+    fn delete_item(&self, service: &str, account: &str) -> Result<(), String>;
+}
+
+/// Shared Keychain-only secret store for iOS (`$(AppIdentifierPrefix)net.xvv.dingo.ios.shared`).
 ///
-/// Isolates credentials by bundle ID + operator `(endpoint + Ed25519 public key)` scope,
-/// storing the device bearer token in Keychain and storing the signed YAML profile either in
-/// Keychain or in a scoped private 0600 file if the profile exceeds safe Keychain item sizes.
+/// Unlike macOS's desktop fallback, **NEVER** writes bearer tokens or signed YAML configurations
+/// to plaintext files on disk (including the App Group container): both `device-token` and
+/// `verified-config` live strictly inside the iOS Keychain protected with
+/// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+pub struct SharedKeychainSecretStore<B: KeychainBackend> {
+    service: String,
+    token_account: String,
+    config_account: String,
+    backend: B,
+}
+
+impl<B: KeychainBackend> SharedKeychainSecretStore<B> {
+    pub fn new(scope: StorageScope, backend: B) -> Self {
+        Self {
+            service: scope.keychain_service(),
+            token_account: scope.token_account(),
+            config_account: scope.config_account(),
+            backend,
+        }
+    }
+
+    pub fn service_name(&self) -> &str {
+        &self.service
+    }
+
+    pub fn token_account_name(&self) -> &str {
+        &self.token_account
+    }
+
+    pub fn config_account_name(&self) -> &str {
+        &self.config_account
+    }
+}
+
+impl<B: KeychainBackend> SecretStore for SharedKeychainSecretStore<B> {
+    fn get_token(&self) -> Result<Option<String>, String> {
+        let Some(mut bytes) = self.backend.get_item(&self.service, &self.token_account)? else {
+            return Ok(None);
+        };
+        if bytes.len() > MAX_IOS_KEYCHAIN_ITEM_BYTES {
+            bytes.zeroize();
+            return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+        }
+        let token = String::from_utf8(bytes.clone())
+            .map_err(|_| "Stored device token in Keychain is not valid UTF-8.".to_owned());
+        bytes.zeroize();
+        token.map(|t| if t.trim().is_empty() { None } else { Some(t) })
+    }
+
+    fn set_token(&self, token: &str) -> Result<(), String> {
+        if token.len() > MAX_IOS_KEYCHAIN_ITEM_BYTES {
+            return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+        }
+        self.backend
+            .set_item(&self.service, &self.token_account, token.as_bytes())
+    }
+
+    fn delete_token(&self) -> Result<(), String> {
+        self.backend.delete_item(&self.service, &self.token_account)
+    }
+
+    fn get_config(&self) -> Result<Option<VerifiedConfig>, String> {
+        let Some(mut bytes) = self.backend.get_item(&self.service, &self.config_account)? else {
+            return Ok(None);
+        };
+        if bytes.len() > MAX_IOS_KEYCHAIN_ITEM_BYTES {
+            bytes.zeroize();
+            return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+        }
+        let parsed = serde_json::from_slice::<VerifiedConfig>(&bytes)
+            .map_err(|e| format!("Failed to parse cached configuration from Keychain: {e}"));
+        bytes.zeroize();
+        parsed.map(Some)
+    }
+
+    fn set_config(&self, config: &VerifiedConfig) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(config)
+            .map_err(|e| format!("Failed to serialize verified configuration: {e}"))?;
+        if bytes.len() > MAX_IOS_KEYCHAIN_ITEM_BYTES {
+            bytes.zeroize();
+            return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+        }
+        let res = self
+            .backend
+            .set_item(&self.service, &self.config_account, &bytes);
+        bytes.zeroize();
+        res
+    }
+
+    fn delete_config(&self) -> Result<(), String> {
+        self.backend
+            .delete_item(&self.service, &self.config_account)
+    }
+}
+
+/// Production iOS Keychain backend delegating to the host/shared C ABI symbols
+/// (`dingo_keychain_get`, `dingo_keychain_set`, `dingo_keychain_delete`, `dingo_keychain_free`)
+/// implemented in `platform/ios/Shared/DingoSharedKeychain.m`.
+#[cfg(target_os = "ios")]
+pub struct IosFfiKeychainBackend;
+
+#[cfg(target_os = "ios")]
+mod ios_keychain_ffi {
+    use std::ffi::{CStr, CString};
+    use std::ptr;
+
+    use super::{IosFfiKeychainBackend, KeychainBackend, MAX_IOS_KEYCHAIN_ITEM_BYTES};
+
+    const ERR_BUF_LEN: usize = 512;
+
+    unsafe extern "C" {
+        fn dingo_keychain_get(
+            service: *const libc::c_char,
+            account: *const libc::c_char,
+            out_data: *mut *mut u8,
+            out_len: *mut usize,
+            err_buf: *mut libc::c_char,
+            err_buf_len: usize,
+        ) -> i32;
+
+        fn dingo_keychain_set(
+            service: *const libc::c_char,
+            account: *const libc::c_char,
+            data: *const u8,
+            data_len: usize,
+            err_buf: *mut libc::c_char,
+            err_buf_len: usize,
+        ) -> i32;
+
+        fn dingo_keychain_delete(
+            service: *const libc::c_char,
+            account: *const libc::c_char,
+            err_buf: *mut libc::c_char,
+            err_buf_len: usize,
+        ) -> i32;
+
+        fn dingo_keychain_free(data: *mut u8, len: usize);
+    }
+
+    fn decode_err_buf(buf: &[u8]) -> String {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
+        if text.is_empty() {
+            "unknown error".to_owned()
+        } else {
+            text
+        }
+    }
+
+    impl KeychainBackend for IosFfiKeychainBackend {
+        fn get_item(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+            let c_service = CString::new(service)
+                .map_err(|_| "Keychain service name contains NUL byte.".to_owned())?;
+            let c_account = CString::new(account)
+                .map_err(|_| "Keychain account name contains NUL byte.".to_owned())?;
+
+            let mut out_ptr: *mut u8 = ptr::null_mut();
+            let mut out_len: usize = 0;
+            let mut err_buf = [0u8; ERR_BUF_LEN];
+
+            // SAFETY: Valid NUL-terminated strings and writable out pointers.
+            let rc = unsafe {
+                dingo_keychain_get(
+                    c_service.as_ptr(),
+                    c_account.as_ptr(),
+                    &mut out_ptr,
+                    &mut out_len,
+                    err_buf.as_mut_ptr().cast::<libc::c_char>(),
+                    err_buf.len(),
+                )
+            };
+
+            if rc == 1 {
+                if !out_ptr.is_null() {
+                    unsafe { dingo_keychain_free(out_ptr, out_len) };
+                }
+                return Ok(None);
+            }
+            if rc != 0 {
+                if !out_ptr.is_null() {
+                    unsafe { dingo_keychain_free(out_ptr, out_len) };
+                }
+                let detail = decode_err_buf(&err_buf);
+                return Err(format!("Keychain read failed (OSStatus {rc}): {detail}"));
+            }
+            if out_len == 0 || out_ptr.is_null() {
+                if !out_ptr.is_null() {
+                    unsafe { dingo_keychain_free(out_ptr, out_len) };
+                }
+                return Ok(Some(Vec::new()));
+            }
+            if out_len > MAX_IOS_KEYCHAIN_ITEM_BYTES {
+                unsafe { dingo_keychain_free(out_ptr, out_len) };
+                return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+            }
+
+            // SAFETY: `out_ptr` is valid for `out_len` bytes allocated by host and released via
+            // `dingo_keychain_free` (which scrubs before freeing).
+            let bytes = unsafe {
+                let slice = std::slice::from_raw_parts(out_ptr, out_len);
+                let v = slice.to_vec();
+                dingo_keychain_free(out_ptr, out_len);
+                v
+            };
+            Ok(Some(bytes))
+        }
+
+        fn set_item(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String> {
+            let c_service = CString::new(service)
+                .map_err(|_| "Keychain service name contains NUL byte.".to_owned())?;
+            let c_account = CString::new(account)
+                .map_err(|_| "Keychain account name contains NUL byte.".to_owned())?;
+            let mut err_buf = [0u8; ERR_BUF_LEN];
+
+            // SAFETY: Valid pointers for duration of call.
+            let rc = unsafe {
+                dingo_keychain_set(
+                    c_service.as_ptr(),
+                    c_account.as_ptr(),
+                    value.as_ptr(),
+                    value.len(),
+                    err_buf.as_mut_ptr().cast::<libc::c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                let detail = decode_err_buf(&err_buf);
+                Err(format!("Keychain write failed (OSStatus {rc}): {detail}"))
+            }
+        }
+
+        fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
+            let c_service = CString::new(service)
+                .map_err(|_| "Keychain service name contains NUL byte.".to_owned())?;
+            let c_account = CString::new(account)
+                .map_err(|_| "Keychain account name contains NUL byte.".to_owned())?;
+            let mut err_buf = [0u8; ERR_BUF_LEN];
+
+            // SAFETY: Valid pointers for duration of call.
+            let rc = unsafe {
+                dingo_keychain_delete(
+                    c_service.as_ptr(),
+                    c_account.as_ptr(),
+                    err_buf.as_mut_ptr().cast::<libc::c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if rc == 0 || rc == 1 {
+                Ok(())
+            } else {
+                let detail = decode_err_buf(&err_buf);
+                Err(format!("Keychain delete failed (OSStatus {rc}): {detail}"))
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn _ensure_cstr_import(_: &CStr) {}
+}
+
+#[cfg(target_os = "ios")]
+pub type IosKeychainSecretStore = SharedKeychainSecretStore<IosFfiKeychainBackend>;
+
+/// macOS Keychain-backed secret store using `Security.framework`.
 #[cfg(target_os = "macos")]
 pub struct KeychainSecretStore {
     service: String,
@@ -459,8 +845,6 @@ impl SecretStore for KeychainSecretStore {
     }
 
     fn get_config(&self) -> Result<Option<VerifiedConfig>, String> {
-        // Check Keychain first; propagate read errors (e.g. locked Keychain) so callers
-        // never mistake an inaccessible Keychain for a missing item and wipe credentials.
         let path = self.fallback_config_path();
         match self.get_item(&self.config_account) {
             Ok(Some(mut bytes)) => {
@@ -471,7 +855,6 @@ impl SecretStore for KeychainSecretStore {
             }
             Ok(None) => {}
             Err(kc_err) => {
-                // Only fall back to disk if a fallback file actually exists (e.g. >16 KiB config).
                 if !path.exists() {
                     return Err(kc_err);
                 }
@@ -493,9 +876,6 @@ impl SecretStore for KeychainSecretStore {
         let mut bytes = serde_json::to_vec(config)
             .map_err(|e| format!("Failed to serialize verified configuration: {e}"))?;
 
-        // Store compact configs directly in Keychain; for larger profiles (>16 KiB) or if
-        // Keychain rejects oversized data, store in a 0600 file under the scoped data dir and
-        // remove any stale copy in the other backend.
         let result = if bytes.len() <= 16 * 1024
             && self.set_item(&self.config_account, &bytes).is_ok()
         {
@@ -517,11 +897,6 @@ impl SecretStore for KeychainSecretStore {
 }
 
 /// Windows DPAPI user-protected secret store.
-///
-/// Encrypts both the device bearer token (`token.dpapi`) and the full signed `VerifiedConfig`
-/// (`verified-config.dpapi`) with `CryptProtectData` scoped to the current Windows user
-/// (`CRYPTPROTECT_UI_FORBIDDEN`, no machine-wide flag and no plaintext fallback) and bound with
-/// per-scope, per-item domain-separation entropy.
 #[cfg(target_os = "windows")]
 pub struct DpapiSecretStore {
     inner: dpapi::SealedSecretStore<dpapi::DpapiProtector>,
@@ -569,18 +944,16 @@ impl SecretStore for DpapiSecretStore {
 
 #[cfg(any(target_os = "windows", test))]
 mod dpapi {
-    use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use zeroize::Zeroize;
 
     use super::{
         CONFIG_KEY, SecretStore, StorageScope, TOKEN_KEY, VerifiedConfig, atomic_write_private,
-        remove_file_if_exists,
+        read_bounded_regular_file, remove_file_if_exists,
     };
 
     const MAX_SEALED_TOKEN_BYTES: u64 = 64 * 1024;
-    // Allow 4 MiB YAML + JSON escaping + signature + DPAPI envelope overhead.
     const MAX_SEALED_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
 
     pub(super) trait SecretProtector: Send + Sync {
@@ -616,28 +989,12 @@ mod dpapi {
         pub(super) fn config_path(&self) -> PathBuf {
             self.dir.join("verified-config.dpapi")
         }
-
-        fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
-            let meta = match fs::symlink_metadata(path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(format!("Failed to inspect stored secret: {e}")),
-            };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err("Stored secret must be a regular file.".to_owned());
-            }
-            if meta.len() > max_bytes {
-                return Err("Stored secret exceeds the maximum allowed size.".to_owned());
-            }
-            fs::read(path)
-                .map(Some)
-                .map_err(|e| format!("Failed to read stored secret: {e}"))
-        }
     }
 
     impl<P: SecretProtector> SecretStore for SealedSecretStore<P> {
         fn get_token(&self) -> Result<Option<String>, String> {
-            let Some(ciphertext) = Self::read_bounded(&self.token_path(), MAX_SEALED_TOKEN_BYTES)?
+            let Some(ciphertext) =
+                read_bounded_regular_file(&self.token_path(), MAX_SEALED_TOKEN_BYTES)?
             else {
                 return Ok(None);
             };
@@ -664,7 +1021,7 @@ mod dpapi {
 
         fn get_config(&self) -> Result<Option<VerifiedConfig>, String> {
             let Some(ciphertext) =
-                Self::read_bounded(&self.config_path(), MAX_SEALED_CONFIG_BYTES)?
+                read_bounded_regular_file(&self.config_path(), MAX_SEALED_CONFIG_BYTES)?
             else {
                 return Ok(None);
             };
@@ -725,8 +1082,6 @@ mod dpapi {
                 pbData: null_mut(),
             };
 
-            // SAFETY: Input/entropy blobs are read-only for the duration of the call; flags omit
-            // `CRYPTPROTECT_LOCAL_MACHINE` so data is bound to the current Windows user.
             let ok = unsafe {
                 CryptProtectData(
                     &in_blob,
@@ -755,12 +1110,10 @@ mod dpapi {
             let result = if out_blob.cbData == 0 {
                 Vec::new()
             } else {
-                // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes allocated by DPAPI.
                 unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
                     .to_vec()
             };
             if !out_blob.pbData.is_null() {
-                // SAFETY: `out_blob.pbData` was allocated by `CryptProtectData` and freed via `LocalFree`.
                 unsafe {
                     let _ = LocalFree(out_blob.pbData.cast());
                 }
@@ -794,8 +1147,6 @@ mod dpapi {
                 pbData: null_mut(),
             };
 
-            // SAFETY: Input/entropy blobs are read-only for the duration of the call;
-            // `ppszDataDescr` is NULL so no description string is allocated.
             let ok = unsafe {
                 CryptUnprotectData(
                     &in_blob,
@@ -824,7 +1175,6 @@ mod dpapi {
             let result = if out_blob.cbData == 0 {
                 Vec::new()
             } else {
-                // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes; scrub before freeing.
                 let bytes = unsafe {
                     std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize)
                 }
@@ -835,7 +1185,6 @@ mod dpapi {
                 bytes
             };
             if !out_blob.pbData.is_null() {
-                // SAFETY: `out_blob.pbData` was allocated by `CryptUnprotectData` and freed via `LocalFree`.
                 unsafe {
                     let _ = LocalFree(out_blob.pbData.cast());
                 }
@@ -845,8 +1194,8 @@ mod dpapi {
     }
 }
 
-/// File-backed private secret store for non-macOS/non-Windows platforms or isolated macOS test
-/// directories (`DINGO_DATA_DIR` / `FileSecretStore`) so tests never touch the user's macOS Keychain.
+/// File-backed private secret store for non-macOS/non-Windows/non-iOS platforms or isolated test
+/// directories (`DINGO_DATA_DIR`).
 pub struct FileSecretStore {
     dir: PathBuf,
 }
@@ -1074,8 +1423,13 @@ fn default_override_version() -> u32 {
     OPERATOR_OVERRIDE_VERSION
 }
 
+fn is_manual_pin_source(source: &PinSource) -> bool {
+    matches!(source, PinSource::Manual)
+}
+
 /// Persisted explicit user-configured server override stored outside per-operator credential and
-/// state scopes. Contains only the non-secret server base URL and standard base64 Ed25519 key.
+/// state scopes. Contains only the non-secret server base URL, standard base64 Ed25519 key, and
+/// optional pin provenance (`pinnedBy`, defaulting to `Manual` for backwards compatibility).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedOperatorOverride {
@@ -1083,14 +1437,25 @@ pub struct PersistedOperatorOverride {
     pub version: u32,
     pub url: String,
     pub public_key: String,
+    #[serde(default, skip_serializing_if = "is_manual_pin_source")]
+    pub pinned_by: PinSource,
 }
 
 impl PersistedOperatorOverride {
     pub fn new(url: impl Into<String>, public_key: impl Into<String>) -> Self {
+        Self::new_with_source(url, public_key, PinSource::Manual)
+    }
+
+    pub fn new_with_source(
+        url: impl Into<String>,
+        public_key: impl Into<String>,
+        pinned_by: PinSource,
+    ) -> Self {
         Self {
             version: OPERATOR_OVERRIDE_VERSION,
             url: url.into(),
             public_key: public_key.into(),
+            pinned_by,
         }
     }
 
@@ -1211,19 +1576,25 @@ impl OperatorOverrideStore for MemoryOperatorOverrideStore {
 /// Build the default platform secret store, isolated by bundle ID and operator
 /// `(endpoint + Ed25519 public key)`.
 ///
-/// - On macOS, uses Keychain by default; if `DINGO_DATA_DIR` is explicitly set (for example,
-///   during automated local integration tests), uses a scoped private 0600 file inside
-///   `DINGO_DATA_DIR` so local test harnesses never touch the user's real Keychain.
-/// - On Windows, always uses `DpapiSecretStore` inside the scoped `data_dir` (current-user
-///   DPAPI with `CRYPTPROTECT_UI_FORBIDDEN`, no global credential store or UI prompts).
-/// - On other platforms (e.g. Linux), uses a scoped private 0600 file store.
+/// - On iOS: ALWAYS uses `IosKeychainSecretStore` (shared Keychain via host C ABI; zero plaintext
+///   secrets ever written to App Group files).
+/// - On macOS: uses `KeychainSecretStore` by default; if `DINGO_DATA_DIR` is explicitly set (for
+///   automated local tests), uses scoped `FileSecretStore` inside `DINGO_DATA_DIR`.
+/// - On Windows: ALWAYS uses `DpapiSecretStore` inside scoped `data_dir`.
+/// - On Linux / other: uses scoped `FileSecretStore`.
 pub fn default_secret_store(data_dir: PathBuf, scope: StorageScope) -> Box<dyn SecretStore> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = data_dir;
+        Box::new(IosKeychainSecretStore::new(scope, IosFfiKeychainBackend))
+    }
+
     #[cfg(target_os = "windows")]
     {
         Box::new(DpapiSecretStore::new_scoped(data_dir, &scope))
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "ios")))]
     {
         if std::env::var("DINGO_DATA_DIR")
             .ok()
@@ -1246,7 +1617,7 @@ pub fn default_secret_store(data_dir: PathBuf, scope: StorageScope) -> Box<dyn S
 
 fn resolve_app_dir(
     override_dir: Option<&str>,
-    nsh_data_dir: Option<PathBuf>,
+    preferred_dir: Option<PathBuf>,
     local_data_dir: Option<PathBuf>,
     roaming_data_dir: Option<PathBuf>,
     bundle_id: &str,
@@ -1258,10 +1629,10 @@ fn resolve_app_dir(
         return PathBuf::from(dir);
     }
 
-    if let Some(nsh_dir) = nsh_data_dir
-        && !nsh_dir.as_os_str().is_empty()
+    if let Some(pref_dir) = preferred_dir
+        && !pref_dir.as_os_str().is_empty()
     {
-        return nsh_dir;
+        return pref_dir;
     }
 
     let base = if prefer_local {
@@ -1274,6 +1645,23 @@ fn resolve_app_dir(
     }
 
     std::env::temp_dir().join("dingo-native")
+}
+
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to inspect stored secret: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("Stored secret must be a regular file.".to_owned());
+    }
+    if meta.len() > max_bytes {
+        return Err("Stored secret exceeds the maximum allowed size.".to_owned());
+    }
+    fs::read(path)
+        .map(Some)
+        .map_err(|e| format!("Failed to read stored secret: {e}"))
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -1289,7 +1677,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
@@ -1326,7 +1714,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+pub(crate) fn remove_file_if_exists(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1336,6 +1724,8 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::dpapi::{SecretProtector, SealedSecretStore, item_entropy};
     use super::*;
     use crate::config::OperatorConfig;
@@ -1356,11 +1746,16 @@ mod tests {
 
         fn unprotect(&self, ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
             if ciphertext.len() < 4 {
-                return Err("Failed to decrypt secret with Windows DPAPI (error 13): truncated".to_owned());
+                return Err(
+                    "Failed to decrypt secret with Windows DPAPI (error 13): truncated".to_owned(),
+                );
             }
             let elen = u32::from_le_bytes(ciphertext[..4].try_into().unwrap()) as usize;
             if ciphertext.len() < 4 + elen || &ciphertext[4..4 + elen] != entropy {
-                return Err("Failed to decrypt secret with Windows DPAPI (error 13): invalid data".to_owned());
+                return Err(
+                    "Failed to decrypt secret with Windows DPAPI (error 13): invalid data"
+                        .to_owned(),
+                );
             }
             let body = &ciphertext[4 + elen..];
             let mut out = Vec::with_capacity(body.len());
@@ -1369,6 +1764,40 @@ mod tests {
                 out.push(b ^ k ^ 0xA5);
             }
             Ok(out)
+        }
+    }
+
+    type KeychainItemMap = Arc<Mutex<HashMap<(String, String), Vec<u8>>>>;
+
+    #[derive(Default, Clone)]
+    struct MockKeychainBackend {
+        items: KeychainItemMap,
+    }
+
+    impl KeychainBackend for MockKeychainBackend {
+        fn get_item(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self
+                .items
+                .lock()
+                .unwrap()
+                .get(&(service.to_owned(), account.to_owned()))
+                .cloned())
+        }
+
+        fn set_item(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String> {
+            self.items
+                .lock()
+                .unwrap()
+                .insert((service.to_owned(), account.to_owned()), value.to_vec());
+            Ok(())
+        }
+
+        fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
+            self.items
+                .lock()
+                .unwrap()
+                .remove(&(service.to_owned(), account.to_owned()));
+            Ok(())
         }
     }
 
@@ -1381,20 +1810,97 @@ mod tests {
     }
 
     #[test]
+    fn ios_bundle_id_normalization_unifies_app_and_tunnel_extension_scopes() {
+        assert_eq!(
+            normalize_ios_app_bundle_id("net.xvv.dingo.ios"),
+            "net.xvv.dingo.ios"
+        );
+        assert_eq!(
+            normalize_ios_app_bundle_id("net.xvv.dingo.ios.tunnel"),
+            "net.xvv.dingo.ios"
+        );
+        assert_eq!(normalize_ios_app_bundle_id("  "), DEFAULT_IOS_BUNDLE_ID);
+
+        let op = OperatorConfigState::Configured(OperatorConfig {
+            api_url: "https://a.example".to_owned(),
+            config_key: [9u8; 32],
+        });
+        let app_scope = StorageScope::new(normalize_ios_app_bundle_id("net.xvv.dingo.ios"), &op);
+        let ext_scope = StorageScope::new(
+            normalize_ios_app_bundle_id("net.xvv.dingo.ios.tunnel"),
+            &op,
+        );
+        assert_eq!(app_scope, ext_scope);
+        assert_eq!(app_scope.keychain_service(), ext_scope.keychain_service());
+        assert_eq!(app_scope.token_account(), ext_scope.token_account());
+        assert_eq!(app_scope.config_account(), ext_scope.config_account());
+    }
+
+    #[test]
+    fn shared_keychain_secret_store_isolates_scopes_and_never_writes_disk() {
+        let backend = MockKeychainBackend::default();
+        let scope_a = test_scope("net.xvv.dingo.ios", "https://a.example");
+        let scope_b = test_scope("net.xvv.dingo.ios", "https://b.example");
+        let store_a = SharedKeychainSecretStore::new(scope_a, backend.clone());
+        let store_b = SharedKeychainSecretStore::new(scope_b, backend.clone());
+
+        store_a.set_token("tok-ios-1").unwrap();
+        let big_cfg = VerifiedConfig {
+            revision: 3,
+            expires_at: 2_000_000_000,
+            device_id: Uuid::new_v4().to_string(),
+            yaml: format!("proxies: # {}\n", "y".repeat(64 * 1024)),
+            signature: "sig==".to_owned(),
+        };
+        store_a.set_config(&big_cfg).unwrap();
+
+        assert_eq!(store_a.get_token().unwrap().as_deref(), Some("tok-ios-1"));
+        assert_eq!(store_a.get_config().unwrap(), Some(big_cfg));
+        assert_eq!(store_b.get_token().unwrap(), None);
+        assert_eq!(store_b.get_config().unwrap(), None);
+
+        store_a.delete_token().unwrap();
+        store_a.delete_config().unwrap();
+        assert_eq!(store_a.get_token().unwrap(), None);
+        assert_eq!(store_a.get_config().unwrap(), None);
+    }
+
+    #[test]
     fn resolve_app_dir_prefers_local_app_data_on_windows_and_preserves_unix() {
         let local = Some(PathBuf::from("/users/u/AppData/Local"));
         let roaming = Some(PathBuf::from("/users/u/AppData/Roaming"));
 
         assert_eq!(
-            resolve_app_dir(Some(" /custom/dir "), None, local.clone(), roaming.clone(), "net.xvv.dingo", true),
+            resolve_app_dir(
+                Some(" /custom/dir "),
+                None,
+                local.clone(),
+                roaming.clone(),
+                "net.xvv.dingo",
+                true
+            ),
             PathBuf::from(" /custom/dir ")
         );
         assert_eq!(
-            resolve_app_dir(Some("   "), Some(PathBuf::from("/nsh/data")), local.clone(), roaming.clone(), "net.xvv.dingo", true),
+            resolve_app_dir(
+                Some("   "),
+                Some(PathBuf::from("/nsh/data")),
+                local.clone(),
+                roaming.clone(),
+                "net.xvv.dingo",
+                true
+            ),
             PathBuf::from("/nsh/data")
         );
         assert_eq!(
-            resolve_app_dir(None, None, local.clone(), roaming.clone(), "net.xvv.dingo", true),
+            resolve_app_dir(
+                None,
+                None,
+                local.clone(),
+                roaming.clone(),
+                "net.xvv.dingo",
+                true
+            ),
             PathBuf::from("/users/u/AppData/Local/net.xvv.dingo")
         );
         assert_eq!(
@@ -1433,7 +1939,6 @@ mod tests {
         assert!(!raw_token.windows(b"tok-secret-123".len()).any(|w| w == b"tok-secret-123"));
         assert_eq!(store_a.get_token().unwrap().as_deref(), Some("tok-secret-123"));
 
-        // Large config (>16 KiB) stays sealed on disk with no plaintext fallback.
         let big_yaml = format!("secret-marker: {}\n", "x".repeat(32 * 1024));
         let cfg = VerifiedConfig {
             revision: 7,
@@ -1448,23 +1953,22 @@ mod tests {
         assert!(!root.join("verified-config.json").exists());
         assert_eq!(store_a.get_config().unwrap(), Some(cfg));
 
-        // Different scope cannot decrypt the same ciphertext.
-        assert_ne!(item_entropy(&scope_a, TOKEN_KEY), item_entropy(&scope_b, TOKEN_KEY));
+        assert_ne!(
+            item_entropy(&scope_a, TOKEN_KEY),
+            item_entropy(&scope_b, TOKEN_KEY)
+        );
         assert!(store_b.get_token().is_err());
         assert!(store_b.get_config().is_err());
 
-        // Swapping token.dpapi into verified-config.dpapi fails due to item-kind entropy.
         fs::copy(store_a.token_path(), store_a.config_path()).unwrap();
         assert!(store_a.get_config().is_err());
 
-        // Delete is idempotent and removes files.
         store_a.delete_token().unwrap();
         store_a.delete_token().unwrap();
         store_a.delete_config().unwrap();
         assert_eq!(store_a.get_token().unwrap(), None);
         assert_eq!(store_a.get_config().unwrap(), None);
 
-        // Oversized token file is rejected before reading.
         fs::write(store_a.token_path(), vec![0u8; 64 * 1024 + 1]).unwrap();
         assert!(store_a.get_token().is_err());
 

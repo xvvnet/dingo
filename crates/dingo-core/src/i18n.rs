@@ -1,8 +1,8 @@
-//! Display-boundary error localization for `dingo-native` (English and Simplified Chinese).
+//! Display-boundary error localization for `dingo-core` / `dingo-native` (English and Simplified Chinese).
 //!
 //! Internal state (`ServiceState.last_error`, `HostResponse.error`), logs, configurations,
 //! domains, node names, protocol keys, and signatures remain strictly untouched in canonical
-//! form. Only `Snapshot.error` is translated right before returning to the TSX caller, so
+//! form. Only user-facing errors are translated right before returning to the caller, so
 //! switching locales immediately re-renders any active error without data loss or mutation.
 
 use serde::Deserialize;
@@ -99,6 +99,16 @@ fn match_exact_zh(msg: &str) -> Option<&'static str> {
         "Please sign in first." => "请先登录。",
         "Configuration reload failed." => "配置重载失败。",
         "Configuration reload failed" => "配置重载失败。",
+
+        // discovery / scanSetupLink / iOS
+        "QR code scanning is only supported on iOS." => "仅 iOS 支持扫描二维码。",
+        "QR scan cancelled." => "已取消二维码扫描。",
+        "Service discovery endpoint returned an unexpected redirect." => {
+            "服务发现接口返回了意外的重定向。"
+        }
+        "Server URL must be a string." => "服务器地址必须是字符串。",
+        "iOS host bridge returned a null response." => "iOS 主机桥接返回空响应。",
+        "iOS host bridge returned an empty setup link." => "iOS 主机桥接返回了空的配置链接。",
 
         // config.rs
         "Operator service is not configured (missing DINGO_API_URL and DINGO_CONFIG_KEY)." => {
@@ -366,7 +376,6 @@ fn match_exact_zh(msg: &str) -> Option<&'static str> {
 }
 
 fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
-    // service.rs compound errors (recursively localize inner reason)
     if let Some(inner) = msg
         .strip_prefix("Configuration expired and could not be renewed (")
         .and_then(|s| s.strip_suffix("). Tunnel disconnected."))
@@ -399,7 +408,6 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
         return Some(format!("请求参数无效：{detail}"));
     }
 
-    // config.rs parameterized errors
     if let Some(detail) = msg.strip_prefix("DINGO_API_URL is not a valid URL: ") {
         return Some(format!("DINGO_API_URL 不是有效的 URL：{detail}"));
     }
@@ -430,7 +438,6 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
         ));
     }
 
-    // api.rs HTTP / transport / protocol errors
     if let Some(status) = msg
         .strip_prefix("Server rejected request (HTTP ")
         .and_then(|s| s.strip_suffix(")."))
@@ -461,6 +468,9 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
     if let Some(detail) = msg.strip_prefix("Invalid JSON response from server: ") {
         return Some(format!("服务器返回的 JSON 响应无效：{detail}"));
     }
+    if let Some(detail) = msg.strip_prefix("Invalid service discovery response from server: ") {
+        return Some(format!("服务器返回的服务发现响应无效：{detail}"));
+    }
     if let Some(detail) = msg.strip_prefix("Unable to reach Dingo server: ") {
         return Some(format!("无法连接 Dingo 服务器：{detail}"));
     }
@@ -468,12 +478,14 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
         return Some(format!("序列化诊断数据批次失败：{detail}"));
     }
 
-    // host.rs parameterized errors
     if let Some(detail) = msg.strip_prefix("Failed to serialize host bridge request: ") {
         return Some(format!("序列化主机桥接请求失败：{detail}"));
     }
     if let Some(detail) = msg.strip_prefix("macOS host bridge returned invalid JSON response: ") {
         return Some(format!("macOS 主机桥接返回了无效的 JSON 响应：{detail}"));
+    }
+    if let Some(detail) = msg.strip_prefix("iOS host bridge returned invalid JSON response: ") {
+        return Some(format!("iOS 主机桥接返回了无效的 JSON 响应：{detail}"));
     }
     if let Some(detail) =
         msg.strip_prefix("Dingo background service returned invalid JSON response: ")
@@ -505,7 +517,6 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
         }
     }
 
-    // DingoHost.m parameterized errors
     if let Some(ext_id) = msg
         .strip_prefix("System extension '")
         .and_then(|s| {
@@ -551,7 +562,6 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
         return Some(localized_action);
     }
 
-    // storage.rs Keychain and file I/O errors
     for (en_prefix, zh_prefix) in [
         ("Keychain read failed (OSStatus ", "读取钥匙串失败（OSStatus "),
         ("Keychain write failed (OSStatus ", "写入钥匙串失败（OSStatus "),
@@ -621,7 +631,6 @@ fn match_structured_zh(msg: &str, depth: u8) -> Option<String> {
         return Some(format!("删除 {path} 失败：{detail}"));
     }
 
-    // TunnelExtension config file errors
     for (en_prefix, zh_prefix) in [
         ("Failed to create config file (", "创建配置文件失败（"),
         ("Failed to write config file (", "写入配置文件失败（"),

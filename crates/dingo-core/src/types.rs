@@ -489,7 +489,7 @@ fn sanitize_diagnostic_route(raw: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Request sent to `dingo_host_request` (ObjC host bridge).
+/// Request sent to `dingo_host_request` (ObjC/Swift host bridge or Windows named pipe).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostRequest {
@@ -570,8 +570,8 @@ fn deserialize_diagnostic_connections<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let raw_items: Vec<serde_json::Value> = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?
-        .unwrap_or_default();
+    let raw_items: Vec<serde_json::Value> =
+        Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
     let mut out = Vec::with_capacity(raw_items.len());
     for item in raw_items {
         if let Ok(parsed) = serde_json::from_value::<DiagnosticConnection>(item)
@@ -780,4 +780,12 @@ pub struct ConfigApiResponse {
 #[derive(Debug, Deserialize)]
 pub struct ApiErrorBody {
     pub error: Option<String>,
+}
+
+/// Unauthenticated service discovery result from `GET /v1/service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredService {
+    pub url: String,
+    pub key: String,
 }

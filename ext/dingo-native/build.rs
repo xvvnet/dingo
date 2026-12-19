@@ -50,10 +50,14 @@ fn main() {
     let host_m = macos_dir.join("DingoHost.m");
     let host_h = macos_dir.join("DingoHost.h");
     let ipc_h = macos_dir.join("DingoIPC.h");
+    let shared_ipc_h = repo_root.join("platform").join("apple").join("DingoIPC.h");
 
     println!("cargo:rerun-if-changed={}", host_m.display());
     println!("cargo:rerun-if-changed={}", host_h.display());
     println!("cargo:rerun-if-changed={}", ipc_h.display());
+    if shared_ipc_h.is_file() {
+        println!("cargo:rerun-if-changed={}", shared_ipc_h.display());
+    }
 
     assert!(
         host_m.is_file(),

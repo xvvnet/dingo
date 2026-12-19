@@ -1,0 +1,782 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ed25519_dalek::{Signer, SigningKey};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener as AsyncTcpListener;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+
+use dingo_core::api::{ApiError, ControlApi, ServiceDiscovery, UreqApiClient};
+use dingo_core::config::{
+    OperatorConfig, OperatorConfigState, PinDecision, build_signing_message, evaluate_pin_decision,
+    parse_operator_pair,
+};
+use dingo_core::coordination::{SharedCoordinationStore, WS_LEASE_TTL_MS};
+use dingo_core::host::HostBridge;
+use dingo_core::operator::OperatorManager;
+use dingo_core::service::realtime::RealtimeConfig;
+use dingo_core::service::{Clock, DingoService, ServicePlatformPolicy};
+use dingo_core::storage::{
+    FileOperatorOverrideStore, FileStateStore, KeychainBackend, MemoryOperatorOverrideStore,
+    OperatorOverrideStore, PersistedOperatorOverride, PinSource, SecretStore,
+    SharedKeychainSecretStore, StateStore, StorageScope,
+};
+use dingo_core::types::{
+    ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostRequest, HostResponse,
+    Hour, LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
+};
+use dingo_core::ProductInfo;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("dingo-core-it-{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_keypair(seed: u8) -> (SigningKey, [u8; 32], String) {
+    let signing = SigningKey::from_bytes(&[seed; 32]);
+    let pub_bytes = signing.verifying_key().to_bytes();
+    let b64 = STANDARD.encode(pub_bytes);
+    (signing, pub_bytes, b64)
+}
+
+fn sign_config(
+    signing: &SigningKey,
+    device_id: &str,
+    revision: u64,
+    expires_at: u64,
+    yaml: &str,
+) -> ConfigApiResponse {
+    let msg = build_signing_message(device_id, revision, expires_at, yaml);
+    let sig = signing.sign(msg.as_bytes());
+    ConfigApiResponse {
+        revision,
+        expires_at: expires_at as i64,
+        device_id: device_id.to_owned(),
+        yaml: yaml.to_owned(),
+        signature: STANDARD.encode(sig.to_bytes()),
+    }
+}
+
+fn start_one_shot_http_server(
+    status_line: &'static str,
+    extra_headers: &'static str,
+    body: String,
+) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_headers);
+
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        lines.push(trimmed);
+                    }
+                }
+            }
+            *seen_clone.lock().unwrap() = lines;
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), seen_headers, handle)
+}
+
+#[test]
+fn discovery_sends_no_credentials_validates_key_and_rejects_redirects_and_bad_payloads() {
+    let (_signing, _pub_bytes, valid_key) = test_keypair(7);
+    let client = UreqApiClient::new();
+
+    // 1. Valid GET /v1/service with trailing slash on input URL.
+    let (base_url, headers, th) = start_one_shot_http_server(
+        "200 OK",
+        "",
+        json!({"publicKey": valid_key}).to_string(),
+    );
+    let found = client
+        .discover_service(&format!("{base_url}/"))
+        .expect("discovery should succeed");
+    th.join().unwrap();
+    assert_eq!(found.url, base_url);
+    assert_eq!(found.key, valid_key);
+
+    let req_lines = headers.lock().unwrap();
+    assert!(
+        req_lines.first().is_some_and(|l| l.starts_with("GET /v1/service HTTP/")),
+        "unexpected request line: {req_lines:?}"
+    );
+    // Security invariant: ZERO credentials or cookies sent before trust.
+    for line in req_lines.iter() {
+        let lower = line.to_ascii_lowercase();
+        assert!(!lower.starts_with("authorization:"), "sent auth before trust: {line}");
+        assert!(!lower.starts_with("cookie:"), "sent cookie before trust: {line}");
+    }
+
+    // 2. Reject 302 redirect (never follow redirect to another host).
+    let (redir_url, _h, th) = start_one_shot_http_server(
+        "302 Found",
+        "Location: https://attacker.example/v1/service\r\n",
+        String::new(),
+    );
+    let err = client.discover_service(&redir_url).unwrap_err();
+    th.join().unwrap();
+    assert!(
+        matches!(err, ApiError::Protocol(ref m) if m.to_ascii_lowercase().contains("redirect")),
+        "expected redirect rejection, got {err:?}"
+    );
+
+    // 3. Reject extra unknown fields (server contract: strictly {publicKey} only).
+    let (extra_url, _h, th) = start_one_shot_http_server(
+        "200 OK",
+        "",
+        json!({"publicKey": valid_key, "extra": true}).to_string(),
+    );
+    let err = client.discover_service(&extra_url).unwrap_err();
+    th.join().unwrap();
+    assert!(matches!(err, ApiError::Protocol(_)));
+
+    // 4. Reject weak (all-zero small-order) Ed25519 key.
+    let weak_key = STANDARD.encode([0u8; 32]);
+    let (weak_url, _h, th) = start_one_shot_http_server(
+        "200 OK",
+        "",
+        json!({"publicKey": weak_key}).to_string(),
+    );
+    let err = client.discover_service(&weak_url).unwrap_err();
+    th.join().unwrap();
+    assert!(matches!(err, ApiError::Protocol(ref m) if m.contains("weak")));
+
+    // 5. Reject plain HTTP for non-loopback hosts, embedded credentials, query, and fragments.
+    for bad in [
+        "http://example.com",
+        "https://user:pass@example.com",
+        "https://example.com?foo=bar",
+        "https://example.com#frag",
+        "ftp://example.com",
+        "",
+    ] {
+        assert!(
+            client.discover_service(bad).is_err(),
+            "expected invalid discovery URL to be rejected: {bad}"
+        );
+    }
+}
+
+#[derive(Default)]
+struct FakeHost {
+    state: Mutex<HostResponse>,
+    requests: Mutex<Vec<HostRequest>>,
+    scan_reply: Mutex<Option<Result<String, String>>>,
+}
+
+impl FakeHost {
+    fn set_response(&self, resp: HostResponse) {
+        *self.state.lock().unwrap() = resp;
+    }
+
+    fn set_scan_reply(&self, reply: Result<String, String>) {
+        *self.scan_reply.lock().unwrap() = Some(reply);
+    }
+
+    fn take_requests(&self) -> Vec<HostRequest> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+impl HostBridge for FakeHost {
+    fn request(&self, req: &HostRequest) -> HostResponse {
+        self.requests.lock().unwrap().push(req.clone());
+        self.state.lock().unwrap().clone()
+    }
+
+    fn scan_setup_link(&self) -> Result<String, String> {
+        match self.scan_reply.lock().unwrap().clone() {
+            Some(res) => res,
+            None => Err("QR code scanning is only supported on iOS.".to_owned()),
+        }
+    }
+}
+
+struct FakeClock(AtomicU64);
+
+impl FakeClock {
+    fn new(now_ms: u64) -> Self {
+        Self(AtomicU64::new(now_ms))
+    }
+
+    fn set(&self, now_ms: u64) {
+        self.0.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct FakeApi {
+    signing: SigningKey,
+    token: String,
+    account: String,
+    diagnostics_calls: AtomicUsize,
+    login_calls: AtomicUsize,
+}
+
+impl ControlApi for FakeApi {
+    fn login(
+        &self,
+        _api_url: &str,
+        _email: &str,
+        _password: &str,
+        _device_id: &str,
+    ) -> Result<LoginApiResponse, ApiError> {
+        self.login_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(LoginApiResponse {
+            token: self.token.clone(),
+            account: self.account.clone(),
+        })
+    }
+
+    fn get_config(&self, _api_url: &str, _token: &str) -> Result<ConfigApiResponse, ApiError> {
+        Ok(sign_config(
+            &self.signing,
+            "00000000-0000-4000-8000-000000000001",
+            1,
+            2_000_000_000,
+            "port: 7890\n",
+        ))
+    }
+
+    fn post_report(
+        &self,
+        _api_url: &str,
+        _token: &str,
+        _report: &TrafficReport,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn post_diagnostics(
+        &self,
+        _api_url: &str,
+        _token: &str,
+        _connections: &[DiagnosticConnection],
+    ) -> Result<(), ApiError> {
+        self.diagnostics_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn logout(&self, _api_url: &str, _token: &str) -> Result<(), ApiError> {
+        Ok(())
+    }
+}
+
+type KeychainMap = Arc<Mutex<HashMap<(String, String), Vec<u8>>>>;
+
+#[derive(Default, Clone)]
+struct SharedMemoryKeychain {
+    items: KeychainMap,
+}
+
+impl KeychainBackend for SharedMemoryKeychain {
+    fn get_item(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .items
+            .lock()
+            .unwrap()
+            .get(&(service.to_owned(), account.to_owned()))
+            .cloned())
+    }
+
+    fn set_item(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String> {
+        self.items
+            .lock()
+            .unwrap()
+            .insert((service.to_owned(), account.to_owned()), value.to_vec());
+        Ok(())
+    }
+
+    fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
+        self.items
+            .lock()
+            .unwrap()
+            .remove(&(service.to_owned(), account.to_owned()));
+        Ok(())
+    }
+}
+
+struct StubDiscovery {
+    result: Mutex<Result<(String, String), ApiError>>,
+}
+
+impl ServiceDiscovery for StubDiscovery {
+    fn discover_service(&self, _raw_url: &str) -> Result<dingo_core::types::DiscoveredService, ApiError> {
+        match self.result.lock().unwrap().clone() {
+            Ok((url, key)) => Ok(dingo_core::types::DiscoveredService { url, key }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[test]
+fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_scan_and_product_info() {
+    let (signing_a, _pk_a, key_a) = test_keypair(11);
+    let (_signing_b, _pk_b, key_b) = test_keypair(22);
+    let url_a = "https://alpha.example";
+
+    // Pin decision state machine checks.
+    let op_a = parse_operator_pair(url_a, &key_a).unwrap();
+    assert_eq!(
+        evaluate_pin_decision(None, url_a, &key_a).unwrap(),
+        PinDecision::RequiresFirstTrust {
+            url: url_a.to_owned(),
+            public_key: key_a.clone(),
+        }
+    );
+    assert_eq!(
+        evaluate_pin_decision(Some((&op_a, PinSource::Manual)), "https://ALPHA.example:443", &key_a)
+            .unwrap(),
+        PinDecision::AlreadyTrusted
+    );
+    assert_eq!(
+        evaluate_pin_decision(Some((&op_a, PinSource::Manual)), url_a, &key_b).unwrap(),
+        PinDecision::KeyMismatch {
+            url: url_a.to_owned(),
+            pinned_key: key_a.clone(),
+            pinned_source: PinSource::Manual,
+            discovered_key: key_b.clone(),
+        }
+    );
+
+    let dir = TempDir::new("op-mgr");
+    let override_store = Arc::new(MemoryOperatorOverrideStore::new(Some(
+        PersistedOperatorOverride::new_with_source(url_a, &key_a, PinSource::Manual),
+    )));
+    let host = Arc::new(FakeHost::default());
+    host.set_scan_reply(Ok(format!(
+        "dingo://setup?url=https%3A%2F%2Fbeta.example&key={}",
+        key_b.replace('+', "%2B").replace('=', "%3D")
+    )));
+    let api = Arc::new(FakeApi {
+        signing: signing_a,
+        token: "tok-1".to_owned(),
+        account: "alice@example.com".to_owned(),
+        diagnostics_calls: AtomicUsize::new(0),
+        login_calls: AtomicUsize::new(0),
+    });
+    let keychain = SharedMemoryKeychain::default();
+    let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+
+    let host_c = Arc::clone(&host);
+    let api_c = Arc::clone(&api);
+    let kc_c = keychain.clone();
+    let clock_c = Arc::clone(&clock);
+    let data_dir = dir.0.clone();
+
+    let mgr = OperatorManager::new_with_extras(
+        Arc::clone(&override_store) as Arc<dyn OperatorOverrideStore>,
+        Arc::new(|| OperatorConfigState::Unconfigured("no default".to_owned())),
+        Arc::new(move |op| {
+            let scope = StorageScope::new("net.xvv.dingo.ios", &op);
+            let state_store = Arc::new(FileStateStore::new_scoped(data_dir.clone(), &scope));
+            let secret_store: Arc<dyn SecretStore> =
+                Arc::new(SharedKeychainSecretStore::new(scope, kc_c.clone()));
+            Arc::new(DingoService::new_with_options(
+                op,
+                Arc::clone(&api_c) as Arc<dyn ControlApi>,
+                Arc::clone(&host_c) as Arc<dyn HostBridge>,
+                state_store,
+                secret_store,
+                Arc::clone(&clock_c) as Arc<dyn Clock>,
+                ServicePlatformPolicy::ios_app(),
+                None,
+            ))
+        }),
+        Arc::new(StubDiscovery {
+            result: Mutex::new(Ok((url_a.to_owned(), key_b.clone()))),
+        }),
+        Arc::new(|| ProductInfo {
+            version: "1.6.1".to_owned(),
+            build: "42".to_owned(),
+        }),
+        None,
+    );
+
+    // 1. discoverServer returns discovered key WITHOUT overwriting manual pin or sending credentials.
+    let disc_raw = mgr.handle_request_json(&json!({"action": "discoverServer", "url": url_a}).to_string());
+    let disc: Value = serde_json::from_str(&disc_raw).unwrap();
+    assert_eq!(disc["ok"], true);
+    assert_eq!(disc["url"], url_a);
+    assert_eq!(disc["key"], key_b);
+    assert_eq!(api.login_calls.load(Ordering::SeqCst), 0);
+    let stored = override_store.snapshot().unwrap();
+    assert_eq!(stored.public_key, key_a, "discoverServer must NEVER overwrite manual pin");
+    assert_eq!(stored.pinned_by, PinSource::Manual);
+
+    // 2. Setting the SAME (url, key) with source="discovered" must NEVER downgrade Manual pin.
+    let _ = mgr.handle_request_json(
+        &json!({"action": "setServer", "url": url_a, "publicKey": key_a, "source": "discovered"})
+            .to_string(),
+    );
+    assert_eq!(override_store.snapshot().unwrap().pinned_by, PinSource::Manual);
+
+    // 3. scanSetupLink forwards via HostBridge and returns {ok:true, link}.
+    let scan_raw = mgr.handle_request_json(r#"{"action":"scanSetupLink"}"#);
+    let scan: Value = serde_json::from_str(&scan_raw).unwrap();
+    assert_eq!(scan["ok"], true);
+    assert!(scan["link"].as_str().unwrap().starts_with("dingo://setup?"));
+
+    // 4. productInfo returns {ok:true, version, build}.
+    let info_raw = mgr.handle_request_json(r#"{"action":"productInfo"}"#);
+    let info: Value = serde_json::from_str(&info_raw).unwrap();
+    assert_eq!(info, json!({"ok": true, "version": "1.6.1", "build": "42"}));
+
+    // 5. Legacy persisted override JSON without `pinnedBy` loads cleanly as PinSource::Manual.
+    let file_override = FileOperatorOverrideStore::new(dir.0.clone(), "net.xvv.dingo.ios");
+    fs::write(
+        file_override.path(),
+        json!({"version": 1, "url": url_a, "publicKey": key_a}).to_string(),
+    )
+    .unwrap();
+    let loaded = file_override.load().unwrap().unwrap();
+    assert_eq!(loaded.pinned_by, PinSource::Manual);
+}
+
+#[test]
+fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_live_watch_and_reconciles_extension_state() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Local WS server verifying iOS App ignores `watch: true` (never emits `connections` frames)
+    // and yields WS cleanly when Extension acquires `WsLease`.
+    let ws_connections_frames = Arc::new(AtomicUsize::new(0));
+    let ws_heartbeats = Arc::new(AtomicUsize::new(0));
+    let ws_active_count = Arc::new(AtomicUsize::new(0));
+    let ws_watch_sent = Arc::new(AtomicBool::new(false));
+    let ws_stop = Arc::new(AtomicBool::new(false));
+
+    let (ws_port, server_handle) = {
+        let conn_frames = Arc::clone(&ws_connections_frames);
+        let hbs = Arc::clone(&ws_heartbeats);
+        let active = Arc::clone(&ws_active_count);
+        let watch_sent = Arc::clone(&ws_watch_sent);
+        let stop_flag = Arc::clone(&ws_stop);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let th = std::thread::spawn(move || {
+            let srt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            srt.block_on(async move {
+                let listener = AsyncTcpListener::from_std(listener).unwrap();
+                while !stop_flag.load(Ordering::Acquire) {
+                    let accept =
+                        tokio::time::timeout(Duration::from_millis(40), listener.accept()).await;
+                    let Ok(Ok((stream, _))) = accept else {
+                        continue;
+                    };
+                    let conn_frames = Arc::clone(&conn_frames);
+                    let hbs = Arc::clone(&hbs);
+                    let active = Arc::clone(&active);
+                    let watch_sent = Arc::clone(&watch_sent);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        active.fetch_add(1, Ordering::SeqCst);
+                        // Send watch=true immediately to test iOS privacy suppression.
+                        let _ = ws
+                            .send(Message::Text(r#"{"type":"watch","enabled":true}"#.into()))
+                            .await;
+                        watch_sent.store(true, Ordering::SeqCst);
+                        while let Some(Ok(msg)) = ws.next().await {
+                            if let Message::Text(txt) = msg
+                                && let Ok(v) = serde_json::from_str::<Value>(txt.as_str())
+                            {
+                                match v.get("type").and_then(Value::as_str) {
+                                    Some("heartbeat") => {
+                                        hbs.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Some("connections") => {
+                                        conn_frames.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+        });
+        (port, th)
+    };
+    drop(rt);
+
+    let (signing, pub_bytes, _key_b64) = test_keypair(33);
+    let api_url = format!("http://127.0.0.1:{ws_port}");
+    let op_cfg = OperatorConfig {
+        api_url: api_url.clone(),
+        config_key: pub_bytes,
+    };
+    let scope_fp = op_cfg.scope_fingerprint();
+    let op_state = OperatorConfigState::Configured(op_cfg);
+
+    let dir = TempDir::new("ios-app-policy");
+    let coord = SharedCoordinationStore::new(&dir.0);
+    let scope = StorageScope::new("net.xvv.dingo.ios", &op_state);
+    let state_store = Arc::new(FileStateStore::new_scoped(dir.0.clone(), &scope));
+    let keychain = SharedMemoryKeychain::default();
+    let secret_store: Arc<dyn SecretStore> =
+        Arc::new(SharedKeychainSecretStore::new(scope.clone(), keychain.clone()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+    let host = Arc::new(FakeHost::default());
+    let api = Arc::new(FakeApi {
+        signing: signing.clone(),
+        token: "ios-tok-1".to_owned(),
+        account: "mobile@example.com".to_owned(),
+        diagnostics_calls: AtomicUsize::new(0),
+        login_calls: AtomicUsize::new(0),
+    });
+
+    // Seed fixed device_id so FakeApi signed config matches.
+    let mut initial_state = state_store.load().unwrap();
+    initial_state.device_id = "00000000-0000-4000-8000-000000000001".to_owned();
+    state_store.save(&initial_state).unwrap();
+
+    let svc = Arc::new(DingoService::new_with_options(
+        op_state,
+        Arc::clone(&api) as Arc<dyn ControlApi>,
+        Arc::clone(&host) as Arc<dyn HostBridge>,
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        Arc::clone(&secret_store),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        ServicePlatformPolicy::ios_app(),
+        Some(coord.clone()),
+    ));
+
+    let rt_cfg = RealtimeConfig {
+        heartbeat_interval: Duration::from_millis(80),
+        watch_interval: Duration::from_millis(50),
+        ping_interval: Duration::from_secs(10),
+        pong_timeout: Duration::from_secs(5),
+        connect_timeout: Duration::from_secs(2),
+        backoff_initial: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(200),
+        legacy_backoff: Duration::from_millis(200),
+        stable_reset_duration: Duration::from_millis(200),
+        tls_config_override: None,
+        device_info_override: Some(None),
+    };
+    svc.start_realtime_with_config(rt_cfg);
+
+    // 1. Login on iOS: diagnostics MUST stay off by default; secrets MUST be in Keychain only.
+    let login_snap = svc.handle_request(ClientRequest::Login {
+        email: "mobile@example.com".to_owned(),
+        password: "secret".to_owned(),
+    });
+    assert_eq!(login_snap.account.as_deref(), Some("mobile@example.com"));
+    assert!(!login_snap.diagnostics, "iOS login must not auto-enable remote diagnostics");
+    assert_eq!(secret_store.get_token().unwrap().as_deref(), Some("ios-tok-1"));
+    assert!(secret_store.get_config().unwrap().is_some());
+    // Verify ZERO plaintext secret files exist inside the App Group dir.
+    let scoped_dir = scope.scoped_dir(&dir.0);
+    assert!(!scoped_dir.join("device-token").exists());
+    assert!(!scoped_dir.join("verified-config.json").exists());
+
+    // Wait for App WS to connect while disconnected and receive watch=true.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2)
+        && (!ws_watch_sent.load(Ordering::SeqCst) || ws_heartbeats.load(Ordering::SeqCst) < 2)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ws_watch_sent.load(Ordering::SeqCst), "App WS should connect while disconnected");
+    assert!(ws_heartbeats.load(Ordering::SeqCst) >= 2);
+
+    // 2. Attempting to enable remote diagnostics on iOS is ignored & HostRequest.diagnostics stays false.
+    let diag_snap = svc.handle_request(ClientRequest::Diagnostics { enabled: true });
+    assert!(!diag_snap.diagnostics);
+
+    // 3. Foreground status IPC returns REAL local flows + activeTcp + partial, AND suppresses
+    //    any stray remote diagnostics connections!
+    let now_ms = clock.now_ms();
+    host.set_response(HostResponse {
+        state: TunnelState::Connected,
+        uploaded: 4096,
+        downloaded: 8192,
+        connected_at: Some(now_ms - 5_000),
+        error: None,
+        revision: 1,
+        connections: vec![DiagnosticConnection {
+            id: Uuid::new_v4().to_string(),
+            started_at: now_ms - 2_000,
+            ended_at: now_ms - 1_000,
+            domain: "example.com".to_owned(),
+            uploaded: 100,
+            downloaded: 200,
+            route: vec!["DIRECT".to_owned()],
+            ..DiagnosticConnection::default()
+        }],
+        active_tcp: 2,
+        flows: vec![FlowRow {
+            id: "flow-ios-1".to_owned(),
+            started_at: now_ms - 1_000,
+            ended_at: 0,
+            domain: "api.example.com".to_owned(),
+            rule: "DOMAIN-SUFFIX".to_owned(),
+            policy: "PROXY".to_owned(),
+            outbound: "Tokyo".to_owned(),
+            uploaded: 512,
+            downloaded: 1024,
+            count: 1,
+            network: Some("tcp".to_owned()),
+            status: Some("active".to_owned()),
+            latency_ms: Some(38),
+        }],
+        partial: true,
+    });
+    let status_snap = svc.handle_request(ClientRequest::Status);
+    assert_eq!(status_snap.state, TunnelState::Connected);
+    assert_eq!(status_snap.active_tcp, 2);
+    assert!(status_snap.partial, "local partial flag must flow through to iOS UI");
+    assert_eq!(status_snap.flows.len(), 1, "local iOS UI flows MUST be preserved");
+    assert_eq!(status_snap.flows[0].domain, "api.example.com");
+    assert_eq!(status_snap.flows[0].outbound, "Tokyo");
+    assert_eq!(status_snap.flows[0].latency_ms, Some(38));
+
+    // Remote privacy checks: ZERO POST /v1/diagnostics, ZERO HostRequest.diagnostics==true,
+    // ZERO WS `connections` frames, AND App yielded WS when tunnel became Connected!
+    assert_eq!(api.diagnostics_calls.load(Ordering::SeqCst), 0);
+    for req in host.take_requests() {
+        assert_ne!(req.diagnostics, Some(true), "iOS must never enable remote diagnostics");
+    }
+    assert_eq!(
+        ws_connections_frames.load(Ordering::SeqCst),
+        0,
+        "iOS App must NEVER stream live watch connections over WebSocket"
+    );
+    assert!(svc.is_ws_yielded(), "iOS App must yield WS when tunnel is Connected");
+
+    // Wait for App WS connection to drop after yielding.
+    let drop_start = Instant::now();
+    while drop_start.elapsed() < Duration::from_secs(2)
+        && ws_active_count.load(Ordering::SeqCst) > 0
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        ws_active_count.load(Ordering::SeqCst),
+        0,
+        "App WS must close when yielded to Extension"
+    );
+
+    // 4. Simulate Extension updating shared 35-day `hours` + refreshed rev 2 config in Keychain.
+    let hour_bucket = (now_ms / 3_600_000) * 3_600_000;
+    state_store
+        .save_hours(
+            "mobile@example.com",
+            &[Hour {
+                at: hour_bucket,
+                uploaded: 11_111,
+                downloaded: 22_222,
+            }],
+        )
+        .unwrap();
+    let rev2 = sign_config(
+        &signing,
+        "00000000-0000-4000-8000-000000000001",
+        2,
+        2_100_000_000,
+        "port: 7891\n",
+    );
+    secret_store
+        .set_config(&VerifiedConfig {
+            revision: rev2.revision,
+            expires_at: rev2.expires_at as u64,
+            device_id: rev2.device_id,
+            yaml: rev2.yaml,
+            signature: rev2.signature,
+        })
+        .unwrap();
+    let ext_snap = svc.handle_request(ClientRequest::Status);
+    assert_eq!(ext_snap.hours.len(), 1);
+    assert_eq!(ext_snap.hours[0].uploaded, 11_111);
+    assert_eq!(ext_snap.hours[0].downloaded, 22_222);
+
+    // 5. Extension publishes active WS lease; even if tunnel reports Disconnected, App stays yielded
+    //    until Extension releases lease or TTL expires.
+    coord
+        .upsert_extension_ws_lease("ext-sess-1", &scope_fp, now_ms)
+        .unwrap();
+    host.set_response(HostResponse::default());
+    let _ = svc.handle_request(ClientRequest::Status);
+    assert!(svc.is_ws_yielded(), "App must stay yielded while Extension lease is fresh");
+
+    // Advance past lease TTL -> App reclaims WS.
+    clock.set(now_ms + WS_LEASE_TTL_MS + 1_000);
+    let _ = svc.handle_request(ClientRequest::Status);
+    assert!(!svc.is_ws_yielded(), "App should reclaim WS after stale Extension lease expires");
+
+    // 6. Simulate Extension background revocation via shared SessionEpoch -> App signs out cleanly!
+    coord
+        .publish_session_epoch(&scope_fp, None, false, true, clock.now_ms())
+        .unwrap();
+    let revoked_snap = svc.handle_request(ClientRequest::Status);
+    assert_eq!(revoked_snap.account, None);
+    assert!(
+        revoked_snap
+            .error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("revoked")),
+        "expected revocation error after extension epoch, got {:?}",
+        revoked_snap.error
+    );
+
+    drop(svc);
+    ws_stop.store(true, Ordering::Release);
+    let _ = server_handle.join();
+}

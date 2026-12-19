@@ -10,6 +10,7 @@ use crate::api::{ApiError, ControlApi};
 use crate::config::{
     OperatorConfig, OperatorConfigState, revalidate_cached_config, sha256, validate_config_response,
 };
+use crate::coordination::{SharedCoordinationStore, WS_LEASE_TTL_MS};
 use crate::host::HostBridge;
 use crate::i18n::Locale;
 use crate::service::realtime::{
@@ -60,6 +61,72 @@ impl Clock for SystemClock {
     }
 }
 
+/// Platform behavior policy controlling remote privacy defaults and cross-process WS ownership.
+///
+/// Note: Local on-device flow visibility (`Snapshot.flows` / `activeTcp` / `partial`) via local
+/// foreground IPC is preserved on desktop and iOS App (`allow_local_flows: true`), while the iOS
+/// Tunnel Extension control plane stays aggregate-only (`allow_local_flows: false`). Remote
+/// per-connection reporting (`POST /v1/diagnostics` and `/v1/events` `watch` live rows) is
+/// disabled on iOS (`allow_remote_diagnostics: false`, `allow_live_watch_flows: false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServicePlatformPolicy {
+    /// Track and expose local on-device flow rows and `partial` truncation state in `Snapshot`
+    /// (`true` on desktop and iOS App, `false` in iOS Tunnel Extension).
+    pub allow_local_flows: bool,
+    /// Automatically arm per-connection TCP diagnostics on new managed logins (`true` on desktop,
+    /// `false` on iOS).
+    pub auto_enable_diagnostics_on_login: bool,
+    /// Allow remote `POST /v1/diagnostics` uploads and host-side remote diagnostics collection
+    /// (`true` on desktop, `false` on iOS).
+    pub allow_remote_diagnostics: bool,
+    /// Allow `watch` live active connection rows to be streamed over `/v1/events` (`true` on
+    /// desktop, `false` on iOS).
+    pub allow_live_watch_flows: bool,
+    /// Yield `/v1/events` WebSocket ownership whenever the tunnel is active or an external
+    /// Packet Tunnel Extension holds an active WS lease (`false` on desktop, `true` on iOS App).
+    pub yield_ws_to_extension: bool,
+}
+
+impl ServicePlatformPolicy {
+    pub fn for_current_target() -> Self {
+        if cfg!(target_os = "ios") {
+            Self::ios_app()
+        } else {
+            Self::desktop()
+        }
+    }
+
+    pub fn desktop() -> Self {
+        Self {
+            allow_local_flows: true,
+            auto_enable_diagnostics_on_login: true,
+            allow_remote_diagnostics: true,
+            allow_live_watch_flows: true,
+            yield_ws_to_extension: false,
+        }
+    }
+
+    pub fn ios_app() -> Self {
+        Self {
+            allow_local_flows: true,
+            auto_enable_diagnostics_on_login: false,
+            allow_remote_diagnostics: false,
+            allow_live_watch_flows: false,
+            yield_ws_to_extension: true,
+        }
+    }
+
+    pub fn ios_extension() -> Self {
+        Self {
+            allow_local_flows: false,
+            auto_enable_diagnostics_on_login: false,
+            allow_remote_diagnostics: false,
+            allow_live_watch_flows: false,
+            yield_ws_to_extension: false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct ActiveSession {
     connected_at: u64,
@@ -73,10 +140,7 @@ struct ActiveSession {
 
 #[derive(Debug, Clone, Copy)]
 struct ObserveOpts {
-    /// Whether the host response includes a fresh local flow snapshot (`status` polls).
     apply_flows: bool,
-    /// Establish counter baselines without attributing pre-existing bytes as new deltas
-    /// (used on initial startup observation or right on login to prevent backfill/double-count).
     baseline_only: bool,
 }
 
@@ -90,37 +154,24 @@ struct ServiceState {
     last_sync_attempt_ms: Option<u64>,
     last_report_flush_ms: Option<u64>,
     active_session: Option<ActiveSession>,
-    /// Independent local counter tracker driving persisted 35-day aggregate hourly totals.
     traffic_tracker: Option<TrafficDeltaTracker>,
-    /// Per-account aggregate hourly totals (persisted last 35 days; never contains domains).
     hourly_tracker: HourlyTracker,
-    /// Bounded in-memory local TCP flows (up to 2000 rows; never persisted to disk).
     flow_tracker: FlowTracker,
-    /// Whether at least one host response has been observed since startup.
     has_observed_host: bool,
-    /// Effective TCP diagnostics flag: enabled automatically across sessions for newly signed-in
-    /// managed accounts (`persisted.diagnostics_auto`), or session-scoped when opted in on legacy
-    /// stored sessions.
     diagnostics: bool,
-    /// Tracks whether an initial/prior storage read failed so we never erase stored credentials
-    /// or overwrite persisted state on transient read errors (e.g., locked Keychain).
     state_load_failed: bool,
     token_load_failed: bool,
     config_load_failed: bool,
-    /// Set if an expired cached config was discarded at startup so an already-running tunnel
-    /// gets disconnected if renewal fails on the next status poll.
     expired_config_pending_disconnect: bool,
-    /// Monotonic authentication session generation mirrored in `RealtimeControl` so WebSocket
-    /// workers immediately abort and never stale-send across logout, revocation, or account switch.
     session_generation: u64,
-    /// True while a login switch, logout, or revocation transition is actively mutating session state.
     auth_transition: bool,
-    /// Monotonic wall-clock timestamp of the most recent host bridge observation.
     last_host_observed_at: Option<Instant>,
+    /// Last cross-process session epoch observed from `SharedCoordinationStore` (iOS App <-> Ext).
+    last_seen_epoch: u64,
 }
 
 /// Core Dingo controller orchestrating account auth, Keychain credentials, signed cloud config sync,
-/// revocation handling, opt-in aggregate reporting, opt-in session diagnostics, and macOS tunnel
+/// revocation handling, opt-in aggregate reporting, opt-in session diagnostics, and tunnel
 /// host bridge calls.
 pub struct DingoService {
     operator: OperatorConfigState,
@@ -129,9 +180,8 @@ pub struct DingoService {
     state_store: Arc<dyn StateStore>,
     secret_store: Arc<dyn SecretStore>,
     clock: Arc<dyn Clock>,
-    /// Serializes all mutating, network, and host operations so overlapping/cross-account requests
-    /// never race or overwrite newer state. Passive `Status` uses `try_lock` to avoid queuing a
-    /// status backlog behind slow operations.
+    policy: ServicePlatformPolicy,
+    coordination: Option<SharedCoordinationStore>,
     op_lock: Mutex<()>,
     state: Mutex<ServiceState>,
     realtime_control: Arc<RealtimeControl>,
@@ -152,6 +202,29 @@ impl DingoService {
         state_store: Arc<dyn StateStore>,
         secret_store: Arc<dyn SecretStore>,
         clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::new_with_options(
+            operator,
+            api,
+            host,
+            state_store,
+            secret_store,
+            clock,
+            ServicePlatformPolicy::for_current_target(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        operator: OperatorConfigState,
+        api: Arc<dyn ControlApi>,
+        host: Arc<dyn HostBridge>,
+        state_store: Arc<dyn StateStore>,
+        secret_store: Arc<dyn SecretStore>,
+        clock: Arc<dyn Clock>,
+        policy: ServicePlatformPolicy,
+        coordination: Option<SharedCoordinationStore>,
     ) -> Self {
         let mut init_error: Option<String> = None;
 
@@ -174,7 +247,6 @@ impl DingoService {
         };
 
         // Reconcile account and token ONLY when both stores were read cleanly.
-        // Never erase persisted metadata or Keychain items on read failure (e.g. locked Keychain).
         if !state_load_failed && !token_load_failed {
             if token.is_none()
                 && (persisted.account.is_some()
@@ -188,7 +260,6 @@ impl DingoService {
                 persisted.pending_reports.clear();
                 let _ = state_store.save(&persisted);
             } else if token.is_some() && persisted.account.is_none() {
-                // Orphan token without account metadata: clean it up safely.
                 let _ = secret_store.delete_token();
                 let _ = secret_store.delete_config();
                 token = None;
@@ -207,7 +278,6 @@ impl DingoService {
         let (mut cached_config, config_load_failed) = match secret_store.get_config() {
             Ok(cfg) => (cfg, false),
             Err(e) => {
-                // Read failure (e.g. locked Keychain or I/O error): surface error without erasing.
                 if init_error.is_none() {
                     init_error = Some(e);
                 }
@@ -217,9 +287,6 @@ impl DingoService {
 
         let mut expired_config_pending_disconnect = false;
 
-        // Verify any cached config immediately against pinned operator key, deviceId, expiry,
-        // and anti-rollback floor — but ONLY when persisted state loaded cleanly so we have
-        // the real device_id and min_revision.
         if !state_load_failed
             && !config_load_failed
             && let (Some(op), Some(cfg)) = (operator.as_configured(), cached_config.as_ref())
@@ -260,10 +327,22 @@ impl DingoService {
             if let Ok(saved_hours) = state_store.load_hours(acct) {
                 hourly_tracker.load_from(saved_hours, clock.now_ms());
             }
-            persisted.diagnostics_auto
+            policy.allow_remote_diagnostics
+                && policy.auto_enable_diagnostics_on_login
+                && persisted.diagnostics_auto
         } else {
             false
         };
+
+        let last_seen_epoch = coordination
+            .as_ref()
+            .and_then(SharedCoordinationStore::read_session_epoch)
+            .map_or(0, |e| e.epoch);
+
+        let ws_yielded = policy.yield_ws_to_extension
+            && coordination
+                .as_ref()
+                .is_some_and(|c| c.is_extension_ws_active(clock.now_ms(), WS_LEASE_TTL_MS));
 
         let initial_session_active = operator.is_configured()
             && !state_load_failed
@@ -275,6 +354,9 @@ impl DingoService {
             initial_generation,
             initial_session_active,
         ));
+        if ws_yielded {
+            realtime_control.set_ws_yielded(true);
+        }
 
         let service_state = ServiceState {
             persisted,
@@ -297,6 +379,7 @@ impl DingoService {
             session_generation: initial_generation,
             auth_transition: false,
             last_host_observed_at: None,
+            last_seen_epoch,
         };
 
         Self {
@@ -306,6 +389,8 @@ impl DingoService {
             state_store,
             secret_store,
             clock,
+            policy,
+            coordination,
             op_lock: Mutex::new(()),
             state: Mutex::new(service_state),
             realtime_control,
@@ -313,15 +398,10 @@ impl DingoService {
         }
     }
 
-    /// Start the background authenticated WebSocket worker (`/v1/events`) for this `Arc<DingoService>`.
-    ///
-    /// Idempotent (safe to call more than once) and holds only `Weak<Self>`, so retired services
-    /// are never kept alive and terminate the worker immediately on drop.
     pub fn start_realtime(self: &Arc<Self>) {
         self.start_realtime_with_config(RealtimeConfig::default());
     }
 
-    /// Start the background WebSocket worker with explicit timing/TLS configuration (for tests).
     pub fn start_realtime_with_config(self: &Arc<Self>, config: RealtimeConfig) {
         if !self.operator.is_configured() {
             return;
@@ -334,6 +414,147 @@ impl DingoService {
             Arc::clone(&self.realtime_control),
             config,
         );
+    }
+
+    /// Directly inspect whether this service's realtime worker is currently yielding WebSocket
+    /// ownership to the Packet Tunnel Extension.
+    pub fn is_ws_yielded(&self) -> bool {
+        self.realtime_control.is_ws_yielded()
+    }
+
+    /// Evaluate and update WebSocket ownership yield state based on tunnel state + App Group lease.
+    fn sync_ws_yield_state(&self, tunnel_state: TunnelState, now_ms: u64) -> bool {
+        if !self.policy.yield_ws_to_extension {
+            return false;
+        }
+        let tunnel_active = matches!(
+            tunnel_state,
+            TunnelState::Connecting | TunnelState::Connected | TunnelState::Disconnecting
+        );
+        let lease_active = self
+            .coordination
+            .as_ref()
+            .is_some_and(|c| c.is_extension_ws_active(now_ms, WS_LEASE_TTL_MS));
+        let yielded = tunnel_active || lease_active;
+        self.realtime_control.set_ws_yielded(yielded);
+        yielded
+    }
+
+    /// Synchronize in-memory state when the Packet Tunnel Extension mutates shared App Group
+    /// metadata or shared Keychain (e.g., background config refresh, background revocation, or
+    /// background hourly traffic updates while the App was suspended).
+    fn reconcile_external_shared_state_locked(&self) {
+        let Some(coord) = self.coordination.as_ref() else {
+            return;
+        };
+        let scope_fp = self
+            .operator
+            .as_configured()
+            .map(OperatorConfig::scope_fingerprint)
+            .unwrap_or_else(|| "unconfigured".to_owned());
+        let now_ms = self.clock.now_ms();
+
+        // 1. Check cross-process session epoch for extension-triggered revocation or external sign-out.
+        if let Some(ep) = coord.read_session_epoch() {
+            let needs_reconcile = self
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|st| ep.epoch > st.last_seen_epoch);
+            if needs_reconcile {
+                let mut should_reload_hours = None;
+                if let Ok(mut st) = self.state.lock() {
+                    st.last_seen_epoch = ep.epoch;
+                    if !ep.signed_in && st.token.is_some() {
+                        // Extension revoked session or another instance signed out.
+                        self.begin_auth_transition(&mut st);
+                        st.token = None;
+                        st.cached_config = None;
+                        st.active_session = None;
+                        st.traffic_tracker = None;
+                        st.flow_tracker.clear();
+                        st.hourly_tracker.clear();
+                        st.diagnostics = false;
+                        st.expired_config_pending_disconnect = false;
+                        st.persisted.account = None;
+                        st.persisted.reporting = false;
+                        st.persisted.diagnostics_auto = false;
+                        st.persisted.min_revision = 0;
+                        st.persisted.pending_reports.clear();
+                        if ep.revoked && ep.scope_fingerprint == scope_fp {
+                            st.last_error = Some(
+                                "Session expired or was revoked. Tunnel disconnected; please sign in again."
+                                    .to_owned(),
+                            );
+                        }
+                        self.finish_auth_transition(&mut st);
+                    } else if ep.signed_in && ep.scope_fingerprint == scope_fp {
+                        should_reload_hours = st.persisted.account.clone();
+                    }
+                }
+                if let Some(acct) = should_reload_hours
+                    && let Ok(saved_hours) = self.state_store.load_hours(&acct)
+                    && let Ok(mut st) = self.state.lock()
+                {
+                    st.hourly_tracker.load_from(saved_hours, now_ms);
+                }
+            }
+        }
+
+        // 2. While extension holds WS/tunnel ownership, refresh non-secret persisted state
+        //    (min_revision, hourly totals) and verified cached config from shared storage so the
+        //    App UI reflects background updates made by the Extension without racing its writes.
+        if self.policy.yield_ws_to_extension {
+            let signed_in_acct = self.state.lock().ok().and_then(|st| {
+                (st.token.is_some() && !st.state_load_failed).then(|| st.persisted.account.clone())
+            }).flatten();
+            if let Some(acct) = signed_in_acct {
+                if let Ok(disk_hours) = self.state_store.load_hours(&acct)
+                    && let Ok(mut st) = self.state.lock()
+                {
+                    st.hourly_tracker.load_from(disk_hours, now_ms);
+                }
+                if let Ok(Some(disk_cfg)) = self.secret_store.get_config()
+                    && let Some(op) = self.operator.as_configured()
+                    && let Ok(mut st) = self.state.lock()
+                    && st
+                        .cached_config
+                        .as_ref()
+                        .is_none_or(|cur| disk_cfg.revision > cur.revision || disk_cfg.expires_at > cur.expires_at)
+                    && revalidate_cached_config(
+                        &disk_cfg,
+                        &op.config_key,
+                        &st.persisted.device_id,
+                        now_ms / 1000,
+                        st.persisted.min_revision,
+                    )
+                    .is_ok()
+                {
+                    st.persisted.min_revision = st.persisted.min_revision.max(disk_cfg.revision);
+                    st.cached_config = Some(disk_cfg);
+                }
+            }
+        }
+    }
+
+    fn publish_shared_epoch(&self, st: &mut ServiceState, signed_in: bool, revoked: bool) {
+        let Some(coord) = self.coordination.as_ref() else {
+            return;
+        };
+        let scope_fp = self
+            .operator
+            .as_configured()
+            .map(OperatorConfig::scope_fingerprint)
+            .unwrap_or_else(|| "unconfigured".to_owned());
+        if let Ok(ep) = coord.publish_session_epoch(
+            &scope_fp,
+            st.persisted.account.as_deref(),
+            signed_in,
+            revoked,
+            self.clock.now_ms(),
+        ) {
+            st.last_seen_epoch = ep.epoch;
+        }
     }
 
     fn begin_auth_transition(&self, st: &mut ServiceState) {
@@ -359,6 +580,11 @@ impl DingoService {
         }
     }
 
+    /// Forward an on-demand QR setup link scan request to the underlying host bridge.
+    pub fn scan_setup_link(&self) -> Result<String, String> {
+        self.host.scan_setup_link()
+    }
+
     /// Dispatch a raw JSON request string from JS (`Dingo.request`) and always return a JSON `Snapshot`.
     pub fn handle_request_json(&self, raw: &str) -> String {
         let locale = Locale::from_request_json(raw);
@@ -377,10 +603,6 @@ impl DingoService {
     }
 
     /// Execute one typed client request and return the resulting `Snapshot`.
-    ///
-    /// Mutating/explicit requests are strictly serialized via `op_lock`. Passive `Status` polls
-    /// use `try_lock` and return the latest consistent snapshot immediately when another operation
-    /// is already running, preventing queued status backlogs behind slow connect/sync calls.
     pub fn handle_request(&self, req: ClientRequest) -> Snapshot {
         if matches!(req, ClientRequest::Status) {
             return match self.op_lock.try_lock() {
@@ -412,8 +634,6 @@ impl DingoService {
         }
     }
 
-    /// Retry any previously failed startup storage reads (e.g. after macOS Keychain unlocks)
-    /// without ever erasing stored credentials or state on continued failure.
     fn try_recover_storage_locked(&self) {
         let (need_state, need_token, need_config) = {
             let Ok(st) = self.state.lock() else {
@@ -503,7 +723,6 @@ impl DingoService {
                 }
             }
 
-            // Reconcile account and token only once both state and token reads succeeded.
             if !st.state_load_failed && !st.token_load_failed {
                 if st.token.is_none()
                     && (st.persisted.account.is_some()
@@ -542,7 +761,10 @@ impl DingoService {
                 } else if st.token.is_some()
                     && let Some(acct) = st.persisted.account.clone()
                 {
-                    if st.persisted.diagnostics_auto {
+                    if self.policy.allow_remote_diagnostics
+                        && self.policy.auto_enable_diagnostics_on_login
+                        && st.persisted.diagnostics_auto
+                    {
                         st.diagnostics = true;
                     }
                     if st.hourly_tracker.is_empty()
@@ -553,7 +775,6 @@ impl DingoService {
                 }
             }
 
-            // Validate cached config once both state and config reads succeeded.
             if !st.state_load_failed
                 && !st.config_load_failed
                 && let (Some(op), Some(cfg)) =
@@ -583,7 +804,6 @@ impl DingoService {
             if let Some(err) = latest_err {
                 st.last_error = Some(err);
             } else if !st.state_load_failed && !st.token_load_failed && !st.config_load_failed {
-                // Storage fully recovered; clear any prior startup read error.
                 st.last_error = self.operator.misconfiguration_error().map(str::to_owned);
             }
 
@@ -632,15 +852,27 @@ impl DingoService {
             st.persisted.account.is_some() && st.token.is_some() && !st.state_load_failed;
         let (active_tcp, hours, flows, partial) = if authenticated {
             let active = if st.last_host.state == TunnelState::Connected {
-                st.flow_tracker.active_tcp()
+                if self.policy.allow_local_flows {
+                    st.flow_tracker.active_tcp()
+                } else {
+                    st.last_host.active_tcp
+                }
             } else {
                 0
             };
             (
                 active,
                 st.hourly_tracker.snapshot(self.clock.now_ms()),
-                st.flow_tracker.snapshot(),
-                st.flow_tracker.is_partial(),
+                if self.policy.allow_local_flows {
+                    st.flow_tracker.snapshot()
+                } else {
+                    Vec::new()
+                },
+                if self.policy.allow_local_flows {
+                    st.flow_tracker.is_partial()
+                } else {
+                    false
+                },
             )
         } else {
             (0, Vec::new(), Vec::new(), false)
@@ -673,9 +905,6 @@ impl DingoService {
         })
     }
 
-    /// Return `(revision, expiresAt)` for renewing the active extension's deadline ONLY when we
-    /// hold a signed, non-expired, non-rolled-back config valid for the current device and active
-    /// tunnel revision.
     fn valid_renewal_deadline(&self, st: &ServiceState, now_secs: u64) -> Option<(u64, u64)> {
         let op = self.operator.as_configured()?;
         if st.token.is_none() || st.state_load_failed {
@@ -698,6 +927,7 @@ impl DingoService {
 
     fn handle_status_locked(&self) -> Snapshot {
         self.try_recover_storage_locked();
+        self.reconcile_external_shared_state_locked();
 
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
@@ -709,7 +939,10 @@ impl DingoService {
                     "Dingo internal state lock failed.",
                 );
             };
-            let diag = st.diagnostics && st.token.is_some() && self.operator.is_configured();
+            let diag = self.policy.allow_remote_diagnostics
+                && st.diagnostics
+                && st.token.is_some()
+                && self.operator.is_configured();
             let (rev, exp) = match self.valid_renewal_deadline(&st, now_secs) {
                 Some((r, e)) => (Some(r), Some(e)),
                 None => (None, None),
@@ -717,19 +950,19 @@ impl DingoService {
             (diag, rev, exp)
         };
 
-        let mut host_resp = self
-            .host
-            .request(&HostRequest::status_with_renewal(
-                diag_requested,
-                renewal_rev,
-                renewal_exp,
-            ));
+        let mut host_resp = self.host.request(&HostRequest::status_with_renewal(
+            diag_requested,
+            renewal_rev,
+            renewal_exp,
+        ));
         let diagnostic_batch = if diag_requested {
             std::mem::take(&mut host_resp.connections)
         } else {
             host_resp.connections.clear();
             Vec::new()
         };
+
+        let extension_owns_control = self.sync_ws_yield_state(host_resp.state, now_ms);
 
         let (should_sync, should_flush_reports, check_expiry, diag_to_send, auth_snapshot) = {
             let Ok(mut st) = self.state.lock() else {
@@ -749,11 +982,9 @@ impl DingoService {
                     apply_flows: true,
                     baseline_only,
                 },
+                extension_owns_control,
             );
 
-            // End of an active tunnel session clears session-scoped diagnostics for legacy
-            // sessions; managed accounts with `diagnostics_auto` stay armed for subsequent
-            // connected sessions.
             if matches!(
                 prev_state,
                 TunnelState::Connected | TunnelState::Disconnecting | TunnelState::Connecting
@@ -771,8 +1002,6 @@ impl DingoService {
                 st.expired_config_pending_disconnect = false;
             }
 
-            // On passive status polls: keep Unconfigured clean (the UI renders guidance from
-            // `configured: false`), while surfacing explicit Misconfigured diagnostics.
             if !self.operator.is_configured() {
                 st.last_error = self.operator.misconfiguration_error().map(str::to_owned);
             }
@@ -790,17 +1019,21 @@ impl DingoService {
             let needs_expiry_check =
                 config_expired || (active_tunnel && st.expired_config_pending_disconnect);
 
-            let sync_due =
-                signed_in && (needs_expiry_check || self.is_background_sync_due(&st, now_ms));
-            let flush_due = signed_in
+            // When the iOS Tunnel Extension actively owns control plane (WS lease + background
+            // sync/reporting), the App avoids competing passive syncs and report flushes.
+            let sync_due = !extension_owns_control
+                && signed_in
+                && (needs_expiry_check || self.is_background_sync_due(&st, now_ms));
+            let flush_due = !extension_owns_control
+                && signed_in
                 && st.persisted.reporting
                 && !st.persisted.pending_reports.is_empty()
                 && st
                     .last_report_flush_ms
                     .is_none_or(|t| now_ms.saturating_sub(t) >= REPORT_FLUSH_RETRY_MS);
 
-            // Only send non-empty diagnostic batches while still opted in, signed in, and connected.
             let diag_payload = if signed_in
+                && self.policy.allow_remote_diagnostics
                 && st.diagnostics
                 && st.last_host.state == TunnelState::Connected
                 && !diagnostic_batch.is_empty()
@@ -815,27 +1048,31 @@ impl DingoService {
             }
 
             let snap = self.build_snapshot(&st);
-            (sync_due, flush_due, needs_expiry_check, diag_payload, snap)
+            (
+                sync_due,
+                flush_due,
+                needs_expiry_check && !extension_owns_control,
+                diag_payload,
+                snap,
+            )
         };
 
         if !should_sync && !should_flush_reports && !check_expiry && diag_to_send.is_none() {
             return auth_snapshot;
         }
 
-        // Send best-effort completed-TCP diagnostics batches (never persisted to disk).
         if let Some((token, batch)) = diag_to_send {
             self.send_diagnostics_best_effort_locked(&token, &batch);
         }
 
-        // Run background sync if due (e.g., periodic refresh, nearing expiry, or expired).
         if should_sync {
             let _ = self.perform_sync_locked(false);
         }
 
-        // Enforce config expiry if cached config is still expired after renewal attempt.
-        self.enforce_config_expiry_locked();
+        if check_expiry || should_sync {
+            self.enforce_config_expiry_locked();
+        }
 
-        // Flush any queued aggregate reports (no-op if revocation occurred during sync or diagnostics).
         if should_flush_reports {
             self.flush_pending_reports_locked();
         }
@@ -846,14 +1083,11 @@ impl DingoService {
     fn is_background_sync_due(&self, st: &ServiceState, now_ms: u64) -> bool {
         let now_secs = now_ms / 1000;
 
-        // If we recently tried syncing, honor backoff to avoid hammering the server every 2s poll.
         if let Some(last_attempt) = st.last_sync_attempt_ms {
             let elapsed = now_ms.saturating_sub(last_attempt);
             if elapsed < SYNC_RETRY_BACKOFF_MS {
                 return false;
             }
-            // If cached config is still healthy, matches the live tunnel revision, and is not
-            // nearing expiry, wait for full interval.
             let live_rev_stale = st.last_host.state == TunnelState::Connected
                 && st.last_host.revision > 0
                 && st
@@ -871,8 +1105,6 @@ impl DingoService {
         true
     }
 
-    /// Enforce configuration expiration: purge any expired cached configuration and disconnect
-    /// an active tunnel whose configuration expired without successful renewal.
     fn enforce_config_expiry_locked(&self) {
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
@@ -917,6 +1149,7 @@ impl DingoService {
         if need_disconnect {
             let disc_resp = self.host.request(&HostRequest::disconnect());
             let after_ms = self.clock.now_ms();
+            let yielded = self.sync_ws_yield_state(disc_resp.state, after_ms);
             if let Ok(mut st) = self.state.lock() {
                 self.observe_host_response(
                     &mut st,
@@ -926,6 +1159,7 @@ impl DingoService {
                         apply_flows: false,
                         baseline_only: false,
                     },
+                    yielded,
                 );
                 if !st.persisted.diagnostics_auto {
                     st.diagnostics = false;
@@ -986,13 +1220,10 @@ impl DingoService {
             Err(err) => return self.fail_and_snapshot(err.user_message()),
         };
 
-        // Store bearer token in secure storage (Keychain on macOS).
         if let Err(err) = self.secret_store.set_token(&login_resp.token) {
             return self.fail_and_snapshot(format!("Failed to save credentials securely: {err}"));
         }
 
-        // Immediately abort any prior WebSocket session (account switch or re-login with new token)
-        // before disconnecting the old tunnel or syncing the new account.
         if let Ok(mut st) = self.state.lock() {
             self.begin_auth_transition(&mut st);
         }
@@ -1009,10 +1240,6 @@ impl DingoService {
             .load_hours(&login_resp.account)
             .unwrap_or_default();
 
-        // Update persisted account metadata. If switching accounts, reset revision floor,
-        // queued reports, and local in-memory session telemetry so nothing leaks across accounts.
-        // For new managed logins, enable aggregate reporting and diagnostics by default (with no
-        // backfill prior to sign-in).
         {
             let Ok(mut st) = self.state.lock() else {
                 return Snapshot::error_snapshot(true, "Dingo internal state lock failed.");
@@ -1031,11 +1258,10 @@ impl DingoService {
                 st.expired_config_pending_disconnect = false;
                 let _ = self.secret_store.delete_config();
             } else {
-                // Re-authenticating the same account starts reporting deltas forward from sign-in
-                // without backfilling any prior opted-out traffic.
                 st.active_session = None;
             }
             if let Some(disc) = disconnect_resp {
+                let yielded = self.sync_ws_yield_state(disc.state, now_ms);
                 self.observe_host_response(
                     &mut st,
                     disc,
@@ -1044,28 +1270,27 @@ impl DingoService {
                         apply_flows: false,
                         baseline_only: true,
                     },
+                    yielded,
                 );
             }
             st.persisted.account = Some(login_resp.account.clone());
             st.persisted.reporting = true;
-            st.persisted.diagnostics_auto = true;
+            st.persisted.diagnostics_auto =
+                self.policy.allow_remote_diagnostics && self.policy.auto_enable_diagnostics_on_login;
             st.token = Some(login_resp.token.clone());
             st.token_load_failed = false;
             st.config_load_failed = false;
-            st.diagnostics = true;
+            st.diagnostics = st.persisted.diagnostics_auto;
             st.last_error = None;
             st.hourly_tracker.load_from(loaded_hours, now_ms);
             if let Err(err) = self.state_store.save(&st.persisted) {
                 st.last_error = Some(err);
             }
+            self.publish_shared_epoch(&mut st, true, false);
         }
 
-        // Immediately sync signed config so the account is ready to connect with one click.
         let _ = self.perform_sync_locked(true);
 
-        // Refresh host status so returned snapshot accurately reflects current tunnel state.
-        // Pass diagnostics=false here and baseline_only=true so no pre-authorization connections
-        // or pre-login byte counters are ever collected or backfilled.
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
         let (renewal_rev, renewal_exp) = self
@@ -1079,6 +1304,7 @@ impl DingoService {
             renewal_rev,
             renewal_exp,
         ));
+        let yielded = self.sync_ws_yield_state(host_resp.state, now_ms);
         let Ok(mut st) = self.state.lock() else {
             return Snapshot::error_snapshot(true, "Dingo internal state lock failed.");
         };
@@ -1090,6 +1316,7 @@ impl DingoService {
                 apply_flows: true,
                 baseline_only: true,
             },
+            yielded,
         );
         self.finish_auth_transition(&mut st);
         self.build_snapshot(&st)
@@ -1097,6 +1324,7 @@ impl DingoService {
 
     fn handle_connect_locked(&self) -> Snapshot {
         self.try_recover_storage_locked();
+        self.reconcile_external_shared_state_locked();
 
         let op = match self.require_operator() {
             Ok(op) => op,
@@ -1149,19 +1377,13 @@ impl DingoService {
             return self.fail_and_snapshot("Please sign in before connecting.");
         };
 
-        // Always try to sync a fresh signed config before connecting.
-        // If offline (network error) and we still hold a valid, non-expired, non-rolled-back,
-        // re-verified cached config bound to this device, fall back to the verified cache.
-        // On revocation (401), rollback, expiry, or invalid signature, never connect.
         let config_to_apply = match self.perform_sync_locked(true) {
             Ok(fresh) => fresh,
             Err(SyncFailure::Revoked) => {
-                // `perform_sync_locked` already handled full revocation cleanup + disconnect.
                 return self.current_snapshot();
             }
             Err(SyncFailure::Network(net_msg)) => {
                 if let Some(cached) = valid_cached {
-                    // Re-verify once more right before handing YAML to the host bridge.
                     let now_secs = self.clock.now_secs();
                     let min_rev = self
                         .state
@@ -1203,11 +1425,18 @@ impl DingoService {
             }
         };
 
-        let diag_enabled = self
-            .state
-            .lock()
-            .ok()
-            .is_some_and(|st| st.diagnostics || st.persisted.diagnostics_auto);
+        // On iOS App: proactively yield App WS ownership BEFORE starting the Tunnel Extension so
+        // the App disconnects its `/v1/events` WebSocket before the Extension opens its own.
+        if self.policy.yield_ws_to_extension {
+            self.realtime_control.set_ws_yielded(true);
+        }
+
+        let diag_enabled = self.policy.allow_remote_diagnostics
+            && self
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|st| st.diagnostics || st.persisted.diagnostics_auto);
         let host_resp = self.host.request(&HostRequest::connect(
             config_to_apply.yaml,
             config_to_apply.revision,
@@ -1216,10 +1445,14 @@ impl DingoService {
         ));
 
         let now_ms = self.clock.now_ms();
+        let yielded = self.sync_ws_yield_state(host_resp.state, now_ms);
         let Ok(mut st) = self.state.lock() else {
             return Snapshot::error_snapshot(true, "Dingo internal state lock failed.");
         };
-        if st.persisted.diagnostics_auto {
+        if self.policy.allow_remote_diagnostics
+            && self.policy.auto_enable_diagnostics_on_login
+            && st.persisted.diagnostics_auto
+        {
             st.diagnostics = true;
         }
         let has_flows = !host_resp.flows.is_empty() || host_resp.active_tcp > 0;
@@ -1231,9 +1464,8 @@ impl DingoService {
                 apply_flows: has_flows,
                 baseline_only: false,
             },
+            yielded,
         );
-        // Host errors live in `st.last_host.error` so DingoHost.m can clear them autonomously
-        // (for example, once deferred macOS system extension approval completes).
         st.last_error = None;
         self.build_snapshot(&st)
     }
@@ -1242,10 +1474,8 @@ impl DingoService {
         self.try_recover_storage_locked();
         let now_ms = self.clock.now_ms();
 
-        // Snapshot latest traffic before tearing down the session so final delta isn't lost.
-        // Disable engine diagnostics immediately for the ending session; preserve auto-arming
-        // only for managed accounts (`persisted.diagnostics_auto`) on subsequent connects.
         let pre_status = self.host.request(&HostRequest::status(false));
+        let pre_yielded = self.sync_ws_yield_state(pre_status.state, now_ms);
         if let Ok(mut st) = self.state.lock() {
             st.last_error = None;
             if !st.persisted.diagnostics_auto {
@@ -1261,12 +1491,16 @@ impl DingoService {
                     apply_flows: true,
                     baseline_only,
                 },
+                pre_yielded,
             );
-            self.finalize_active_session(&mut st, now_ms);
+            if !pre_yielded {
+                self.finalize_active_session(&mut st, now_ms);
+            }
         }
 
         let host_resp = self.host.request(&HostRequest::disconnect());
         let after_ms = self.clock.now_ms();
+        let post_yielded = self.sync_ws_yield_state(host_resp.state, after_ms);
 
         {
             let Ok(mut st) = self.state.lock() else {
@@ -1283,17 +1517,19 @@ impl DingoService {
                     apply_flows: false,
                     baseline_only: false,
                 },
+                post_yielded,
             );
             st.last_error = None;
         }
 
-        // Best-effort flush of finalized aggregate traffic report while still signed in.
+        self.reconcile_external_shared_state_locked();
         self.flush_pending_reports_locked();
         self.current_snapshot()
     }
 
     fn handle_sync_locked(&self, user_initiated: bool) -> Snapshot {
         self.try_recover_storage_locked();
+        self.reconcile_external_shared_state_locked();
 
         if let Err(msg) = self.require_operator() {
             return self.fail_and_snapshot(msg);
@@ -1328,14 +1564,16 @@ impl DingoService {
         self.try_recover_storage_locked();
         let now_ms = self.clock.now_ms();
 
-        // Invalidate the realtime session generation immediately so no WebSocket frames are sent
-        // while disconnecting, flushing final reports, or calling `POST /v1/logout`.
+        // 1. Invalidate realtime session generation and publish signed-out session epoch FIRST so
+        //    an active iOS Tunnel Extension immediately observes logout even before NE disconnect.
         if let Ok(mut st) = self.state.lock() {
             self.begin_auth_transition(&mut st);
+            self.publish_shared_epoch(&mut st, false, false);
         }
 
-        // Capture final traffic counters and disconnect tunnel first.
+        // 2. Capture final traffic counters and disconnect tunnel.
         let pre_status = self.host.request(&HostRequest::status(false));
+        let pre_yielded = self.sync_ws_yield_state(pre_status.state, now_ms);
         let (token_opt, reporting_enabled) = {
             let Ok(mut st) = self.state.lock() else {
                 return Snapshot::error_snapshot(
@@ -1355,20 +1593,24 @@ impl DingoService {
                     apply_flows: true,
                     baseline_only,
                 },
+                pre_yielded,
             );
-            self.finalize_active_session(&mut st, now_ms);
+            if !pre_yielded {
+                self.finalize_active_session(&mut st, now_ms);
+            }
             (st.token.clone(), st.persisted.reporting)
         };
 
         let disconnect_resp = self.host.request(&HostRequest::disconnect());
+        let after_ms = self.clock.now_ms();
+        let _ = self.sync_ws_yield_state(disconnect_resp.state, after_ms);
 
         // Best-effort flush of opt-in report before revoking server token.
         if reporting_enabled && token_opt.is_some() {
             self.flush_pending_reports_locked();
         }
 
-        // Best-effort server-side revocation (`POST /v1/logout`). Always wipe local credentials even
-        // if offline or if token was already revoked.
+        // Best-effort server-side revocation (`POST /v1/logout`). Always wipe local/shared credentials.
         let mut logout_warning: Option<String> = None;
         if let (Some(op), Some(token)) = (self.operator.as_configured(), token_opt.as_deref()) {
             match self.api.logout(&op.api_url, token) {
@@ -1411,6 +1653,7 @@ impl DingoService {
         if !st.state_load_failed {
             let _ = self.state_store.save(&st.persisted);
         }
+        self.publish_shared_epoch(&mut st, false, false);
 
         st.last_host = disconnect_resp;
         st.last_host_observed_at = Some(Instant::now());
@@ -1457,12 +1700,9 @@ impl DingoService {
             st.last_error = None;
             st.persisted.reporting = enabled;
             if !enabled {
-                // Opting out immediately discards any unsent queued reports and resets session baseline.
                 st.persisted.pending_reports.clear();
                 st.active_session = None;
             } else if st.last_host.state == TunnelState::Connected {
-                // Opting in mid-session starts tracking deltas from the current counters forward
-                // (never retroactively reporting traffic accumulated while opted out).
                 let rev = if st.last_host.revision > 0 {
                     st.last_host.revision
                 } else {
@@ -1510,6 +1750,8 @@ impl DingoService {
             }
         }
 
+        let effective_enabled = enabled && self.policy.allow_remote_diagnostics;
+
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
         let (renewal_rev, renewal_exp) = {
@@ -1520,9 +1762,8 @@ impl DingoService {
                 );
             };
             st.last_error = None;
-            st.diagnostics = enabled;
-            if !enabled && st.persisted.diagnostics_auto {
-                // Explicit opt-out disables automatic diagnostics for subsequent sessions too.
+            st.diagnostics = effective_enabled;
+            if !effective_enabled && st.persisted.diagnostics_auto {
                 st.persisted.diagnostics_auto = false;
                 if !st.state_load_failed {
                     let _ = self.state_store.save(&st.persisted);
@@ -1534,15 +1775,13 @@ impl DingoService {
             }
         };
 
-        // Propagate opt-in / opt-out immediately to the Apple host bridge so the running
-        // extension toggles `dingo_enable_diagnostics` right away. Discard any connections
-        // returned here (no delayed sends after opt-out or pre-opt-in carryover).
         let mut host_resp = self.host.request(&HostRequest::status_with_renewal(
-            enabled,
+            effective_enabled,
             renewal_rev,
             renewal_exp,
         ));
         host_resp.connections.clear();
+        let yielded = self.sync_ws_yield_state(host_resp.state, now_ms);
 
         let Ok(mut st) = self.state.lock() else {
             return Snapshot::error_snapshot(
@@ -1559,20 +1798,19 @@ impl DingoService {
                 apply_flows: true,
                 baseline_only,
             },
+            yielded,
         );
         self.build_snapshot(&st)
     }
 
-    /// Best-effort upload of sanitized completed-TCP diagnostic samples to `POST /v1/diagnostics`.
-    ///
-    /// Selects only allowed fields, caps batches at 32 entries and under 64 KiB, never persists
-    /// samples to disk, and never queues failed batches across sessions or opt-out.
-    /// Revocation (`HTTP 401`) disconnects the tunnel and purges credentials identically to `/v1/reports`.
     fn send_diagnostics_best_effort_locked(
         &self,
         token: &str,
         connections: &[DiagnosticConnection],
     ) {
+        if !self.policy.allow_remote_diagnostics {
+            return;
+        }
         let Some(op) = self.operator.as_configured() else {
             return;
         };
@@ -1581,7 +1819,6 @@ impl DingoService {
             if batch.is_empty() {
                 continue;
             }
-            // Re-verify diagnostics is still opted in before sending each batch.
             let still_enabled = self
                 .state
                 .lock()
@@ -1599,20 +1836,12 @@ impl DingoService {
                     return;
                 }
                 Err(_) => {
-                    // Best effort: drop on transient/server error without storing to disk.
                     return;
                 }
             }
         }
     }
 
-    /// Fetch, verify, persist, and (if tunnel is connected and revision/YAML changed) live-reload
-    /// the signed cloud configuration.
-    ///
-    /// If a live reload fails, preserves the previously applied valid cached configuration,
-    /// revision, and anti-rollback floor instead of overwriting them with the failed candidate.
-    /// If the tunnel is already connected with identical revision and YAML but an extended
-    /// `expiresAt`, pushes a deadline renewal via `status` immediately.
     fn perform_sync_locked(&self, record_error: bool) -> Result<VerifiedConfig, SyncFailure> {
         let op = match self.require_operator() {
             Ok(op) => op,
@@ -1667,7 +1896,7 @@ impl DingoService {
                 st.cached_config.clone(),
                 st.last_host.state == TunnelState::Connected,
                 st.last_host.revision,
-                st.diagnostics,
+                self.policy.allow_remote_diagnostics && st.diagnostics,
             )
         };
 
@@ -1728,8 +1957,6 @@ impl DingoService {
         let need_reload = is_connected && (content_changed || live_rev_differs);
 
         if need_reload {
-            // Apply reload BEFORE committing the candidate config to secret_store / cached_config /
-            // min_revision so a failed reload preserves the valid applied config and revision.
             let reload_resp = self.host.request(&HostRequest::reload(
                 verified.yaml.clone(),
                 verified.revision,
@@ -1737,6 +1964,7 @@ impl DingoService {
                 verified.expires_at,
             ));
             let now_ms = self.clock.now_ms();
+            let yielded = self.sync_ws_yield_state(reload_resp.state, now_ms);
             let reload_ok = reload_resp.error.is_none()
                 && reload_resp.state == TunnelState::Connected
                 && (reload_resp.revision == 0 || reload_resp.revision == verified.revision);
@@ -1758,6 +1986,7 @@ impl DingoService {
                             apply_flows: has_flows,
                             baseline_only: false,
                         },
+                        yielded,
                     );
                     if prev_state == TunnelState::Connected
                         && matches!(
@@ -1768,9 +1997,6 @@ impl DingoService {
                     {
                         st.diagnostics = false;
                     }
-                    // Keep non-connected host errors solely in `st.last_host.error` so host
-                    // recovery can clear them; store in `st.last_error` when tunnel stayed
-                    // connected or host omitted an explicit error string.
                     if st.last_host.state == TunnelState::Connected || !host_has_error {
                         st.last_error = Some(err_msg.clone());
                     }
@@ -1792,6 +2018,7 @@ impl DingoService {
                             apply_flows: has_flows,
                             baseline_only: false,
                         },
+                        yielded,
                     );
                     st.last_error = Some(err.clone());
                 }
@@ -1817,14 +2044,13 @@ impl DingoService {
                         apply_flows: has_flows,
                         baseline_only: false,
                     },
+                    yielded,
                 );
             }
 
             return Ok(verified);
         }
 
-        // No reload required: persist the verified config (initial prefetch, disconnected sync,
-        // or connected deadline renewal with unchanged YAML/revision).
         if let Err(err) = self.secret_store.set_config(&verified) {
             if let Ok(mut st) = self.state.lock() {
                 st.last_error = Some(err.clone());
@@ -1853,8 +2079,6 @@ impl DingoService {
             }
         }
 
-        // If connected with identical revision/YAML and a newer expiry deadline, renew the active
-        // extension's deadline immediately over status IPC.
         if is_connected && verified.expires_at > prev_expires_at {
             let mut renew_resp = self.host.request(&HostRequest::status_with_renewal(
                 diag_enabled,
@@ -1868,6 +2092,7 @@ impl DingoService {
                 Vec::new()
             };
             let now_ms = self.clock.now_ms();
+            let yielded = self.sync_ws_yield_state(renew_resp.state, now_ms);
             let send_diag = if let Ok(mut st) = self.state.lock() {
                 let prev_state = st.last_host.state;
                 let baseline_only = !st.has_observed_host;
@@ -1879,6 +2104,7 @@ impl DingoService {
                         apply_flows: true,
                         baseline_only,
                     },
+                    yielded,
                 );
                 if prev_state == TunnelState::Connected
                     && matches!(
@@ -1889,7 +2115,10 @@ impl DingoService {
                 {
                     st.diagnostics = false;
                 }
-                st.diagnostics && st.last_host.state == TunnelState::Connected && !batch.is_empty()
+                self.policy.allow_remote_diagnostics
+                    && st.diagnostics
+                    && st.last_host.state == TunnelState::Connected
+                    && !batch.is_empty()
             } else {
                 false
             };
@@ -1901,13 +2130,13 @@ impl DingoService {
         Ok(verified)
     }
 
-    /// Handle HTTP 401 or WebSocket `session.revoked` revocation: disconnect active tunnel,
-    /// purge token and cached config, clear signed-in state, and surface a clear message.
     fn handle_revocation_locked(&self, reason: &str) {
         if let Ok(mut st) = self.state.lock() {
             self.begin_auth_transition(&mut st);
         }
         let disconnect_resp = self.host.request(&HostRequest::disconnect());
+        let after_ms = self.clock.now_ms();
+        let _ = self.sync_ws_yield_state(disconnect_resp.state, after_ms);
         let _ = self.secret_store.delete_token();
         let _ = self.secret_store.delete_config();
 
@@ -1932,6 +2161,7 @@ impl DingoService {
             if !st.state_load_failed {
                 let _ = self.state_store.save(&st.persisted);
             }
+            self.publish_shared_epoch(&mut st, false, true);
 
             st.last_host = disconnect_resp;
             st.last_host_observed_at = Some(Instant::now());
@@ -1940,21 +2170,22 @@ impl DingoService {
         }
     }
 
-    /// Update in-memory tunnel state from a host bridge response, maintain local-only TCP flows
-    /// and 35-day aggregate hourly history (independent of server reporting consent), and track
-    /// aggregate traffic report intervals.
     fn observe_host_response(
         &self,
         st: &mut ServiceState,
         mut resp: HostResponse,
         now_ms: u64,
         opts: ObserveOpts,
+        extension_owns_telemetry: bool,
     ) {
         let prev_state = st.last_host.state;
         let prev_rev = Self::effective_revision(st);
-        let prev_active_nonzero =
-            prev_state == TunnelState::Connected && st.flow_tracker.active_tcp() > 0;
-        // Never retain raw diagnostic connection entries inside ServiceState.
+        let prev_active_nonzero = prev_state == TunnelState::Connected
+            && if self.policy.allow_local_flows {
+                st.flow_tracker.active_tcp()
+            } else {
+                st.last_host.active_tcp
+            } > 0;
         resp.connections.clear();
         let incoming_flows = std::mem::take(&mut resp.flows);
         let incoming_active_tcp = resp.active_tcp;
@@ -1974,50 +2205,57 @@ impl DingoService {
             return;
         }
 
-        // 1. Update local-only TCP flow history (bounded in memory, independent of reporting/diagnostics).
-        match resp.state {
-            TunnelState::Connected => {
-                st.flow_tracker.observe_connected_session(resp.connected_at);
-                if opts.apply_flows {
-                    st.flow_tracker.ingest_connected(
-                        incoming_active_tcp,
-                        &incoming_flows,
-                        incoming_partial,
-                        now_ms,
-                    );
-                }
-            }
-            TunnelState::Disconnected => {
-                st.flow_tracker.observe_disconnected(now_ms);
-            }
-            TunnelState::Error => {
-                // Preserve flow session state across transient status query errors so a returning
-                // Connected response for the same `connected_at` does not clear in-session flows.
-            }
-            TunnelState::Disconnecting => {
-                if opts.apply_flows
-                    && !incoming_flows.is_empty()
-                    && !st.flow_tracker.is_session_ended()
-                {
+        // 1. Update local-only on-device flow history (bounded in memory, never written to disk).
+        //    Preserved on desktop and iOS App (`allow_local_flows: true`) for foreground local UI
+        //    visibility, while skipped in iOS Tunnel Extension aggregate-only mode
+        //    (`allow_local_flows: false`). Remote transmission of per-connection rows remains
+        //    independently gated by `policy.allow_remote_diagnostics` and
+        //    `policy.allow_live_watch_flows`.
+        if self.policy.allow_local_flows {
+            match resp.state {
+                TunnelState::Connected => {
                     st.flow_tracker.observe_connected_session(resp.connected_at);
-                    st.flow_tracker.ingest_connected(
-                        incoming_active_tcp,
-                        &incoming_flows,
-                        incoming_partial,
-                        now_ms,
-                    );
+                    if opts.apply_flows {
+                        st.flow_tracker.ingest_connected(
+                            incoming_active_tcp,
+                            &incoming_flows,
+                            incoming_partial,
+                            now_ms,
+                        );
+                    }
                 }
+                TunnelState::Disconnected => {
+                    st.flow_tracker.observe_disconnected(now_ms);
+                }
+                TunnelState::Error => {}
+                TunnelState::Disconnecting => {
+                    if opts.apply_flows
+                        && !incoming_flows.is_empty()
+                        && !st.flow_tracker.is_session_ended()
+                    {
+                        st.flow_tracker.observe_connected_session(resp.connected_at);
+                        st.flow_tracker.ingest_connected(
+                            incoming_active_tcp,
+                            &incoming_flows,
+                            incoming_partial,
+                            now_ms,
+                        );
+                    }
+                }
+                TunnelState::Connecting => {}
             }
-            TunnelState::Connecting => {
-                // Defer clearing a prior ended session until Connected so failed connect attempts
-                // keep the last session visible and mid-session reasserting does not disturb flows.
-            }
+        } else {
+            st.flow_tracker.clear();
         }
 
         let new_state = st.last_host.state;
         let new_rev = Self::effective_revision(st);
-        let new_active_nonzero =
-            new_state == TunnelState::Connected && st.flow_tracker.active_tcp() > 0;
+        let new_active_nonzero = new_state == TunnelState::Connected
+            && if self.policy.allow_local_flows {
+                st.flow_tracker.active_tcp()
+            } else {
+                st.last_host.active_tcp
+            } > 0;
         if !st.auth_transition
             && (new_state != prev_state
                 || new_rev != prev_rev
@@ -2026,8 +2264,15 @@ impl DingoService {
             self.realtime_control.notify_state_changed();
         }
 
-        // 2. Update persisted 35-day aggregate hourly totals from actual byte deltas
-        //    (independent of server reporting; only aggregate hours are persisted, never domains).
+        // When the iOS Tunnel Extension actively owns the tunnel session, the Extension itself
+        // records aggregate hourly totals and interval traffic reports to prevent double-counting.
+        if extension_owns_telemetry {
+            st.active_session = None;
+            st.traffic_tracker = None;
+            return;
+        }
+
+        // 2. Update persisted 35-day aggregate hourly totals from actual byte deltas.
         match resp.state {
             TunnelState::Connected | TunnelState::Disconnecting => {
                 let conn_at = resp.connected_at.unwrap_or(now_ms);
@@ -2073,13 +2318,8 @@ impl DingoService {
                 });
 
                 if session_reset {
-                    // Finalize prior session if one existed with unqueued traffic.
                     self.finalize_active_session(st, now_ms);
 
-                    // If we transitioned into a brand new session after authorization and already
-                    // observed bytes, start baseline from 0 so first-interval bytes are captured.
-                    // On baseline-only observations (startup / re-login) or mid-session counter
-                    // resets, start from current totals so pre-auth traffic is never backfilled.
                     let (base_up, base_down, interval_start) =
                         if !opts.baseline_only && prev_state != TunnelState::Connected {
                             (0, 0, conn_at.min(now_ms))
@@ -2135,9 +2375,7 @@ impl DingoService {
                     self.finalize_active_session(st, now_ms);
                 }
             }
-            TunnelState::Connecting | TunnelState::Disconnecting => {
-                // Keep active_session until disconnect completes so final counters aren't dropped.
-            }
+            TunnelState::Connecting | TunnelState::Disconnecting => {}
         }
     }
 
@@ -2178,8 +2416,6 @@ impl DingoService {
     }
 
     /// Flush queued opt-in aggregate traffic reports to `POST /v1/reports` in FIFO order.
-    ///
-    /// Reports carry stable UUIDs (`id`) so retries after transient failures are idempotent on the server.
     pub fn flush_pending_reports(&self) {
         let Ok(_guard) = self.op_lock.lock() else {
             return;
@@ -2222,11 +2458,9 @@ impl DingoService {
                 Err(ApiError::HttpStatus { status, .. })
                     if (400..500).contains(&status) && status != 429 =>
                 {
-                    // Permanent client error (e.g. 400 invalid or 409 conflict): drop malformed/conflicting item so queue doesn't stall.
                     sent_ids.push(report.id.clone());
                 }
                 Err(_) => {
-                    // Transient network or 5xx/429 error: keep remaining reports queued for retry.
                     break;
                 }
             }
@@ -2244,7 +2478,6 @@ impl DingoService {
                 .pending_reports
                 .retain(|r| !sent_ids.contains(&r.id));
             if st.persisted.pending_reports.is_empty() {
-                // All pending reports delivered: clear retry backoff so the next 10s interval flushes immediately.
                 st.last_report_flush_ms = None;
             }
             let _ = self.state_store.save(&st.persisted);
@@ -2280,6 +2513,23 @@ impl DingoService {
         {
             return None;
         }
+        if self.policy.yield_ws_to_extension {
+            if matches!(
+                st.last_host.state,
+                TunnelState::Connecting | TunnelState::Connected | TunnelState::Disconnecting
+            ) {
+                self.realtime_control.set_ws_yielded(true);
+                return None;
+            }
+            if self
+                .coordination
+                .as_ref()
+                .is_some_and(|c| c.is_extension_ws_active(self.clock.now_ms(), WS_LEASE_TTL_MS))
+            {
+                self.realtime_control.set_ws_yielded(true);
+                return None;
+            }
+        }
         let token = st.token.clone()?;
         Some(RealtimeCredentials {
             api_url: op.api_url.clone(),
@@ -2305,7 +2555,11 @@ impl DingoService {
         let state = st.last_host.state;
         let revision = Self::effective_revision(&st);
         let active_tcp = if state == TunnelState::Connected {
-            st.flow_tracker.active_tcp()
+            if self.policy.allow_local_flows {
+                st.flow_tracker.active_tcp()
+            } else {
+                st.last_host.active_tcp
+            }
         } else {
             0
         };
@@ -2319,7 +2573,30 @@ impl DingoService {
         })
     }
 
+    pub(crate) fn allows_live_watch_flows(&self) -> bool {
+        self.policy.allow_live_watch_flows
+    }
+
+    pub(crate) fn yields_ws_to_extension(&self) -> bool {
+        self.policy.yield_ws_to_extension
+    }
+
+    pub(crate) fn should_yield_ws_now(&self) -> bool {
+        if !self.policy.yield_ws_to_extension {
+            return false;
+        }
+        let tunnel_state = self
+            .state
+            .lock()
+            .ok()
+            .map_or(TunnelState::Disconnected, |st| st.last_host.state);
+        self.sync_ws_yield_state(tunnel_state, self.clock.now_ms())
+    }
+
     pub(crate) fn realtime_active_flows(&self, expected_gen: u64) -> Option<(Vec<FlowRow>, bool)> {
+        if !self.policy.allow_live_watch_flows {
+            return None;
+        }
         let st = self.state.lock().ok()?;
         if st.session_generation != expected_gen
             || st.auth_transition
@@ -2402,9 +2679,7 @@ impl DingoService {
             return;
         };
         let valid = self.state.lock().ok().is_some_and(|st| {
-            st.session_generation == expected_gen
-                && !st.auth_transition
-                && st.token.is_some()
+            st.session_generation == expected_gen && !st.auth_transition && st.token.is_some()
         });
         if !valid {
             return;
@@ -2530,7 +2805,6 @@ impl DingoService {
 /// Sanitize and split diagnostic connection samples into valid wire batches:
 /// each batch has 1..=32 sanitized entries and serialized JSON strictly under 64 KiB.
 fn build_diagnostic_batches(raw: &[DiagnosticConnection]) -> Vec<Vec<DiagnosticConnection>> {
-    // Base JSON envelope: {"connections":[]} = 18 bytes.
     const ENVELOPE_BYTES: usize = 18;
 
     let mut batches: Vec<Vec<DiagnosticConnection>> = Vec::new();

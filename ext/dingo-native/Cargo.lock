@@ -459,24 +459,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "dingo-native"
+name = "dingo-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "cc",
  "core-foundation",
  "dirs",
  "ed25519-dalek",
  "futures-util",
  "http",
  "libc",
+ "rustls",
+ "rustls-platform-verifier",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "ureq",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "dingo-native"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "cc",
+ "dingo-core",
+ "ed25519-dalek",
+ "futures-util",
+ "http",
  "nsh-core",
  "nsh-updater",
  "rustls",
  "rustls-pki-types",
- "rustls-platform-verifier",
- "security-framework",
  "serde",
  "serde_json",
  "sha2",
@@ -487,7 +510,6 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
- "zeroize",
  "zip",
 ]
 

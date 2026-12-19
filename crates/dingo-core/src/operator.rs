@@ -1,22 +1,25 @@
-//! Operator setup lifecycle, atomic server override resolution, safe service switching,
-//! stale-request suppression, and top-level `Dingo.request` metadata attachment.
+//! Operator setup lifecycle, atomic server override resolution, unauthenticated service discovery,
+//! QR setup link scanning, product info reporting, safe service switching, stale-request
+//! suppression, and top-level `Dingo.request` metadata attachment.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::api::UreqApiClient;
+use crate::ProductInfo;
+use crate::api::{ApiError, ServiceDiscovery, UreqApiClient};
 use crate::config::{
     OperatorConfig, OperatorConfigState, parse_operator_pair, resolve_operator_config,
 };
+use crate::coordination::SharedCoordinationStore;
 use crate::host::{HostBridge, default_host_bridge};
 use crate::i18n::{self, Locale};
-use crate::service::{DingoService, SystemClock};
+use crate::service::{DingoService, ServicePlatformPolicy, SystemClock};
 use crate::storage::{
     FileOperatorOverrideStore, FileStateStore, OperatorOverrideStore, PersistedOperatorOverride,
-    SecretStore, StorageScope, default_secret_store, resolve_bundle_id,
+    PinSource, SecretStore, StorageScope, default_secret_store, resolve_bundle_id,
 };
 use crate::types::{ClientRequest, Snapshot};
 
@@ -70,7 +73,7 @@ impl ResolvedOperator {
 }
 
 /// Resolve effective operator configuration with priority:
-/// `persisted explicit user override > operator defaults (env/build pair) > none`.
+/// `persisted explicit user override > operator defaults (env/build/Info.plist pair) > none`.
 ///
 /// An unreadable or invalid persisted override does NOT silently fall back to defaults so a
 /// corrupted/tampered file or transient I/O error is surfaced explicitly until repaired or reset.
@@ -210,15 +213,19 @@ impl Drop for SwitchingGuard {
 
 type DefaultProvider = dyn Fn() -> OperatorConfigState + Send + Sync;
 type ServiceBuilder = dyn Fn(OperatorConfigState) -> Arc<DingoService> + Send + Sync;
+type ProductInfoProvider = dyn Fn() -> ProductInfo + Send + Sync;
 
 /// Owns the active `DingoService`, serializes server switches (`setServer` / `resetServer`),
+/// provides pre-trust `discoverServer`, native `scanSetupLink`, and `productInfo` actions,
 /// ensures retired services are logged out synchronously and dropped without lingering strong
 /// references, and suppresses stale in-flight request responses across switches.
 pub struct OperatorManager {
     override_store: Arc<dyn OperatorOverrideStore>,
     default_provider: Arc<DefaultProvider>,
     service_builder: Arc<ServiceBuilder>,
-    /// Serializes cold initialization and server-switching actions (`setServer` / `resetServer`).
+    discovery: Arc<dyn ServiceDiscovery>,
+    product_info_provider: Arc<ProductInfoProvider>,
+    coordination: Option<SharedCoordinationStore>,
     switch_lock: Mutex<()>,
     gate: Arc<SharedGate>,
 }
@@ -232,6 +239,8 @@ struct ActionEnvelope {
     url: Option<Value>,
     #[serde(default)]
     public_key: Option<Value>,
+    #[serde(default)]
+    source: Option<Value>,
 }
 
 enum PersistOp {
@@ -246,23 +255,50 @@ impl OperatorManager {
         default_provider: Arc<DefaultProvider>,
         service_builder: Arc<ServiceBuilder>,
     ) -> Self {
+        Self::new_with_extras(
+            override_store,
+            default_provider,
+            service_builder,
+            Arc::new(UreqApiClient::new()),
+            Arc::new(crate::product_info),
+            None,
+        )
+    }
+
+    /// Construct a manager with explicit discovery, product-info, and shared coordination overrides
+    /// (for deterministic tests of discovery, QR forwarding, productInfo, and iOS cross-process
+    /// epoch synchronization).
+    pub fn new_with_extras(
+        override_store: Arc<dyn OperatorOverrideStore>,
+        default_provider: Arc<DefaultProvider>,
+        service_builder: Arc<ServiceBuilder>,
+        discovery: Arc<dyn ServiceDiscovery>,
+        product_info_provider: Arc<ProductInfoProvider>,
+        coordination: Option<SharedCoordinationStore>,
+    ) -> Self {
         Self {
             override_store,
             default_provider,
             service_builder,
+            discovery,
+            product_info_provider,
+            coordination,
             switch_lock: Mutex::new(()),
             gate: Arc::new(SharedGate::default()),
         }
     }
 
-    /// Construct the production manager using `DINGO_DATA_DIR` / `nsh_data_dir`, bundle-scoped
-    /// override persistence, env/build operator defaults, and the real `DingoService` stack.
+    /// Construct the production manager using `DINGO_DATA_DIR` / iOS App Group / `nsh_data_dir`,
+    /// bundle-scoped override persistence, platform operator defaults, and the real `DingoService`.
     pub fn new_default(nsh_data_dir: Option<PathBuf>) -> Self {
         let data_dir = FileStateStore::default_app_dir_with_nsh(nsh_data_dir);
         let bundle_id = resolve_bundle_id();
         let override_store: Arc<dyn OperatorOverrideStore> =
             Arc::new(FileOperatorOverrideStore::new(data_dir.clone(), &bundle_id));
         let default_provider: Arc<DefaultProvider> = Arc::new(resolve_operator_config);
+        let coordination = cfg!(target_os = "ios")
+            .then(|| SharedCoordinationStore::new(&data_dir));
+        let coord_for_builder = coordination.clone();
         let service_builder: Arc<ServiceBuilder> = Arc::new(move |operator| {
             let scope = StorageScope::new(bundle_id.clone(), &operator);
             let state_store = Arc::new(FileStateStore::new_scoped(data_dir.clone(), &scope));
@@ -271,16 +307,25 @@ impl OperatorManager {
             let api = Arc::new(UreqApiClient::new());
             let host: Arc<dyn HostBridge> = Arc::from(default_host_bridge());
             let clock = Arc::new(SystemClock);
-            Arc::new(DingoService::new(
+            Arc::new(DingoService::new_with_options(
                 operator,
                 api,
                 host,
                 state_store,
                 secret_store,
                 clock,
+                ServicePlatformPolicy::for_current_target(),
+                coord_for_builder.clone(),
             ))
         });
-        Self::new(override_store, default_provider, service_builder)
+        Self::new_with_extras(
+            override_store,
+            default_provider,
+            service_builder,
+            Arc::new(UreqApiClient::new()),
+            Arc::new(crate::product_info),
+            coordination,
+        )
     }
 
     /// Return the currently cached `ServerMeta` without performing disk I/O or initialization.
@@ -293,15 +338,25 @@ impl OperatorManager {
             .unwrap_or_default()
     }
 
-    /// Dispatch a raw JSON `Dingo.request` payload and return a JSON `Snapshot` object enriched
-    /// with `serverUrl`, `serverKey`, `hasDefaultServer`, and `isCustomServer`.
+    /// Dispatch a raw JSON `Dingo.request` payload:
+    /// - Utility actions (`discoverServer`, `scanSetupLink`, `productInfo`) return
+    ///   `{"ok":true,...}` or `{"ok":false,"error":"..."}` without touching account credentials.
+    /// - Control actions (`status`, `login`, `connect`, `disconnect`, `sync`, `logout`,
+    ///   `reporting`, `diagnostics`, `setServer`, `resetServer`) return a JSON `Snapshot` enriched
+    ///   with `serverUrl`, `serverKey`, `hasDefaultServer`, and `isCustomServer`.
     pub fn handle_request_json(&self, raw: &str) -> String {
         let locale = Locale::from_request_json(raw);
         let envelope = serde_json::from_str::<ActionEnvelope>(raw).ok();
         match envelope.as_ref().and_then(|e| e.action.as_deref()) {
+            Some("discoverServer") => {
+                let env = envelope.expect("matched Some");
+                self.handle_discover_server(env.url, locale)
+            }
+            Some("scanSetupLink") => self.handle_scan_setup_link(locale),
+            Some("productInfo") => self.handle_product_info(),
             Some("setServer") => {
                 let env = envelope.expect("matched Some");
-                self.handle_set_server(env.url, env.public_key, locale)
+                self.handle_set_server(env.url, env.public_key, env.source, locale)
             }
             Some("resetServer") => self.handle_reset_server(locale),
             action => {
@@ -309,6 +364,66 @@ impl OperatorManager {
                 self.handle_service_request(raw, is_status, locale)
             }
         }
+    }
+
+    fn handle_discover_server(&self, url_val: Option<Value>, locale: Locale) -> String {
+        let raw_url = match url_val {
+            Some(Value::String(u)) => u,
+            _ => {
+                return utility_error_json("Server URL must be a string.", locale);
+            }
+        };
+
+        // Pure read-only unauthenticated HTTPS GET /v1/service — NEVER saves or overwrites pins,
+        // NEVER sends credentials or tokens before user trust confirmation.
+        match self.discovery.discover_service(&raw_url) {
+            Ok(found) => json!({
+                "ok": true,
+                "url": found.url,
+                "key": found.key,
+            })
+            .to_string(),
+            Err(ApiError::Protocol(reason)) => {
+                let formatted = format_server_validation_error(&reason, locale);
+                json!({
+                    "ok": false,
+                    "error": formatted,
+                })
+                .to_string()
+            }
+            Err(err) => utility_error_json(&err.user_message(), locale),
+        }
+    }
+
+    fn handle_scan_setup_link(&self, locale: Locale) -> String {
+        if let Err(err) = self.ensure_initialized() {
+            return utility_error_json(err, locale);
+        }
+        let svc = match self.gate.state.lock() {
+            Ok(g) => g.active.as_ref().map(|a| Arc::clone(&a.service)),
+            Err(_) => None,
+        };
+        let Some(svc) = svc else {
+            return utility_error_json("Dingo internal operator lock failed.", locale);
+        };
+        match svc.scan_setup_link() {
+            Ok(link) => json!({
+                "ok": true,
+                "link": link,
+            })
+            .to_string(),
+            Err(err) => utility_error_json(&err, locale),
+        }
+    }
+
+    fn handle_product_info(&self) -> String {
+        let info = (self.product_info_provider)();
+        json!({
+            "ok": true,
+            "version": info.version,
+            "build": info.build,
+        })
+        .to_string()
     }
 
     fn build_service(&self, state: OperatorConfigState) -> Arc<DingoService> {
@@ -389,8 +504,6 @@ impl OperatorManager {
                 );
             };
             if g.switching {
-                // Never queue a request meant for the prior operator onto the incoming operator
-                // (e.g. a login attempt must not send credentials to a newly selected server).
                 let meta = active.resolved.meta.clone();
                 let configured = active.resolved.state.is_configured();
                 let base = g
@@ -413,8 +526,6 @@ impl OperatorManager {
         };
 
         let raw_json = svc.handle_request_json(raw);
-        // Drop our Arc to `svc` BEFORE signalling completion so a concurrent switch observes
-        // zero remaining strong references once it drops `old_service`.
         drop(svc);
 
         let parsed = serde_json::from_str::<Value>(&raw_json).ok();
@@ -435,8 +546,6 @@ impl OperatorManager {
 
         let current_gen = g.active.as_ref().map(|a| a.generation).unwrap_or(0);
         if g.switching || current_gen != generation {
-            // Wait for any in-progress switch to publish the new active snapshot so this stale
-            // call returns the new server's state rather than leaking retired-operator state.
             while g.switching {
                 match self.gate.condvar.wait(g) {
                     Ok(next) => g = next,
@@ -489,6 +598,7 @@ impl OperatorManager {
         &self,
         url_val: Option<Value>,
         key_val: Option<Value>,
+        source_val: Option<Value>,
         locale: Locale,
     ) -> String {
         let Ok(_switch) = self.switch_lock.lock() else {
@@ -513,6 +623,8 @@ impl OperatorManager {
             }
         };
 
+        let pin_source = PinSource::parse_optional(source_val.as_ref().and_then(Value::as_str));
+
         let target = match parse_operator_pair(&raw_url, &raw_key) {
             Ok(cfg) => cfg,
             Err(reason) => {
@@ -522,7 +634,11 @@ impl OperatorManager {
         };
 
         let has_default = (self.default_provider)().is_configured();
-        let persisted = PersistedOperatorOverride::new(target.api_url.clone(), target.config_key_b64());
+        let persisted = PersistedOperatorOverride::new_with_source(
+            target.api_url.clone(),
+            target.config_key_b64(),
+            pin_source,
+        );
 
         let (same_server, already_custom, current_meta) = {
             let Ok(g) = self.gate.state.lock() else {
@@ -542,10 +658,16 @@ impl OperatorManager {
                 );
             };
             let same = active.resolved.state.as_configured() == Some(&target);
-            (same, active.resolved.meta.is_custom_server, active.resolved.meta.clone())
+            (
+                same,
+                active.resolved.meta.is_custom_server,
+                active.resolved.meta.clone(),
+            )
         };
 
         if same_server {
+            // Preserve existing manual/link pin provenance when setting identical (url, key),
+            // and never downgrade an explicit manual/link pin to `discovered`.
             if !already_custom {
                 if self.override_store.save(&persisted).is_err() {
                     return self.current_status_with_error(
@@ -559,11 +681,21 @@ impl OperatorManager {
                     active.resolved.meta.is_custom_server = true;
                     active.resolved.meta.has_default_server = has_default;
                 }
-            } else if current_meta.has_default_server != has_default
-                && let Ok(mut g) = self.gate.state.lock()
-                && let Some(active) = g.active.as_mut()
-            {
-                active.resolved.meta.has_default_server = has_default;
+            } else {
+                // Upgrade an existing `discovered` pin to `manual`/`link` if explicitly re-pinned,
+                // while never downgrading `manual`/`link` to `discovered`.
+                if pin_source != PinSource::Discovered
+                    && let Ok(Some(existing)) = self.override_store.load()
+                    && existing.pinned_by == PinSource::Discovered
+                {
+                    let _ = self.override_store.save(&persisted);
+                }
+                if current_meta.has_default_server != has_default
+                    && let Ok(mut g) = self.gate.state.lock()
+                    && let Some(active) = g.active.as_mut()
+                {
+                    active.resolved.meta.has_default_server = has_default;
+                }
             }
             return self.current_status_with_error(None, locale);
         }
@@ -607,7 +739,10 @@ impl OperatorManager {
             };
             let same_state = active.resolved.state == default_state;
             let same_cfg = matches!(
-                (active.resolved.state.as_configured(), default_state.as_configured()),
+                (
+                    active.resolved.state.as_configured(),
+                    default_state.as_configured()
+                ),
                 (Some(cur), Some(def)) if cur == def
             );
             (same_state, same_cfg, active.resolved.meta.is_custom_server)
@@ -624,8 +759,6 @@ impl OperatorManager {
         }
 
         if same_configured {
-            // Effective server did not change (override matched the default pair): remove the
-            // override file without logging out or interrupting an active tunnel/session.
             if self.override_store.clear().is_err() {
                 return self.current_status_with_error(
                     Some("Failed to reset server configuration."),
@@ -644,16 +777,12 @@ impl OperatorManager {
         self.switch_operator_locked(PersistOp::Clear, new_resolved, locale)
     }
 
-    /// Persist the override change atomically, drain in-flight requests, synchronously log out
-    /// the prior configured service, construct and start realtime on the new service, swap it in,
-    /// and drop the retired service. Caller MUST hold `self.switch_lock`.
     fn switch_operator_locked(
         &self,
         persist_op: PersistOp,
         new_resolved: ResolvedOperator,
         locale: Locale,
     ) -> String {
-        // Persist BEFORE touching the active session so a disk failure leaves the user untouched.
         match &persist_op {
             PersistOp::Save(ov) => {
                 if self.override_store.save(ov).is_err() {
@@ -709,15 +838,34 @@ impl OperatorManager {
                     locale,
                 );
             };
-            g.active
-                .as_ref()
-                .map(|a| (a.generation, Arc::clone(&a.service), a.resolved.state.is_configured()))
+            g.active.as_ref().map(|a| {
+                (
+                    a.generation,
+                    Arc::clone(&a.service),
+                    a.resolved.state.is_configured(),
+                )
+            })
         };
 
         let (old_gen, old_service_opt, old_was_configured) = match old_active {
             Some((generation, svc, cfg)) => (generation, Some(svc), cfg),
             None => (0, None, false),
         };
+
+        // Publish cross-process session epoch change immediately so an active iOS Tunnel Extension
+        // observes the server switch even if the prior service was unconfigured or NE IPC races.
+        if let Some(coord) = self.coordination.as_ref() {
+            let next_fp = new_resolved
+                .state
+                .as_configured()
+                .map(OperatorConfig::scope_fingerprint)
+                .unwrap_or_else(|| "unconfigured".to_owned());
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = coord.publish_session_epoch(&next_fp, None, false, false, now_ms);
+        }
 
         let logout_warning = if old_was_configured
             && let Some(ref old_svc) = old_service_opt
@@ -753,7 +901,6 @@ impl OperatorManager {
             prev
         };
 
-        // Explicitly drop all strong references to the retired service outside locks.
         drop(previous_slot);
         drop(old_service_opt);
 
@@ -793,6 +940,14 @@ impl OperatorManager {
     }
 }
 
+fn utility_error_json(message: &str, locale: Locale) -> String {
+    json!({
+        "ok": false,
+        "error": localize_error(message, locale),
+    })
+    .to_string()
+}
+
 /// Attach `serverUrl`, `serverKey`, `hasDefaultServer`, and `isCustomServer` to a raw snapshot
 /// JSON string, localizing `error` when needed for `locale`.
 pub fn attach_server_meta(raw_json: &str, meta: &ServerMeta, locale: Locale) -> String {
@@ -806,7 +961,12 @@ fn snapshot_to_value(snap: &Snapshot) -> Value {
     serde_json::to_value(snap).unwrap_or_else(|_| Value::Object(Map::new()))
 }
 
-fn error_response_json(configured: bool, message: &str, meta: &ServerMeta, locale: Locale) -> String {
+fn error_response_json(
+    configured: bool,
+    message: &str,
+    meta: &ServerMeta,
+    locale: Locale,
+) -> String {
     let snap = Snapshot::error_snapshot(configured, message);
     finalize_value(snapshot_to_value(&snap), None, meta, locale)
 }
@@ -819,13 +979,22 @@ fn finalize_value(
 ) -> String {
     if let Some(map) = value.as_object_mut() {
         if let Some(err) = error_override {
-            map.insert("error".to_owned(), Value::String(localize_error(err, locale)));
+            map.insert(
+                "error".to_owned(),
+                Value::String(localize_error(err, locale)),
+            );
         } else if let Some(Value::String(existing)) = map.get("error") {
             let localized = localize_error(existing, locale);
             map.insert("error".to_owned(), Value::String(localized));
         }
-        map.insert("serverUrl".to_owned(), Value::String(meta.server_url.clone()));
-        map.insert("serverKey".to_owned(), Value::String(meta.server_key.clone()));
+        map.insert(
+            "serverUrl".to_owned(),
+            Value::String(meta.server_url.clone()),
+        );
+        map.insert(
+            "serverKey".to_owned(),
+            Value::String(meta.server_key.clone()),
+        );
         map.insert(
             "hasDefaultServer".to_owned(),
             Value::Bool(meta.has_default_server),
@@ -855,8 +1024,14 @@ fn finalize_value(
     fallback.insert("hours".to_owned(), Value::Array(Vec::new()));
     fallback.insert("flows".to_owned(), Value::Array(Vec::new()));
     fallback.insert("partial".to_owned(), Value::Bool(false));
-    fallback.insert("serverUrl".to_owned(), Value::String(meta.server_url.clone()));
-    fallback.insert("serverKey".to_owned(), Value::String(meta.server_key.clone()));
+    fallback.insert(
+        "serverUrl".to_owned(),
+        Value::String(meta.server_url.clone()),
+    );
+    fallback.insert(
+        "serverKey".to_owned(),
+        Value::String(meta.server_key.clone()),
+    );
     fallback.insert(
         "hasDefaultServer".to_owned(),
         Value::Bool(meta.has_default_server),
@@ -871,7 +1046,7 @@ fn finalize_value(
 }
 
 /// Convert a canonical `config.rs` validation error into a user-facing bilingual message for
-/// `setServer` and persisted override errors (without exposing env var names).
+/// `setServer`, `discoverServer`, and persisted override errors (without exposing env var names).
 pub fn format_server_validation_error(err: &str, locale: Locale) -> String {
     let en = match err {
         "DINGO_API_URL cannot be empty." => "Server URL cannot be empty.".to_owned(),
@@ -931,7 +1106,6 @@ pub fn localize_error(message: &str, locale: Locale) -> String {
     }
 
     match message {
-        // New config.rs messages
         "DINGO_API_URL exceeds the maximum allowed length." => {
             "DINGO_API_URL 超过允许的最大长度。".to_owned()
         }
@@ -946,11 +1120,16 @@ pub fn localize_error(message: &str, locale: Locale) -> String {
             "配置的 Ed25519 公钥为弱密钥，无法信任。".to_owned()
         }
 
-        // User-facing server setup validation messages
         "Server URL cannot be empty." => "服务器地址不能为空。".to_owned(),
-        "Server URL exceeds the maximum allowed length." => "服务器地址超过允许的最大长度。".to_owned(),
-        "Server URL must not contain control characters." => "服务器地址不能包含控制字符。".to_owned(),
-        "Server URL must not end with a trailing slash." => "服务器地址不能以斜杠结尾。".to_owned(),
+        "Server URL exceeds the maximum allowed length." => {
+            "服务器地址超过允许的最大长度。".to_owned()
+        }
+        "Server URL must not contain control characters." => {
+            "服务器地址不能包含控制字符。".to_owned()
+        }
+        "Server URL must not end with a trailing slash." => {
+            "服务器地址不能以斜杠结尾。".to_owned()
+        }
         "Server URL must not contain credentials." => "服务器地址不能包含凭据信息。".to_owned(),
         "Server URL must not contain query parameters or fragments." => {
             "服务器地址不能包含查询参数或片段。".to_owned()
@@ -973,8 +1152,12 @@ pub fn localize_error(message: &str, locale: Locale) -> String {
             "服务器公钥为弱密钥，无法信任。".to_owned()
         }
 
-        // Operator lifecycle / persistence / concurrency messages
+        "Server URL must be a string." => "服务器地址必须为字符串。".to_owned(),
         "Server URL and public key must be strings." => "服务器地址和公钥必须为字符串。".to_owned(),
+        "Service discovery endpoint returned an unexpected redirect." => {
+            "服务发现接口返回了意外的重定向。".to_owned()
+        }
+        "QR code scanning is only supported on iOS." => "仅 iOS 支持二维码扫描。".to_owned(),
         "Failed to read saved server configuration." => "读取已保存的服务器配置失败。".to_owned(),
         "Saved server configuration uses an unsupported version." => {
             "已保存的服务器配置版本不受支持。".to_owned()
