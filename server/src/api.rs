@@ -363,6 +363,12 @@ pub struct HealthResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceResponse {
+    pub public_key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub error: String,
 }
@@ -546,6 +552,7 @@ pub(crate) fn parse_bearer_token(header: &str) -> Option<&str> {
 pub fn build_router(state: AppState) -> Router {
     let client_routes = Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/service", get(get_service))
         .route("/v1/login", post(login))
         .route("/v1/config", get(get_config))
         .route("/v1/events", get(ws_events))
@@ -567,6 +574,21 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(HealthResponse { status: "ok" }))
+}
+
+async fn get_service(State(state): State<AppState>) -> Response {
+    let mut resp = (
+        StatusCode::OK,
+        Json(ServiceResponse {
+            public_key: state.signer.public_key_base64(),
+        }),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp
 }
 
 fn has_query_token(query: Option<&str>) -> bool {

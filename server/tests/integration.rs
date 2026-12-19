@@ -17,9 +17,10 @@ use uuid::Uuid;
 
 use dingo_server::api::{
     build_router, AppState, ConfigResponse, DiagnosticsResponse, LoginResponse, ReportResponse,
+    ServiceResponse,
 };
 use dingo_server::crypto::{
-    hash_password, verify_config_signature, verify_password, ProfileSigner,
+    hash_password, verify_config_signature, verify_password, AdminTokenVerifier, ProfileSigner,
 };
 use dingo_server::store::{
     DiagnosticConnectionInput, Store, DIAGNOSTICS_RETENTION_MS, SIGNING_KEY_FILENAME,
@@ -593,6 +594,25 @@ async fn cli_end_to_end_and_foreground_serve_persistence() {
     // Health check
     let health = client.get(format!("{base_url1}/healthz")).send().await.unwrap();
     assert_eq!(health.status(), StatusCode::OK);
+
+    // Public service discovery returns only publicKey matching `key show` with no-store
+    let svc_http = client
+        .get(format!("{base_url1}/v1/service"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svc_http.status(), StatusCode::OK);
+    assert_eq!(
+        svc_http
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let svc_json: Value = svc_http.json().await.unwrap();
+    let svc_obj = svc_json.as_object().unwrap();
+    assert_eq!(svc_obj.len(), 1);
+    assert_eq!(svc_obj.get("publicKey").and_then(Value::as_str), Some(pub_key.as_str()));
 
     // Login over HTTP
     let device_id = Uuid::new_v4().to_string();
@@ -1436,4 +1456,122 @@ async fn client_api_errors_respect_accept_language_and_keep_payloads_intact() {
         &cfg.signature,
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn public_service_endpoint_returns_only_public_key_without_auth_and_no_cache() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open_in_dir(dir.path()).expect("open store");
+    let (signer, _) =
+        ProfileSigner::load_or_create(&dir.path().join(SIGNING_KEY_FILENAME)).expect("signer");
+    let signer = Arc::new(signer);
+    let expected_key = signer.public_key_base64();
+    let admin_token = Arc::new(
+        AdminTokenVerifier::from_token(
+            "dingo-service-test-admin-token-0123456789abcdef0123456789abcdef",
+        )
+        .expect("valid admin token"),
+    );
+
+    // Check both without admin/public_url and with admin+public_url configured
+    for app in [
+        build_router(AppState::new(store.clone(), signer.clone(), 3600, None)),
+        build_router(
+            AppState::new(store.clone(), signer.clone(), 3600, Some(admin_token))
+                .with_public_url(Some("https://vpn.example.com".to_string())),
+        ),
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/service")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("application/json")));
+
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let raw_json: Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        let obj = raw_json.as_object().expect("JSON object");
+        assert_eq!(
+            obj.len(),
+            1,
+            "/v1/service must contain only publicKey, got: {raw_json}"
+        );
+        assert_eq!(
+            obj.get("publicKey").and_then(Value::as_str),
+            Some(expected_key.as_str())
+        );
+
+        let typed: ServiceResponse = serde_json::from_slice(&bytes).expect("ServiceResponse");
+        assert_eq!(typed.public_key, expected_key);
+        let decoded = STANDARD.decode(&typed.public_key).expect("standard base64");
+        assert_eq!(decoded.len(), 32);
+
+        // Non-GET methods are rejected
+        let post_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/service")
+            .body(Body::empty())
+            .unwrap();
+        let post_resp = app.clone().oneshot(post_req).await.expect("oneshot");
+        assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    // End-to-end compatibility: publicKey from /v1/service verifies /v1/config signature
+    let pw_hash = hash_password("svc-compat-pw-123").unwrap();
+    store.create_user("alice@example.com", &pw_hash).unwrap();
+    let yaml = "mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
+    store.set_profile("alice@example.com", yaml).unwrap();
+
+    let app = build_router(AppState::new(store.clone(), signer.clone(), 3600, None));
+    let (svc_status, svc_body) = send_json(&app, Method::GET, "/v1/service", None, None).await;
+    assert_eq!(svc_status, StatusCode::OK);
+    let discovered_key = svc_body["publicKey"].as_str().unwrap().to_string();
+
+    let dev = Uuid::new_v4().to_string();
+    let (login_status, login_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/login",
+        None,
+        Some(json!({
+            "email": "alice@example.com",
+            "password": "svc-compat-pw-123",
+            "deviceId": dev
+        })),
+    )
+    .await;
+    assert_eq!(login_status, StatusCode::OK);
+    let login: LoginResponse = serde_json::from_value(login_body).unwrap();
+
+    let (cfg_status, cfg_body) =
+        send_json(&app, Method::GET, "/v1/config", Some(&login.token), None).await;
+    assert_eq!(cfg_status, StatusCode::OK);
+    let cfg: ConfigResponse = serde_json::from_value(cfg_body).unwrap();
+    verify_config_signature(
+        &discovered_key,
+        &cfg.device_id,
+        cfg.revision,
+        cfg.expires_at,
+        &cfg.yaml,
+        &cfg.signature,
+    )
+    .expect("publicKey discovered from /v1/service must verify /v1/config signature");
 }
