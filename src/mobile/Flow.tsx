@@ -1,5 +1,5 @@
-// 流向 on a phone. iOS keeps traffic summed by the hour only (no domains, routes or single connections), so
-// the tab shows that: this week by hour and this month by day on the ember heat ramp, a day's hours on a page
+// 流向 on a phone. Only traffic summed by the hour goes to the service; connection details stay on the device, so
+// the tab shows the hours: this week by hour and this month by day on the ember heat ramp, a day's hours on a page
 // of its own, and the totals. Should native ever report connections recorded on the device, the desktop's
 // flow view opens from here, shown on the device only.
 

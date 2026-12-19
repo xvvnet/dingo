@@ -476,13 +476,15 @@ describe("signed in", () => {
     const { app } = await signedIn({ hours: [{ at, uploaded: 1024, downloaded: 3 * 1024 * 1024 }] });
     await app.keyboard.press("mod+2");
     await app.waitFor("id:flow-week");
-    expect(app.texts()).toContain("在 iPhone 和 iPad 上，Dingo 只保留按小时汇总的流量，不记录访问的域名、线路或单个连接。");
+    expect(app.texts()).toContain("只有按时段汇总的用量会发送给服务实例；连接明细只在本机查看，不会上传。");
     expect(app.shows("id:flow-connections")).toBe(false);
     await app.press("id:flow-view-month");
     const lead = (new Date(now.getFullYear(), now.getMonth(), 1).getDay() + 6) % 7;
     await app.press(`id:flow-day-${lead + now.getDate() - 1}`);
     await app.waitFor("id:day-total");
     expect(app.shows("id:day-hour-0")).toBe(true);
+    expect(app.texts()).toContain("只有按时段汇总的用量会发送给服务实例；连接明细只在本机查看，不会上传。");
+    expect(app.texts().join("\n")).not.toContain("不记录");
   });
 
   test("connections native records on the device open the flow view, said to stay on the device", async () => {
@@ -491,7 +493,7 @@ describe("signed in", () => {
     const { app } = await signedIn({ state: "connected", connectedAt: at, flows: [row] });
     await app.keyboard.press("mod+2");
     await app.waitFor("id:flow-connections");
-    expect(app.texts()).toContain("Dingo 只上传按时段汇总的流量。下方的连接流向由本机记录，只在这台设备上显示，不会上传。");
+    expect(app.texts()).toContain("只有按时段汇总的用量会发送给服务实例；下方的连接流向只在本机查看，不会上传。");
     await app.press("id:flow-connections");
     await app.waitFor("id:mobile-connections");
   });
