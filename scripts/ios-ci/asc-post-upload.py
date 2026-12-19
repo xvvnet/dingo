@@ -139,11 +139,11 @@ def process_and_distribute(
         log_fn(f"Setting usesNonExemptEncryption={uses_non_exempt_encryption} on build {build_id}")
         asc_client.patch_build_encryption(build_id, uses_non_exempt_encryption=uses_non_exempt_encryption)
 
-    # Optional TestFlight "What to Test" notes.
+    # TestFlight displays the fixed beta version, so always identify the product build.
+    heading = f"Dingo {product_version} (Build {build_number})"
     notes = (what_to_test or "").strip()
-    if notes:
-        log_fn(f"Updating TestFlight 'What to Test' ({what_to_test_locale}) for build {build_number}")
-        asc_client.upsert_what_to_test(build_id, what_to_test_locale, notes)
+    text = f"{heading}\n\n{notes}" if notes else heading
+    asc_client.upsert_what_to_test(build_id, what_to_test_locale, text)
 
     # Explicitly enforce autoNotifyEnabled (false unless explicitly opted in with external-group).
     desired_auto_notify = bool(distribution == "external-group" and auto_notify_external)

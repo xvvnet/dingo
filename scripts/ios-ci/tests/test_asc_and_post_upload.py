@@ -188,7 +188,7 @@ class AscJwtAndPostUploadTests(unittest.TestCase):
         self.assertEqual(res["review_submitted"], "false")
         self.assertEqual(res["external_group_attached"], "")
         self.assertIn(("patch_build_beta_detail", "detail-1", False), asc.calls)
-        self.assertIn(("upsert_what_to_test", "b1", "en-US", "Test notes"), asc.calls)
+        self.assertIn(("upsert_what_to_test", "b1", "en-US", "Dingo 1.6.1 (Build 7)\n\nTest notes"), asc.calls)
         call_names = [c[0] for c in asc.calls]
         self.assertNotIn("add_build_to_beta_group", call_names)
         self.assertNotIn("submit_beta_app_review", call_names)
@@ -230,6 +230,7 @@ class AscJwtAndPostUploadTests(unittest.TestCase):
         self.assertEqual(res["review_submitted"], "false")
         self.assertEqual(res["auto_notify_enabled"], "false")
         self.assertIn(("add_build_to_beta_group", "g-ext", "b2"), asc.calls)
+        self.assertIn(("upsert_what_to_test", "b2", "en-US", "Dingo 1.6.1 (Build 9)"), asc.calls)
         self.assertNotIn("submit_beta_app_review", [c[0] for c in asc.calls])
 
     def test_external_group_with_explicit_review_submits_once_and_skips_when_already_approved(self):
