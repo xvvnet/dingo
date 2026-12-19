@@ -178,6 +178,10 @@ async fn admin_disabled_when_token_absent_returns_404_and_preserves_client_api()
     for (method, path) in [
         (Method::GET, "/admin"),
         (Method::GET, "/admin/"),
+        (Method::GET, "/admin/legacy"),
+        (Method::GET, "/admin/legacy/"),
+        (Method::GET, "/admin/assets/admin.js"),
+        (Method::GET, "/admin/assets/admin.css"),
         (Method::GET, "/admin/editor.js"),
         (Method::GET, "/admin/api/service"),
         (Method::GET, "/admin/api/live"),
@@ -240,7 +244,7 @@ async fn admin_web_assets_headers_csp_and_auth_isolation() {
     );
     assert!(resp.headers().get("access-control-allow-origin").is_none());
 
-    // /admin/ serves embedded index.html with CSP hash & security headers
+    // /admin/ serves the Vite bundle with strict external-script CSP & security headers
     let resp = send_req(&app, Method::GET, "/admin/", None, None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
@@ -270,13 +274,41 @@ async fn admin_web_assets_headers_csp_and_auth_isolation() {
         .to_str()
         .unwrap();
     assert!(csp.contains("default-src 'self'"));
-    assert!(csp.contains("script-src 'self' 'sha256-"));
-    assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+    assert!(csp.contains("script-src 'self'"));
+    assert!(!csp.contains("unsafe-inline"));
+    assert!(csp.contains("style-src 'self'"));
     assert!(csp.contains("frame-ancestors 'none'"));
     assert!(resp.headers().get("access-control-allow-origin").is_none());
     let html_bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let html_text = std::str::from_utf8(&html_bytes).unwrap();
     assert!(html_text.contains("<!doctype html>") || html_text.contains("<!DOCTYPE html>"));
+    assert!(html_text.contains("/admin/assets/admin.js"));
+    assert!(html_text.contains("/admin/assets/admin.css"));
+
+    // The legacy page remains available for the configuration editor fallback.
+    let resp = send_req(&app, Method::GET, "/admin/legacy/", None, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let legacy_csp = resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(legacy_csp.contains("script-src 'self' 'sha256-"));
+    assert!(legacy_csp.contains("style-src 'self' 'unsafe-inline'"));
+    let legacy_html = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(std::str::from_utf8(&legacy_html).unwrap().contains("mountEditor"));
+
+    for (path, content_type, marker) in [
+        ("/admin/assets/admin.js", "application/javascript; charset=utf-8", "/admin/api"),
+        ("/admin/assets/admin.css", "text/css; charset=utf-8", "--accent"),
+    ] {
+        let resp = send_req(&app, Method::GET, path, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "asset {path}");
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), content_type);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&bytes).unwrap().contains(marker), "asset {path}");
+    }
 
     // /admin/editor.js serves embedded JS with no-store & no CORS
     let resp = send_req(&app, Method::GET, "/admin/editor.js", None, None).await;

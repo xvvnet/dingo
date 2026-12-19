@@ -11,6 +11,9 @@
 # Embedded admin UI assets referenced by server/src/admin.rs via include_str!
 !admin/index.html
 !admin/editor.js
+!admin-ui/
+!admin-ui/dist/
+!admin-ui/dist/**
 !LICENSE
 !scripts/notices.py
 

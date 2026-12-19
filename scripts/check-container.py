@@ -64,9 +64,15 @@ def check(image):
                 raise AssertionError("Admin enabled without a token")
         with running(image, volume, **settings) as (url, key):
             assert key == expected_key
-            for path, asset in [("/admin/", "index.html"), ("/admin/editor.js", "editor.js")]:
+            for path, asset in [
+                ("/admin/", "admin-ui/dist/index.html"),
+                ("/admin/assets/admin.js", "admin-ui/dist/assets/admin.js"),
+                ("/admin/assets/admin.css", "admin-ui/dist/assets/admin.css"),
+                ("/admin/legacy/", "admin/index.html"),
+                ("/admin/editor.js", "admin/editor.js"),
+            ]:
                 with HTTP.open(url + path, timeout=5) as response:
-                    assert response.read() == (ROOT / "admin" / asset).read_bytes()
+                    assert response.read() == (ROOT / asset).read_bytes()
             with HTTP.open(Request(url + "/admin/api/service", headers=headers), timeout=5) as response:
                 info = json.load(response)
                 assert info["publicKey"] == key and info["publicUrl"] == public_url

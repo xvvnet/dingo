@@ -81,6 +81,9 @@ jobs:
       - run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path server/Cargo.toml
       - run: node --check admin/editor.js
+      - run: node --check admin-ui/dist/assets/admin.js
+      - run: test -s admin-ui/dist/index.html
+      - run: test -s admin-ui/dist/assets/admin.css
       - run: DINGO_ADMIN_TOKEN="$(openssl rand -hex 32)" docker compose config -q
       - name: Check container and embedded admin
         # Push builds run the same check on both native Linux architectures.

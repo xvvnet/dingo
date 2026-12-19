@@ -60,7 +60,7 @@ def workflow_scope(before, after):
 def affected(path):
     if path in ("README.md", "PRIVACY.md", ".gitignore", "LICENSE", ".gitleaks.toml"):
         return set()
-    if path.startswith(("admin/", "server/")) or path in (
+    if path.startswith(("admin/", "admin-ui/", "server/")) or path in (
         ".dockerignore", "Dockerfile", "compose.yaml", ".env.example",
         "scripts/check-container.py", "scripts/archive-server.sh",
     ):

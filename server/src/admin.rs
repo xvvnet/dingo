@@ -33,15 +33,19 @@ const DEFAULT_STATS_BUCKET_MS: i64 = 3_600_000;
 const DEFAULT_CONNECTIONS_LIMIT: usize = 50;
 const MAX_CONNECTIONS_LIMIT: usize = 500;
 
-const ADMIN_INDEX_HTML: &str = include_str!("../../admin/index.html");
+const ADMIN_INDEX_HTML: &str = include_str!("../../admin-ui/dist/index.html");
+const ADMIN_LEGACY_INDEX_HTML: &str = include_str!("../../admin/index.html");
+const ADMIN_UI_JS: &str = include_str!("../../admin-ui/dist/assets/admin.js");
+const ADMIN_UI_CSS: &str = include_str!("../../admin-ui/dist/assets/admin.css");
 const ADMIN_EDITOR_JS: &str = include_str!("../../admin/editor.js");
 
 static ADMIN_INDEX_CSP: OnceLock<HeaderValue> = OnceLock::new();
+static ADMIN_LEGACY_CSP: OnceLock<HeaderValue> = OnceLock::new();
 
 fn build_csp_for_html(html: &str) -> String {
     let hashes = extract_inline_script_sha256_hashes(html);
     let script_src = if hashes.is_empty() {
-        "'self' 'unsafe-inline'".to_string()
+        "'self'".to_string()
     } else {
         let mut parts = Vec::with_capacity(hashes.len() + 1);
         parts.push("'self'".to_string());
@@ -50,8 +54,13 @@ fn build_csp_for_html(html: &str) -> String {
         }
         parts.join(" ")
     };
+    let style_src = if html.to_ascii_lowercase().contains("<style") {
+        "'self' 'unsafe-inline'"
+    } else {
+        "'self'"
+    };
     format!(
-        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src {script_src}; style-src {style_src}; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
 }
 
@@ -107,6 +116,15 @@ fn admin_index_csp() -> HeaderValue {
         .get_or_init(|| {
             let policy = build_csp_for_html(ADMIN_INDEX_HTML);
             HeaderValue::from_str(&policy).expect("valid CSP header value")
+        })
+        .clone()
+}
+
+fn admin_legacy_csp() -> HeaderValue {
+    ADMIN_LEGACY_CSP
+        .get_or_init(|| {
+            let policy = build_csp_for_html(ADMIN_LEGACY_INDEX_HTML);
+            HeaderValue::from_str(&policy).expect("valid legacy CSP header value")
         })
         .clone()
 }
@@ -221,6 +239,10 @@ pub fn build_admin_router() -> Router<AppState> {
     Router::new()
         .route("/admin", get(redirect_admin_root))
         .route("/admin/", get(serve_admin_index))
+        .route("/admin/legacy", get(redirect_admin_legacy_root))
+        .route("/admin/legacy/", get(serve_admin_legacy_index))
+        .route("/admin/assets/admin.js", get(serve_admin_ui_js))
+        .route("/admin/assets/admin.css", get(serve_admin_ui_css))
         .route("/admin/editor.js", get(serve_admin_editor_js))
         .nest("/admin/api", api_routes)
 }
@@ -254,6 +276,45 @@ async fn serve_admin_index() -> Response {
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     headers.insert(CONTENT_SECURITY_POLICY, admin_index_csp());
+    apply_security_headers(headers);
+    resp
+}
+
+async fn redirect_admin_legacy_root() -> Response {
+    let mut resp = StatusCode::FOUND.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(LOCATION, HeaderValue::from_static("/admin/legacy/"));
+    apply_security_headers(headers);
+    resp
+}
+
+async fn serve_admin_legacy_index() -> Response {
+    let mut resp = (StatusCode::OK, ADMIN_LEGACY_INDEX_HTML).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(CONTENT_SECURITY_POLICY, admin_legacy_csp());
+    apply_security_headers(headers);
+    resp
+}
+
+async fn serve_admin_ui_js() -> Response {
+    let mut resp = (StatusCode::OK, ADMIN_UI_JS).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    apply_security_headers(headers);
+    resp
+}
+
+async fn serve_admin_ui_css() -> Response {
+    let mut resp = (StatusCode::OK, ADMIN_UI_CSS).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8"));
     apply_security_headers(headers);
     resp
 }
@@ -1193,16 +1254,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn csp_computes_sha256_hash_for_embedded_inline_script() {
+    fn csp_keeps_new_bundle_external_and_hashes_legacy_inline_scripts() {
         let hashes = extract_inline_script_sha256_hashes(ADMIN_INDEX_HTML);
-        assert!(
-            !hashes.is_empty(),
-            "embedded admin/index.html should contain at least one inline script block"
-        );
+        assert!(hashes.is_empty(), "new admin bundle should not contain inline scripts");
         let csp = build_csp_for_html(ADMIN_INDEX_HTML);
-        assert!(csp.contains("script-src 'self' 'sha256-"));
-        assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
-        assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+        assert_eq!(csp.matches("unsafe-inline").count(), 0);
+        assert!(csp.contains("script-src 'self'"));
+        assert!(csp.contains("style-src 'self'"));
         assert!(csp.contains("frame-ancestors 'none'"));
+
+        let legacy_hashes = extract_inline_script_sha256_hashes(ADMIN_LEGACY_INDEX_HTML);
+        assert!(!legacy_hashes.is_empty());
+        let legacy_csp = build_csp_for_html(ADMIN_LEGACY_INDEX_HTML);
+        assert!(legacy_csp.contains("script-src 'self' 'sha256-"));
+        assert!(legacy_csp.contains("style-src 'self' 'unsafe-inline'"));
+    }
+
+    #[test]
+    fn embedded_admin_index_references_every_static_bundle() {
+        assert!(ADMIN_INDEX_HTML.contains("/admin/assets/admin.js"));
+        assert!(ADMIN_INDEX_HTML.contains("/admin/assets/admin.css"));
+        assert!(!ADMIN_UI_JS.is_empty());
+        assert!(!ADMIN_UI_CSS.is_empty());
     }
 }

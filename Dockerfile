@@ -12,6 +12,7 @@ RUN mkdir -p server/src \
 
 # Copy embedded admin assets and real server sources, then build the release binary.
 COPY admin/index.html admin/editor.js ./admin/
+COPY admin-ui/dist ./admin-ui/dist
 COPY server/src ./server/src
 RUN cargo clean --release --manifest-path server/Cargo.toml -p dingo-server \
     && find server/src admin -type f -exec touch {} + \

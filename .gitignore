@@ -24,6 +24,7 @@ target/
 *.pkg
 *.app/
 __pycache__/
+admin-ui/node_modules/
 .playwright-cli/
 /data/
 /server/data/
