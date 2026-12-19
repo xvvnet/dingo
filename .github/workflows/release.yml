@@ -179,6 +179,8 @@ jobs:
       needs.scope.outputs.apple == 'true' || needs.scope.outputs.engine == 'true' ||
       (needs.scope.outputs.unsigned == 'true' && github.event_name != 'pull_request')
     uses: ./.github/workflows/apple.yml
+    # GitHub requires inheritance to resolve the signing job's environment secrets.
+    secrets: inherit
     with:
       runner: ${{ needs.scope.outputs.mac_runner }}
       native: ${{ needs.scope.outputs.apple == 'true' }}
