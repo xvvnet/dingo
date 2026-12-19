@@ -986,7 +986,16 @@ mod tests {
 
     #[test]
     fn file_journal_store_roundtrip_and_validation() {
-        let dir = temp_test_dir();
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base_dir = temp_test_dir();
+        let _cleanup = CleanupDir(base_dir.clone());
+        let dir = base_dir.join("recovery");
         let store = FileJournalStore::new(&dir);
         assert!(store.load().unwrap().is_none());
 
@@ -1027,7 +1036,6 @@ mod tests {
 
         store.remove().unwrap();
         assert!(store.load().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
