@@ -1,21 +1,60 @@
 // 流向 on a phone. Only traffic summed by the hour goes to the service; connection details stay on the device, so
 // the tab shows the hours: this week by hour and this month by day on the ember heat ramp, a day's hours on a page
-// of its own, and the totals. Should native ever report connections recorded on the device, the desktop's
-// flow view opens from here, shown on the device only.
+// of its own, and the totals. Should native ever report connections recorded on the device, the flow graph opens
+// from here, shown on the device only: the desktop's model and drawing, in the system's grouped page.
+//
+// Every layout here follows the width the page really has (`onLayout`), not the screen's size class: an iPad
+// mini in Split View or a Stage Manager window can be anywhere from a phone's width to a full landscape screen.
 
-import { computed, effect, signal, Text, View, type Signal } from "nsh";
-import { Button } from "nsh/base";
+import { Canvas, cleanup, colorScheme, computed, effect, signal, Text, untracked, View, windowSize, type Signal } from "nsh";
+import type { Bounds, CanvasRenderingContext2D, MouseEvent, PressEvent } from "nsh";
+import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
 import { EMPTY_CELL, FUTURE_EDGE, heat } from "../desktop";
-import { FlowView } from "../flow/Flow";
+import {
+  aggregate,
+  applyPath,
+  connections,
+  DEFAULT_RANGE,
+  detailParts,
+  DIM_LABEL,
+  displayLabel,
+  formatClock,
+  formatSpan,
+  formatWeight,
+  hitTest,
+  labelSpace,
+  layout,
+  leftDim,
+  normalize,
+  pool,
+  RANGES,
+  recent,
+  stepFor,
+  stepText,
+  type By,
+  type Hit,
+  type Item,
+  type Layout,
+  type LeftDim,
+  type Metric,
+  type Order,
+  type RangeDef,
+  type Step,
+} from "../flow/model";
+import { TABLE_LIMIT } from "../flow/Flow";
+import { measureLabels, paint, paintEmpty, summarize } from "../flow/paint";
 import { formatBytes, monthDay, monthName, tr, trCount, weekdayCompact, weekdays, weekdayShort } from "../format";
 import { flows, hourly, monthGrid, partial, totals, weekGrid, type Hour, type MonthGrid, type WeekGrid } from "../telemetry";
-import { Page, Row, Section, Segmented } from "./parts";
+import { Page, Row, Section, Segmented, TextButton } from "./parts";
 import { stacks } from "./state";
 import { EMBER, palette } from "./theme";
 
 type HeatView = "week" | "month";
+
+/** The widest the flow pages grow to on an iPad; the column the cards share below that. */
+const PAGE_MAX = 980;
 
 /** Wall-clock time for the calendar views: the running hour fills in, and the grids roll over at midnight. */
 function useMinute(): () => number {
@@ -27,6 +66,23 @@ function useMinute(): () => number {
   return now;
 }
 
+/**
+ * The width a view is laid out at, starting from a guess (the window less the page's margins, within `max`) so the
+ * first frame is already close, then what layout gives.
+ */
+function useWidth(max: number, inset = 32): { width: () => number; onLayout: (e: { bounds: Bounds }) => void } {
+  const width = signal(Math.max(0, Math.min(max, windowSize().width - inset)));
+  return {
+    width,
+    onLayout: (e) => {
+      const w = e.bounds.size.width;
+      if (w > 0 && Math.abs(w - untracked(width)) > 0.5) width.set(w);
+    },
+  };
+}
+
+const clamp = (v: number, lo: number, hi: number) => Math.round(Math.min(hi, Math.max(lo, v)));
+
 export function FlowHome() {
   const now = useMinute();
   const view = signal<HeatView>("week");
@@ -35,6 +91,9 @@ export function FlowHome() {
   const month = computed(() => monthGrid(hourly(), now()));
   const sums = computed(() => totals(hourly(), now()));
   const hasData = computed(() => hourly().some((h) => h.uploaded + h.downloaded > 0));
+  const page = useWidth(PAGE_MAX);
+  // From an iPad's full width the totals and the way to the connections sit beside the heat map.
+  const split = computed(() => page.width() >= 760);
 
   const insight = computed(() => {
     if (view() === "week") {
@@ -54,46 +113,60 @@ export function FlowHome() {
   };
 
   return (
-    <Page testID="mobile-flow">
-      <Section
-        title={view() === "week" ? t("mobile.flow.week") : monthName(month().month)}
-        footer={flows().length > 0 ? t("mobile.flow.localOnly") : hasData() ? t("mobile.flow.aggregateOnly") : t("mobile.flow.empty")}
-        testID="flow-heat"
-      >
-        <View class="p-3 gap-3">
-          <Segmented
-            testID="flow-view"
-            label={t("mobile.flow.view")}
-            options={[
-              { id: "week" as const, label: t("mobile.flow.byHour") },
-              { id: "month" as const, label: t("mobile.flow.byDay") },
-            ]}
-            value={view()}
-            onChange={(next) => {
-              view.set(next);
-              picked.set(null);
-            }}
-          />
-          <If when={view() === "week"} else={<MonthHeat grid={month} onOpen={openDay} />}>
-            <WeekHeat grid={week} picked={picked} />
-          </If>
-          <Text testID="flow-insight" accessibilityLiveRegion="polite" class="text-[13px] min-h-[18px]" style={{ color: palette().muted }}>
-            {insight()}
-          </Text>
+    <Page testID="mobile-flow" maxWidth={PAGE_MAX}>
+      <View testID="flow-columns" onLayout={page.onLayout} class={split() ? "flex-row items-start gap-5" : "gap-6"}>
+        <View style={split() ? { flex: 3, minWidth: 0 } : undefined}>
+          <Section
+            title={view() === "week" ? t("mobile.flow.week") : monthName(month().month)}
+            footer={flows().length > 0 ? t("mobile.flow.localOnly") : hasData() ? t("mobile.flow.aggregateOnly") : t("mobile.flow.empty")}
+            testID="flow-heat"
+          >
+            <View class="p-3 gap-3">
+              <Segmented
+                testID="flow-view"
+                label={t("mobile.flow.view")}
+                options={[
+                  { id: "week" as const, label: t("mobile.flow.byHour") },
+                  { id: "month" as const, label: t("mobile.flow.byDay") },
+                ]}
+                value={view()}
+                onChange={(next) => {
+                  view.set(next);
+                  picked.set(null);
+                }}
+              />
+              <If when={view() === "week"} else={<MonthHeat grid={month} onOpen={openDay} />}>
+                <WeekHeat grid={week} picked={picked} />
+              </If>
+              <Text testID="flow-insight" accessibilityLiveRegion="polite" class="text-[13px] min-h-[18px]" style={{ color: palette().muted }}>
+                {insight()}
+              </Text>
+            </View>
+          </Section>
         </View>
-      </Section>
 
-      <Section title={t("mobile.flow.totals")} testID="flow-totals">
-        <Row first label={t("mobile.overview.session")} value={formatBytes(snapshot().uploaded + snapshot().downloaded)} testID="flow-session" />
-        <Row first={false} label={t("mobile.overview.today")} value={formatBytes(sums().today)} testID="flow-today" />
-        <Row first={false} label={t("mobile.overview.month")} value={formatBytes(sums().month)} testID="flow-month" />
-      </Section>
+        <View class="gap-6" style={split() ? { flex: 2, minWidth: 0 } : undefined}>
+          <Section title={t("mobile.flow.totals")} testID="flow-totals">
+            <Row first label={t("mobile.overview.session")} value={formatBytes(snapshot().uploaded + snapshot().downloaded)} testID="flow-session" />
+            <Row first={false} label={t("mobile.overview.today")} value={formatBytes(sums().today)} testID="flow-today" />
+            <Row first={false} label={t("mobile.overview.month")} value={formatBytes(sums().month)} testID="flow-total-month" />
+          </Section>
 
-      <If when={flows().length > 0}>
-        <Section footer={t("mobile.flow.connectionsHint")}>
-          <Row first chevron label={t("mobile.flow.connections")} testID="flow-connections" onPress={() => stacks.flow.push({ page: "connections" })} />
-        </Section>
-      </If>
+          <If when={flows().length > 0}>
+            <Section>
+              <Row
+                first
+                chevron
+                label={t("mobile.flow.connections")}
+                value={connections(flows().length)}
+                accessibilityLabel={`${t("mobile.flow.connections")} ${connections(flows().length)}`}
+                testID="flow-connections"
+                onPress={() => stacks.flow.push({ page: "connections" })}
+              />
+            </Section>
+          </If>
+        </View>
+      </View>
     </Page>
   );
 }
@@ -101,26 +174,33 @@ export function FlowHome() {
 const HOUR_COLS = Array.from({ length: 24 }, (_, i) => i);
 const DAY_ROWS = [0, 1, 2, 3, 4, 5, 6];
 const HOUR_MARKS = [0, 6, 12, 18];
+/** The week's weekday column and the gap between its cells. */
+const WEEK_LABEL = 24;
+const WEEK_GAP = 2;
 
 function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; hour: number } | null> }) {
-  const label = 22;
+  // The card's padding and the section's margins come off the window for the first guess.
+  const box = useWidth(PAGE_MAX - 24, 56);
+  const cell = computed(() => Math.max(4, (box.width() - WEEK_LABEL - 24 * WEEK_GAP) / 24));
+  // Taller than wide on a phone so a finger finds a cell; near square once the cells are wide.
+  const rowHeight = computed(() => clamp(cell() + 4, 22, 30));
+  // Where hour `h` starts, so the marks stand over their cells at any width.
+  const at = (h: number) => WEEK_LABEL + WEEK_GAP + h * (cell() + WEEK_GAP);
   return (
-    <View testID="flow-week" class="gap-[3px]">
-      <View class="flex-row" style={{ paddingLeft: label + 3 }}>
+    <View testID="flow-week" class="gap-[3px]" onLayout={box.onLayout}>
+      <View testID="flow-week-marks" style={{ height: 14 }} accessibilityElementsHidden>
         <Each of={HOUR_MARKS}>
           {(mark) => (
-            <View style={{ flex: 6 }}>
-              <Text class="text-[11px]" style={{ color: palette().muted }} maxFontSizeMultiplier={1.3}>
-                {mark()}
-              </Text>
-            </View>
+            <Text class="text-[11px] absolute top-0" style={{ left: at(mark()), color: palette().muted, fontVariant: ["tabular-nums"] }} maxFontSizeMultiplier={1.3}>
+              {mark()}
+            </Text>
           )}
         </Each>
       </View>
       <Each of={DAY_ROWS}>
         {(day) => (
-          <View class="flex-row items-center gap-[2px]" style={{ height: 22 }}>
-            <View style={{ width: label + 1 }}>
+          <View class="flex-row items-center" style={{ height: rowHeight(), gap: WEEK_GAP }}>
+            <View style={{ width: WEEK_LABEL }}>
               <Text class="text-[11px]" style={{ color: palette().muted }} maxFontSizeMultiplier={1.3}>
                 {weekdayCompact(day())}
               </Text>
@@ -142,6 +222,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
                     onPress={() => props.picked.set(on() ? null : { day: day(), hour: hour() })}
                     class="flex-1 self-stretch rounded-[3px]"
                     style={{
+                      minWidth: 0,
                       backgroundColor: heat(cell().bytes, props.grid().max),
                       borderWidth: cell().bytes === null || cell().now || on() ? 1 : 0,
                       borderColor: on() ? palette().ink : cell().now ? EMBER.deep : FUTURE_EDGE,
@@ -157,10 +238,15 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
   );
 }
 
+const MONTH_GAP = 4;
+
 function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void }) {
   const rows = [0, 1, 2, 3, 4, 5];
+  const box = useWidth(PAGE_MAX - 24, 56);
+  // Square-ish days on a phone; on an iPad's wide column they stop growing taller, so the month stays in view.
+  const cellHeight = computed(() => clamp((box.width() - 6 * MONTH_GAP) / 7 / 1.15, 36, 58));
   return (
-    <View testID="flow-month" class="gap-1">
+    <View testID="flow-month" class="gap-1" onLayout={box.onLayout}>
       <View class="flex-row gap-1">
         <Each of={weekdays()}>
           {(name) => (
@@ -203,9 +289,10 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
                     accessibilityHint={blank() || cell().bytes === null ? null : t("mobile.flow.openDay")}
                     disabled={blank() || cell().bytes === null}
                     onPress={() => props.onOpen(cell().day)}
-                    class="flex-1 rounded-[6px] items-center justify-center"
+                    class="flex-1 rounded-[6px] items-center justify-center active:opacity-70"
                     style={{
-                      aspectRatio: 1.15,
+                      minWidth: 0,
+                      height: cellHeight(),
                       backgroundColor: blank() ? "transparent" : heat(cell().bytes, props.grid().max),
                       borderWidth: !blank() && (cell().now || cell().bytes === null) ? 1 : 0,
                       borderColor: cell()?.now ? EMBER.deep : FUTURE_EDGE,
@@ -239,50 +326,513 @@ export function dayHours(hours: readonly Hour[], year: number, month: number, da
   return out;
 }
 
+/** Upload's cold blue, readable on the light and the dark grouped card. */
+const UP = "#5AC8FA";
+
 /** A day of the month, hour by hour: download in ember, upload in cold blue. */
 export function DayPage(props: { year: number; month: number; day: number }) {
   const rows = computed(() => dayHours(hourly(), props.year, props.month, props.day));
   const max = computed(() => Math.max(0, ...rows().map((r) => r.up + r.down)));
   const total = computed(() => rows().reduce((n, r) => n + r.up + r.down, 0));
+  const box = useWidth(640);
+  // With the room, each hour also reads its download and upload: the figures the bar's two colors stand for.
+  const split = computed(() => box.width() >= 520);
   return (
     <Page testID="mobile-day">
-      <Section title={monthDay(props.month, props.day)} footer={total() > 0 ? t("mobile.flow.aggregateOnly") : null}>
-        <If when={total() > 0} else={<Row first label={t("mobile.flow.dayEmpty")} testID="day-empty" />}>
-          <Row first label={t("mobile.flow.dayTotal", { bytes: formatBytes(total()) })} testID="day-total" />
-          <Each of={rows().filter((r) => r.up + r.down > 0)}>
-            {(r) => (
-              <View
-                testID={`day-hour-${r().hour}`}
-                accessible
-                accessibilityLabel={`${t("mobile.flow.hourRow", { hour: String(r().hour) })} ${formatBytes(r().up + r().down)}`}
-                class="flex-row items-center gap-3 ml-4 pr-4 min-h-[40px]"
-                style={{ borderTopWidth: 0.5, borderColor: palette().line }}
-              >
-                <Text class="w-[46px] text-[14px] font-mono" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
-                  {t("mobile.flow.hourRow", { hour: String(r().hour).padStart(2, "0") })}
-                </Text>
-                <View class="flex-1 flex-row h-[8px] rounded-full overflow-hidden" style={{ backgroundColor: EMPTY_CELL }}>
-                  <View style={{ flex: max() > 0 ? r().down / max() : 0, backgroundColor: EMBER.mid }} />
-                  <View style={{ flex: max() > 0 ? r().up / max() : 0, backgroundColor: "#5AC8FA" }} />
-                  <View style={{ flex: max() > 0 ? 1 - (r().up + r().down) / max() : 1 }} />
+      <View onLayout={box.onLayout}>
+        <Section title={monthDay(props.month, props.day)} footer={total() > 0 ? t("mobile.flow.aggregateOnly") : null}>
+          <If when={total() > 0} else={<Row first label={t("mobile.flow.dayEmpty")} testID="day-empty" />}>
+            <Row first label={t("mobile.flow.dayTotal", { bytes: formatBytes(total()) })} testID="day-total" />
+            <Each of={rows().filter((r) => r.up + r.down > 0)}>
+              {(r) => (
+                <View
+                  testID={`day-hour-${r().hour}`}
+                  accessible
+                  accessibilityLabel={`${t("mobile.flow.hourRow", { hour: String(r().hour) })} ${formatBytes(r().up + r().down)}, ↓ ${formatBytes(r().down)}, ↑ ${formatBytes(r().up)}`}
+                  class="flex-row items-center gap-3 ml-4 pr-4 min-h-[44px]"
+                  style={{ borderTopWidth: 0.5, borderColor: palette().line }}
+                >
+                  <Text class="w-[46px] text-[14px] font-mono" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+                    {t("mobile.flow.hourRow", { hour: String(r().hour).padStart(2, "0") })}
+                  </Text>
+                  <View class="flex-1 flex-row h-[8px] rounded-full overflow-hidden" style={{ backgroundColor: EMPTY_CELL, minWidth: 40 }}>
+                    <View style={{ flex: max() > 0 ? r().down / max() : 0, backgroundColor: EMBER.mid }} />
+                    <View style={{ flex: max() > 0 ? r().up / max() : 0, backgroundColor: UP }} />
+                    <View style={{ flex: max() > 0 ? 1 - (r().up + r().down) / max() : 1 }} />
+                  </View>
+                  <If when={split()}>
+                    <Text testID={`day-hour-${r().hour}-down`} class="w-[84px] text-right text-[13px]" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+                      {`↓ ${formatBytes(r().down)}`}
+                    </Text>
+                    <Text class="w-[84px] text-right text-[13px]" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+                      {`↑ ${formatBytes(r().up)}`}
+                    </Text>
+                  </If>
+                  <Text class="min-w-[72px] text-right text-[14px]" style={{ color: palette().ink, fontVariant: ["tabular-nums"] }}>
+                    {formatBytes(r().up + r().down)}
+                  </Text>
                 </View>
-                <Text class="min-w-[72px] text-right text-[14px]" style={{ color: palette().ink, fontVariant: ["tabular-nums"] }}>
-                  {formatBytes(r().up + r().down)}
-                </Text>
-              </View>
-            )}
-          </Each>
-        </If>
-      </Section>
+              )}
+            </Each>
+          </If>
+        </Section>
+      </View>
     </Page>
   );
 }
 
-/** Connections recorded on this device, if native reports any: the desktop's flow view, on its light paper. */
+// ── connections recorded on the device ───────────────────────────────────────────────────────────
+
+/** The graph is drawn in the desktop's ink, so it keeps a paper of its own: white, a shade dimmer in the dark. */
+const PAPER = { light: "#FFFFFF", dark: "#E9E9EE" } as const;
+/** Open connections, in a blue that reads on either card. */
+const LIVE = { light: "#2F6DA8", dark: "#8FDCFF" } as const;
+
+const DIMS: readonly { id: LeftDim; readonly label: string }[] = [
+  {
+    id: "policy",
+    get label() {
+      return DIM_LABEL.policy;
+    },
+  },
+  {
+    id: "rule",
+    get label() {
+      return DIM_LABEL.rule;
+    },
+  },
+  {
+    id: "domain",
+    get label() {
+      return DIM_LABEL.domain;
+    },
+  },
+];
+
+type Hover = { k: "node"; key: string } | { k: "link"; s: string; t: string };
+
+function hoverKey(h: Hit): Hover {
+  return h.kind === "node" ? { k: "node", key: h.node.key } : { k: "link", s: h.link.s.key, t: h.link.t.key };
+}
+
+function sameHover(a: Hover | null, b: Hover | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.k !== b.k) return false;
+  if (a.k === "node") return a.key === (b as typeof a).key;
+  const l = b as typeof a;
+  return a.s === l.s && a.t === l.t;
+}
+
+function resolve(h: Hover | null, lay: Layout): Hit | null {
+  if (!h) return null;
+  if (h.k === "node") {
+    const n = lay.left.find((x) => x.key === h.key) ?? lay.right.find((x) => x.key === h.key);
+    return n ? { kind: "node", node: n } : null;
+  }
+  const l = lay.links.find((x) => x.s.key === h.s && x.t.key === h.t);
+  return l ? { kind: "link", link: l } : null;
+}
+
+const dark = () => colorScheme() === "dark";
+
+/**
+ * Connections recorded on this device, if native reports any: the desktop's flow graph and its drill-down
+ * (search, range, dimension, metric, the path of what was opened), on a page that scrolls as one under the
+ * system's header, with touch-sized controls and the list of connections as grouped rows.
+ */
 export function ConnectionsPage() {
+  const range = signal<RangeDef["id"]>(DEFAULT_RANGE);
+  const metric = signal<Metric>("bytes");
+  const query = signal("");
+  const by = signal<By>("auto");
+  const path = signal<Step[]>([]);
+  const hover = signal<Hover | null>(null);
+  const pointer = signal<{ x: number; y: number } | null>(null);
+  const outline = signal("");
+  const box = useWidth(PAGE_MAX);
+
+  // The range edge moves every few seconds (rows leave it slowly), the elapsed time of open connections every second.
+  const edge = signal(Date.now());
+  const second = signal(Date.now());
+  effect(() =>
+    untracked(() => {
+      const slow = setInterval(() => edge.set(Date.now()), 5000);
+      const fast = setInterval(() => second.set(Date.now()), 1000);
+      return () => {
+        clearInterval(slow);
+        clearInterval(fast);
+      };
+    }),
+  );
+
+  const items = computed(() => normalize(flows()));
+  const rangeMs = computed(() => RANGES.find((r) => r.id === range())?.ms ?? Infinity);
+  const base = computed(() => pool(items(), edge(), rangeMs(), query()));
+  const scoped = computed(() => applyPath(base(), path()));
+  const dim = computed(() => leftDim(by(), base(), path()));
+  const agg = computed(() => aggregate(scoped(), dim(), metric()));
+  const table = computed(() => recent(scoped(), TABLE_LIMIT));
+
+  const searching = () => query().trim() !== "";
+  const dirty = () => path().length > 0 || searching();
+  const emptyText = () =>
+    items().length === 0
+      ? tr("flow.empty.none")
+      : base().length === 0
+        ? searching()
+          ? tr("flow.empty.match")
+          : tr("flow.empty.range")
+        : scoped().length === 0
+          ? tr("flow.empty.match")
+          : tr("flow.empty.idle");
+
+  // Two controls a line once they both keep their labels whole; the list's columns as the desktop's from a
+  // tablet's width, two lines a connection below it.
+  const pair = computed(() => box.width() >= 540);
+  const columns = computed(() => box.width() >= 600);
+  const ruleColumn = computed(() => box.width() >= 720);
+  const spanColumn = computed(() => box.width() >= 820);
+  const graphHeight = computed(() => clamp(box.width() * 0.5, 220, 420));
+
+  // The canvas keeps its last layout for hit tests and its last order so refreshes do not reshuffle.
+  let current: Layout | null = null;
+  let order: Order | null = null;
+  let cached: { agg: unknown; w: number; h: number; lang: string; lay: Layout } | null = null;
+
+  const draw = (cx: CanvasRenderingContext2D, size: { width: number; height: number }) => {
+    const a = agg();
+    const hov = hover();
+    const ptr = pointer();
+    if (a.total <= 0) {
+      current = null;
+      cached = null;
+      paintEmpty(cx, size.width, size.height, emptyText());
+      queueMicrotask(() => outline.set(""));
+      return;
+    }
+    const lang = tr("flow.lang");
+    let lay: Layout;
+    if (cached && cached.agg === a && cached.w === size.width && cached.h === size.height && cached.lang === lang) lay = cached.lay;
+    else {
+      lay = layout(a, size.width, size.height, { prev: order });
+      const need = measureLabels(cx, lay);
+      const room = labelSpace(size.width, need.l, need.r);
+      if (room.labelL !== lay.labelL || room.labelR !== lay.labelR) lay = layout(a, size.width, size.height, { prev: order, ...room });
+      cached = { agg: a, w: size.width, h: size.height, lang, lay };
+      order = lay.order;
+    }
+    current = lay;
+    paint(cx, lay, { hit: resolve(hov, lay), pointer: ptr });
+    const text = summarize(lay);
+    queueMicrotask(() => {
+      if (outline() !== text) outline.set(text);
+    });
+  };
+
+  const push = (steps: Step[]) => {
+    let next = path();
+    for (const step of steps) {
+      const same = next.findIndex((h) => h.dim === step.dim);
+      if (same < 0) next = [...next, step];
+      else {
+        // Narrowing a step already taken (opening a tail, then its tail) replaces it instead of piling up.
+        const held = new Set(next[same]!.values);
+        const narrower = step.values.length < held.size && step.values.every((v) => held.has(v));
+        if (narrower) next = next.map((h, i) => (i === same ? step : h));
+      }
+    }
+    if (next !== path()) path.set(next);
+    hover.set(null);
+    pointer.set(null);
+  };
+
+  const press = (e: PressEvent) => {
+    const lay = current;
+    if (!lay) return;
+    const hit = hitTest(lay, e.position.x, e.position.y);
+    if (!hit) return;
+    if (hit.kind === "node") push([stepFor(hit.node, hit.node.side === 0 ? lay.leftDim : "outbound")]);
+    else push([stepFor(hit.link.s, lay.leftDim), stepFor(hit.link.t, "outbound")]);
+  };
+
+  // A trackpad or mouse on an iPad: the hovered node or ribbon lights up with its figures.
+  const move = (e: MouseEvent) => {
+    const lay = current;
+    const hit = lay ? hitTest(lay, e.position.x, e.position.y) : null;
+    const next = hit ? hoverKey(hit) : null;
+    if (!sameHover(next, hover())) hover.set(next);
+    if (next) pointer.set({ x: e.position.x, y: e.position.y });
+    else if (pointer()) pointer.set(null);
+  };
+
+  const leave = () => {
+    hover.set(null);
+    pointer.set(null);
+  };
+
+  const chooseDim = (d: LeftDim) => {
+    by.set(d);
+    path.set(path().filter((s) => s.dim !== d));
+  };
+
+  cleanup(() => {
+    current = null;
+  });
+
+  const live = () => (dark() ? LIVE.dark : LIVE.light);
+  const summary = () => `${partial() ? "≥ " : ""}${connections(agg().connections)} · ${formatBytes(agg().bytes)}`;
+
   return (
-    <View testID="mobile-connections" class="flex-1" style={{ backgroundColor: "#F6F6F8" }}>
-      <FlowView rows={flows} partial={partial} />
+    <Page testID="mobile-connections" maxWidth={PAGE_MAX}>
+      <View class="gap-5" onLayout={box.onLayout}>
+        <View class="gap-2.5">
+          <View class="flex-row items-center min-h-[38px] rounded-[10px] pl-3 pr-1" style={{ backgroundColor: palette().fill }}>
+            <Input
+              testID="flow-search"
+              accessibilityLabel={tr("flow.a11y.search")}
+              placeholder={tr("flow.search.placeholder")}
+              value={query()}
+              onChange={(e) => query.set(e.value)}
+              autoCorrect={false}
+              autoCapitalize="none"
+              returnKeyType="search"
+              class="flex-1 h-[38px] bg-transparent text-[16px]"
+              style={{ color: palette().ink, placeholderColor: palette().muted, caretColor: palette().accent }}
+            />
+            <If when={query() !== ""}>
+              <Button
+                testID="flow-search-clear"
+                accessibilityLabel={tr("flow.clear")}
+                onPress={() => query.set("")}
+                hitSlop={6}
+                class="w-[32px] h-[32px] items-center justify-center active:opacity-60"
+              >
+                <Text class="text-[13px]" style={{ color: palette().muted }}>
+                  ✕
+                </Text>
+              </Button>
+            </If>
+          </View>
+          <View class={pair() ? "flex-row gap-2.5" : "gap-2.5"}>
+            <View style={pair() ? { flex: 1, minWidth: 0 } : undefined}>
+              <Segmented testID="flow-range" label={tr("flow.a11y.range")} options={RANGES} value={range()} onChange={(id) => range.set(id)} />
+            </View>
+            <View style={pair() ? { flex: 1, minWidth: 0 } : undefined}>
+              <Segmented testID="flow-dim" label={tr("flow.a11y.dim")} options={DIMS} value={dim()} onChange={chooseDim} />
+            </View>
+          </View>
+        </View>
+
+        <If when={dirty()}>
+          <View testID="flow-path" class="flex-row flex-wrap items-center gap-2">
+            <Each of={path()} key={(s, i) => `${i}:${s.dim}:${s.label}`}>
+              {(step, index) => (
+                <Button
+                  testID={`flow-step-${index()}`}
+                  accessibilityLabel={tr("flow.a11y.step", { dim: DIM_LABEL[step().dim], label: stepText(step()) })}
+                  onPress={() => path.set(path().slice(0, index()))}
+                  hitSlop={6}
+                  class="min-h-[32px] flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 active:opacity-60"
+                  style={{ backgroundColor: "rgba(237,91,52,0.14)", maxWidth: "100%" }}
+                >
+                  <Text class="line-clamp-1 text-[13px] shrink" style={{ color: palette().accent }}>
+                    {`${DIM_LABEL[step().dim]} · ${stepText(step())}`}
+                  </Text>
+                  <Text class="text-[11px]" style={{ color: palette().accent }}>
+                    ✕
+                  </Text>
+                </Button>
+              )}
+            </Each>
+            <View class="flex-row">
+              <If when={path().length > 0}>
+                <TextButton testID="flow-back" label={tr("flow.back")} onPress={() => path.set(path().slice(0, -1))} />
+              </If>
+              <TextButton
+                testID="flow-clear"
+                label={tr("flow.clear")}
+                onPress={() => {
+                  path.set([]);
+                  query.set("");
+                }}
+              />
+            </View>
+          </View>
+        </If>
+
+        <View class="gap-2">
+          <View class="flex-row flex-wrap items-center gap-x-3 gap-y-2">
+            <View style={{ width: 150 }}>
+              <Segmented testID="flow-metric" label={tr("flow.a11y.metric")} options={METRICS} value={metric()} onChange={(id) => metric.set(id)} />
+            </View>
+            <View class="flex-1 flex-row items-center justify-end gap-2" style={{ minWidth: 110 }}>
+              <If when={partial()}>
+                <View testID="flow-partial" class="h-[22px] justify-center rounded-full px-2" style={{ backgroundColor: "rgba(47,109,168,0.14)" }}>
+                  <Text class="text-[11px] line-clamp-1" style={{ color: live() }}>
+                    {tr("flow.partial")}
+                  </Text>
+                </View>
+              </If>
+              <Text testID="flow-summary" class="text-[13px] line-clamp-1" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+                {summary()}
+              </Text>
+            </View>
+          </View>
+          <View testID="flow-graph" class="rounded-[12px] overflow-hidden" style={{ backgroundColor: dark() ? PAPER.dark : PAPER.light }}>
+            <Canvas
+              testID="flow-canvas"
+              accessibilityLabel={tr("flow.a11y.canvas", { dim: DIM_LABEL[dim()], total: formatWeight(metric(), agg().total) })}
+              accessibilityDescription={outline()}
+              draw={draw}
+              onPress={press}
+              onMouseMove={move}
+              onMouseLeave={leave}
+              style={{ height: graphHeight(), cursor: hover() ? "pointer" : "default" }}
+            />
+          </View>
+        </View>
+
+        <Section footer={scoped().length > TABLE_LIMIT ? tr("flow.more", { limit: TABLE_LIMIT, total: scoped().length }) : null} testID="flow-table">
+          <If when={table().length > 0} else={<Row first label={emptyText()} testID="flow-empty" />}>
+            <If when={columns()}>
+              <View class="flex-row items-center gap-3 ml-4 pr-4 py-2">
+                <Head width={72}>{tr("flow.col.ended")}</Head>
+                <Head grow>{tr("flow.col.domain")}</Head>
+                <If when={ruleColumn()}>
+                  <Head width={120}>{tr("flow.col.rule")}</Head>
+                </If>
+                <Head width={120}>{tr("flow.col.exit")}</Head>
+                <If when={spanColumn()}>
+                  <Head width={72} right>
+                    {tr("flow.col.duration")}
+                  </Head>
+                </If>
+                <Head width={80} right>
+                  {tr("flow.col.traffic")}
+                </Head>
+              </View>
+            </If>
+            <Each of={table()} key={(r) => r.id}>
+              {(row, index) => (
+                <ConnectionRow
+                  item={row()}
+                  first={index() === 0 && !columns()}
+                  now={second()}
+                  live={live()}
+                  columns={columns()}
+                  rule={ruleColumn()}
+                  span={spanColumn()}
+                />
+              )}
+            </Each>
+          </If>
+        </Section>
+      </View>
+    </Page>
+  );
+}
+
+const METRICS: readonly { id: Metric; readonly label: string }[] = [
+  {
+    id: "bytes",
+    get label() {
+      return tr("flow.metric.bytes");
+    },
+  },
+  {
+    id: "count",
+    get label() {
+      return tr("flow.metric.count");
+    },
+  },
+];
+
+function Head(props: { width?: number; grow?: boolean; right?: boolean; children: string }) {
+  return (
+    <View style={props.grow ? { flex: 1, minWidth: 0 } : { width: props.width }}>
+      <Text class="text-[12px] line-clamp-1" style={{ color: palette().muted, textAlign: props.right ? "right" : "left" }}>
+        {props.children}
+      </Text>
+    </View>
+  );
+}
+
+/** One connection: in columns as on the desktop with the room, else the name and traffic over its route and time. */
+function ConnectionRow(props: { item: Item; first: boolean; now: number; live: string; columns: boolean; rule: boolean; span: boolean }) {
+  const it = () => props.item;
+  const name = () => (it().count > 1 ? `${displayLabel("domain", it().domain)} ×${it().count}` : displayLabel("domain", it().domain));
+  const detail = () => detailParts(it()).join(" · ");
+  const bad = () => it().status === "failed" || it().status === "timeout" || it().status === "blocked";
+  const when = () => (it().active ? tr("flow.row.active") : formatClock(it().endedAt, props.now));
+  const traffic = () => (it().bytes > 0 ? formatBytes(it().bytes) : "—");
+  const exit = () => displayLabel("outbound", it().outbound);
+  const rule = () => displayLabel("rule", it().rule);
+  const route = () => [exit(), rule(), detail()].filter((s) => s !== "").join(" · ");
+  const label = () => [name(), traffic(), when(), exit(), rule(), props.span ? formatSpan(it(), props.now) : "", detail()].filter((s) => s !== "").join(", ");
+  const timeColor = () => (it().active ? props.live : palette().muted);
+  return (
+    <View
+      testID={`flow-row-${it().id}`}
+      accessible
+      accessibilityLabel={label()}
+      class="ml-4 pr-4 py-2 min-h-[44px] justify-center"
+      style={{ borderTopWidth: props.first ? 0 : 0.5, borderColor: palette().line }}
+    >
+      <If
+        when={props.columns}
+        else={
+          <View class="gap-0.5">
+            <View class="flex-row items-baseline gap-3">
+              <Text class="flex-1 min-w-0 text-[15px] line-clamp-1" style={{ color: palette().ink }}>
+                {name()}
+              </Text>
+              <Text class="text-[14px]" style={{ color: it().bytes > 0 ? palette().ink : palette().faint, fontVariant: ["tabular-nums"] }}>
+                {traffic()}
+              </Text>
+            </View>
+            <View class="flex-row items-baseline gap-3">
+              <Text testID={`flow-detail-${it().id}`} class="flex-1 min-w-0 text-[12.5px] line-clamp-1" style={{ color: bad() ? palette().danger : palette().muted }}>
+                {route()}
+              </Text>
+              <Text class="text-[12.5px]" style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
+                {when()}
+              </Text>
+            </View>
+          </View>
+        }
+      >
+        <View class="flex-row items-center gap-3">
+          <Text class="w-[72px] text-[13px] line-clamp-1" style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
+            {when()}
+          </Text>
+          <View class="flex-1 min-w-0">
+            <Text class="text-[14px] line-clamp-1" style={{ color: palette().ink }}>
+              {name()}
+            </Text>
+            <If when={detail() !== ""}>
+              <Text testID={`flow-detail-${it().id}`} class="text-[12px] line-clamp-1" style={{ color: bad() ? palette().danger : palette().muted, fontVariant: ["tabular-nums"] }}>
+                {detail()}
+              </Text>
+            </If>
+          </View>
+          <If when={props.rule}>
+            <Text class="w-[120px] text-[13px] line-clamp-1" style={{ color: palette().muted }}>
+              {rule()}
+            </Text>
+          </If>
+          <Text class="w-[120px] text-[13px] line-clamp-1" style={{ color: palette().ink }}>
+            {exit()}
+          </Text>
+          <If when={props.span}>
+            <Text class="w-[72px] text-right text-[13px]" style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
+              {formatSpan(it(), props.now)}
+            </Text>
+          </If>
+          <Text class="w-[80px] text-right text-[14px]" style={{ color: it().bytes > 0 ? palette().ink : palette().faint, fontVariant: ["tabular-nums"] }}>
+            {traffic()}
+          </Text>
+        </View>
+      </If>
     </View>
   );
 }

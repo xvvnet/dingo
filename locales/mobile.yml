@@ -60,9 +60,6 @@ mobile.login.checking:
 mobile.login.submitting:
   zh: "正在登录…"
   en: "Signing in…"
-mobile.login.notice:
-  zh: "邮箱和密码只发送给你确认信任的服务，账号由该服务管理。登录后，该服务会收到本设备的标识、系统、处理器架构、应用版本、连接状态，以及按时段汇总的流量；iPhone 和 iPad 默认不上传设备名称、逐条连接的域名与线路，也不上传实时连接列表。"
-  en: "Your email and password go only to the service you confirm you trust, which manages your account. Once signed in, that service receives this device's ID, OS, processor architecture, app version, connection state and traffic totals by time span. By default, iPhone and iPad send no device name, per-connection domains and routes, or live connection list."
 
 # Checking a service before trusting it
 mobile.trust.title:
@@ -92,6 +89,20 @@ mobile.trust.changedConfirm:
 mobile.trust.switchNote:
   zh: "更换服务会退出当前账户并断开连接。"
   en: "Changing the service signs you out and disconnects."
+
+# Before an account is first sent to a service (one native alert; for a new service it is the trust alert too)
+mobile.consent.title:
+  zh: "登录前确认"
+  en: "Before you sign in"
+mobile.consent.details:
+  zh: "该服务由其管理员自行部署，你的账号归它管理。\n\n登录时，邮箱和密码会发送给它，用于验证账号。登录后，它还会收到本设备标识、系统与应用版本、处理器架构、连接状态和按时段汇总的流量，用于识别设备、下发配置和统计用量。\n\n默认不发送设备名称、逐条连接的域名与线路、实时连接列表。"
+  en: "It is run by its own administrator, who manages your account.\n\nSigning in sends your email and password to it, to verify your account. After that it also receives this device's ID, OS and app version, processor architecture, connection state and traffic totals by time span, to identify the device, deliver configuration and count usage.\n\nBy default no device name, per-connection domains and routes, or live connection list are sent."
+mobile.consent.notice:
+  zh: "隐私声明"
+  en: "Privacy Notice"
+mobile.consent.confirm:
+  zh: "同意并登录"
+  en: "Agree and sign in"
 
 # Why a service was refused
 mobile.err.credentials:
@@ -179,9 +190,6 @@ mobile.flow.empty:
 mobile.flow.connections:
   zh: "连接流向"
   en: "Connection flow"
-mobile.flow.connectionsHint:
-  zh: "本机记录的连接，仅在设备上显示"
-  en: "Connections recorded on this device, shown here only"
 mobile.flow.dayTotal:
   zh: "全天 %{bytes}"
   en: "%{bytes} all day"
@@ -230,8 +238,8 @@ mobile.settings.language:
   zh: "语言"
   en: "Language"
 mobile.settings.privacy:
-  zh: "隐私"
-  en: "Privacy"
+  zh: "隐私声明"
+  en: "Privacy Notice"
 mobile.settings.about:
   zh: "关于"
   en: "About"
@@ -262,8 +270,8 @@ mobile.service.title:
   zh: "更换服务"
   en: "Change service"
 mobile.service.help:
-  zh: "扫描服务提供方的二维码，或填写地址。公钥可留空，读取后会让你核对；填写公钥则固定使用它。"
-  en: "Scan your provider's code, or enter the address. Leave the key empty to read it and check it; enter it to pin it."
+  zh: "扫描二维码或填写地址，公钥可不填。"
+  en: "Scan a code or enter the address. The public key is optional."
 mobile.service.continue:
   zh: "核对并更换"
   en: "Check and change"
@@ -274,34 +282,7 @@ mobile.service.same:
   zh: "这已是当前使用的服务。"
   en: "This is already the service in use."
 
-# Privacy (a page of its own under settings)
-mobile.privacy.title:
-  zh: "隐私"
-  en: "Privacy"
-mobile.privacy.sent:
-  zh: "会发送的"
-  en: "What is sent"
-mobile.privacy.sentBody:
-  zh: "登录时的邮箱和密码，仅发送给你信任的服务，由其验证自己的账号。登录后，该服务的管理员可以看到：本设备标识、系统和应用版本、处理器架构、连接状态、配置版本，以及按时段汇总的上传、下载字节数。"
-  en: "Your email and password when signing in, only to the service you trust, which verifies its own accounts. After that, that service's administrators can see this device's ID, OS and app version, processor architecture, connection state, configuration revision, and upload and download bytes by time span."
-mobile.privacy.notSent:
-  zh: "不会发送的"
-  en: "What is not sent"
-mobile.privacy.notSentBody:
-  zh: "设备自定义名称、逐条连接的域名、线路和匹配规则、实时连接列表。扫描二维码时，摄像头画面只在本机识别，不会发送。"
-  en: "A custom device name, per-connection domains, routes and matched rules, and the live connection list. When you scan a setup code, the camera image is read on this device and never sent."
-mobile.privacy.local:
-  zh: "仅在本机的"
-  en: "Kept on this device"
-mobile.privacy.localBody:
-  zh: "流量图、热力图和连接流向由本机汇总，只在这台设备上显示，不会上传。"
-  en: "The rate chart, heat map and connection flow are summed on this device, shown here only and never sent."
-mobile.privacy.network:
-  zh: "网络与代理"
-  en: "Network and proxies"
-mobile.privacy.networkBody:
-  zh: "流量按服务的规则直连或经其代理节点转发。即使 Dingo 不上传这些细节，DNS 解析器和代理节点仍可能看到你访问的域名、目标地址、连接时间和未加密的内容。请只使用你信任的服务。"
-  en: "Traffic goes directly or through the proxy nodes your service sets up. Even though Dingo does not upload these details, DNS resolvers and proxy nodes may still see the domains and destinations you visit, connection times and unencrypted content. Use only services you trust."
+# Privacy notice: the public PRIVACY.md, opened in the browser
 mobile.privacy.link:
   zh: "隐私声明 · Privacy Notice"
   en: "Privacy Notice · 隐私声明"

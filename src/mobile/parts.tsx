@@ -1,16 +1,25 @@
 // Building blocks of the mobile pages: a scrolling page of grouped sections, rows, a segmented control
-// and an error banner, in the system's grouped style with the ember accent.
+// and an error banner (shown as a notice over the page), in the system's grouped style with the ember accent.
 
-import { keyboardFrame, openUrl, safeAreaInsets, Scroll, signal, Text, View } from "nsh";
+import { keyboardFrame, safeAreaInsets, Scroll, signal, Text, View } from "nsh";
 import type { JSX } from "nsh";
 import { Button, Tab, Tabs } from "nsh/base";
-import { t } from "nsh/i18n";
+import { useNotice, usePaneShown } from "./notices";
 import { MAX_COLUMN, palette } from "./theme";
 
+/** The share of a balanced page's spare height that goes above it (0.5 would be the exact middle). */
+const BALANCE_ABOVE = 0.4;
+
 /**
- * A page that scrolls, clear of the system's bars and the keyboard, its column centered on wide screens.
+ * A page that scrolls, clear of the system's bars, its column centered on wide screens.
  * Inside a navigation page the system header (and its large title) already pushes the content down, so only
  * a page with no header of its own (`topInset`, the login page) adds the top safe area.
+ *
+ * The keyboard is the system's to make room for: the host insets the scroll view by what the keyboard really
+ * covers of it (above a tab bar, in a narrow iPad window, under a floating or split keyboard: none) and keeps
+ * the focused field in view. Padding the content by the keyboard's height as well would count it twice and
+ * move the page as the keyboard comes and goes. A page with no header that fits whole does not bounce, so it
+ * cannot be dragged around as if there were more of it.
  */
 export function Page(props: {
   children: JSX.Element;
@@ -20,12 +29,25 @@ export function Page(props: {
   onRefresh?: () => void;
   refreshing?: boolean;
   maxWidth?: number;
+  /** Sit a fitting page a little above the middle of the room it has (the login page); off by default. */
+  balanced?: boolean;
 }) {
   const insets = safeAreaInsets();
-  // The keyboard covers the home indicator's area, so it replaces the bottom inset rather than adding to it.
-  const bottom = () => {
-    const keyboard = keyboardFrame().height;
-    return keyboard > 0 ? keyboard + 12 : (props.bottomInset ? insets().bottom : 0) + 28;
+  const shown = usePaneShown();
+  const viewport = signal(0);
+  const content = signal(0);
+  const top = () => (props.topInset ? insets().top : 0) + 8;
+  const bottom = () => (props.bottomInset ? insets().bottom : 0) + 28;
+  const fits = () => viewport() > 0 && content() + top() + bottom() <= viewport() + 0.5;
+  // `balanced`: a page that fits whole puts a share of the room left over above its content, so on a tall
+  // screen it sits a little above the middle rather than hugging the top. The room is what the page really
+  // has: the viewport less the keyboard (a keyboard that covers nothing only makes it lift less), measured
+  // against the content itself, never the padding, so this cannot feed back into itself. The lift never
+  // exceeds that room, so it adds no height the page could scroll by, and with no room left it is nothing.
+  const lift = () => {
+    if (!props.balanced) return 0;
+    const spare = viewport() - keyboardFrame().height - content() - top() - bottom();
+    return spare > 0 ? Math.round(spare * BALANCE_ABOVE) : 0;
   };
   return (
     <Scroll
@@ -34,17 +56,21 @@ export function Page(props: {
       style={{ backgroundColor: palette().page }}
       keyboardDismissMode="interactive"
       keyboardShouldPersistTaps="handled"
+      // Only the page in front answers a tap on the status bar: UIKit scrolls none when several could.
+      scrollsToTop={shown()}
+      bounces={props.onRefresh !== undefined || !props.topInset || !fits()}
       onRefresh={props.onRefresh}
       refreshing={props.refreshing}
+      onLayout={(e) => viewport.set(e.bounds.size.height)}
       contentStyle={{
-        paddingTop: (props.topInset ? insets().top : 0) + 8,
+        paddingTop: top() + lift(),
         paddingBottom: bottom(),
         paddingLeft: Math.max(16, insets().left),
         paddingRight: Math.max(16, insets().right),
         alignItems: "center",
       }}
     >
-      <View class="w-full gap-6" style={{ maxWidth: props.maxWidth ?? MAX_COLUMN }}>
+      <View class="w-full gap-6" style={{ maxWidth: props.maxWidth ?? MAX_COLUMN }} onLayout={(e) => content.set(e.bounds.size.height)}>
         {props.children}
       </View>
     </Scroll>
@@ -169,28 +195,15 @@ export function Segmented<T extends string>(props: {
   );
 }
 
-/** An error the user should read, with a way to dismiss it. */
-export function Banner(props: { testID: string; message: string; dismissLabel?: string; onDismiss?: () => void }) {
-  return (
-    <View
-      testID={props.testID}
-      role="alert"
-      accessibilityLiveRegion="assertive"
-      class="flex-row items-center gap-3 rounded-[12px] px-4 py-3"
-      style={{ backgroundColor: "rgba(255,69,58,0.12)" }}
-    >
-      <Text class="flex-1 text-[14px] leading-5" style={{ color: palette().danger }}>
-        {props.message}
-      </Text>
-      <If when={props.onDismiss}>
-        <Button testID={`${props.testID}-dismiss`} accessibilityLabel={props.dismissLabel ?? ""} onPress={() => props.onDismiss?.()} hitSlop={10} class="active:opacity-60">
-          <Text class="text-[14px] font-medium" style={{ color: palette().danger }}>
-            {props.dismissLabel}
-          </Text>
-        </Button>
-      </If>
-    </View>
-  );
+/**
+ * An error the user should read, with a way to close it. It shows as the system's passing notice, over the
+ * top of the screen rather than in the page (`./notices`), so the page keeps its place; where it is written
+ * only says which page it belongs to (a hidden tab's waits for its tab). `onDismiss` hears the close, to clear
+ * the error; without one the notice is only hidden until the message changes.
+ */
+export function Banner(props: { testID: string; message: string; dismissLabel?: string; onDismiss?: () => void }): JSX.Element {
+  useNotice(props);
+  return null;
 }
 
 /** The ember button of a page's one main action. */
@@ -217,38 +230,5 @@ export function TextButton(props: { testID: string; label: string; onPress: () =
         {props.label}
       </Text>
     </Button>
-  );
-}
-
-/** The full privacy notice, on GitHub: the Chinese text first, the English one when the app reads English. */
-export function PrivacyLink(props: { testID: string }) {
-  const failed = signal(false);
-  const url = () => t("mobile.privacy.url");
-  const open = async () => {
-    const { opened } = await openUrl(url());
-    failed.set(!opened);
-  };
-  return (
-    <View class="items-center">
-      <Button
-        testID={props.testID}
-        role="link"
-        accessibilityLabel={t("mobile.privacy.linkLabel")}
-        accessibilityHint={t("mobile.privacy.linkHint")}
-        onPress={() => void open()}
-        class="min-h-[44px] px-3 items-center justify-center active:opacity-60"
-      >
-        <Text class="text-[13px] underline" style={{ color: palette().accent }}>
-          {t("mobile.privacy.link")}
-        </Text>
-      </Button>
-      <If when={failed()}>
-        <View selectable>
-          <Text testID={`${props.testID}-url`} class="px-4 pb-2 text-[12px] leading-4 text-center" style={{ color: palette().muted }}>
-            {url()}
-          </Text>
-        </View>
-      </If>
-    </View>
   );
 }

@@ -17,8 +17,9 @@ import { DingoMark } from "../ui/glyphs";
 import { ConnectionsPage, DayPage, FlowHome } from "./Flow";
 import { Login } from "./Login";
 import { Overview } from "./Overview";
+import { NoticeHost, PaneContext } from "./notices";
 import { readLink } from "./service";
-import { PrivacyPage, ServicePage, SettingsHome } from "./Settings";
+import { ServicePage, SettingsHome } from "./Settings";
 import { putOffer, resetNavigation, stacks, tab, TABS, type TabId } from "./state";
 import { palette } from "./theme";
 
@@ -97,6 +98,7 @@ export function MobileApp() {
       <If when={view() === "tabs"}>
         <Tabs />
       </If>
+      <NoticeHost />
     </View>
   );
 }
@@ -132,7 +134,7 @@ function Tabs() {
   const index = computed(() => TABS.indexOf(tab()));
   return (
     <View class="flex-1">
-      <View class="flex-1">
+      <View class="flex-1 relative">
         <TabPane id="overview">
           <NavStack testID="stack-overview" state={stacks.overview} class="flex-1">
             {() => (
@@ -177,13 +179,6 @@ function Tabs() {
                   </NavPage>
                 );
               }
-              if (route.page === "privacy") {
-                return (
-                  <NavPage title={t("mobile.privacy.title")} testID="page-privacy">
-                    <PrivacyPage />
-                  </NavPage>
-                );
-              }
               return (
                 <NavPage title={t("mobile.tab.settings")} headerLargeTitle testID="page-settings">
                   <SettingsHome />
@@ -209,11 +204,23 @@ function Tabs() {
   );
 }
 
-/** A tab's stack: kept mounted with its pages while another tab shows. */
+/**
+ * A tab's stack: kept mounted with its pages while another tab shows, and kept laid out at its full size too,
+ * only hidden. Taking a hidden tab out of layout (`display: none`) shrank its scroll views to nothing and back
+ * on every switch, and UIKit then placed their content anew, at times scrolled to the bottom. Hidden, it keeps
+ * its frames and its place, takes no touches, and is left out by screen readers.
+ */
 function TabPane(props: { id: TabId; children: JSX.Element }) {
+  const shown = () => tab() === props.id;
   return (
-    <View testID={`pane-${props.id}`} class="flex-1" style={{ display: tab() === props.id ? "flex" : "none" }}>
-      {props.children}
+    <View
+      testID={`pane-${props.id}`}
+      class="absolute inset-0"
+      style={{ visibility: shown() ? "visible" : "hidden", zIndex: shown() ? 1 : 0, pointerEvents: shown() ? "auto" : "none" }}
+      accessibilityElementsHidden={!shown()}
+      importantForAccessibility={shown() ? "auto" : "no-hide-descendants"}
+    >
+      <PaneContext.Provider value={props.id}>{props.children}</PaneContext.Provider>
     </View>
   );
 }

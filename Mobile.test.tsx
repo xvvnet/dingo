@@ -1,7 +1,7 @@
 // `nsh test`: the iPhone and iPad client (src/mobile/**), opened headless as iOS. A fake native module stands
 // in for `Dingo.request` and records every request; every address, account and key here is synthetic.
-// What matters most: nothing of the user's is sent before they trust the service, a changed key is never
-// taken quietly, the camera is asked for only on a tap, and polling stops in the background.
+// What matters most: nothing of the user's is sent before they know what the service receives and trust it,
+// a changed key is never taken quietly, the camera is asked for only on a tap, and polling stops in the background.
 
 import { describe, expect, open, test } from "nsh/test";
 import { isLink, normalizeAddress } from "./src/mobile/service";
@@ -17,6 +17,7 @@ const DEFAULT_URL = "https://dingo.example.com";
 const OTHER_URL = "https://vpn.example.net";
 const PASSWORD = "correct-horse";
 const PRIVACY_URL = "https://github.com/xvvnet/dingo/blob/main/PRIVACY.md";
+const DISCLOSED_KEY = "dingo.mobile.disclosed";
 const link = (url: string, key: string) => `dingo://setup?url=${encodeURIComponent(url)}&key=${encodeURIComponent(key)}`;
 
 const ZH = { platform: "ios", width: 390, height: 844, locale: "zh-CN", safeArea: { top: 47, bottom: 34, left: 0, right: 0 } } as const;
@@ -200,27 +201,166 @@ describe("privacy notice", () => {
     expect(app.texts()).toContain(`${PRIVACY_URL}#dingo-privacy-notice`);
   });
 
-  test("the notice names what the service receives and what is not sent by default", async () => {
-    const app = await open("./App.tsx", { ...EN, modules: fakeNative().modules });
-    await app.waitFor("id:login-notice");
-    const text = app.texts().join("\n");
-    for (const part of ["device's ID", "OS", "processor architecture", "app version", "connection state", "traffic totals", "no device name", "live connection list"]) {
-      expect(text).toContain(part);
+  test("the sign-in page carries no standing explanation, only the small link", async () => {
+    for (const options of [ZH, EN]) {
+      const app = await open("./App.tsx", { ...options, modules: fakeNative().modules });
+      await app.waitFor("id:login-privacy-link");
+      expect(app.shows("id:login-notice")).toBe(false);
+      const text = app.texts().join("\n");
+      for (const gone of ["处理器架构", "processor architecture", "traffic totals", "不上传设备名称"]) expect(text).not.toContain(gone);
+      expect(app.dialogs()).toEqual([]);
     }
   });
 });
 
+describe("what signing in sends is told once, before it is sent", () => {
+  test("the built-in service: one native alert names what is sent and why; cancelling sends nothing", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...EN, modules: native.modules });
+    await app.waitFor("id:login-email");
+    await fillLogin(app, null);
+    app.onDialog(() => "Cancel");
+    await app.press("id:login-submit");
+    expect(app.dialogs()).toHaveLength(1);
+    const [alert] = app.dialogs();
+    expect(alert.title).toBe("Before you sign in");
+    expect(alert.buttons).toEqual(["Cancel", "Privacy Notice", "Agree and sign in"]);
+    for (const part of ["dingo.example.com", "email and password", "device's ID", "OS and app version", "processor architecture", "connection state", "traffic totals", "no device name", "live connection list"]) {
+      expect(alert.message).toContain(part);
+    }
+    expect(native.actions()).toEqual([]);
+    expect(native.sentPassword()).toBe(false);
+    expect(app.storage()[DISCLOSED_KEY]).toBeUndefined();
+    expect(app.shows("id:login-submit")).toBe(true);
+  });
+
+  test("the notice button opens the full notice and asks again; agreeing remembers the service", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    await app.waitFor("id:login-email");
+    await fillLogin(app, null);
+    const answers = ["隐私声明", "同意并登录"];
+    app.onDialog(() => answers.shift() ?? null);
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    expect(app.dialogs()).toHaveLength(2);
+    expect(app.dialogs()[1].title).toBe("登录前确认");
+    expect(app.openedUrls()).toEqual([PRIVACY_URL]);
+    expect(native.actions()).toEqual(["login"]);
+    expect(JSON.parse(app.storage()[DISCLOSED_KEY])).toEqual([DEFAULT_URL]);
+  });
+
+  test("when the notice cannot open, its address is added to the alert", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...EN, modules: native.modules });
+    await app.waitFor("id:login-email");
+    await fillLogin(app, null);
+    await app.failOpenUrls("https://github.com/*");
+    const answers = ["Privacy Notice", "Cancel"];
+    app.onDialog(() => answers.shift() ?? null);
+    await app.press("id:login-submit");
+    expect(app.dialogs()[0].message).not.toContain("github.com");
+    expect(app.dialogs()[1].message).toContain(`${PRIVACY_URL}#dingo-privacy-notice`);
+    expect(native.actions()).toEqual([]);
+  });
+
+  test("a service already agreed to asks nothing, every time", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules, storage: { [DISCLOSED_KEY]: JSON.stringify([DEFAULT_URL]) } });
+    await app.waitFor("id:login-email");
+    for (let round = 0; round < 2; round++) {
+      await app.type("id:login-email", "me@example.com");
+      await app.type("id:login-password", PASSWORD);
+      await app.press("id:login-submit");
+      await app.waitFor("id:connect-toggle");
+      await app.keyboard.press("mod+3");
+      app.onDialog(() => "退出登录");
+      await app.press("id:settings-logout");
+      await app.waitFor("id:mobile-login");
+    }
+    expect(app.dialogs().map((d) => d.title)).toEqual(["退出登录？", "退出登录？"]);
+    expect(native.actions().filter((a) => a === "login")).toHaveLength(2);
+  });
+
+  test("signing out and in again does not repeat the alert", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    await app.waitFor("id:login-email");
+    await fillLogin(app, null);
+    app.onDialog(() => "同意并登录");
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    await app.keyboard.press("mod+3");
+    app.onDialog(() => "退出登录");
+    await app.press("id:settings-logout");
+    await app.waitFor("id:mobile-login");
+    await fillLogin(app, null);
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    expect(app.dialogs().map((d) => d.title)).toEqual(["登录前确认", "退出登录？"]);
+  });
+
+  test("a service not trusted yet gets one alert: the trust question with what is sent, never two", async () => {
+    const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
+    native.onDiscover((url) => ({ ok: true, url, key: KEY_B }));
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    await app.waitFor("id:login-email");
+    await fillLogin(app, "vpn.example.net");
+    app.onDialog(() => "信任并继续");
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    expect(app.dialogs()).toHaveLength(1);
+    const [alert] = app.dialogs();
+    expect(alert.title).toBe("信任此服务？");
+    expect(alert.buttons).toEqual(["取消", "隐私声明", "信任并继续"]);
+    for (const part of [FP_B, "vpn.example.net", "处理器架构", "按时段汇总的流量", "不发送设备名称"]) expect(alert.message).toContain(part);
+    expect(JSON.parse(app.storage()[DISCLOSED_KEY])).toEqual([OTHER_URL]);
+  });
+
+  test("a changed key still gets its warning, with what is sent while that is new", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    await app.waitFor("id:login-email");
+    await fillLogin(app, null, KEY_B);
+    app.onDialog(() => "取消");
+    await app.press("id:login-submit");
+    expect(app.dialogs()).toHaveLength(1);
+    expect(app.dialogs()[0].title).toBe("服务公钥已变更");
+    expect(app.dialogs()[0].message).toContain("处理器架构");
+    expect(native.actions()).toEqual([]);
+
+    app.onDialog(() => "改用新公钥");
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    expect(native.actions()).toEqual(["setServer", "login"]);
+  });
+
+  test("a service agreed to before asks only its trust question, without the disclosure again", async () => {
+    const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
+    native.onDiscover((url) => ({ ok: true, url, key: KEY_B }));
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules, storage: { [DISCLOSED_KEY]: JSON.stringify([OTHER_URL]) } });
+    await app.waitFor("id:login-email");
+    await fillLogin(app, "vpn.example.net");
+    app.onDialog(() => "信任并继续");
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    expect(app.dialogs()[0].buttons).toEqual(["取消", "信任并继续"]);
+    expect(app.dialogs()[0].message).not.toContain("处理器架构");
+  });
+});
+
 describe("signing in", () => {
-  test("the built-in service is already trusted: no question, the credentials go once", async () => {
+  test("the built-in service is already trusted: no trust question, the credentials go once", async () => {
     const native = fakeNative();
     const app = await open("./App.tsx", { ...ZH, modules: native.modules });
     await app.waitFor("id:login-email");
     expect(app.value("id:login-server")).toBe("dingo.example.com");
-    expect(app.texts().some((s) => s.includes("不上传设备名称、逐条连接的域名与线路，也不上传实时连接列表"))).toBe(true);
     await fillLogin(app, null);
+    app.onDialog(() => "同意并登录");
     await app.press("id:login-submit");
     await app.waitFor("id:connect-toggle");
-    expect(app.dialogs()).toEqual([]);
+    // No trust question for a service already in use: only the one-time disclosure.
+    expect(app.dialogs().map((d) => d.title)).toEqual(["登录前确认"]);
     expect(native.actions()).toEqual(["login"]);
   });
 
@@ -238,6 +378,7 @@ describe("signing in", () => {
     expect(app.dialogs()[0].title).toBe("信任此服务？");
     expect(app.dialogs()[0].message).toContain(FP_B);
     expect(app.dialogs()[0].message).toContain("并未经过验证");
+    expect(app.dialogs()[0].message).toContain("邮箱和密码会发送给它");
     expect(native.actions()).toEqual(["discoverServer"]);
     expect(native.sentPassword()).toBe(false);
 
@@ -322,6 +463,7 @@ describe("signing in", () => {
     await app.waitFor("id:login-email");
     await app.type("id:login-email", "me@example.com");
     await app.type("id:login-password", "nope");
+    app.onDialog(() => "同意并登录");
     await app.press("id:login-submit");
     await app.waitFor("id:login-error");
     expect(app.texts()).toContain("邮箱或密码不正确");
@@ -459,15 +601,23 @@ describe("signed in", () => {
     await app.waitFor("id:flow-month");
     await app.keyboard.press("mod+3");
     await app.waitFor("id:settings-version");
-    await app.press("id:settings-privacy");
-    await app.waitFor("id:privacy-not-sent");
-    expect(app.shows("id:privacy-local")).toBe(true);
-    expect(app.shows("id:privacy-network")).toBe(true);
-    await app.press("id:privacy-link");
-    expect(app.openedUrls()).toEqual([PRIVACY_URL]);
-    await app.back();
-    await app.waitFor("id:settings-version");
     expect(app.texts()).toContain("1.6.1（42）");
+  });
+
+  test("settings opens the public notice at once: no page of its own, the address shown if it cannot open", async () => {
+    const { app } = await signedIn({}, EN);
+    await app.keyboard.press("mod+3");
+    await app.waitFor("id:settings-privacy");
+    expect(app.accessibility("id:settings-privacy")?.label).toContain("Privacy Notice");
+    await app.press("id:settings-privacy");
+    expect(app.openedUrls()).toEqual([`${PRIVACY_URL}#dingo-privacy-notice`]);
+    expect(app.shows("id:settings-privacy-url")).toBe(false);
+    expect(app.shows("id:page-privacy")).toBe(false);
+    expect(app.shows("id:settings-version")).toBe(true);
+    await app.failOpenUrls("https://github.com/*");
+    await app.press("id:settings-privacy");
+    await app.waitFor("id:settings-privacy-url");
+    expect(app.texts()).toContain(`${PRIVACY_URL}#dingo-privacy-notice`);
   });
 
   test("flow shows the hours native keeps, and a day opens on its own page", async () => {
@@ -582,5 +732,112 @@ describe("signed in", () => {
     const live = app.layout("id:live-card");
     const traffic = app.layout("id:overview-traffic");
     expect(live && traffic && traffic.x > live.x + live.width - 1).toBe(true);
+  });
+});
+
+describe("language choice", () => {
+  const state = (app: Awaited<ReturnType<typeof open>>, id: string) => app.accessibility(`id:language-picker-${id}`)?.checked;
+
+  test("a native radio group: the checked one says so, and a press applies and keeps it", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...EN, modules: native.modules });
+    await app.waitFor("id:language-picker");
+    expect(app.accessibility("id:language-picker")?.label).toBe("Language");
+    expect([state(app, "system"), state(app, "zh"), state(app, "en")]).toEqual(["true", "false", "false"]);
+    for (const text of ["System", "简体中文", "English"]) expect(app.texts()).toContain(text);
+    await app.press("id:language-picker-zh");
+    await app.waitFor("text:登录");
+    expect([state(app, "system"), state(app, "zh"), state(app, "en")]).toEqual(["false", "true", "false"]);
+    await app.waitUntil(() => app.storage()["dingo.language"] === "zh");
+    // The checked one is also drawn as such, not only said: its check mark is on screen.
+    expect(app.texts().filter((s) => s === "✓")).toHaveLength(1);
+  });
+
+  test("settings offers the same choice inside its card", async () => {
+    const { app } = await signedIn({}, EN);
+    await app.keyboard.press("mod+3");
+    await app.waitFor("id:language-picker");
+    expect(state(app, "system")).toBe("true");
+    await app.press("id:language-picker-zh");
+    await app.waitFor("text:退出登录");
+    expect(state(app, "zh")).toBe("true");
+    expect(app.accessibility("id:language-picker")?.label).toBe("语言");
+  });
+
+  test("a narrow window or large text stacks the choices as rows that each fit", async () => {
+    for (const options of [{ ...EN, width: 320, height: 568 }, { ...EN, fontScale: 1.6 }]) {
+      const app = await open("./App.tsx", { ...options, modules: fakeNative().modules });
+      await app.waitFor("id:language-picker-en");
+      const boxes = ["system", "zh", "en"].map((id) => app.layout(`id:language-picker-${id}`)!);
+      expect(boxes.every(Boolean)).toBe(true);
+      expect(boxes[0].y).toBeLessThan(boxes[1].y);
+      expect(boxes[1].y).toBeLessThan(boxes[2].y);
+      for (const b of boxes) {
+        expect(b.height).toBeGreaterThanOrEqual(44);
+        expect(b.x + b.width).toBeLessThanOrEqual(options.width + 0.5);
+      }
+    }
+  });
+
+  test("a wide window lays them out as three equal cells", async () => {
+    const app = await open("./App.tsx", { ...EN, width: 744, height: 1133, modules: fakeNative().modules });
+    await app.waitFor("id:language-picker-en");
+    const boxes = ["system", "zh", "en"].map((id) => app.layout(`id:language-picker-${id}`)!);
+    expect(new Set(boxes.map((b) => b.y)).size).toBe(1);
+    expect(Math.abs(boxes[0].width - boxes[2].width)).toBeLessThan(1);
+    expect(boxes[0].width).toBeGreaterThanOrEqual(100);
+  });
+});
+
+describe("sign-in and settings layout", () => {
+  const SIZES = [
+    { name: "iPad mini portrait", width: 744, height: 1133 },
+    { name: "iPad mini landscape", width: 1133, height: 744 },
+    { name: "iPad mini split, narrow", width: 320, height: 1133 },
+    { name: "iPad mini split, middle", width: 507, height: 744 },
+    { name: "small phone", width: 320, height: 568 },
+  ] as const;
+
+  test("the sign-in column stays centered and readable at every window, nothing wider than the window", async () => {
+    for (const size of SIZES) {
+      const app = await open("./App.tsx", { ...EN, width: size.width, height: size.height, modules: fakeNative().modules });
+      await app.waitFor("id:login-submit");
+      const boxes = ["login-server", "login-email", "login-password", "login-submit", "language-picker", "login-privacy-link"].map((id) => ({ id, box: app.layout(`id:${id}`)! }));
+      for (const { id, box } of boxes) {
+        expect(box).toBeTruthy();
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(size.width + 0.5);
+      }
+      const submit = boxes.find((b) => b.id === "login-submit")!.box;
+      expect(submit.width).toBeLessThanOrEqual(480);
+      // Centered: the same room on both sides.
+      expect(Math.abs(submit.x - (size.width - submit.x - submit.width))).toBeLessThan(2);
+      expect(submit.x).toBeGreaterThanOrEqual(16);
+    }
+  });
+
+  test("with the keyboard up on a small screen the fields stay above it", async () => {
+    const app = await open("./App.tsx", { ...EN, width: 320, height: 568, modules: fakeNative().modules });
+    await app.waitFor("id:login-email");
+    await app.setKeyboardHeight(260);
+    const email = app.layout("id:login-email")!;
+    const password = app.layout("id:login-password")!;
+    expect(email.y + email.height).toBeLessThanOrEqual(568 - 260);
+    expect(password.y + password.height).toBeLessThanOrEqual(568 - 260);
+    await app.setKeyboardHeight(0);
+  });
+
+  test("settings keeps a centered column on an iPad and every row on screen at a narrow window", async () => {
+    for (const size of SIZES) {
+      const { app } = await signedIn({}, { ...EN, width: size.width, height: size.height });
+      await app.keyboard.press("mod+3");
+      await app.waitFor("id:settings-version");
+      for (const id of ["settings-account", "settings-privacy", "settings-version", "settings-logout", "language-picker"]) {
+        const box = app.layout(`id:${id}`)!;
+        expect(box).toBeTruthy();
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(size.width + 0.5);
+      }
+    }
   });
 });

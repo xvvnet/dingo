@@ -1,5 +1,5 @@
-// 设置 on a phone: the account, the service and its key, configuration sync, the language, what is sent,
-// the version, and signing out. Changing the service and the privacy notes are pages of their own.
+// 设置 on a phone: the account, the service and its key, configuration sync, the language, the privacy notice
+// (the public PRIVACY.md, opened in the browser), the version, and signing out. Changing the service is a page of its own.
 // No updates here: the App Store and TestFlight update the app.
 
 import { effect, signal, Text, untracked, View } from "nsh";
@@ -9,7 +9,8 @@ import { busy, dismissError, logout, resetServer, snapshot, sync } from "../clie
 import { productInfo } from "../discovery";
 import { displayUrl, fingerprint } from "../setup";
 import { LanguageChoice } from "./LanguageChoice";
-import { Banner, Page, PrimaryButton, PrivacyLink, Row, Section } from "./parts";
+import { openNotice } from "./Consent";
+import { Banner, Page, PrimaryButton, Row, Section } from "./parts";
 import { confirmTrust, resolveService, useService, verdict } from "./service";
 import { ServiceFields, serviceForm } from "./ServiceFields";
 import { stacks, tab } from "./state";
@@ -49,6 +50,8 @@ export function SettingsHome() {
     if (tab() === "settings") untracked(readProduct);
   });
   const signedIn = () => snapshot().account !== null;
+  // The browser could not open the notice: its address is shown to copy.
+  const noticeFailed = signal(false);
   const initial = () => Array.from(snapshot().account ?? "?")[0]?.toUpperCase() ?? "?";
   const version = () => {
     const p = product();
@@ -101,13 +104,25 @@ export function SettingsHome() {
       </Section>
 
       <Section title={t("mobile.settings.language")} testID="settings-language">
-        <View class="p-3">
-          <LanguageChoice />
-        </View>
+        <LanguageChoice inCard />
       </Section>
 
       <Section title={t("mobile.settings.about")}>
-        <Row first chevron label={t("mobile.settings.privacy")} testID="settings-privacy" onPress={() => stacks.settings.push({ page: "privacy" })} />
+        <Row
+          first
+          label={t("mobile.settings.privacy")}
+          value="↗"
+          accessibilityLabel={`${t("mobile.settings.privacy")}, ${t("mobile.privacy.linkHint")}`}
+          testID="settings-privacy"
+          onPress={() => void openNotice().then((opened) => noticeFailed.set(!opened))}
+        />
+        <If when={noticeFailed()}>
+          <View selectable class="px-4 pb-3">
+            <Text testID="settings-privacy-url" class="text-[12px] leading-4" style={{ color: palette().muted }}>
+              {t("mobile.privacy.url")}
+            </Text>
+          </View>
+        </If>
         <Row first={false} label={t("mobile.settings.version")} value={version()} testID="settings-version" />
       </Section>
 
@@ -159,35 +174,6 @@ export function ServicePage() {
       </View>
       <If when={form.problem()?.() ?? snapshot().error}>{(m) => <Banner testID="service-error" message={m()} />}</If>
       <PrimaryButton testID="service-continue" label={t("mobile.service.continue")} busy={working()} disabled={working() || busy()} onPress={() => void submit()} />
-    </Page>
-  );
-}
-
-/** What signing in and staying connected send, and what they never do. */
-export function PrivacyPage() {
-  return (
-    <Page testID="mobile-privacy">
-      <Section title={t("mobile.privacy.sent")}>
-        <Text testID="privacy-sent" class="px-4 py-3 text-[15px] leading-[21px]" style={{ color: palette().ink }}>
-          {t("mobile.privacy.sentBody")}
-        </Text>
-      </Section>
-      <Section title={t("mobile.privacy.notSent")}>
-        <Text testID="privacy-not-sent" class="px-4 py-3 text-[15px] leading-[21px]" style={{ color: palette().ink }}>
-          {t("mobile.privacy.notSentBody")}
-        </Text>
-      </Section>
-      <Section title={t("mobile.privacy.local")}>
-        <Text testID="privacy-local" class="px-4 py-3 text-[15px] leading-[21px]" style={{ color: palette().ink }}>
-          {t("mobile.privacy.localBody")}
-        </Text>
-      </Section>
-      <Section title={t("mobile.privacy.network")}>
-        <Text testID="privacy-network" class="px-4 py-3 text-[15px] leading-[21px]" style={{ color: palette().ink }}>
-          {t("mobile.privacy.networkBody")}
-        </Text>
-      </Section>
-      <PrivacyLink testID="privacy-link" />
     </Page>
   );
 }

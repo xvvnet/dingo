@@ -1,7 +1,7 @@
 // 概览 on a phone: the live card (state, switch, download rate, the waveform and its range) on the desktop's
 // dark glass, then the traffic of this session, today and this month on the system's grouped cards.
 
-import { computed, effect, signal, Text, View, type Signal } from "nsh";
+import { computed, effect, signal, Text, View, windowSize, type Signal } from "nsh";
 import { t } from "nsh/i18n";
 import { dismissError, refresh, snapshot } from "../client";
 import { formatBytes } from "../format";
@@ -11,7 +11,13 @@ import { formatRate, rateParts, speakElapsed } from "../ui/format";
 import { DingoMark } from "../ui/glyphs";
 import { RANGES, Wave, type Range } from "../ui/Wave";
 import { Banner, Page, Row, Section, Segmented } from "./parts";
-import { COLD, GLASS, palette, wide } from "./theme";
+import { COLD, GLASS, palette } from "./theme";
+
+/** The page column's widest; from `SPLIT_AT` of it (the column as laid out, not the window) the figures sit beside the live card. */
+const PAGE_MAX = 980;
+const SPLIT_AT = 680;
+/** The gap between the two columns (`gap-5`). */
+const GAP = 20;
 
 export function Overview() {
   const now = useClock();
@@ -25,6 +31,10 @@ export function Overview() {
   });
   const sums = computed(() => totals(hourly(), Math.max(day(), now())));
   const off = computed(() => snapshot().state === "disconnected" || snapshot().state === "error");
+  // What the page really has: a split or Stage Manager window is narrower than the screen's size class says.
+  const width = signal(Math.min(PAGE_MAX, windowSize().width - 32));
+  const split = computed(() => width() >= SPLIT_AT);
+  const cardWidth = computed(() => (split() ? ((width() - GAP) * 3) / 5 : width()));
 
   const pull = () => {
     pulling.set(true);
@@ -32,15 +42,22 @@ export function Overview() {
   };
 
   return (
-    <Page testID="mobile-overview" maxWidth={wide() ? 980 : undefined} onRefresh={pull} refreshing={pulling()}>
+    <Page testID="mobile-overview" maxWidth={PAGE_MAX} onRefresh={pull} refreshing={pulling()}>
       <If when={tunnel.failed() ? snapshot().error : null}>
         {(m) => <Banner testID="overview-error" message={m()} dismissLabel={t("mobile.overview.dismiss")} onDismiss={dismissError} />}
       </If>
-      <View class={wide() ? "flex-row gap-6 items-start" : "gap-6"}>
-        <View class={wide() ? "flex-[3]" : ""}>
-          <LiveCard now={now} range={range} />
+      <View
+        testID="overview-columns"
+        class={split() ? "flex-row items-start gap-5" : "gap-6"}
+        onLayout={(e) => {
+          const w = e.bounds.size.width;
+          if (w > 0 && Math.abs(w - width()) > 0.5) width.set(w);
+        }}
+      >
+        <View style={split() ? { flex: 3, minWidth: 0 } : undefined}>
+          <LiveCard now={now} range={range} width={cardWidth()} />
         </View>
-        <View class={wide() ? "flex-[2] gap-6" : "gap-6"}>
+        <View class="gap-6" style={split() ? { flex: 2, minWidth: 0 } : undefined}>
           <Section title={t("mobile.overview.traffic")} testID="overview-traffic">
             <Row first label={t("mobile.overview.session")} value={off() ? "—" : formatBytes(snapshot().downloaded + snapshot().uploaded)} testID="traffic-session" />
             <Row first={false} label={`↓ ${t("mobile.overview.download")}`} value={off() ? "—" : formatBytes(snapshot().downloaded)} testID="downloaded" />
@@ -58,9 +75,14 @@ export function Overview() {
 }
 
 /** The live card: always on the dark glass, so the waveform's ember and cold blue read as on the desktop. */
-function LiveCard(props: { now: () => number; range: Signal<Range> }) {
+function LiveCard(props: { now: () => number; range: Signal<Range>; width: number }) {
   const sub = computed(() => (tunnel.failed() ? "" : elapsedText(props.now)));
   const big = computed(() => (tunnel.on() ? rateParts(rates().down) : { n: "—", u: "" }));
+  // Under ~350pt the rate and its two captions no longer share a line: the captions go under it, side by side.
+  const stacked = () => props.width < 350;
+  const bigSize = () => (!tunnel.on() ? 34 : props.width < 300 ? 42 : 48);
+  // The waveform keeps about the card's proportion, from a phone in split view to an iPad's column.
+  const waveHeight = () => Math.round(Math.min(184, Math.max(128, props.width * 0.34)));
   return (
     <View testID="live-card" class="rounded-[18px] overflow-hidden pt-4 pb-4" style={{ backgroundColor: palette().live }}>
       <View class="flex-row items-center gap-3 px-4">
@@ -84,8 +106,8 @@ function LiveCard(props: { now: () => number; range: Signal<Range> }) {
         <ConnectSwitch large />
       </View>
 
-      <View class="flex-row items-end gap-3 px-4 pt-5">
-        <View class="flex-1 gap-0.5">
+      <View testID="live-rates" class={stacked() ? "gap-2 px-4 pt-4" : "flex-row items-end gap-3 px-4 pt-5"}>
+        <View class={stacked() ? "gap-0.5" : "flex-1 min-w-0 gap-0.5"}>
           <Text class="text-[13px]" style={{ color: GLASS.muted }}>{`↓ ${t("mobile.overview.download")}`}</Text>
           <View
             testID="rate-down"
@@ -96,7 +118,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range> }) {
             <Text
               class="font-semibold"
               maxFontSizeMultiplier={1.4}
-              style={{ fontSize: tunnel.on() ? 48 : 34, color: tunnel.on() ? "#FFE9DC" : "rgba(255,255,255,0.35)", fontVariant: ["tabular-nums"], letterSpacing: tunnel.on() ? -1.4 : -0.3 }}
+              style={{ fontSize: bigSize(), color: tunnel.on() ? "#FFE9DC" : "rgba(255,255,255,0.35)", fontVariant: ["tabular-nums"], letterSpacing: tunnel.on() ? -1.4 : -0.3 }}
             >
               {big().n}
             </Text>
@@ -107,13 +129,13 @@ function LiveCard(props: { now: () => number; range: Signal<Range> }) {
             </If>
           </View>
         </View>
-        <View class="items-end gap-1 pb-1.5">
-          <Cap testID="rate-up" label={`↑ ${t("mobile.overview.upload")}`} value={tunnel.on() ? formatRate(rates().up) : "—"} color={COLD} />
-          <Cap testID="rate-peak" label={t("mobile.overview.peak")} value={rates().peak > 0 && tunnel.on() ? formatRate(rates().peak) : "—"} color="rgba(255,255,255,0.88)" />
+        <View class={stacked() ? "flex-row justify-between gap-3" : "items-end gap-1 pb-1.5"}>
+          <Cap testID="rate-up" label={`↑ ${t("mobile.overview.upload")}`} value={tunnel.on() ? formatRate(rates().up) : "—"} color={COLD} fixed={!stacked()} />
+          <Cap testID="rate-peak" label={t("mobile.overview.peak")} value={rates().peak > 0 && tunnel.on() ? formatRate(rates().peak) : "—"} color="rgba(255,255,255,0.88)" fixed={!stacked()} />
         </View>
       </View>
 
-      <View class="mt-3" style={{ height: 168 }}>
+      <View testID="live-wave" class="mt-3" style={{ height: waveHeight() }}>
         <Wave range={props.range} now={props.now} />
       </View>
 
@@ -131,13 +153,14 @@ function LiveCard(props: { now: () => number; range: Signal<Range> }) {
   );
 }
 
-function Cap(props: { testID: string; label: string; value: string; color: string }) {
+/** A caption and its figure. `fixed`: the figure keeps its width, so stacked captions line up as the digits change. */
+function Cap(props: { testID: string; label: string; value: string; color: string; fixed: boolean }) {
   return (
     <View class="flex-row items-center gap-2" accessible accessibilityLabel={`${props.label} ${props.value}`}>
       <Text class="text-[13px]" style={{ color: GLASS.muted }}>
         {props.label}
       </Text>
-      <Text testID={props.testID} class="text-[13px] font-semibold text-right" style={{ color: props.color, fontVariant: ["tabular-nums"], minWidth: 78 }}>
+      <Text testID={props.testID} class="text-[13px] font-semibold text-right" style={{ color: props.color, fontVariant: ["tabular-nums"], minWidth: props.fixed ? 78 : undefined }}>
         {props.value}
       </Text>
     </View>
