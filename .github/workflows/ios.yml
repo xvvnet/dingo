@@ -50,7 +50,7 @@ jobs:
         run: python3 -m unittest discover -s scripts/ios-ci/tests -v
       - name: Check iOS extension Rust control crate
         run: |
-          cargo test --locked --manifest-path crates/dingo-tunnel-control/Cargo.toml --lib
+          cargo test --locked --manifest-path crates/dingo-tunnel-control/Cargo.toml
           cargo clippy --locked --manifest-path crates/dingo-tunnel-control/Cargo.toml --all-targets -- -D warnings
       - name: Build unsigned iOS 17+ device app and tunnel extension
         run: |
