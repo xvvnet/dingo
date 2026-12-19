@@ -245,7 +245,7 @@ describe("signing in", () => {
     await app.press("id:login-submit");
     await app.waitFor("id:connect-toggle");
     expect(native.actions()).toEqual(["discoverServer", "discoverServer", "setServer", "login"]);
-    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: OTHER_URL, publicKey: KEY_B });
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: OTHER_URL, publicKey: KEY_B, source: "discovered" });
   });
 
   test("a reply that names another address is ignored", async () => {
@@ -283,6 +283,8 @@ describe("signing in", () => {
     await app.waitFor("id:connect-toggle");
     expect(native.actions()).toEqual(["setServer", "login"]);
     expect(app.dialogs()[0].message).not.toContain("并未经过验证");
+    // Typed in is the default source: left out of the request, as before.
+    expect(Object.keys(native.log.find((r) => r.action === "setServer") ?? {})).not.toContain("source");
   });
 
   test("a different key for the service in use is never taken quietly", async () => {
@@ -342,6 +344,24 @@ describe("setup links and scanning", () => {
     await app.waitFor("id:connect-toggle");
     expect(app.dialogs()[0].title).toBe("信任此服务？");
     expect(native.actions()).toEqual(["setServer", "login"]);
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: OTHER_URL, publicKey: KEY_B, source: "link" });
+  });
+
+  test("a link whose fields were edited afterwards is saved as typed", async () => {
+    const KEY_C = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules, urlScheme: link(OTHER_URL, KEY_B) });
+    await app.waitFor("id:login-key");
+    await app.clear("id:login-key");
+    await app.type("id:login-key", KEY_C);
+    await app.type("id:login-email", "me@example.com");
+    await app.type("id:login-password", PASSWORD);
+    app.onDialog(() => "信任并继续");
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    const sent = native.log.find((r) => r.action === "setServer");
+    expect(sent).toMatchObject({ url: OTHER_URL, publicKey: KEY_C });
+    expect(Object.keys(sent ?? {})).not.toContain("source");
   });
 
   test("a pasted link fills both fields", async () => {
@@ -352,6 +372,12 @@ describe("setup links and scanning", () => {
     await app.type("id:login-server", link(OTHER_URL, KEY_B));
     expect(app.value("id:login-server")).toBe("vpn.example.net");
     expect(app.value("id:login-key")).toBe(KEY_B);
+    await app.type("id:login-email", "me@example.com");
+    await app.type("id:login-password", PASSWORD);
+    app.onDialog(() => "信任并继续");
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: OTHER_URL, publicKey: KEY_B, source: "link" });
   });
 
   test("a malformed link is refused with its reason", async () => {
@@ -371,6 +397,12 @@ describe("setup links and scanning", () => {
     await app.waitFor("id:login-key");
     expect(native.actions()).toEqual(["scanSetupLink"]);
     expect(app.value("id:login-key")).toBe(KEY_B);
+    await app.type("id:login-email", "me@example.com");
+    await app.type("id:login-password", PASSWORD);
+    app.onDialog(() => "信任并继续");
+    await app.press("id:login-submit");
+    await app.waitFor("id:connect-toggle");
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: OTHER_URL, publicKey: KEY_B, source: "link" });
   });
 
   test("a cancelled scan says nothing; an unsupported one degrades gracefully", async () => {
@@ -476,6 +508,7 @@ describe("signed in", () => {
     await app.waitFor("id:mobile-login");
     expect(app.dialogs()[0].message).toContain("更换服务会退出当前账户并断开连接");
     expect(native.actions()).toEqual(["productInfo", "discoverServer", "setServer"]);
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: OTHER_URL, publicKey: KEY_B, source: "discovered" });
   });
 
   test("the service in use is not changed to itself", async () => {

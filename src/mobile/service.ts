@@ -11,6 +11,7 @@ import { AlertDialog } from "nsh/base";
 import { t } from "nsh/i18n";
 import type { TranslationKey } from "nsh/i18n";
 import { setServer, snapshot } from "../client";
+import type { ServerSource } from "../client";
 import { discoverServer } from "../discovery";
 import { checkKey, checkUrl, displayUrl, fingerprint, parseLink } from "../setup";
 
@@ -19,6 +20,8 @@ export interface Candidate {
   key: string;
   /** The key came from the address itself (`discoverServer`), not from the user or a link. */
   found: boolean;
+  /** How the key was obtained, kept with the local pin. Left out: `discovered` when `found`, else `manual`. */
+  source?: ServerSource;
 }
 
 /** A refusal, written in the language shown when it is read. */
@@ -47,11 +50,18 @@ function problemOf(key: string): Problem {
   return () => t(key as TranslationKey);
 }
 
+/**
+ * The service of the last setup link read. A link fills the login fields, and what those hold is resolved again
+ * on submit: the same address and key, unedited, are still the link's (`source: "link"`); anything edited is typed.
+ */
+let linked: { url: string; key: string } | null = null;
+
 /** Reads a setup link into a pinned service, or why it was refused. */
 export function readLink(text: string): { server: Candidate } | { problem: Problem } {
   const r = parseLink(text);
   if ("problem" in r) return { problem: problemOf(r.problem) };
-  return { server: { url: r.server.url, key: r.server.key, found: false } };
+  linked = { url: r.server.url, key: r.server.key };
+  return { server: { url: r.server.url, key: r.server.key, found: false, source: "link" } };
 }
 
 /**
@@ -65,10 +75,12 @@ export async function resolveService(address: string, keyInput: string): Promise
   if ("problem" in u) return { problem: problemOf(u.problem) };
   if (keyInput.trim() !== "") {
     const key = checkKey(keyInput);
-    return key === null ? { problem: problemOf("setup.badKey") } : { server: { url: u.url, key, found: false } };
+    if (key === null) return { problem: problemOf("setup.badKey") };
+    const source: ServerSource = linked !== null && linked.url === u.url && linked.key === key ? "link" : "manual";
+    return { server: { url: u.url, key, found: false, source } };
   }
   const s = untracked(snapshot);
-  if (s.configured && s.serverUrl === u.url && checkKey(s.serverKey) !== null) return { server: { url: u.url, key: s.serverKey, found: false } };
+  if (s.configured && s.serverUrl === u.url && checkKey(s.serverKey) !== null) return { server: { url: u.url, key: s.serverKey, found: false, source: "manual" } };
   let found: { url: string; key: string };
   try {
     found = await discoverServer(u.url);
@@ -80,7 +92,7 @@ export async function resolveService(address: string, keyInput: string): Promise
   const back = checkUrl(found.url);
   const key = checkKey(found.key);
   if ("problem" in back || back.url !== u.url || key === null) return { problem: problemOf("mobile.err.mismatch") };
-  return { server: { url: u.url, key, found: true } };
+  return { server: { url: u.url, key, found: true, source: "discovered" } };
 }
 
 /** How `c` stands against the service in use: the same one, another one, or the same address with another key. */
@@ -132,5 +144,7 @@ export async function confirmTrust(c: Candidate, switching = false): Promise<boo
 /** Saves `c` as the service, once trusted. The same service is not sent again. True when it is in use. */
 export async function useService(c: Candidate): Promise<boolean> {
   if (verdict(c) === "same") return true;
-  return setServer(c.url, c.key);
+  const ok = await setServer(c.url, c.key, c.source ?? (c.found ? "discovered" : "manual"));
+  if (ok) linked = null;
+  return ok;
 }

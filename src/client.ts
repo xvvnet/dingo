@@ -394,9 +394,20 @@ export async function setDiagnostics(enabled: boolean): Promise<void> {
   await act("diagnostics", { enabled });
 }
 
-/** Saves `url` and `publicKey` as the service, after the user confirmed. Native signs out when it changes. True when native took it. */
-export async function setServer(url: string, publicKey: string): Promise<boolean> {
-  return act("setServer", { url, publicKey });
+/**
+ * How the user came to trust a service, kept with the local pin (`pinnedBy` in native storage):
+ * `manual`: typed in; `link`: a setup link (scanned, pasted or opened from the system); `discovered`: the key was
+ * read from the address itself and the user confirmed it. A discovered key never replaces an existing pin by itself.
+ */
+export type ServerSource = "manual" | "link" | "discovered";
+
+/**
+ * Saves `url` and `publicKey` as the service, after the user confirmed. Native signs out when it changes. True when
+ * native took it. `source` defaults to `manual`, which is left out of the request: callers that do not say how the
+ * key was obtained are sent exactly as before, and an unknown value counts as manual.
+ */
+export async function setServer(url: string, publicKey: string, source: ServerSource = "manual"): Promise<boolean> {
+  return act("setServer", source === "link" || source === "discovered" ? { url, publicKey, source } : { url, publicKey });
 }
 
 /** Drops the user's service for the build's own, after the user confirmed. True when native took it. */

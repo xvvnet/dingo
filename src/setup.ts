@@ -6,6 +6,7 @@
 
 import { computed, signal, untracked, UrlScheme } from "nsh";
 import { resetServer, setServer, snapshot } from "./client";
+import type { ServerSource } from "./client";
 import { discoverServer } from "./discovery";
 
 export interface Server {
@@ -26,8 +27,9 @@ export type SetupProblem =
 /**
  * `found`: the key was read from the address itself, so it proves nothing until the user compares it.
  * `changed`: the service already in use has this address but a different key.
+ * `source`: how the key was obtained (typed, a setup link, or discovered and confirmed), kept with the local pin.
  */
-export type Pending = ({ kind: "set"; found: boolean; changed: boolean } & Server) | { kind: "reset" };
+export type Pending = ({ kind: "set"; found: boolean; changed: boolean; source: ServerSource } & Server) | { kind: "reset" };
 
 const MAX_URL = 2048;
 // Windows' Shell may hand the link over as `dingo://setup/?...`; both forms are the same link.
@@ -174,7 +176,7 @@ function changedKey(server: Server): boolean {
   return s.configured && s.serverUrl === server.url && s.serverKey !== server.key;
 }
 
-function propose(result: { server: Server } | { problem: SetupProblem }, found = false): boolean {
+function propose(result: { server: Server } | { problem: SetupProblem }, found = false, source: ServerSource = "manual"): boolean {
   lookup++;
   looking.set(false);
   editing.set(true);
@@ -188,13 +190,13 @@ function propose(result: { server: Server } | { problem: SetupProblem }, found =
     return false;
   }
   problem.set(null);
-  pending.set({ kind: "set", found, changed: changedKey(result.server), ...result.server });
+  pending.set({ kind: "set", found, changed: changedKey(result.server), source, ...result.server });
   return true;
 }
 
 /** A pasted or opened setup link: asks for confirmation when it is valid. */
 export function offerLink(text: string): boolean {
-  return propose(parseLink(text));
+  return propose(parseLink(text), false, "link");
 }
 
 /**
@@ -225,7 +227,7 @@ export async function offerFields(url: string, key: string): Promise<boolean> {
     problem.set(found ? "setup.discoverMismatch" : "setup.discoverFailed");
     return false;
   }
-  return propose(checked, true);
+  return propose(checked, true, "discovered");
 }
 
 /** Asks to go back to the build's own service. */
@@ -252,7 +254,7 @@ export async function confirmPending(): Promise<void> {
     closeSetup();
     return;
   }
-  const ok = next.kind === "set" ? await setServer(next.url, next.key) : await resetServer();
+  const ok = next.kind === "set" ? await setServer(next.url, next.key, next.source) : await resetServer();
   if (ok && untracked(pending) === next) closeSetup();
 }
 

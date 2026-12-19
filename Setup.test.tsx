@@ -202,7 +202,7 @@ describe("with no service set up", () => {
     await app.waitFor(SEL.confirm);
     await app.press(SEL.confirm);
     await app.waitFor(SEL.email);
-    expect(native.log.find((r) => r.action === "setServer")).toEqual({ action: "setServer", url: "https://vpn.example.net", publicKey: KEY_B, locale: "zh" });
+    expect(native.log.find((r) => r.action === "setServer")).toEqual({ action: "setServer", url: "https://vpn.example.net", publicKey: KEY_B, source: "link", locale: "zh" });
     expect(app.texts()).toContain("vpn.example.net");
   });
 
@@ -259,7 +259,13 @@ describe("with no service set up", () => {
     await app.waitFor(SEL.confirm);
     await app.press(SEL.confirm);
     await app.waitFor(SEL.email);
-    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: "https://vpn.example.net", publicKey: KEY_B });
+    expect(native.log.find((r) => r.action === "setServer")).toEqual({
+      action: "setServer",
+      url: "https://vpn.example.net",
+      publicKey: KEY_B,
+      source: "discovered",
+      locale: "zh",
+    });
     expect(native.log.some((r) => r.action === "login" || "password" in r)).toBe(false);
   });
 
@@ -275,6 +281,20 @@ describe("with no service set up", () => {
     await app.waitFor(SEL.confirm);
     expect(app.texts()).not.toContain("此公钥是从该地址直接读取的，尚未验证。请与服务提供方给你的指纹核对后再继续。");
     expect(native.actions()).toEqual([]);
+  });
+
+  test("a typed key is saved as manual: the request carries no source, exactly as before", async () => {
+    const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    await app.waitFor(SEL.link);
+    await app.press(SEL.mode);
+    await app.type(SEL.url, "https://vpn.example.net");
+    await app.type(SEL.key, KEY_C);
+    await app.press(SEL.next);
+    await app.waitFor(SEL.confirm);
+    await app.press(SEL.confirm);
+    await app.waitFor(SEL.email);
+    expect(native.log.find((r) => r.action === "setServer")).toEqual({ action: "setServer", url: "https://vpn.example.net", publicKey: KEY_C, locale: "zh" });
   });
 
   test("a failed lookup, or an answer about another address, is explained and nothing is offered", async () => {
@@ -352,7 +372,35 @@ describe("changing the service", () => {
     await app.press(SEL.confirm);
     await app.waitFor(SEL.email);
     expect(native.actions()).toEqual(["setServer"]);
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: "https://other.example.org", publicKey: KEY_B, source: "link" });
     expect(app.texts()).toContain("other.example.org");
+  });
+
+  test("a key read from the address never replaces the pinned one by itself", async () => {
+    const { app, native } = await signedIn();
+    native.discovers((url) => ({ ok: true, url, key: KEY_B }));
+    await app.press(SEL.openSettings);
+    await app.waitFor(SEL.serviceChange);
+    await app.press(SEL.serviceChange);
+    await app.waitFor(SEL.link);
+    await app.press(SEL.mode);
+    await app.type(SEL.url, DEFAULT.url);
+    await app.press(SEL.next);
+    await app.waitFor(SEL.confirm);
+    expect(app.texts()).toContain("该服务的公钥变了");
+    expect(native.actions()).toEqual(["discoverServer"]);
+    await app.press(SEL.cancel);
+    await app.waitFor(SEL.url);
+    expect(native.actions()).toEqual(["discoverServer"]);
+    expect(native.wire.serverKey).toBe(KEY_A);
+    expect(native.wire.account).toBe("me@example.com");
+
+    // Only the user's explicit confirmation takes it, and it is recorded as discovered, not as typed or linked.
+    await app.press(SEL.next);
+    await app.waitFor(SEL.confirm);
+    await app.press(SEL.confirm);
+    await app.waitFor(SEL.email);
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: DEFAULT.url, publicKey: KEY_B, source: "discovered" });
   });
 
   test("cancelling a link opened while signed in changes nothing", async () => {
