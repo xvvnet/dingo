@@ -1,0 +1,326 @@
+diff --git a/core/rust/meow-ios-ffi/src/engine.rs b/core/rust/meow-ios-ffi/src/engine.rs
+--- a/core/rust/meow-ios-ffi/src/engine.rs
++++ b/core/rust/meow-ios-ffi/src/engine.rs
+@@ -22,7 +22,7 @@
+ use meow_config::rule_provider::RuleProvider;
+ use meow_config::rule_provider_refresh::RefreshSupervisor;
+ use meow_config::{load_config, load_config_from_str, Config, RebuildResult};
+-use meow_dns::DnsServer;
++use meow_dns::{DnsServer, MemoryStore, Pool};
+ use meow_listener::SnifferRuntime;
+ use meow_proxy::dialer::ProxyRegistry;
+ use meow_tunnel::{Statistics, Tunnel};
+@@ -115,6 +115,10 @@
+         let key = serde_yaml::Value::String("tcp-connect-timeout".to_string());
+         if !m.contains_key(&key) {
+             m.insert(key, serde_yaml::Value::Number(10.into()));
++        }
++        // Validation and direct FFI starts can receive unpatched YAML too.
++        if let Some(dns) = m.get_mut("dns").and_then(serde_yaml::Value::as_mapping_mut) {
++            dns.insert("store-fake-ip".into(), false.into());
+         }
+         contain_provider_paths(m);
+     }
+@@ -320,6 +324,31 @@
+     });
+ }
+
++// Apple restarts the engine in place on recovery and DNS policy changes.
++// Retain only the pool (both directions and its allocation cursor) for the
++// last successful start. The extension process owns its lifetime.
++pub(crate) const FAKE_IP_CAPACITY: usize = 8192;
++static RESTART_POOL: Mutex<Option<(PathBuf, Arc<Pool>)>> = Mutex::new(None);
++
++fn prepare_fake_ip_pool(cfg: &Config, config_path: &str) -> Result<Option<(PathBuf, Arc<Pool>)>> {
++    let Some(range) = cfg.dns.resolver.fake_ip_v4_net() else {
++        return Ok(None);
++    };
++    let home = meow_config::resource_cache_dir_for_config_path(config_path);
++    let prior = RESTART_POOL.lock().clone();
++    let pool = match prior {
++        Some((dir, pool)) if dir == home && pool.ipnet() == range => pool,
++        _ => {
++            // Limit retained names on mobile. MemoryStore evicts pairs without
++            // rewinding the /8 cursor, so eviction cannot immediately alias an IP.
++            let store = Arc::new(MemoryStore::new(FAKE_IP_CAPACITY));
++            Arc::new(Pool::new(range, store)?)
++        }
++    };
++
++    Ok(Some((home, pool)))
++}
++
+ pub fn start(config_path: &str) -> Result<()> {
+     if slot().lock().is_some() {
+         return Ok(());
+@@ -343,7 +372,20 @@
+     let cfg = load_stripped_config(config_path)?;
+     let raw_config = Arc::new(RwLock::new(cfg.raw.clone()));
+
+-    let resolver = cfg.dns.resolver.clone();
++    let restart_pool = prepare_fake_ip_pool(&cfg, config_path)?;
++    let resolver = if let Some((_, pool)) = &restart_pool {
++        // Before publication the config and the DIRECT resolver slot own the
++        // two references. Keep the slot shared by all adapters and replace only
++        // the fresh resolver's pool, preserving its new filters and upstreams.
++        drop(cfg.dns.resolver);
++        let mut resolver = cfg.dns.resolver_slot.write();
++        Arc::get_mut(&mut resolver)
++            .context("DNS resolver already shared before engine startup")?
++            .set_fakeip_v4(Arc::clone(pool));
++        Arc::clone(&resolver)
++    } else {
++        cfg.dns.resolver
++    };
+
+     // Route proxy-upstream hostname resolution through meow-dns instead of
+     // libc `getaddrinfo`. On the NE, `getaddrinfo` runs one blocking-pool
+@@ -553,9 +595,7 @@
+     };
+     let _ = &cfg.listeners.named;
+
+-    // No FFI-side fake-IP pool, no FFI-side CN-IP table, no resolver hand-off:
+-    // meow's own fake-IP pool owns synthesis + reverse mapping behind the DNS
+-    // listener that tun2socks dials.
++    *RESTART_POOL.lock() = restart_pool;
+
+     // Dingo iOS controls the engine exclusively through C FFI: skip spawning
+     // the loopback REST API server and its dedicated tokio runtime.
+@@ -1105,7 +1145,7 @@
+         assert_eq!(
+             ns,
+             vec!["8.8.8.8", "9.9.9.9"],
+-            "prepare_ios_config must not rewrite dns; meow_patch_config owns pinning"
++            "preparing the config must preserve the selected nameservers"
+         );
+     }
+
+@@ -1134,6 +1174,13 @@
+   - MATCH,DIRECT
+ "#;
+         let cfg = load_stripped_config_from_str(yaml).expect("config loads");
++        let range = cfg.dns.resolver.fake_ip_v4_net().unwrap();
++        assert!(!cfg
++            .dns
++            .resolver
++            .fakeip_pool_over(range)
++            .unwrap()
++            .is_persistent());
+         assert_eq!(cfg.listeners.mixed_port, Some(23456));
+         let mixed = cfg
+             .listeners
+@@ -1429,19 +1476,17 @@
+ pub(crate) static LEDGER_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+ #[cfg(test)]
+-mod reload_tests {
++pub(crate) mod reload_tests {
+     //! `reload` commits into the live provider registries instead of loading
+     //! a second provider generation (see its doc comment). The engine slot is
+-    //! process-global; this is the only test that starts the engine, and the
+-    //! configs bind no sockets (no `mixed-port`, `dns.listen`, or
+-    //! `external-controller`).
++    //! process-global, so engine tests share LEDGER_TESTS and bind no sockets.
+     use super::{reload, slot, start, stop, LiveConfig};
+     use meow_common::TunnelMode;
+     use std::path::Path;
+     use std::sync::Arc;
+
+     /// Stops the engine even when an assertion fails mid-test.
+-    struct StopOnDrop;
++    pub(crate) struct StopOnDrop;
+
+     impl Drop for StopOnDrop {
+         fn drop(&mut self) {
+diff --git a/core/rust/meow-ios-ffi/src/lib.rs b/core/rust/meow-ios-ffi/src/lib.rs
+--- a/core/rust/meow-ios-ffi/src/lib.rs
++++ b/core/rust/meow-ios-ffi/src/lib.rs
+@@ -1933,6 +1933,7 @@
+ bind-address: 127.0.0.1
+ dns:
+   enable: false
++  store-fake-ip: true
+ sniffer:
+   enable: false
+   sniff:
+@@ -1964,7 +1965,8 @@
+         assert_eq!(
+             dns.get("store-fake-ip")
+                 .and_then(serde_yaml::Value::as_bool),
+-            Some(true)
++            Some(false),
++            "an explicit request to persist DNS history must be overridden"
+         );
+         let sniffer = root
+             .get("sniffer")
+@@ -2221,50 +2223,130 @@
+
+     #[test]
+     fn patched_fake_ip_mapping_survives_config_reload() {
++        use crate::engine;
++        use meow_common::Metadata;
++        use meow_tunnel::PreHandleVerdict;
++
+         let tmp = tempfile::tempdir().expect("temp config dir");
+-        let config_path = tmp.path().join("effective-config.yaml");
+-        let patched = patch_config(
+-            r#"
+-proxies:
+-  - name: DIRECT
+-    type: direct
+-rules:
+-  - MATCH,DIRECT
+-"#,
+-            7890,
+-            0,
+-            1053,
+-        );
+-        std::fs::write(&config_path, patched).expect("write effective config");
+-        let config_path = config_path.to_str().expect("utf-8 config path");
+-
+-        let first = crate::get_engine_runtime()
+-            .block_on(meow_config::load_config(config_path))
+-            .expect("load first config generation");
+-        assert!(first.sniffer.enable);
+-        assert_eq!(first.sniffer.tls_ports, vec![443, 8443]);
+-        let fake_ip = crate::get_engine_runtime()
+-            .block_on(first.dns.resolver.lookup_ipv4("wake.example"))
+-            .expect("fake IP allocation");
+-        assert_eq!(
+-            first.dns.resolver.reverse_lookup(fake_ip).as_deref(),
++        let path = tmp.path().join("effective-config.yaml");
++        let path = path.to_str().unwrap();
++        let patched = patch_config("rules: [\"MATCH,DIRECT\"]", 7890, 0, 1053);
++        // Exercise the running tunnel's resolver without binding fixed ports.
++        let mut doc: serde_yaml::Value = serde_yaml::from_str(&patched).unwrap();
++        doc.as_mapping_mut().unwrap().remove("mixed-port");
++        doc["dns"].as_mapping_mut().unwrap().remove("listen");
++        std::fs::write(path, serde_yaml::to_string(&doc).unwrap()).unwrap();
++
++        let _ledger = engine::LEDGER_TESTS.lock();
++        let runtime = crate::get_engine_runtime();
++        engine::start(path).expect("start");
++        let _stop = engine::reload_tests::StopOnDrop;
++        let first = engine::tunnel().unwrap().resolver();
++        let fake_ip = runtime.block_on(first.lookup_ipv4("wake.example")).unwrap();
++        assert_eq!(
++            first.reverse_lookup(fake_ip).as_deref(),
+             Some("wake.example")
+         );
++
++        doc["mode"] = "global".into();
++        std::fs::write(path, serde_yaml::to_string(&doc).unwrap()).unwrap();
++        engine::reload(path).expect("hot reload");
++        assert_eq!(
++            engine::tunnel().unwrap().mode(),
++            meow_common::TunnelMode::Global
++        );
++        let live = engine::tunnel().unwrap().resolver();
++        assert!(live.is_fake_ip(fake_ip));
++        assert_eq!(
++            live.reverse_lookup(fake_ip).as_deref(),
++            Some("wake.example")
++        );
++        assert_eq!(
++            runtime.block_on(live.lookup_ipv4("wake.example")),
++            Some(fake_ip)
++        );
++        drop(live);
+         drop(first);
+-
+-        let second = crate::get_engine_runtime()
+-            .block_on(meow_config::load_config(config_path))
+-            .expect("reload config after engine restart");
+-        assert!(second.dns.resolver.is_fake_ip(fake_ip));
+-        assert_eq!(
+-            second.dns.resolver.reverse_lookup(fake_ip).as_deref(),
+-            Some("wake.example"),
+-            "the reverse map used by stale post-wake destinations must survive restart"
+-        );
+-        let same_ip = crate::get_engine_runtime()
+-            .block_on(second.dns.resolver.lookup_ipv4("wake.example"))
+-            .expect("reloaded fake IP allocation");
+-        assert_eq!(same_ip, fake_ip);
++        engine::stop();
++
++        // Recovery with the same config must keep the client's cached address.
++        engine::start(path).expect("recovery restart");
++        let recovered = engine::tunnel().unwrap().resolver();
++        assert_eq!(
++            recovered.reverse_lookup(fake_ip).as_deref(),
++            Some("wake.example")
++        );
++        assert!(recovered.fake_ip_active_for("bypass.example"));
++        drop(recovered);
++        engine::stop();
++
++        // A failed start must leave the last working pool available for retry.
++        std::fs::write(path, "dns: [").unwrap();
++        assert!(engine::start(path).is_err());
++        doc["dns"]["fake-ip-filter"] = serde_yaml::to_value(["bypass.example"]).unwrap();
++        std::fs::write(path, serde_yaml::to_string(&doc).unwrap()).unwrap();
++        engine::start(path).expect("restart with changed DNS policy");
++        let tunnel = engine::tunnel().unwrap();
++        let second = tunnel.resolver();
++        assert!(!second.fake_ip_active_for("bypass.example"));
++        assert!(second.is_fake_ip(fake_ip));
++        // Allocate another name before the old client reconnects. A reset
++        // cursor could silently route the cached IP to this new name.
++        let other = runtime
++            .block_on(second.lookup_ipv4("other.example"))
++            .unwrap();
++        assert_ne!(other, fake_ip);
++        assert_eq!(
++            second.reverse_lookup(fake_ip).as_deref(),
++            Some("wake.example")
++        );
++        assert_eq!(
++            runtime.block_on(second.lookup_ipv4("wake.example")),
++            Some(fake_ip)
++        );
++        let mut destination = Metadata {
++            dst_ip: Some(fake_ip),
++            ..Metadata::default()
++        };
++        assert_eq!(
++            tunnel.inner().pre_handle_metadata(&mut destination),
++            PreHandleVerdict::Continue
++        );
++        assert_eq!(destination.host.as_str(), "wake.example");
++        assert_eq!(destination.dst_ip, None);
++
++        // Eviction must drop an unnamed stale destination without reusing it.
++        let range = second.fake_ip_v4_net().unwrap();
++        let pool = second.fakeip_pool_over(range).unwrap();
++        assert!(!pool.is_persistent());
++        for i in 0..engine::FAKE_IP_CAPACITY {
++            assert_ne!(pool.lookup(&format!("evict-{i}.example")), fake_ip);
++        }
++        let mut evicted = Metadata {
++            dst_ip: Some(fake_ip),
++            ..Metadata::default()
++        };
++        assert_eq!(
++            tunnel.inner().pre_handle_metadata(&mut evicted),
++            PreHandleVerdict::Drop
++        );
++        let retained = pool.lookup("retained.example");
++        engine::stop();
++
++        // An independent load models the absence of process memory on cold boot.
++        let fresh = runtime.block_on(meow_config::load_config(path)).unwrap();
++        assert!(fresh.sniffer.enable);
++        assert_eq!(fresh.sniffer.tls_ports, vec![443, 8443]);
++        let cold = meow_tunnel::Tunnel::new(fresh.dns.resolver);
++        let mut stale = Metadata {
++            dst_ip: Some(retained),
++            ..Metadata::default()
++        };
++        assert_eq!(
++            cold.inner().pre_handle_metadata(&mut stale),
++            PreHandleVerdict::Drop
++        );
++        assert!(!tmp.path().join("fakeip-v4.json").exists());
+     }
+
+     #[test]
