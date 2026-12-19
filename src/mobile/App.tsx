@@ -1,0 +1,248 @@
+// The iPhone and iPad client: signing in, then 概览 / 流向 / 设置 on the system's tab bar, each tab a native
+// navigation stack with its detail pages. It shares the desktop's client (native is the truth, polled), its
+// telemetry, waveform and heat ramp, and none of its desktop parts: no tray, windows, menus or updates.
+//
+// Native is read every two seconds while the app is in front, at once when it comes back, and not at all in
+// the background. Setup links (opened from the system or scanned) only fill in the service's fields: they are
+// confirmed on the login page, or on the change-service page while signed in, never applied as they come.
+
+import { computed, effect, keymap, lifecycle, mount, Text, untracked, UrlScheme, View } from "nsh";
+import type { JSX } from "nsh";
+import { NavPage, NavStack, Button } from "nsh/base";
+import { Icon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
+import { t } from "nsh/i18n";
+import { ready, refresh, snapshot } from "../client";
+import { languageReady } from "../language";
+import { DingoMark } from "../ui/glyphs";
+import { ConnectionsPage, DayPage, FlowHome } from "./Flow";
+import { Login } from "./Login";
+import { Overview } from "./Overview";
+import { readLink } from "./service";
+import { PrivacyPage, ServicePage, SettingsHome } from "./Settings";
+import { putOffer, resetNavigation, stacks, tab, TABS, type TabId } from "./state";
+import { palette } from "./theme";
+
+/** How often native is read while the app is in front. */
+const POLL_MS = 2000;
+
+const TITLES: Record<TabId, () => string> = {
+  overview: () => t("mobile.tab.overview"),
+  flow: () => t("mobile.tab.flow"),
+  settings: () => t("mobile.tab.settings"),
+};
+const SYMBOLS: Record<TabId, { icon: string; selected: string }> = {
+  overview: { icon: "gauge.with.dots.needle.33percent", selected: "gauge.with.dots.needle.67percent" },
+  flow: { icon: "square.grid.3x3", selected: "square.grid.3x3.fill" },
+  settings: { icon: "gearshape", selected: "gearshape.fill" },
+};
+
+/** Reads native now and then every two seconds while the app is active; stops in the background. */
+function usePolling(): void {
+  effect(() => {
+    if (!languageReady() || lifecycle() !== "active") return;
+    return untracked(() => {
+      void refresh();
+      const timer = setInterval(() => void refresh(), POLL_MS);
+      return () => clearInterval(timer);
+    });
+  });
+}
+
+/** Setup links from the system: checked, then shown in the fields of the page that confirms them. */
+function useLinks(): void {
+  effect(() =>
+    untracked(() => {
+      try {
+        return UrlScheme.on("open", ({ url }) => {
+          if (!/^dingo:/i.test(url)) return;
+          putOffer(readLink(url));
+          if (untracked(snapshot).account) {
+            tab.set("settings");
+            const top = untracked(stacks.settings.routes).at(-1);
+            if (top?.page !== "service") stacks.settings.push({ page: "service" });
+          }
+        });
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+}
+
+export function MobileApp() {
+  usePolling();
+  useLinks();
+
+  // Signing out lands on the login page; the next sign-in starts at the overview.
+  let had = false;
+  effect(() => {
+    const account = snapshot().account;
+    if (had && !account) untracked(resetNavigation);
+    had = !!account;
+  });
+
+  const view = computed<"loading" | "login" | "tabs">(() => {
+    if (!ready() || !languageReady()) return "loading";
+    return snapshot().configured && snapshot().account ? "tabs" : "login";
+  });
+
+  return (
+    <View class="flex-1" style={{ backgroundColor: palette().page }}>
+      <If when={view() === "loading"}>
+        <Splash />
+      </If>
+      <If when={view() === "login"}>
+        <Login />
+      </If>
+      <If when={view() === "tabs"}>
+        <Tabs />
+      </If>
+    </View>
+  );
+}
+
+function Splash() {
+  return (
+    <View testID="loading" class="flex-1 items-center justify-center" accessibilityLiveRegion="polite">
+      <DingoMark size={64} />
+    </View>
+  );
+}
+
+/** Shows tab `next`; choosing the tab shown again goes back to its first page, as the system's tab bars do. */
+function choose(next: TabId): void {
+  if (next === untracked(tab)) stacks[next].popToRoot();
+  tab.set(next);
+}
+
+/** A hardware keyboard (iPad): Command-1, -2 and -3 choose the tabs, as the system's tab bars do. */
+function useTabKeys(): void {
+  try {
+    keymap.bind(
+      { "mod+1": () => choose("overview"), "mod+2": () => choose("flow"), "mod+3": () => choose("settings") },
+      { when: "notEditing" },
+    );
+  } catch {
+    // No hardware keyboard bindings here.
+  }
+}
+
+function Tabs() {
+  useTabKeys();
+  const index = computed(() => TABS.indexOf(tab()));
+  return (
+    <View class="flex-1">
+      <View class="flex-1">
+        <TabPane id="overview">
+          <NavStack testID="stack-overview" state={stacks.overview} class="flex-1">
+            {() => (
+              <NavPage title={t("mobile.tab.overview")} headerLargeTitle testID="page-overview">
+                <Overview />
+              </NavPage>
+            )}
+          </NavStack>
+        </TabPane>
+        <TabPane id="flow">
+          <NavStack testID="stack-flow" state={stacks.flow} class="flex-1">
+            {(route) => {
+              if (route.page === "day") {
+                return (
+                  <NavPage title={t("mobile.tab.flow")} testID="page-day">
+                    <DayPage year={route.year} month={route.month} day={route.day} />
+                  </NavPage>
+                );
+              }
+              if (route.page === "connections") {
+                return (
+                  <NavPage title={t("mobile.flow.connections")} testID="page-connections">
+                    <ConnectionsPage />
+                  </NavPage>
+                );
+              }
+              return (
+                <NavPage title={t("mobile.tab.flow")} headerLargeTitle testID="page-flow">
+                  <FlowHome />
+                </NavPage>
+              );
+            }}
+          </NavStack>
+        </TabPane>
+        <TabPane id="settings">
+          <NavStack testID="stack-settings" state={stacks.settings} class="flex-1">
+            {(route) => {
+              if (route.page === "service") {
+                return (
+                  <NavPage title={t("mobile.service.title")} testID="page-service">
+                    <ServicePage />
+                  </NavPage>
+                );
+              }
+              if (route.page === "privacy") {
+                return (
+                  <NavPage title={t("mobile.privacy.title")} testID="page-privacy">
+                    <PrivacyPage />
+                  </NavPage>
+                );
+              }
+              return (
+                <NavPage title={t("mobile.tab.settings")} headerLargeTitle testID="page-settings">
+                  <SettingsHome />
+                </NavPage>
+              );
+            }}
+          </NavStack>
+        </TabPane>
+      </View>
+      <If when={tabBarAvailable} else={<FallbackTabs />}>
+        <TabBar
+          testID="tab-bar"
+          class="min-h-[49px]"
+          items={TABS.map((id) => ({ title: TITLES[id](), icon: <Icon symbol={SYMBOLS[id].icon} />, selectedIcon: <Icon symbol={SYMBOLS[id].selected} /> }))}
+          selectedIndex={index()}
+          onChange={(e) => {
+            const next = TABS[e.index];
+            if (next) choose(next);
+          }}
+        />
+      </If>
+    </View>
+  );
+}
+
+/** A tab's stack: kept mounted with its pages while another tab shows. */
+function TabPane(props: { id: TabId; children: JSX.Element }) {
+  return (
+    <View testID={`pane-${props.id}`} class="flex-1" style={{ display: tab() === props.id ? "flex" : "none" }}>
+      {props.children}
+    </View>
+  );
+}
+
+/** Where the platform has no system tab bar: the same three tabs, drawn by the app. */
+function FallbackTabs() {
+  return (
+    <View role="tablist" class="flex-row pb-2 pt-1.5" style={{ backgroundColor: palette().card, borderTopWidth: 0.5, borderColor: palette().line }}>
+      <Each of={TABS}>
+        {(id) => (
+          <Button
+            testID={`tab-${id()}`}
+            role="tab"
+            selected={tab() === id()}
+            accessibilityLabel={TITLES[id()]()}
+            onPress={() => choose(id())}
+            class="flex-1 min-h-[44px] items-center justify-center active:opacity-60"
+          >
+            <Text class={`text-[13px] ${tab() === id() ? "font-semibold" : ""}`} style={{ color: tab() === id() ? palette().accent : palette().muted }}>
+              {TITLES[id()]()}
+            </Text>
+          </Button>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+/** Mounts the mobile client as the app's one surface. */
+export function startMobile(): () => void {
+  return mount(MobileApp);
+}

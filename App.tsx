@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, mount, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, mount, platform, signal, Text, untracked, View } from "nsh";
 import { Application, currentWindow, Menu, Window, type WindowRef } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { ready, refresh, snapshot } from "./src/client";
@@ -18,6 +18,10 @@ import { UpdateNotice } from "./src/ui/UpdateNotice";
 import { applyTheme, GLASS, PAPER } from "./src/ui/theme";
 import { Toolbar, TOOLBAR_HEIGHT, type Page } from "./src/ui/Toolbar";
 import { startAutoUpdate } from "./src/update";
+import { startMobile } from "./src/mobile/App";
+
+/** iPhone, iPad (Mac Catalyst included) and Android: the mobile client, with none of the desktop's windows, tray or updates. */
+const MOBILE = platform.os === "ios" || platform.os === "android";
 
 applyTheme();
 // The saved language, or the system's: read before the window shows any text.
@@ -255,24 +259,29 @@ function applicationMenu() {
   ]);
 }
 
-mount(() => (
-  <>
-    <Window
-      id="main"
-      title="Dingo"
-      titleBar={IS_WINDOWS ? { style: "hidden", height: TOOLBAR_HEIGHT, controls: "app" } : { style: "hidden", height: TOOLBAR_HEIGHT }}
-      backdrop="hud"
-      defaultSize={COMPACT.size}
-      minSize={COMPACT.min}
-      maxSize={COMPACT.max}
-      maximizable={false}
-      restoreBounds
-      closeOnPress={false}
-      // Closing hides the window (Windows: to the notification area); Dingo keeps running until it is quit.
-      onClosePress={() => Window.get("main")?.hide()}
-    >
-      {Root}
-    </Window>
-    <TrayPanel />
-  </>
-));
+if (MOBILE) startMobile();
+else mountDesktop();
+
+function mountDesktop() {
+  mount(() => (
+    <>
+      <Window
+        id="main"
+        title="Dingo"
+        titleBar={IS_WINDOWS ? { style: "hidden", height: TOOLBAR_HEIGHT, controls: "app" } : { style: "hidden", height: TOOLBAR_HEIGHT }}
+        backdrop="hud"
+        defaultSize={COMPACT.size}
+        minSize={COMPACT.min}
+        maxSize={COMPACT.max}
+        maximizable={false}
+        restoreBounds
+        closeOnPress={false}
+        // Closing hides the window (Windows: to the notification area); Dingo keeps running until it is quit.
+        onClosePress={() => Window.get("main")?.hide()}
+      >
+        {Root}
+      </Window>
+      <TrayPanel />
+    </>
+  ));
+}

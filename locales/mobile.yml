@@ -1,0 +1,313 @@
+# The iPhone and iPad client's own text (src/mobile/**), Simplified Chinese (zh) and English (en).
+# Keys start with `mobile.`. Shared words (states, bytes, weekdays, the heat map's cells) come from app.yml,
+# tray.yml and flow.yml as the desktop shows them.
+_version: 2
+
+# Tabs and page titles
+mobile.tab.overview:
+  zh: "概览"
+  en: "Overview"
+mobile.tab.flow:
+  zh: "流向"
+  en: "Flow"
+mobile.tab.settings:
+  zh: "设置"
+  en: "Settings"
+
+# Login
+mobile.login.title:
+  zh: "登录 Dingo"
+  en: "Sign in to Dingo"
+mobile.login.server:
+  zh: "服务地址"
+  en: "Service address"
+mobile.login.serverPlaceholder:
+  zh: "vpn.example.com 或设置链接"
+  en: "vpn.example.com or a setup link"
+mobile.login.email:
+  zh: "邮箱"
+  en: "Email"
+mobile.login.password:
+  zh: "密码"
+  en: "Password"
+mobile.login.key:
+  zh: "服务公钥（可选）"
+  en: "Service public key (optional)"
+mobile.login.keyPlaceholder:
+  zh: "Base64，留空则读取后让你核对"
+  en: "Base64; leave empty to read it and check"
+mobile.login.keyShow:
+  zh: "填写服务公钥"
+  en: "Enter a public key"
+mobile.login.keyHide:
+  zh: "不填写公钥"
+  en: "Don't enter a key"
+mobile.login.keyPinned:
+  zh: "已固定公钥 %{fingerprint}"
+  en: "Key pinned %{fingerprint}"
+mobile.login.scan:
+  zh: "扫码设置"
+  en: "Scan setup code"
+mobile.login.submit:
+  zh: "登录"
+  en: "Sign in"
+mobile.login.checking:
+  zh: "正在核对服务…"
+  en: "Checking the service…"
+mobile.login.submitting:
+  zh: "正在登录…"
+  en: "Signing in…"
+mobile.login.notice:
+  zh: "邮箱和密码只发送给你确认信任的服务，账号由该服务管理。登录后，该服务会收到本设备的标识、系统、处理器架构、应用版本、连接状态，以及按时段汇总的流量；iPhone 和 iPad 默认不上传设备名称、逐条连接的域名与线路，也不上传实时连接列表。"
+  en: "Your email and password go only to the service you confirm you trust, which manages your account. Once signed in, that service receives this device's ID, OS, processor architecture, app version, connection state and traffic totals by time span. By default, iPhone and iPad send no device name, per-connection domains and routes, or live connection list."
+
+# Checking a service before trusting it
+mobile.trust.title:
+  zh: "信任此服务？"
+  en: "Trust this service?"
+mobile.trust.body:
+  zh: "%{server}\n公钥指纹 %{fingerprint}\n\n请与服务提供方给出的指纹核对。确认后才会发送你的登录信息。"
+  en: "%{server}\nKey fingerprint %{fingerprint}\n\nCompare it with the fingerprint your provider gave you. Your sign-in details are sent only after you confirm."
+mobile.trust.bodyFound:
+  zh: "%{server}\n公钥指纹 %{fingerprint}\n\n此公钥是从该地址读取的，并未经过验证。请与服务提供方给出的指纹核对，确认后才会发送你的登录信息。"
+  en: "%{server}\nKey fingerprint %{fingerprint}\n\nThis key was read from the address and is not verified. Compare it with the fingerprint your provider gave you; your sign-in details are sent only after you confirm."
+mobile.trust.confirm:
+  zh: "信任并继续"
+  en: "Trust and continue"
+mobile.trust.cancel:
+  zh: "取消"
+  en: "Cancel"
+mobile.trust.changedTitle:
+  zh: "服务公钥已变更"
+  en: "The service's key has changed"
+mobile.trust.changedBody:
+  zh: "%{server}\n原公钥 %{old}\n新公钥 %{fingerprint}\n\n公钥变更可能意味着服务被冒充。只有在服务提供方明确告知更换公钥时才继续。"
+  en: "%{server}\nOld key %{old}\nNew key %{fingerprint}\n\nA changed key can mean someone is impersonating the service. Continue only if your provider told you the key changed."
+mobile.trust.changedConfirm:
+  zh: "改用新公钥"
+  en: "Use the new key"
+mobile.trust.switchNote:
+  zh: "更换服务会退出当前账户并断开连接。"
+  en: "Changing the service signs you out and disconnects."
+
+# Why a service was refused
+mobile.err.credentials:
+  zh: "请输入邮箱和密码"
+  en: "Enter your email and password"
+mobile.err.server:
+  zh: "请输入服务地址"
+  en: "Enter the service address"
+mobile.err.discover:
+  zh: "无法从该地址读取公钥：%{message}"
+  en: "Couldn't read the key from this address: %{message}"
+mobile.err.discoverNoDetail:
+  zh: "无法从该地址读取公钥。请检查地址，或填写服务提供方给你的公钥。"
+  en: "Couldn't read the key from this address. Check it, or enter the key your provider gave you."
+mobile.err.mismatch:
+  zh: "该地址的回复与所填地址不符，已忽略。请填写公钥。"
+  en: "The reply didn't match the address entered, so it was ignored. Enter the key instead."
+mobile.err.scan:
+  zh: "未能扫描：%{message}"
+  en: "Couldn't scan: %{message}"
+mobile.err.scanUnavailable:
+  zh: "此设备无法扫码。请粘贴设置链接，或手动填写。"
+  en: "Scanning isn't available here. Paste the setup link or fill in the fields."
+mobile.err.setServer:
+  zh: "未能保存服务。"
+  en: "The service wasn't saved."
+
+# Overview
+mobile.overview.download:
+  zh: "下载"
+  en: "Download"
+mobile.overview.upload:
+  zh: "上传"
+  en: "Upload"
+mobile.overview.peak:
+  zh: "峰值"
+  en: "Peak"
+mobile.overview.traffic:
+  zh: "流量"
+  en: "Traffic"
+mobile.overview.session:
+  zh: "本次连接"
+  en: "This session"
+mobile.overview.today:
+  zh: "今日"
+  en: "Today"
+mobile.overview.month:
+  zh: "本月"
+  en: "This month"
+mobile.overview.activeTcp:
+  zh: "活动连接"
+  en: "Active connections"
+mobile.overview.dismiss:
+  zh: "关闭"
+  en: "Dismiss"
+mobile.overview.unavailable:
+  zh: "此设备暂不支持建立连接。"
+  en: "Connecting isn't available on this device yet."
+
+# Flow (aggregate on iOS)
+mobile.flow.week:
+  zh: "本周"
+  en: "This week"
+mobile.flow.byHour:
+  zh: "按小时"
+  en: "By hour"
+mobile.flow.byDay:
+  zh: "按天"
+  en: "By day"
+mobile.flow.view:
+  zh: "热力图视图"
+  en: "Heat map view"
+mobile.flow.totals:
+  zh: "用量"
+  en: "Usage"
+mobile.flow.aggregateOnly:
+  zh: "在 iPhone 和 iPad 上，Dingo 只保留按小时汇总的流量，不记录访问的域名、线路或单个连接。"
+  en: "On iPhone and iPad, Dingo keeps traffic totals by the hour only: no domains, routes or individual connections."
+mobile.flow.localOnly:
+  zh: "Dingo 只上传按时段汇总的流量。下方的连接流向由本机记录，只在这台设备上显示，不会上传。"
+  en: "Dingo sends only traffic totals by time span. The connection flow below is recorded on this device, shown here only and never sent."
+mobile.flow.empty:
+  zh: "连接后，流量会按小时汇总显示在这里。"
+  en: "Once connected, traffic shows here by the hour."
+mobile.flow.connections:
+  zh: "连接流向"
+  en: "Connection flow"
+mobile.flow.connectionsHint:
+  zh: "本机记录的连接，仅在设备上显示"
+  en: "Connections recorded on this device, shown here only"
+mobile.flow.dayTotal:
+  zh: "全天 %{bytes}"
+  en: "%{bytes} all day"
+mobile.flow.dayEmpty:
+  zh: "这一天没有流量。"
+  en: "No traffic on this day."
+mobile.flow.hourRow:
+  zh: "%{hour}:00"
+  en: "%{hour}:00"
+mobile.flow.openDay:
+  zh: "查看这一天"
+  en: "Open this day"
+
+# Settings
+mobile.settings.account:
+  zh: "账户"
+  en: "Account"
+mobile.settings.service:
+  zh: "服务"
+  en: "Service"
+mobile.settings.fingerprint:
+  zh: "公钥指纹"
+  en: "Key fingerprint"
+mobile.settings.change:
+  zh: "更换服务"
+  en: "Change service"
+mobile.settings.useDefault:
+  zh: "恢复默认服务"
+  en: "Use the default service"
+mobile.settings.resetTitle:
+  zh: "恢复默认服务？"
+  en: "Use the default service?"
+mobile.settings.resetConfirm:
+  zh: "恢复默认"
+  en: "Use default"
+mobile.settings.config:
+  zh: "配置"
+  en: "Configuration"
+mobile.settings.revision:
+  zh: "配置版本"
+  en: "Revision"
+mobile.settings.syncNow:
+  zh: "立即同步"
+  en: "Sync now"
+mobile.settings.language:
+  zh: "语言"
+  en: "Language"
+mobile.settings.privacy:
+  zh: "隐私"
+  en: "Privacy"
+mobile.settings.about:
+  zh: "关于"
+  en: "About"
+mobile.settings.version:
+  zh: "版本"
+  en: "Version"
+mobile.settings.versionValue:
+  zh: "%{version}（%{build}）"
+  en: "%{version} (%{build})"
+mobile.settings.logout:
+  zh: "退出登录"
+  en: "Sign out"
+mobile.settings.logoutQuestion:
+  zh: "退出登录？"
+  en: "Sign out?"
+mobile.settings.logoutBody:
+  zh: "将断开连接并撤销此设备的凭证。"
+  en: "This disconnects and revokes this device's credentials."
+mobile.settings.cancel:
+  zh: "取消"
+  en: "Cancel"
+mobile.settings.signedOut:
+  zh: "未登录"
+  en: "Signed out"
+
+# Changing the service (a page of its own under settings)
+mobile.service.title:
+  zh: "更换服务"
+  en: "Change service"
+mobile.service.help:
+  zh: "扫描服务提供方的二维码，或填写地址。公钥可留空，读取后会让你核对；填写公钥则固定使用它。"
+  en: "Scan your provider's code, or enter the address. Leave the key empty to read it and check it; enter it to pin it."
+mobile.service.continue:
+  zh: "核对并更换"
+  en: "Check and change"
+mobile.service.current:
+  zh: "当前服务"
+  en: "Current service"
+mobile.service.same:
+  zh: "这已是当前使用的服务。"
+  en: "This is already the service in use."
+
+# Privacy (a page of its own under settings)
+mobile.privacy.title:
+  zh: "隐私"
+  en: "Privacy"
+mobile.privacy.sent:
+  zh: "会发送的"
+  en: "What is sent"
+mobile.privacy.sentBody:
+  zh: "登录时的邮箱和密码，仅发送给你信任的服务，由其验证自己的账号。登录后，该服务的管理员可以看到：本设备标识、系统和应用版本、处理器架构、连接状态、配置版本，以及按时段汇总的上传、下载字节数。"
+  en: "Your email and password when signing in, only to the service you trust, which verifies its own accounts. After that, that service's administrators can see this device's ID, OS and app version, processor architecture, connection state, configuration revision, and upload and download bytes by time span."
+mobile.privacy.notSent:
+  zh: "不会发送的"
+  en: "What is not sent"
+mobile.privacy.notSentBody:
+  zh: "设备自定义名称、逐条连接的域名、线路和匹配规则、实时连接列表。扫描二维码时，摄像头画面只在本机识别，不会发送。"
+  en: "A custom device name, per-connection domains, routes and matched rules, and the live connection list. When you scan a setup code, the camera image is read on this device and never sent."
+mobile.privacy.local:
+  zh: "仅在本机的"
+  en: "Kept on this device"
+mobile.privacy.localBody:
+  zh: "流量图、热力图和连接流向由本机汇总，只在这台设备上显示，不会上传。"
+  en: "The rate chart, heat map and connection flow are summed on this device, shown here only and never sent."
+mobile.privacy.network:
+  zh: "网络与代理"
+  en: "Network and proxies"
+mobile.privacy.networkBody:
+  zh: "流量按服务的规则直连或经其代理节点转发。即使 Dingo 不上传这些细节，DNS 解析器和代理节点仍可能看到你访问的域名、目标地址、连接时间和未加密的内容。请只使用你信任的服务。"
+  en: "Traffic goes directly or through the proxy nodes your service sets up. Even though Dingo does not upload these details, DNS resolvers and proxy nodes may still see the domains and destinations you visit, connection times and unencrypted content. Use only services you trust."
+mobile.privacy.link:
+  zh: "隐私声明 · Privacy Notice"
+  en: "Privacy Notice · 隐私声明"
+mobile.privacy.linkLabel:
+  zh: "隐私声明，Privacy Notice"
+  en: "Privacy Notice, 隐私声明"
+mobile.privacy.linkHint:
+  zh: "在浏览器中打开 GitHub 上的完整声明"
+  en: "Opens the full notice on GitHub in your browser"
+mobile.privacy.url:
+  zh: "https://github.com/xvvnet/dingo/blob/main/PRIVACY.md"
+  en: "https://github.com/xvvnet/dingo/blob/main/PRIVACY.md#dingo-privacy-notice"
