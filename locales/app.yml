@@ -304,6 +304,9 @@ wave.axisSpanAgo:
 wave.label:
   zh: "%{range}速率，下载峰值 %{down}，上传峰值 %{up}"
   en: "%{range} rate, peak download %{down}, peak upload %{up}"
+wave.touchHint:
+  zh: "轻点查看该时刻的速率，左右拖动选择时段"
+  en: "Tap to read the rate at a point in time. Drag horizontally to select a time range."
 wave.hint:
   zh: "左右方向键查看各时刻速率，按住 Shift 选择时段，Esc 清除"
   en: "Left and right arrow keys read each moment, hold Shift to select a span, Esc to clear"

@@ -1,15 +1,28 @@
 // The live rate waveform: download rises in ember above the baseline, upload falls in cold blue below it.
 // Hover (or the arrow keys) reads one moment; dragging (or Shift + arrows) selects a span and totals it.
+//
+// A finger reads it too, and follows the finger as it moves: touch events (not the pan, which says nothing until it
+// ends) drive the line, the numbers and the span together, all read from the data the chart is drawn from.
+//   - A finger that goes sideways takes the touch from the page's scrolling and scrubs: the span from where it came
+//     down to where it is, the moment under it read out. One that goes up or down is left to the page.
+//   - A finger that rests on the chart for a moment reads the moment under it; moving on from there scrubs.
+//   - A tap reads one moment and keeps it; tapping that moment again puts it away.
+//   - Lifting keeps a scrubbed span (its totals stay, with the button that clears it) and puts away the line; the
+//     system taking the touch away (a back swipe, a call) puts everything back as it was.
+// While a finger or the mouse drags, the window of time is held still, so the chart does not slide under it.
+// The chart is three canvases so that a drag redraws only the small ones: the selection behind, the lines in the
+// middle (drawn when the data or the window change), and the live head and the reading in front.
 
-import { Canvas, computed, effect, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { batch, Canvas, computed, effect, platform, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { Button } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
 import { formatBytes } from "../format";
-import { series, type Point } from "../telemetry";
+import { series } from "../telemetry";
 import { tunnel } from "./connection";
 import { formatAgo, formatRate, formatSpan } from "./format";
 import { COLD, EMBER, GLASS } from "./theme";
+import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, trace, valueAt, xOf } from "./waveMath";
 
 export type Range = "1m" | "5m" | "session";
 
@@ -38,66 +51,13 @@ export const RANGES: readonly { id: Range; label: string; ms: number }[] = [
   },
 ];
 
-/** At most this many points are drawn: longer spans are averaged into buckets. */
-const MAX_POINTS = 240;
-
-interface Domain {
-  from: number;
-  to: number;
-  points: Point[];
-}
-
-/** Averages `points` into at most `MAX_POINTS` buckets of equal time. */
-function thin(points: Point[], from: number, to: number): Point[] {
-  if (points.length <= MAX_POINTS) return points;
-  const span = Math.max(1, to - from);
-  const out: Point[] = [];
-  let bucket = -1;
-  let sum = { at: 0, up: 0, down: 0, n: 0 };
-  const flush = () => {
-    if (sum.n > 0) out.push({ at: sum.at, up: sum.up / sum.n, down: sum.down / sum.n });
-  };
-  for (const p of points) {
-    const b = Math.min(MAX_POINTS - 1, Math.floor(((p.at - from) / span) * MAX_POINTS));
-    if (b !== bucket) {
-      flush();
-      bucket = b;
-      sum = { at: p.at, up: 0, down: 0, n: 0 };
-    }
-    sum.at = p.at;
-    sum.up += p.up;
-    sum.down += p.down;
-    sum.n += 1;
-  }
-  flush();
-  return out;
-}
-
-/** Bytes moved between `a` and `b` (ms), from the rates: each point's rate over the interval that ended at it. */
-function bytesBetween(points: Point[], a: number, b: number): { up: number; down: number } {
-  let up = 0;
-  let down = 0;
-  for (let i = 1; i < points.length; i += 1) {
-    const start = Math.max(a, points[i - 1].at);
-    const end = Math.min(b, points[i].at);
-    if (end <= start) continue;
-    const seconds = (end - start) / 1000;
-    up += points[i].up * seconds;
-    down += points[i].down * seconds;
-  }
-  return { up, down };
-}
-
-/** A smooth path through `pts` (midpoint quadratics, as the design draws it). */
-function trace(cx: { moveTo(x: number, y: number): void; lineTo(x: number, y: number): void; quadraticCurveTo(a: number, b: number, c: number, d: number): void }, pts: [number, number][], move: boolean) {
-  if (pts.length === 0) return;
-  if (move) cx.moveTo(pts[0][0], pts[0][1]);
-  else cx.lineTo(pts[0][0], pts[0][1]);
-  for (let i = 1; i < pts.length - 1; i += 1) {
-    cx.quadraticCurveTo(pts[i][0], pts[i][1], (pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2);
-  }
-  if (pts.length > 1) cx.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]);
-}
+/** How long a finger rests before it reads the moment under it, and how far it moves before that is a drag (points). */
+const HOLD_MS = 120;
+const SLOP = 4;
+/** A touch that moves more than this is not a tap. */
+const TAP_SLOP = 10;
+/** The reading's guessed width, until it has been laid out (points). */
+const TIP_WIDTH = 190;
 
 /** Whether the system asks for reduced motion; when the host cannot say, the pulse runs (it is subtle and small). */
 function reducedMotion(): boolean {
@@ -109,23 +69,51 @@ function reducedMotion(): boolean {
   }
 }
 
+type Selection = { range: Range; a: number; b: number } | null;
+/** Where the reading is: a fraction of the chart's width (it follows a pointer over a moving chart), or an instant (it stays on the data). */
+type CursorState = { range: Range; f?: number; at?: number } | null;
+
+/** One drag of a span, by the mouse or by a finger, in the window of time it began in. */
+interface Drag {
+  d: Domain;
+  /** Where it began (points from the chart's left edge) and the instant there. */
+  ax: number;
+  a: number;
+  touch: boolean;
+  prior: { selection: Selection; cursor: CursorState };
+}
+
+/** A finger on the chart: resting until it scrubs (`hold` has read the moment under it, `scrub` is dragging a span). */
+interface Finger {
+  id: number;
+  x0: number;
+  y0: number;
+  x: number;
+  y: number;
+  /** The window of time at the moment it came down: what its first touch means. */
+  d0: Domain;
+  mode: "pending" | "hold" | "scrub";
+  timer: ReturnType<typeof setTimeout> | null;
+  prior: { selection: Selection; cursor: CursorState };
+}
+
 export function Wave(props: { range: () => Range; now: () => number }) {
   const width = signal(0);
-  /** Ticks while the live head is on screen, to pulse its halo; it stays still under reduced motion. */
+  /** Ticks while the live head is on screen, to pulse its halo; it stays still under reduced motion. Only the front canvas reads it. */
   const pulse = signal(0);
   effect(() => {
     if (!tunnel.on() || props.range() === "session" || reducedMotion()) return;
     const timer = setInterval(() => pulse.set(Date.now()), 66);
     return () => clearInterval(timer);
   });
-  /** The moment under the pointer or the keyboard cursor, as an index into the drawn points. */
-  const cursorAt = signal<{ range: Range; i: number } | null>(null);
+  /** The moment being read (a pointer's, a finger's, the keyboard's), scoped to its range. */
+  const cursorAt = signal<CursorState>(null);
   const cursor = computed(() => {
     const c = cursorAt();
-    return c && c.range === props.range() ? c.i : null;
+    return c && c.range === props.range() ? c : null;
   });
   /** The selected span in epoch ms (anchor first), while dragging and after. */
-  const selected = signal<{ range: Range; a: number; b: number } | null>(null);
+  const selected = signal<Selection>(null);
   /** A new range starts clean: a span or a moment picked in another range is not shown. */
   const selection = Object.assign(
     computed(() => {
@@ -134,11 +122,19 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     }),
     { set: (v: { a: number; b: number } | null) => selected.set(v && { range: untracked(props.range), ...v }) },
   );
-  let dragging = false;
-  /** Where a drag started, in the view; and the view's left edge in the window, to read drags' window positions. */
-  let anchorX = 0;
+  /** The window of time held still while a drag is on, so the chart does not slide under the finger. */
+  const frozen = signal<{ range: Range; d: Domain } | null>(null);
+  let drag: Drag | null = null;
+  let finger: Finger | null = null;
+  /** Where the mouse went down, in the chart (the pan reports it in the window); and the chart's left edge in the window. */
+  let pressX: number | null = null;
   let pageX = 0;
+  /** A press that comes right after a drag ended is that drag lifting, not a tap. */
+  let ignorePressUntil = 0;
   let node: ViewRef | undefined;
+  effect(() => () => {
+    if (finger?.timer) clearTimeout(finger.timer);
+  });
 
   const domain = computed<Domain>(() => {
     const all = series();
@@ -158,29 +154,20 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     const visible = all.slice(Math.max(0, first - 1));
     return { from, to: now, points: thin(visible, from, now) };
   });
+  /** What is drawn and read: the live window, or the one held still by a drag. */
+  const view = computed<Domain>(() => {
+    const f = frozen();
+    return f && f.range === props.range() ? f.d : domain();
+  });
 
-  const setCursor = (i: number | null) => cursorAt.set(i === null ? null : { range: untracked(props.range), i });
-  const xOf = (d: Domain, at: number, w: number) => ((at - d.from) / Math.max(1, d.to - d.from)) * w;
-  const atOf = (d: Domain, x: number, w: number) => d.from + (Math.min(Math.max(x, 0), w) / Math.max(1, w)) * (d.to - d.from);
-
-  const nearest = (x: number): number | null => {
-    const d = untracked(domain);
+  const setCursorF = (f: number | null) => cursorAt.set(f === null ? null : { range: untracked(props.range), f: Math.min(1, Math.max(0, f)) });
+  const setCursorX = (x: number) => {
     const w = untracked(width);
-    if (d.points.length === 0 || w <= 0) return null;
-    let best = 0;
-    let bestDx = Infinity;
-    d.points.forEach((p, i) => {
-      const dx = Math.abs(xOf(d, p.at, w) - x);
-      if (dx < bestDx) {
-        bestDx = dx;
-        best = i;
-      }
-    });
-    return best;
+    setCursorF(w > 0 ? x / w : null);
   };
 
   const scales = computed(() => {
-    const d = domain();
+    const d = view();
     let md = 0;
     let mu = 0;
     for (const p of d.points) {
@@ -191,10 +178,29 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     return { down: Math.max(md * 1.15, 256 * 1024), up: Math.max(mu * 1.2, 40 * 1024), seen: md > 0 || mu > 0 };
   });
 
-  const picked = computed(() => {
-    const i = cursor();
-    const d = domain();
-    return i === null || i >= d.points.length ? null : { i, p: d.points[i], d };
+  /** The lines of the current window, worked out once for the canvases that draw them and the reading that sits on them. */
+  let geo: { d: Domain; sc: ReturnType<typeof scales>; w: number; h: number; value: ReturnType<typeof lines> } | null = null;
+  const geometry = (d: Domain, sc: ReturnType<typeof scales>, w: number, h: number) => {
+    if (geo && geo.d === d && geo.sc === sc && geo.w === w && geo.h === h) return geo.value;
+    const value = lines(d, sc, w, h);
+    geo = { d, sc, w, h, value };
+    return value;
+  };
+
+  /** The moment under the cursor: where it is on the chart (held within the data), its instant, and the rates then. */
+  const reading = computed(() => {
+    const c = cursor();
+    const d = view();
+    const w = width();
+    if (c === null || w <= 0 || d.points.length === 0) return null;
+    let x = c.f !== undefined ? c.f * w : xOf(d, c.at ?? d.to, w);
+    if (x < 0 || x > w) return null;
+    const first = Math.max(0, xOf(d, d.points[0].at, w));
+    const last = Math.min(w, xOf(d, d.points[d.points.length - 1].at, w));
+    if (last >= first) x = Math.min(Math.max(x, first), last);
+    const at = atOf(d, x, w);
+    const v = valueAt(d.points, at)!;
+    return { x, at, down: v.down, up: v.up, d };
   });
 
   const summary = computed(() => {
@@ -212,7 +218,7 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     const now = t("fmt.now");
     if (r === "1m") return [t("wave.axis1mStart"), t("wave.axis1mMid"), now];
     if (r === "5m") return [t("wave.axis5mStart"), t("wave.axis5mMid"), now];
-    const d = domain();
+    const d = view();
     return [t("wave.axisSpanAgo", { span: formatSpan(d.to - d.from) }), "", now];
   });
 
@@ -228,15 +234,36 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     return t("wave.label", { range: r.label, down: formatRate(peakDown), up: formatRate(peakUp) });
   });
 
-  const draw = (cx: Parameters<Parameters<typeof Canvas>[0]["draw"]>[0], size: { width: number; height: number }) => {
+  type Cx = Parameters<Parameters<typeof Canvas>[0]["draw"]>[0];
+
+  /** Behind the lines: the selected span. A drag redraws only this and the reading in front. */
+  const drawSelection = (cx: Cx, size: { width: number; height: number }) => {
     const w = size.width;
     const h = size.height;
-    const d = domain();
+    cx.clearRect(0, 0, w, h);
+    const s = selection();
+    if (!s) return;
+    const d = view();
+    const { top, bottom } = bands(h);
+    const x1 = Math.max(0, xOf(d, Math.min(s.a, s.b), w));
+    const x2 = Math.min(w, xOf(d, Math.max(s.a, s.b), w));
+    if (x2 > x1) {
+      cx.fillStyle = "rgba(255,138,61,0.13)";
+      cx.fillRect(x1, top - 6, x2 - x1, bottom - top + 6);
+      cx.fillStyle = "rgba(255,194,94,0.55)";
+      cx.fillRect(x1, top - 6, 1, bottom - top + 6);
+      cx.fillRect(x2 - 1, top - 6, 1, bottom - top + 6);
+    }
+  };
+
+  /** The chart itself: grid, axis, the lines and their fills. It reads nothing a drag changes. */
+  const drawChart = (cx: Cx, size: { width: number; height: number }) => {
+    const w = size.width;
+    const h = size.height;
+    const d = view();
     const sc = scales();
     const on = tunnel.on();
-    const top = 12;
-    const bottom = h - 20;
-    const base = Math.round(top + (bottom - top) * 0.66);
+    const { top, bottom, base } = bands(h);
     cx.clearRect(0, 0, w, h);
 
     // Grid: two faint dashed lines above the baseline, one scale label.
@@ -275,28 +302,7 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     cx.fillText(ax[2], w - 18, h - 2);
     cx.textBaseline = "alphabetic";
 
-    // The selected span, behind the lines.
-    const s = selection();
-    if (s) {
-      const x1 = Math.max(0, xOf(d, Math.min(s.a, s.b), w));
-      const x2 = Math.min(w, xOf(d, Math.max(s.a, s.b), w));
-      if (x2 > x1) {
-        cx.fillStyle = "rgba(255,138,61,0.13)";
-        cx.fillRect(x1, top - 6, x2 - x1, bottom - top + 6);
-        cx.fillStyle = "rgba(255,194,94,0.55)";
-        cx.fillRect(x1, top - 6, 1, bottom - top + 6);
-        cx.fillRect(x2 - 1, top - 6, 1, bottom - top + 6);
-      }
-    }
-
-    const pts = d.points;
-    const pd: [number, number][] = pts.map((p) => [xOf(d, p.at, w), base - (Math.min(p.down, sc.down) / sc.down) * (base - top)]);
-    const pu: [number, number][] = pts.map((p) => [xOf(d, p.at, w), base + (Math.min(p.up, sc.up) / sc.up) * (bottom - base)]);
-    if (pd.length === 1) {
-      pd.unshift([0, pd[0][1]]);
-      pu.unshift([0, pu[0][1]]);
-    }
-
+    const { pd, pu } = geometry(d, sc, w, h);
     if (pd.length > 1) {
       cx.globalAlpha = on ? 1 : tunnel.state() === "disconnecting" ? 0.7 : 0.35;
       // Download: ember area and a glowing ember line.
@@ -343,21 +349,6 @@ export function Wave(props: { range: () => Range; now: () => number }) {
       cx.lineWidth = 1.25;
       cx.stroke();
       cx.globalAlpha = 1;
-
-      // The live head.
-      if (on && props.range() !== "session") {
-        const head = pd[pd.length - 1];
-        // A slow pulse in the halo (1.6 s cycle); a still halo when the system asks for reduced motion.
-        const k = reducedMotion() ? 0 : (1 - Math.cos(((pulse() % 1600) / 1600) * Math.PI * 2)) / 2;
-        cx.beginPath();
-        cx.arc(head[0] - 1, head[1], 7 + 4 * k, 0, Math.PI * 2);
-        cx.fillStyle = `rgba(255,170,90,${(0.18 - 0.1 * k).toFixed(3)})`;
-        cx.fill();
-        cx.beginPath();
-        cx.arc(head[0] - 1, head[1], 3, 0, Math.PI * 2);
-        cx.fillStyle = "#FFE2B8";
-        cx.fill();
-      }
     }
 
     // Connecting: a warm glow along the baseline.
@@ -371,31 +362,6 @@ export function Wave(props: { range: () => Range; now: () => number }) {
       cx.fillRect(w / 2 - 45, base, 90, 1);
     }
 
-    // The moment being read.
-    const pk = picked();
-    if (pk && pd.length > 1) {
-      const offset = pd.length - pts.length;
-      const x = pd[pk.i + offset][0];
-      cx.strokeStyle = "rgba(255,255,255,0.28)";
-      cx.lineWidth = 1;
-      cx.beginPath();
-      cx.moveTo(Math.round(x) + 0.5, 4);
-      cx.lineTo(Math.round(x) + 0.5, bottom);
-      cx.stroke();
-      for (const [p, color] of [
-        [pd[pk.i + offset], EMBER.light],
-        [pu[pk.i + offset], COLD],
-      ] as const) {
-        cx.beginPath();
-        cx.arc(p[0], p[1], 3.5, 0, Math.PI * 2);
-        cx.fillStyle = color;
-        cx.fill();
-        cx.lineWidth = 2;
-        cx.strokeStyle = "rgba(30,27,31,0.9)";
-        cx.stroke();
-      }
-    }
-
     // Fade in from the left edge, as the design's mask does.
     cx.save();
     cx.globalCompositeOperation = "destination-out";
@@ -407,27 +373,173 @@ export function Wave(props: { range: () => Range; now: () => number }) {
     cx.restore();
   };
 
-  const moveTo = (x: number, extend: boolean) => {
-    const i = nearest(x);
-    setCursor(i);
-    if (extend) {
-      const d = untracked(domain);
-      const at = atOf(d, x, untracked(width));
-      const s = untracked(selection);
-      if (s) selection.set({ a: s.a, b: at });
+  /** In front: the live head and the moment being read, a few shapes, redrawn as often as the finger moves. */
+  const drawReading = (cx: Cx, size: { width: number; height: number }) => {
+    const w = size.width;
+    const h = size.height;
+    cx.clearRect(0, 0, w, h);
+    const d = view();
+    const { bottom } = bands(h);
+    const { pd, pu } = geometry(d, scales(), w, h);
+    if (pd.length < 2) return;
+
+    // The live head, its halo pulsing slowly (1.6 s cycle); still when the system asks for reduced motion.
+    if (tunnel.on() && props.range() !== "session") {
+      const head = pd[pd.length - 1];
+      const k = reducedMotion() ? 0 : (1 - Math.cos(((pulse() % 1600) / 1600) * Math.PI * 2)) / 2;
+      cx.beginPath();
+      cx.arc(head[0] - 1, head[1], 7 + 4 * k, 0, Math.PI * 2);
+      cx.fillStyle = `rgba(255,170,90,${(0.18 - 0.1 * k).toFixed(3)})`;
+      cx.fill();
+      cx.beginPath();
+      cx.arc(head[0] - 1, head[1], 3, 0, Math.PI * 2);
+      cx.fillStyle = "#FFE2B8";
+      cx.fill();
+    }
+
+    // The moment being read: a line at the cursor and a dot on each curve exactly there.
+    const r = reading();
+    if (r) {
+      cx.strokeStyle = "rgba(255,255,255,0.28)";
+      cx.lineWidth = 1;
+      cx.beginPath();
+      cx.moveTo(r.x, 4);
+      cx.lineTo(r.x, bottom);
+      cx.stroke();
+      for (const [curve, color] of [
+        [pd, EMBER.light],
+        [pu, COLD],
+      ] as const) {
+        cx.beginPath();
+        cx.arc(r.x, curveY(curve, r.x), 3.5, 0, Math.PI * 2);
+        cx.fillStyle = color;
+        cx.fill();
+        cx.lineWidth = 2;
+        cx.strokeStyle = "rgba(30,27,31,0.9)";
+        cx.stroke();
+      }
     }
   };
 
-  const step = (by: number, extend: boolean) => {
-    const d = untracked(domain);
-    if (d.points.length === 0) return;
-    const current = untracked(cursor) ?? d.points.length - 1;
-    const next = Math.min(d.points.length - 1, Math.max(0, current + by));
-    if (extend) {
-      const s = untracked(selection);
-      selection.set({ a: s ? s.a : d.points[current].at, b: d.points[next].at });
+  // --- Dragging a span: the mouse's pan, or a finger's scrub. ---
+
+  const capture = () => ({ selection: untracked(selected), cursor: untracked(cursorAt) });
+
+  /** Starts a span at `ax`, held in the window `d` it was started in, with the other end at `x`. */
+  const beginDrag = (d: Domain, ax: number, x: number, touch: boolean, prior: Drag["prior"]) => {
+    const w = untracked(width);
+    const a = atOf(d, ax, w);
+    drag = { d, ax, a, touch, prior };
+    batch(() => {
+      frozen.set({ range: untracked(props.range), d });
+      selection.set({ a, b: atOf(d, x, w) });
+      setCursorX(x);
+    });
+  };
+
+  const moveDrag = (x: number) => {
+    if (!drag) return;
+    const dg = drag;
+    batch(() => {
+      selection.set({ a: dg.a, b: atOf(dg.d, x, untracked(width)) });
+      setCursorX(x);
+    });
+  };
+
+  /** Ends the drag at `x`: a span of any length is kept (a finger puts the line away), one under a few points clears; cancelled, it all goes back. */
+  const endDrag = (x: number, cancelled: boolean) => {
+    const dg = drag;
+    if (!dg) return;
+    drag = null;
+    batch(() => {
+      if (cancelled) {
+        selected.set(dg.prior.selection);
+        cursorAt.set(dg.prior.cursor);
+      } else {
+        if (Math.abs(x - dg.ax) < SLOP) selection.set(null);
+        else selection.set({ a: dg.a, b: atOf(dg.d, x, untracked(width)) });
+        if (dg.touch) cursorAt.set(null);
+        else setCursorX(x);
+      }
+      frozen.set(null);
+    });
+    if (!cancelled && dg.touch) ignorePressUntil = Date.now() + 400;
+  };
+
+  // --- A finger. ---
+
+  const stopTimer = (f: Finger) => {
+    if (f.timer !== null) clearTimeout(f.timer);
+    f.timer = null;
+  };
+
+  /** The finger has rested: read the moment under it, with the window held still. */
+  const rest = () => {
+    const f = finger;
+    if (!f || f.mode !== "pending") return;
+    f.timer = null;
+    f.mode = "hold";
+    batch(() => {
+      frozen.set({ range: untracked(props.range), d: f.d0 });
+      setCursorX(f.x);
+    });
+  };
+
+  /** The finger scrubs: the span runs from where it came down to where it is. */
+  const scrub = () => {
+    const f = finger;
+    if (!f || f.mode === "scrub") return;
+    stopTimer(f);
+    f.mode = "scrub";
+    beginDrag(f.d0, f.x0, f.x, true, f.prior);
+  };
+
+  /** The finger is gone (`cancelled`: taken away by the system, or the chart changed size under it). */
+  const lift = (cancelled: boolean) => {
+    const f = finger;
+    if (!f) return;
+    finger = null;
+    stopTimer(f);
+    if (f.mode === "scrub") {
+      endDrag(f.x, cancelled);
+      return;
     }
-    setCursor(next);
+    if (f.mode === "hold") {
+      // A held reading stays where it was read, on the data; cancelled, it goes.
+      batch(() => {
+        const r = cancelled ? null : untracked(reading);
+        if (r) cursorAt.set({ range: untracked(props.range), at: r.at });
+        else cursorAt.set(f.prior.cursor);
+        frozen.set(null);
+      });
+      return;
+    }
+    if (cancelled || Math.hypot(f.x - f.x0, f.y - f.y0) > TAP_SLOP) return;
+    // A tap reads the moment it touched and keeps it; a tap on a kept moment puts it away.
+    const w = untracked(width);
+    const r = untracked(reading);
+    const c = untracked(cursor);
+    if (r && c && c.at !== undefined && Math.abs(r.x - f.x0) < 16) cursorAt.set(null);
+    else if (w > 0) cursorAt.set({ range: untracked(props.range), at: atOf(f.d0, f.x0, w) });
+  };
+
+  const cancelAll = () => {
+    lift(true);
+    if (drag) endDrag(drag.ax, true);
+  };
+
+  // --- The keyboard. ---
+
+  const step = (by: number, extend: boolean) => {
+    const d = untracked(view);
+    const r = untracked(reading);
+    const s = stepFrom(d.points, d.from, r ? r.at : null, by);
+    if (!s) return;
+    if (extend) {
+      const sel = untracked(selection);
+      selection.set({ a: sel ? sel.a : d.points[s.current].at, b: d.points[s.next].at });
+    }
+    cursorAt.set({ range: untracked(props.range), at: d.points[s.next].at });
   };
 
   return (
@@ -438,85 +550,169 @@ export function Wave(props: { range: () => Range; now: () => number }) {
         focusable
         role="image"
         accessibilityLabel={label()}
-        accessibilityHint={t("wave.hint")}
+        accessibilityHint={platform.os === "ios" || platform.os === "android" ? t("wave.touchHint") : t("wave.hint")}
         ref={(r: ViewRef) => (node = r)}
         onLayout={(e) => {
-          width.set(e.bounds.size.width);
+          const w = e.bounds.size.width;
+          // A chart that changes size under a drag would put the finger on another moment: let that drag go.
+          if (w !== untracked(width)) cancelAll();
+          width.set(w);
           void node?.measure().then((m) => {
             if (m) pageX = m.pagePosition.x;
           });
         }}
-        onMouseMove={(e) => moveTo(e.position.x, dragging && e.pressedButton !== null)}
+        onMouseMove={(e) => {
+          // A finger is no hover (Android reports one while it nears the glass), and a finger down owns the chart.
+          if (e.pointerType === "touch" || finger) return;
+          // A drag whose release was not heard (the button came up outside the window) ends with the next move.
+          if (drag && !drag.touch && e.pressedButton === null) endDrag(e.position.x, false);
+          setCursorX(e.position.x);
+          if (drag && !drag.touch) moveDrag(e.position.x);
+        }}
+        onMouseUp={(e) => {
+          if (drag && !drag.touch) endDrag(e.position.x, false);
+        }}
         onMouseLeave={() => {
-          if (!dragging) setCursor(null);
+          if (!drag && !finger) cursorAt.set(null);
+        }}
+        onPressDown={(e) => {
+          pressX = e.position.x;
+        }}
+        onPressUp={() => {
+          pressX = null;
         }}
         onPanStart={(e) => {
-          const d = untracked(domain);
-          const x = e.origin.x - pageX;
-          dragging = true;
-          anchorX = x;
-          const at = atOf(d, x, untracked(width));
-          selection.set({ a: at, b: at });
-        }}
-        onPanEnd={(e) => {
-          dragging = false;
-          const d = untracked(domain);
-          const w = untracked(width);
-          const s = untracked(selection);
-          if (!s || Math.abs(e.translation.x) < 4) {
-            selection.set(null);
+          if (finger) {
+            // The platform's pan took a finger the touch events did not: follow it all the same.
+            scrub();
             return;
           }
-          selection.set({ a: s.a, b: atOf(d, anchorX + e.translation.x, w) });
-          setCursor(nearest(anchorX + e.translation.x));
+          const x = pressX ?? e.origin.x - pageX;
+          beginDrag(untracked(domain), x, x, false, capture());
+        }}
+        onPanEnd={(e) => {
+          if (finger) {
+            lift(e.cancelled);
+            return;
+          }
+          if (drag) endDrag(drag.ax + e.translation.x, e.cancelled);
+          pressX = null;
         }}
         onPress={() => {
-          if (!dragging) selection.set(null);
+          pressX = null;
+          if (!drag && finger?.mode !== "scrub" && Date.now() >= ignorePressUntil) selection.set(null);
         }}
-        onMouseUp={() => {
-          dragging = false;
+        onTouchStart={(e) => {
+          if (e.pointerType === "mouse") return;
+          if (finger) {
+            // A second finger is not ours; a lone one means the last finger's end was never heard: that gesture is over.
+            if (e.touches.length > 1) return;
+            lift(true);
+          }
+          finger = {
+            id: e.identifier,
+            x0: e.locationX,
+            y0: e.locationY,
+            x: e.locationX,
+            y: e.locationY,
+            d0: untracked(domain),
+            mode: "pending",
+            timer: setTimeout(rest, HOLD_MS),
+            prior: capture(),
+          };
         }}
+        onMoveShouldSetResponder={(e, g) => {
+          if (e.pointerType === "mouse" || !finger) return false;
+          // Sideways takes the touch from the page; a finger that has read a moment keeps it whichever way it goes.
+          return finger.mode !== "pending" || (Math.abs(g.dx) >= SLOP && Math.abs(g.dx) > Math.abs(g.dy));
+        }}
+        onResponderGrant={(e) => {
+          if (finger && e.pointerType !== "mouse") {
+            finger.x = e.locationX;
+            finger.y = e.locationY;
+            scrub();
+          }
+          // True keeps the page's scrolling and the platform's pan from taking the touch.
+          return true;
+        }}
+        onResponderTerminationRequest={() => false}
+        onTouchMove={(e) => {
+          // A mouse drag reports its moves here too; the mouse's own events and the pan stay its owners.
+          if (e.pointerType === "mouse") {
+            if (drag && !drag.touch) moveDrag(e.locationX);
+            return;
+          }
+          const f = finger;
+          if (!f || e.identifier !== f.id) return;
+          f.x = e.locationX;
+          f.y = e.locationY;
+          if (f.mode === "scrub") moveDrag(f.x);
+          else if (f.mode === "hold") {
+            if (Math.abs(f.x - f.x0) > SLOP) {
+              scrub();
+              moveDrag(f.x);
+            } else setCursorX(f.x);
+          } else if (Math.hypot(f.x - f.x0, f.y - f.y0) > TAP_SLOP) stopTimer(f);
+        }}
+        onTouchEnd={(e) => {
+          const f = finger;
+          if (!f || e.identifier !== f.id) return;
+          f.x = e.locationX;
+          f.y = e.locationY;
+          lift(false);
+        }}
+        onTouchCancel={(e) => {
+          if (finger && e.identifier === finger.id) lift(true);
+        }}
+        onResponderTerminate={() => lift(true)}
         onKeyDown={(e) => {
           if (e.key === "ArrowLeft") step(-1, e.modifiers.shift);
           else if (e.key === "ArrowRight") step(1, e.modifiers.shift);
           else if (e.key === "Escape") {
+            cancelAll();
             selection.set(null);
-            setCursor(null);
+            cursorAt.set(null);
           }
         }}
         onFocusOut={() => {
-          if (!dragging) setCursor(null);
+          if (!drag && !finger) cursorAt.set(null);
         }}
       >
-        <Canvas class="absolute inset-0" accessibilityElementsHidden draw={draw} />
-        <If when={picked()}>
-          {(pk) => {
-            const left = () => {
-              const w = width();
-              const x = xOf(pk().d, pk().p.at, w);
-              return x < w / 2;
-            };
-            const x = () => xOf(pk().d, pk().p.at, width());
-            return (
-              <View
-                testID="wave-tip"
-                accessibilityLiveRegion="polite"
-                class="absolute top-1 flex-row items-center gap-2 rounded-[9px] px-2.5 py-1.5 bg-[rgba(40,38,44,0.88)] border border-white/15 shadow-lg"
-                style={left() ? { left: Math.min(x() + 10, Math.max(0, width() - 200)) } : { right: Math.min(width() - x() + 10, Math.max(0, width() - 200)) }}
-              >
-                <Text class="text-[11px] text-[rgba(235,235,245,0.5)]">{formatAgo(pk().d.to - pk().p.at)}</Text>
-                <Text class="text-[11px] font-semibold text-[#FFC25E]" style={{ fontVariant: ["tabular-nums"] }}>
-                  {`↓ ${formatRate(pk().p.down)}`}
-                </Text>
-                <Text class="text-[11px] font-semibold text-[#8FDCFF]" style={{ fontVariant: ["tabular-nums"] }}>
-                  {`↑ ${formatRate(pk().p.up)}`}
-                </Text>
-              </View>
-            );
-          }}
-        </If>
+        <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawSelection} />
+        <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawChart} />
+        <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawReading} />
+        <If when={reading()}>{(r) => <Tip reading={r} width={width} />}</If>
       </View>
       <SelectionBar summary={summary} clear={() => selection.set(null)} />
+    </View>
+  );
+}
+
+/** The numbers of the moment being read, beside its line: on the right of it, or on the left where the right has no room. */
+function Tip(props: { reading: () => { x: number; at: number; down: number; up: number; d: Domain }; width: () => number }) {
+  const tipWidth = signal(0);
+  const left = () => {
+    const w = props.width();
+    const tw = tipWidth() || TIP_WIDTH;
+    const x = props.reading().x;
+    const beside = x + 10 + tw <= w ? x + 10 : x - 10 - tw;
+    return Math.max(0, Math.min(beside, w - tw));
+  };
+  return (
+    <View
+      testID="wave-tip"
+      accessibilityLiveRegion="polite"
+      onLayout={(e) => tipWidth.set(e.bounds.size.width)}
+      class="absolute top-1 flex-row items-center gap-2 rounded-[9px] px-2.5 py-1.5 bg-[rgba(40,38,44,0.88)] border border-white/15 shadow-lg"
+      style={{ left: left(), pointerEvents: "none" }}
+    >
+      <Text class="text-[11px] text-[rgba(235,235,245,0.5)]">{formatAgo(props.reading().d.to - props.reading().at)}</Text>
+      <Text class="text-[11px] font-semibold text-[#FFC25E]" style={{ fontVariant: ["tabular-nums"] }}>
+        {`↓ ${formatRate(props.reading().down)}`}
+      </Text>
+      <Text class="text-[11px] font-semibold text-[#8FDCFF]" style={{ fontVariant: ["tabular-nums"] }}>
+        {`↑ ${formatRate(props.reading().up)}`}
+      </Text>
     </View>
   );
 }
