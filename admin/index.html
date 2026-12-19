@@ -323,6 +323,9 @@ dialog.dlg::backdrop{background:rgba(20,20,24,.24)}
 .sv .ok-t{color:#227a44}
 .sv .meta{display:flex;gap:8px 18px;flex-wrap:wrap;color:var(--mut);font-size:12px}
 .sv .meta b{color:var(--fg);font-weight:500}
+.sv .qr{display:block;width:100%;max-width:300px;height:auto;border-radius:8px;box-shadow:0 0 0 .5px rgba(0,0,0,.14)}
+.sv .qr-note{margin:0;color:var(--mut);font-size:12px;overflow-wrap:anywhere}
+.sv .qr-note.err{color:var(--bad)}
 
 /* ── responsive ─────────────────────────────── */
 /* Wide tables drop secondary columns by their own width (container), not the window's: the sidebar changes how much room they get. */
@@ -391,6 +394,199 @@ dialog.dlg::backdrop{background:rgba(20,20,24,.24)}
 <div id="root"></div>
 <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <script src="/admin/editor.js"></script>
+<script id="qr-encoder">
+/* A QR Code encoder written for this page from ISO/IEC 18004 (byte mode, error correction level M, versions 1-40;
+   no third-party code and no network). Exposes window.DingoQR.encode(text) -> { size, version, dark(x, y) }, and
+   throws a RangeError when the text does not fit. Checked by decoding its output in admin/qr.test.mjs. */
+(function (root) {
+"use strict";
+var ECC_M = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28];
+var BLOCKS_M = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49];
+
+function rawModules(v) {
+  var r = (16 * v + 128) * v + 64;
+  if (v >= 2) { var a = Math.floor(v / 7) + 2; r -= (25 * a - 10) * a - 55; if (v >= 7) r -= 36; }
+  return r;
+}
+function dataCodewords(v) { return Math.floor(rawModules(v) / 8) - ECC_M[v] * BLOCKS_M[v]; }
+
+/* GF(256), x^8 + x^4 + x^3 + x^2 + 1 */
+var EXP = [], LOG = [];
+(function () { var x = 1; for (var i = 0; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 256) x ^= 0x11d; } for (i = 255; i < 512; i++) EXP[i] = EXP[i - 255]; })();
+function gmul(a, b) { return a && b ? EXP[LOG[a] + LOG[b]] : 0; }
+function generator(n) {
+  var g = [1];
+  for (var i = 0; i < n; i++) {
+    var next = [];
+    for (var k = 0; k <= g.length; k++) next[k] = (k < g.length ? g[k] : 0) ^ (k > 0 ? gmul(g[k - 1], EXP[i]) : 0);
+    g = next;
+  }
+  return g; /* g[0] = 1, highest power first */
+}
+function remainder(data, n) {
+  var g = generator(n), res = [], i, j;
+  for (i = 0; i < n; i++) res.push(0);
+  for (i = 0; i < data.length; i++) {
+    var f = data[i] ^ res.shift();
+    res.push(0);
+    if (f) for (j = 0; j < n; j++) res[j] ^= gmul(g[j + 1], f);
+  }
+  return res;
+}
+
+function utf8(text) {
+  var out = [], s = String(text);
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) { var d = s.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } }
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) out.push(0xc0 | c >> 6, 0x80 | c & 63);
+    else if (c < 0x10000) out.push(0xe0 | c >> 12, 0x80 | c >> 6 & 63, 0x80 | c & 63);
+    else out.push(0xf0 | c >> 18, 0x80 | c >> 12 & 63, 0x80 | c >> 6 & 63, 0x80 | c & 63);
+  }
+  return out;
+}
+
+function codewords(bytes, v) {
+  var bits = [];
+  function put(val, len) { for (var i = len - 1; i >= 0; i--) bits.push(val >>> i & 1); }
+  put(4, 4); put(bytes.length, v < 10 ? 8 : 16);
+  for (var i = 0; i < bytes.length; i++) put(bytes[i], 8);
+  var cap = dataCodewords(v) * 8;
+  put(0, Math.min(4, cap - bits.length));
+  put(0, (8 - bits.length % 8) % 8);
+  var data = [];
+  for (i = 0; i < bits.length; i += 8) { var b = 0; for (var k = 0; k < 8; k++) b = b << 1 | bits[i + k]; data.push(b); }
+  for (var pad = 0xec; data.length < cap / 8; pad ^= 0xec ^ 0x11) data.push(pad);
+  /* split into blocks, add each block's error correction, then interleave */
+  var nb = BLOCKS_M[v], ecc = ECC_M[v], raw = Math.floor(rawModules(v) / 8), shortLen = Math.floor(raw / nb), nShort = nb - raw % nb;
+  var blocks = [], eccs = [], at = 0, j;
+  for (i = 0; i < nb; i++) {
+    var len = shortLen - ecc + (i < nShort ? 0 : 1), d = data.slice(at, at + len);
+    at += len; blocks.push(d); eccs.push(remainder(d, ecc));
+  }
+  var out = [];
+  for (i = 0; i < shortLen - ecc + 1; i++) for (j = 0; j < nb; j++) if (i < blocks[j].length) out.push(blocks[j][i]);
+  for (i = 0; i < ecc; i++) for (j = 0; j < nb; j++) out.push(eccs[j][i]);
+  return out;
+}
+
+function alignPositions(v) {
+  if (v === 1) return [];
+  var n = Math.floor(v / 7) + 2, step = Math.floor((v * 8 + n * 3 + 5) / (n * 4 - 4)) * 2, res = [6];
+  for (var pos = v * 4 + 10, i = 0; i < n - 1; i++, pos -= step) res.splice(1, 0, pos);
+  return res;
+}
+
+function bch(value, poly, total, dataBits) {
+  var r = value << (total - dataBits);
+  for (var i = dataBits - 1; i >= 0; i--) if (r >>> (i + total - dataBits) & 1) r ^= poly << i;
+  return value << (total - dataBits) | r;
+}
+
+function build(v, words) {
+  var size = v * 4 + 17, m = [], fn = [], x, y;
+  for (y = 0; y < size; y++) { m.push([]); fn.push([]); for (x = 0; x < size; x++) { m[y].push(false); fn[y].push(false); } }
+  function set(x, y, dark) { m[y][x] = dark; fn[y][x] = true; }
+  var i, j;
+  for (i = 0; i < size; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  function finder(cx, cy) {
+    for (var dy = -4; dy <= 4; dy++) for (var dx = -4; dx <= 4; dx++) {
+      var xx = cx + dx, yy = cy + dy;
+      if (xx < 0 || yy < 0 || xx >= size || yy >= size) continue;
+      var d = Math.max(Math.abs(dx), Math.abs(dy));
+      set(xx, yy, d !== 2 && d !== 4);
+    }
+  }
+  finder(3, 3); finder(size - 4, 3); finder(3, size - 4);
+  var ap = alignPositions(v);
+  for (i = 0; i < ap.length; i++) for (j = 0; j < ap.length; j++) {
+    if ((i === 0 && j === 0) || (i === 0 && j === ap.length - 1) || (i === ap.length - 1 && j === 0)) continue;
+    for (var dy = -2; dy <= 2; dy++) for (var dx = -2; dx <= 2; dx++) set(ap[i] + dx, ap[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+  }
+  function format(mask) {
+    var bitsF = bch(0 << 3 | mask, 0x537, 15, 5) ^ 0x5412; /* level M = 00 */
+    function bit(k) { return (bitsF >>> k & 1) === 1; }
+    for (i = 0; i <= 5; i++) set(8, i, bit(i));
+    set(8, 7, bit(6)); set(8, 8, bit(7)); set(7, 8, bit(8));
+    for (i = 9; i < 15; i++) set(14 - i, 8, bit(i));
+    for (i = 0; i < 8; i++) set(size - 1 - i, 8, bit(i));
+    for (i = 8; i < 15; i++) set(8, size - 15 + i, bit(i));
+    set(8, size - 8, true);
+  }
+  format(0);
+  if (v >= 7) {
+    var ver = bch(v, 0x1f25, 18, 6);
+    for (i = 0; i < 18; i++) {
+      var on = (ver >>> i & 1) === 1, a = size - 11 + i % 3, b = Math.floor(i / 3);
+      set(a, b, on); set(b, a, on);
+    }
+  }
+  /* zigzag placement */
+  var k = 0, upward = true;
+  for (var right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (var vert = 0; vert < size; vert++) {
+      for (j = 0; j < 2; j++) {
+        x = right - j; y = upward ? size - 1 - vert : vert;
+        if (!fn[y][x] && k < words.length * 8) { m[y][x] = (words[k >>> 3] >>> (7 - (k & 7)) & 1) === 1; k++; }
+      }
+    }
+    upward = !upward;
+  }
+  var MASKS = [
+    function (x, y) { return (x + y) % 2 === 0; }, function (x, y) { return y % 2 === 0; },
+    function (x, y) { return x % 3 === 0; }, function (x, y) { return (x + y) % 3 === 0; },
+    function (x, y) { return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0; },
+    function (x, y) { return x * y % 2 + x * y % 3 === 0; },
+    function (x, y) { return (x * y % 2 + x * y % 3) % 2 === 0; },
+    function (x, y) { return ((x + y) % 2 + x * y % 3) % 2 === 0; }
+  ];
+  function applyMask(mask) {
+    for (y = 0; y < size; y++) for (x = 0; x < size; x++) if (!fn[y][x] && MASKS[mask](x, y)) m[y][x] = !m[y][x];
+  }
+  function penalty() {
+    var p = 0, dark = 0, a, b, run, line;
+    function runs(get) {
+      run = 1;
+      for (b = 1; b < size; b++) {
+        if (get(b) === get(b - 1)) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else run = 1;
+      }
+      /* finder-like 1:1:3:1:1 with four light modules on either side */
+      for (b = 0; b + 11 <= size; b++) {
+        var s = "";
+        for (var q = 0; q < 11; q++) s += get(b + q) ? "1" : "0";
+        if (s === "10111010000" || s === "00001011101") p += 40;
+      }
+    }
+    for (a = 0; a < size; a++) { runs(function (t) { return m[a][t]; }); runs(function (t) { return m[t][a]; }); }
+    for (y = 0; y < size - 1; y++) for (x = 0; x < size - 1; x++) if (m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) p += 3;
+    for (y = 0; y < size; y++) for (x = 0; x < size; x++) if (m[y][x]) dark++;
+    p += (Math.ceil(Math.abs(dark * 20 - size * size * 10) / (size * size)) - 1) * 10;
+    return p;
+  }
+  var best = 0, bestScore = Infinity;
+  for (var mask = 0; mask < 8; mask++) {
+    applyMask(mask); format(mask);
+    var score = penalty();
+    if (score < bestScore) { best = mask; bestScore = score; }
+    applyMask(mask);
+  }
+  applyMask(best); format(best);
+  return { size: size, version: v, mask: best, dark: function (x, y) { return x >= 0 && y >= 0 && x < size && y < size && m[y][x]; } };
+}
+
+function encode(text) {
+  var bytes = utf8(text), v;
+  for (v = 1; v <= 40; v++) {
+    var need = 4 + (v < 10 ? 8 : 16) + bytes.length * 8;
+    if (Math.ceil(need / 8) <= dataCodewords(v)) return build(v, codewords(bytes, v));
+  }
+  throw new RangeError("too long for a QR code");
+}
+root.DingoQR = { encode: encode };
+})(window);
+</script>
 <script>
 (function () {
 "use strict";
@@ -765,6 +961,11 @@ var STR = {
   "sv.copyLink": ["复制设置链接", "Copy setup link"],
   "sv.copied": ["已复制", "Copied"],
   "sv.copyFail": ["无法自动复制，请手动选择并复制", "Couldn't copy automatically. Select the text and copy it manually."],
+  "sv.qr": ["设置二维码", "Setup QR code"],
+  "sv.qrHint": ["在 Dingo 手机端扫描，即可填入上方的服务地址和公钥。二维码只在本页生成，不会发送到任何地方。", "Scan it in Dingo on a phone to fill in the address and key above. The code is made in this page and is sent nowhere."],
+  "sv.qrAria": ["设置二维码，内容与上方的设置链接相同", "Setup QR code, the same as the setup link above"],
+  "sv.qrNone": ["地址和公钥都有效后，这里会显示二维码。", "The QR code appears once the address and key are both valid."],
+  "sv.qrLong": ["地址太长，装不进二维码。请缩短地址，或改用上方的设置链接。", "The address is too long for a QR code. Shorten it, or use the setup link above."],
   "sv.version": ["服务版本", "Service version"],
   "sv.loadErr": ["无法读取服务信息", "Couldn't load service information"],
   "sv.urlEmpty": ["请输入服务地址", "Enter the service address"],
@@ -2425,6 +2626,27 @@ function validKey(k) {
 }
 function setupLink(url, key) { return "dingo://setup?url=" + encodeURIComponent(url) + "&key=" + encodeURIComponent(key); }
 
+/* One path of square modules inside a white quiet zone of 4 modules: black on white whatever the page's colours. */
+function qrSvg(code, label) {
+  var ns = "http://www.w3.org/2000/svg", quiet = 4, dim = code.size + quiet * 2, d = "", x, y, from;
+  for (y = 0; y < code.size; y++) {
+    for (x = 0; x <= code.size; x++) {
+      if (x < code.size && code.dark(x, y)) { if (from === undefined) from = x; }
+      else if (from !== undefined) { d += "M" + (from + quiet) + " " + (y + quiet) + "h" + (x - from) + "v1h" + (from - x) + "z"; from = undefined; }
+    }
+  }
+  var svgEl = document.createElementNS(ns, "svg"), bg = document.createElementNS(ns, "rect"), fg = document.createElementNS(ns, "path");
+  svgEl.setAttribute("viewBox", "0 0 " + dim + " " + dim);
+  svgEl.setAttribute("class", "qr");
+  svgEl.setAttribute("role", "img");
+  svgEl.setAttribute("aria-label", label);
+  svgEl.setAttribute("shape-rendering", "crispEdges");
+  bg.setAttribute("width", dim); bg.setAttribute("height", dim); bg.setAttribute("fill", "#fff");
+  fg.setAttribute("d", d); fg.setAttribute("fill", "#000");
+  svgEl.appendChild(bg); svgEl.appendChild(fg);
+  return svgEl;
+}
+
 function ServiceView(init) {
   var st = { data: null, text: "", edited: false, seq: 0, error: null };
   if (init) ["data", "text", "edited"].forEach(function (k) { if (init[k] !== undefined) st[k] = init[k]; });
@@ -2440,6 +2662,7 @@ function ServiceView(init) {
   var keyErr = h("div", { class: "err", role: "alert" });
   var linkIn = h("input", { class: "field mono", type: "text", readonly: true, "aria-label": T("sv.link"), spellcheck: "false" });
   var linkBtn = h("button", { type: "button", class: "btn acc", onclick: function () { doCopy(linkIn.value, linkIn, linkBtn); } }, icon("copy", 13), T("sv.copyLink"));
+  var qrBox = h("div", { class: "qr-box" });
   var version = h("b");
   var body = h("div");
   var refreshBtn = h("button", { type: "button", class: "btn icon ghost", "aria-label": T("refresh"), title: T("refresh"), onclick: function () { load(); } }, icon("refresh", 15));
@@ -2455,6 +2678,7 @@ function ServiceView(init) {
       h("div", { class: "sv-row" }, keyBox, keyBtn), keyErr),
     h("div", { class: "sv-sec" }, h("h2", { text: T("sv.link") }),
       h("div", { class: "sv-row" }, linkIn, linkBtn)),
+    h("div", { class: "sv-sec" }, h("h2", { text: T("sv.qr") }), h("p", { text: T("sv.qrHint") }), qrBox),
     h("div", { class: "sv-sec" }, h("div", { class: "meta" }, h("span", null, T("sv.version") + " ", version))));
   addr.addEventListener("input", function () { st.text = addr.value; st.edited = st.text.trim() !== defaultUrl(); update(); });
 
@@ -2463,6 +2687,16 @@ function ServiceView(init) {
     var gen = S.gen;
     copyText(text, src).then(function () { if (gen === S.gen) toast(T("sv.copied")); },
       function () { if (gen !== S.gen) return; if (src) { src.focus(); src.select(); } toast(T("sv.copyFail"), "error"); });
+  }
+  /* The code is drawn right here from the link in the box above: no request, no image file, no library. */
+  var shownQr = null;
+  function showQr(link) {
+    if (link === shownQr) return;
+    shownQr = link;
+    if (!link) { fill(qrBox, h("p", { class: "qr-note", text: T("sv.qrNone") })); return; }
+    var code;
+    try { code = window.DingoQR.encode(link); } catch (e) { fill(qrBox, h("p", { class: "qr-note err", role: "alert", text: T("sv.qrLong") })); return; }
+    fill(qrBox, qrSvg(code, T("sv.qrAria")));
   }
   function update() {
     var d = st.data;
@@ -2477,6 +2711,7 @@ function ServiceView(init) {
     keyBtn.disabled = !d.publicKey;
     linkIn.value = ok && kok ? setupLink(chk.url, d.publicKey) : "";
     linkBtn.disabled = linkIn.disabled = !(ok && kok);
+    showQr(linkIn.value);
     fill(version, d.version || "—");
   }
   function showData() {
