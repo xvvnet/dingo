@@ -493,6 +493,7 @@ dependencies = [
  "bytes",
  "cc",
  "dingo-core",
+ "dirs",
  "ed25519-dalek",
  "futures-util",
  "http",
