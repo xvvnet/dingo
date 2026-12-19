@@ -10,10 +10,12 @@ import {
   cancelPending,
   clearProblem,
   confirmPending,
+  dropLookup,
   displayUrl,
   fingerprint,
   offerFields,
   offerLink,
+  setupLooking,
   setupPending,
   setupProblem,
 } from "../setup";
@@ -72,12 +74,13 @@ function Form(props: { draft: Draft }) {
   const { manual, link, url, key } = props.draft;
   const configured = () => snapshot().configured;
   const edited = () => {
+    dropLookup();
     clearProblem();
     dismissError();
   };
   const submit = () => {
-    if (untracked(busy)) return;
-    if (untracked(manual)) offerFields(untracked(url), untracked(key));
+    if (untracked(busy) || untracked(setupLooking)) return;
+    if (untracked(manual)) void offerFields(untracked(url), untracked(key));
     else offerLink(untracked(link));
   };
   const input = (testID: string, label: string, placeholder: string, value: () => string, set: (v: string) => void, autoFocus = false) => (
@@ -94,7 +97,7 @@ function Form(props: { draft: Draft }) {
       autoCapitalize="none"
       autoCorrect={false}
       autoFocus={autoFocus}
-      readonly={busy()}
+      readonly={busy() || setupLooking()}
       class={FIELD}
     />
   );
@@ -116,12 +119,19 @@ function Form(props: { draft: Draft }) {
       <If when={manual()} else={input("setup-link", t("setup.link"), "dingo://setup?url=…&key=…", link, (v) => link.set(v), true)}>
         <View class="gap-2">
           {input("setup-url", t("setup.url"), "https://dingo.example.com", url, (v) => url.set(v), true)}
-          {input("setup-key", t("setup.key"), t("setup.keyPlaceholder"), key, (v) => key.set(v))}
+          {input("setup-key", t("setup.keyOptional"), t("setup.keyOptionalPlaceholder"), key, (v) => key.set(v))}
         </View>
       </If>
       <Notice />
-      <Button testID="setup-continue" accessibilityLabel={t("setup.continue")} disabled={busy()} onPress={submit} class={`mt-1.5 ${PRIMARY}`}>
-        <Text class="text-[13px] font-medium text-white">{t("setup.continue")}</Text>
+      <Button
+        testID="setup-continue"
+        accessibilityLabel={setupLooking() ? t("setup.looking") : t("setup.continue")}
+        busy={setupLooking()}
+        disabled={busy() || setupLooking()}
+        onPress={submit}
+        class={`mt-1.5 ${PRIMARY}`}
+      >
+        <Text class="text-[13px] font-medium text-white">{setupLooking() ? t("setup.looking") : t("setup.continue")}</Text>
       </Button>
       <Button
         testID="setup-mode"
@@ -165,9 +175,15 @@ function Confirm() {
     return x?.kind === "set" ? x : null;
   };
   const signedIn = () => snapshot().account !== null;
-  const title = () => (target() ? t("setup.confirmTitle") : t("setup.resetTitle"));
-  const action = () => (signedIn() ? t("setup.confirmSwitch") : target() ? t("setup.confirmUse") : t("setup.confirmReset"));
+  const title = () => (changed() ? t("setup.changedTitle") : target() ? t("setup.confirmTitle") : t("setup.resetTitle"));
+  const action = () =>
+    signedIn() ? t("setup.confirmSwitch") : changed() ? t("setup.confirmTrustNew") : target() ? t("setup.confirmUse") : t("setup.confirmReset");
   const body = () => (signedIn() ? t("setup.signOutNote") : target() ? t("setup.loginNote") : t("setup.resetNote"));
+  // A key that replaces the one pinned for this very address, or that only the address itself vouches for, is
+  // never accepted by a plain "Use service": the button says so and the page explains.
+  const changed = () => target()?.changed === true;
+  const found = () => target()?.found === true;
+  const warning = () => (changed() ? t("setup.keyChanged") : found() ? t("setup.keyFound") : null);
 
   return (
     <View role="alertdialog" accessibilityLabel={title()} class="gap-3">
@@ -182,6 +198,13 @@ function Confirm() {
               <Field testID="setup-confirm-fingerprint" label={t("service.fingerprint")} value={fingerprint(server().key) ?? server().key} mono />
             </View>
           </View>
+        )}
+      </If>
+      <If when={warning()}>
+        {(text) => (
+          <Text testID="setup-confirm-warning" role="alert" class={`text-[12px] leading-[18px] text-center ${changed() ? "text-[#FF8A80]" : "text-[#FFB27A]"}`}>
+            {text()}
+          </Text>
         )}
       </If>
       <Text testID="setup-confirm-body" class={`text-[12px] leading-[18px] text-center ${signedIn() ? "text-[#FFB27A]" : MUTED}`}>
@@ -203,7 +226,7 @@ function Confirm() {
           busy={busy()}
           disabled={busy()}
           onPress={() => void confirmPending()}
-          class={`flex-1 ${signedIn() ? PRIMARY.replace("bg-[#FF5A36]", "bg-[#FF453A]") : PRIMARY}`}
+          class={`flex-1 ${signedIn() || changed() ? PRIMARY.replace("bg-[#FF5A36]", "bg-[#FF453A]") : PRIMARY}`}
         >
           <Text class="text-[13px] font-medium text-white line-clamp-1">{action()}</Text>
         </Button>

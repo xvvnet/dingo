@@ -97,8 +97,8 @@ setup.linkHelp:
   zh: "粘贴服务提供方发来的设置链接，或直接打开该链接。"
   en: "Paste the setup link from your service provider, or open the link."
 setup.manualHelp:
-  zh: "输入服务地址和服务公钥。"
-  en: "Enter the service address and its public key."
+  zh: "输入服务地址。公钥可留空，稍后会读取并让你核对；有公钥时请填写以固定它。"
+  en: "Enter the service address. Leave the key empty to read it from the address and check it yourself; enter it to pin it."
 setup.link:
   zh: "设置链接"
   en: "Setup link"
@@ -111,6 +111,21 @@ setup.key:
 setup.keyPlaceholder:
   zh: "公钥（Base64）"
   en: "Public key (Base64)"
+setup.keyOptional:
+  zh: "服务公钥（可选）"
+  en: "Service public key (optional)"
+setup.keyOptionalPlaceholder:
+  zh: "公钥（Base64，可留空）"
+  en: "Public key (Base64, may be empty)"
+setup.looking:
+  zh: "正在读取公钥…"
+  en: "Reading the key…"
+setup.discoverFailed:
+  zh: "无法从该地址读取公钥。请检查地址，或直接填写服务提供方给你的公钥。"
+  en: "Couldn't read a public key from this address. Check it, or enter the key your provider gave you."
+setup.discoverMismatch:
+  zh: "该地址返回的内容与所填地址不符，已忽略。请直接填写公钥。"
+  en: "The reply didn't match the address you entered, so it was ignored. Enter the key instead."
 setup.continue:
   zh: "继续"
   en: "Continue"
@@ -141,6 +156,18 @@ setup.confirmTitle:
 setup.resetTitle:
   zh: "恢复默认服务？"
   en: "Use the default service?"
+setup.changedTitle:
+  zh: "该服务的公钥变了"
+  en: "This service's key changed"
+setup.keyChanged:
+  zh: "此地址已固定的公钥与这里的不同。只有在服务提供方告诉你公钥已更换时才继续，否则可能是被冒充。"
+  en: "This address was pinned to a different key. Continue only if your provider told you the key was replaced; otherwise someone may be impersonating it."
+setup.keyFound:
+  zh: "此公钥是从该地址直接读取的，尚未验证。请与服务提供方给你的指纹核对后再继续。"
+  en: "This key was read from the address itself and isn't verified. Compare the fingerprint with the one your provider gave you before continuing."
+setup.confirmTrustNew:
+  zh: "信任新公钥"
+  en: "Trust the new key"
 setup.loginNote:
   zh: "确认后，请在此服务登录。确认前不会向它发送任何信息。"
   en: "After confirming, sign in to this service. Nothing is sent to it before you confirm."

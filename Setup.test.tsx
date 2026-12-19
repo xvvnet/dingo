@@ -67,6 +67,8 @@ function fakeNative(initial: Partial<Wire> = {}) {
   };
   const log: Record<string, unknown>[] = [];
   let failSet: string | null = null;
+  // What `discoverServer` answers: a reply object, or null for a refusal.
+  let discover: ((url: string) => Record<string, unknown>) | null = null;
   const use = (url: string, key: string, custom: boolean) => {
     if (url !== wire.serverUrl || key !== wire.serverKey) {
       wire.account = null;
@@ -77,6 +79,9 @@ function fakeNative(initial: Partial<Wire> = {}) {
   const request = (json: string): string => {
     const req = JSON.parse(json) as Record<string, unknown>;
     log.push(req);
+    if (req.action === "discoverServer") {
+      return JSON.stringify(discover ? discover(String(req.url)) : { ok: false, error: "no service" });
+    }
     wire.error = null;
     if (req.action === "setServer") {
       if (failSet) wire.error = failSet;
@@ -92,8 +97,12 @@ function fakeNative(initial: Partial<Wire> = {}) {
     failSetServer: (message: string) => {
       failSet = message;
     },
+    discovers: (answer: ((url: string) => Record<string, unknown>) | null) => {
+      discover = answer;
+    },
     actions: () => log.filter((r) => r.action !== "status").map((r) => r.action),
     modules: { "dingo-native": { "Dingo.request": request } },
+    request,
   };
 }
 
@@ -228,6 +237,73 @@ describe("with no service set up", () => {
     expect(native.actions()).toEqual([]);
   });
 
+  test("an address alone reads its key, shows it as unverified, and saves nothing until confirmed", async () => {
+    const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
+    native.discovers((url) => ({ ok: true, url, key: KEY_B }));
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    await app.waitFor(SEL.link);
+    await app.press(SEL.mode);
+    await app.type(SEL.url, "https://vpn.example.net/");
+    expect(app.texts()).toContain("输入服务地址。公钥可留空，稍后会读取并让你核对；有公钥时请填写以固定它。");
+    await app.press(SEL.next);
+    await app.waitFor(SEL.confirm);
+    expect(app.texts()).toContain(FP_B);
+    expect(app.texts()).toContain("此公钥是从该地址直接读取的，尚未验证。请与服务提供方给你的指纹核对后再继续。");
+    expect(native.actions()).toEqual(["discoverServer"]);
+    expect(native.log.find((r) => r.action === "discoverServer")).toEqual({ action: "discoverServer", url: "https://vpn.example.net" });
+
+    await app.press(SEL.cancel);
+    await app.waitFor(SEL.url);
+    expect(native.actions()).toEqual(["discoverServer"]);
+    await app.press(SEL.next);
+    await app.waitFor(SEL.confirm);
+    await app.press(SEL.confirm);
+    await app.waitFor(SEL.email);
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: "https://vpn.example.net", publicKey: KEY_B });
+    expect(native.log.some((r) => r.action === "login" || "password" in r)).toBe(false);
+  });
+
+  test("a key that was typed is pinned as typed and the address is never asked", async () => {
+    const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
+    native.discovers((url) => ({ ok: true, url, key: KEY_B }));
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    await app.waitFor(SEL.link);
+    await app.press(SEL.mode);
+    await app.type(SEL.url, "https://vpn.example.net");
+    await app.type(SEL.key, KEY_C);
+    await app.press(SEL.next);
+    await app.waitFor(SEL.confirm);
+    expect(app.texts()).not.toContain("此公钥是从该地址直接读取的，尚未验证。请与服务提供方给你的指纹核对后再继续。");
+    expect(native.actions()).toEqual([]);
+  });
+
+  test("a failed lookup, or an answer about another address, is explained and nothing is offered", async () => {
+    const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
+    const app = await open("./App.tsx", { ...EN, modules: native.modules });
+    await app.waitFor(SEL.link);
+    await app.press(SEL.mode);
+    await app.type(SEL.url, "https://vpn.example.net");
+    await app.press(SEL.next);
+    await app.waitFor("text:Couldn't read a public key from this address. Check it, or enter the key your provider gave you.");
+    expect(app.shows(SEL.confirm)).toBe(false);
+
+    native.discovers(() => ({ ok: true, url: "https://elsewhere.example", key: KEY_B }));
+    await app.press(SEL.next);
+    await app.waitFor("text:The reply didn't match the address you entered, so it was ignored. Enter the key instead.");
+    expect(app.shows(SEL.confirm)).toBe(false);
+
+    native.discovers(() => ({ ok: true, url: "https://vpn.example.net", key: "garbage" }));
+    await app.press(SEL.next);
+    await app.waitFor("text:The reply didn't match the address you entered, so it was ignored. Enter the key instead.");
+    expect(native.actions().every((a) => a === "discoverServer")).toBe(true);
+
+    await app.clear(SEL.url);
+    await app.type(SEL.url, "http://vpn.example.net");
+    await app.press(SEL.next);
+    await app.waitFor("text:The service address must use HTTPS (HTTP only for this computer).");
+    expect(native.log.filter((r) => r.action === "discoverServer").length).toBe(3);
+  });
+
   test("a link that launched the app opens straight to its confirmation", async () => {
     const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
     const app = await open("./App.tsx", { ...ZH, modules: native.modules, urlScheme: link("https://vpn.example.net", KEY_B) });
@@ -286,6 +362,40 @@ describe("changing the service", () => {
     await app.press(SEL.cancel);
     await app.waitFor(SEL.power);
     expect(native.actions()).toEqual([]);
+  });
+
+  test("a new key for the address already in use needs its own explicit confirmation", async () => {
+    const { app, native } = await signedIn({}, EN);
+    await app.openWithUrl(link(DEFAULT.url, KEY_B));
+    await app.waitFor(SEL.confirm);
+    expect(app.texts()).toContain("This service's key changed");
+    expect(app.texts()).toContain(
+      "This address was pinned to a different key. Continue only if your provider told you the key was replaced; otherwise someone may be impersonating it.",
+    );
+    expect(app.texts()).toContain("Switch and sign out");
+    expect(native.actions()).toEqual([]);
+    await app.press(SEL.cancel);
+    await app.waitFor(SEL.power);
+    expect(native.actions()).toEqual([]);
+    expect(native.wire.serverKey).toBe(KEY_A);
+
+    await app.openWithUrl(link(DEFAULT.url, KEY_B));
+    await app.press(SEL.confirm);
+    await app.waitFor(SEL.email);
+    expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: DEFAULT.url, publicKey: KEY_B });
+  });
+
+  test("a new key for the address in use, signed out, is not accepted by a plain 'use'", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    await app.waitFor(SEL.loginServer);
+    await app.press(SEL.loginServer);
+    await app.type(SEL.link, link(DEFAULT.url, KEY_B));
+    await app.press(SEL.next);
+    await app.waitFor(SEL.confirm);
+    expect(app.texts()).toContain("该服务的公钥变了");
+    expect(app.texts()).toContain("信任新公钥");
+    expect(app.texts()).not.toContain("使用此服务");
   });
 
   test("a link to the service in use says so and sends nothing", async () => {
