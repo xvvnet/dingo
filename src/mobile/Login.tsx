@@ -62,8 +62,8 @@ export function Login() {
   const fieldStyle = () => ({ color: palette().ink, placeholderColor: palette().faint, caretColor: palette().accent });
 
   return (
-    <Page testID="mobile-login" bottomInset>
-      <View class="items-center gap-3 pt-10 pb-2">
+    <Page testID="mobile-login" topInset bottomInset>
+      <View class="items-center gap-3 pt-6 pb-2">
         <DingoMark size={64} />
         <Text role="header" class="text-[28px] font-bold" style={{ color: palette().ink, letterSpacing: 0.2 }}>
           {t("mobile.login.title")}

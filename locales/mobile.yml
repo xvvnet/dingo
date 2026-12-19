@@ -22,8 +22,8 @@ mobile.login.server:
   zh: "服务地址"
   en: "Service address"
 mobile.login.serverPlaceholder:
-  zh: "vpn.example.com 或设置链接"
-  en: "vpn.example.com or a setup link"
+  zh: "vpn.example.com"
+  en: "vpn.example.com"
 mobile.login.email:
   zh: "邮箱"
   en: "Email"
@@ -48,6 +48,9 @@ mobile.login.keyPinned:
 mobile.login.scan:
   zh: "扫码设置"
   en: "Scan setup code"
+mobile.login.scanShort:
+  zh: "扫码"
+  en: "Scan"
 mobile.login.submit:
   zh: "登录"
   en: "Sign in"

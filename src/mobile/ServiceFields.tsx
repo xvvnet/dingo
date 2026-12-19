@@ -86,7 +86,7 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
             autoCorrect={false}
             returnKeyType="next"
             readonly={props.disabled}
-            class={`flex-1 ${INPUT}`}
+            class={`flex-1 min-w-0 ${INPUT}`}
             style={inputStyle()}
           />
           <Button
@@ -99,11 +99,11 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
               scanning.set(true);
               void scan().finally(() => scanning.set(false));
             }}
-            class="min-h-[36px] px-2.5 rounded-[8px] items-center justify-center active:opacity-60 disabled:opacity-40"
+            class="min-h-[36px] px-2.5 shrink-0 rounded-[8px] items-center justify-center active:opacity-60 disabled:opacity-40"
             style={{ backgroundColor: palette().fill }}
           >
-            <Text class="text-[13px] font-medium" style={{ color: palette().accent }}>
-              {t("mobile.login.scan")}
+            <Text class="text-[13px] font-medium line-clamp-1" style={{ color: palette().accent }}>
+              {t("mobile.login.scanShort")}
             </Text>
           </Button>
         </View>

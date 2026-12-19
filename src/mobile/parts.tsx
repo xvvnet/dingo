@@ -7,9 +7,26 @@ import { Button, Tab, Tabs } from "nsh/base";
 import { t } from "nsh/i18n";
 import { MAX_COLUMN, palette } from "./theme";
 
-/** A page that scrolls, clear of the system's bars and the keyboard, its column centered on wide screens. */
-export function Page(props: { children: JSX.Element; testID?: string; bottomInset?: boolean; onRefresh?: () => void; refreshing?: boolean; maxWidth?: number }) {
+/**
+ * A page that scrolls, clear of the system's bars and the keyboard, its column centered on wide screens.
+ * Inside a navigation page the system header (and its large title) already pushes the content down, so only
+ * a page with no header of its own (`topInset`, the login page) adds the top safe area.
+ */
+export function Page(props: {
+  children: JSX.Element;
+  testID?: string;
+  topInset?: boolean;
+  bottomInset?: boolean;
+  onRefresh?: () => void;
+  refreshing?: boolean;
+  maxWidth?: number;
+}) {
   const insets = safeAreaInsets();
+  // The keyboard covers the home indicator's area, so it replaces the bottom inset rather than adding to it.
+  const bottom = () => {
+    const keyboard = keyboardFrame().height;
+    return keyboard > 0 ? keyboard + 12 : (props.bottomInset ? insets().bottom : 0) + 28;
+  };
   return (
     <Scroll
       testID={props.testID}
@@ -20,8 +37,8 @@ export function Page(props: { children: JSX.Element; testID?: string; bottomInse
       onRefresh={props.onRefresh}
       refreshing={props.refreshing}
       contentStyle={{
-        paddingTop: insets().top + 8,
-        paddingBottom: (props.bottomInset ? insets().bottom : 0) + Math.max(28, keyboardFrame().height + 12),
+        paddingTop: (props.topInset ? insets().top : 0) + 8,
+        paddingBottom: bottom(),
         paddingLeft: Math.max(16, insets().left),
         paddingRight: Math.max(16, insets().right),
         alignItems: "center",

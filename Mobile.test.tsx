@@ -555,6 +555,28 @@ describe("signed in", () => {
     expect(app.texts()).toContain("Sign out");
   });
 
+  test("the overview starts right under the system header, without the safe area counted twice", async () => {
+    const { app } = await signedIn();
+    const live = app.layout("id:live-card");
+    const page = app.layout("id:mobile-overview");
+    expect(live && page).toBeTruthy();
+    // Padding is a few points, not the status bar's 47 on top of the header's own room.
+    expect(live!.y - page!.y).toBeLessThan(24);
+  });
+
+  test("the sign-in address keeps its room next to a one-line scan button", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...EN, width: 320, height: 568, modules: native.modules });
+    await app.waitFor("id:login-scan");
+    const field = app.layout("id:login-server");
+    const scan = app.layout("id:login-scan");
+    expect(field && scan).toBeTruthy();
+    expect(scan!.width).toBeLessThan(90);
+    expect(field!.width).toBeGreaterThan(150);
+    expect(app.texts()).toContain("Scan");
+    expect(app.texts().some((s) => s.includes("setup link"))).toBe(false);
+  });
+
   test("an iPad lays the overview out in two columns", async () => {
     const { app } = await signedIn({}, { ...ZH, width: 1024, height: 1366 });
     const live = app.layout("id:live-card");
