@@ -1,8 +1,8 @@
 diff --git a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
-index 85160ca..ea9d78f 100644
+index 85160ca..327896b 100644
 --- a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
 +++ b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
-@@ -74,22 +74,22 @@ const MAX_ROUTE_LABEL_CHARS: usize = 64;
+@@ -74,22 +74,17 @@ const MAX_ROUTE_LABEL_CHARS: usize = 64;
  const SEEN_ID_CAPACITY: usize = 2048;
  const EMPTY_PAYLOAD: &str = r#"{"connections":[]}"#;
  
@@ -16,17 +16,13 @@ index 85160ca..ea9d78f 100644
 -const FLOW_SAMPLER_ACTIVE_MS: u64 = 100;
 -const FLOW_SAMPLER_BURST_MS: u64 = 25;
 -const FLOW_SAMPLER_BURST_THRESHOLD: usize = 32;
+-const FLOW_SAMPLER_IDLE_TICKS: u8 = 10;
 +// Bounded mobile local flow statistics limits (on-demand local IPC only, never remote/disk).
 +const FLOW_MAX_ROWS_PER_CALL: usize = 64;
 +const FLOW_RESERVED_CLOSED_SLOTS: usize = 16;
 +const FLOW_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 +const FLOW_CLOSED_BUFFER_CAPACITY: usize = 256;
 +const FLOW_SEEN_CLOSED_CAPACITY: usize = 512;
-+const FLOW_SAMPLER_IDLE_MS: u64 = 2000;
-+const FLOW_SAMPLER_ACTIVE_MS: u64 = 250;
-+const FLOW_SAMPLER_BURST_MS: u64 = 100;
-+const FLOW_SAMPLER_BURST_THRESHOLD: usize = 16;
- const FLOW_SAMPLER_IDLE_TICKS: u8 = 10;
  const EMPTY_FLOWS_PAYLOAD: &str = r#"{"activeTcp":0,"flows":[],"partial":false}"#;
  
 -// Bounded UDP flow tracker limits (mirrors TCP ring & caps memory under churn).
@@ -38,7 +34,76 @@ index 85160ca..ea9d78f 100644
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
  #[serde(rename_all = "lowercase")]
-@@ -2813,38 +2813,17 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+@@ -1122,64 +1117,16 @@ fn udp_tracker() -> &'static Mutex<UdpFlowTracker> {
+     STATE.get_or_init(|| Mutex::new(UdpFlowTracker::default()))
+ }
+ 
+-/// Spawn a Weak-gated adaptive background sampler for `tunnel` inside the
+-/// engine tokio runtime so short-lived TCP and UDP flows are drained from
+-/// bounded 256-entry `recently_closed` rings into our bounded 2048-entry
+-/// buffer even under high connection churn.
++/// Reset local flow collector and UDP tracker state for `tunnel` on engine start.
+ ///
+-/// Automatically exits as soon as `tunnel`'s `Statistics` Arc drops on engine stop.
++/// Dingo iOS collects flows strictly on demand during local `dingo_recent_flows()`
++/// queries and does not spawn a periodic background sampler task (avoiding idle
++/// timer wakeups in the PacketTunnel extension).
+ pub(crate) fn spawn_flow_sampler(tunnel: &Tunnel) {
+     let stats = tunnel.statistics();
+     let tunnel_id = Arc::as_ptr(stats) as usize;
+     udp_tracker().lock().reset_for_tunnel(tunnel_id);
+     flow_collector().lock().reset_for_tunnel(tunnel_id);
+-
+-    let weak_stats = Arc::downgrade(stats);
+-    tokio::spawn(async move {
+-        let mut sleep_ms = FLOW_SAMPLER_ACTIVE_MS;
+-        let mut last_traffic = (0, 0);
+-        let mut idle_ticks: u8 = 0;
+-
+-        loop {
+-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+-            let Some(stats) = weak_stats.upgrade() else {
+-                break;
+-            };
+-            let active_tcp = stats.active_connection_count();
+-            let traffic = stats.snapshot();
+-            let closed_tcp = stats.recently_closed();
+-            let (active_udp, closed_udp) = {
+-                let guard = udp_tracker().lock();
+-                (
+-                    guard.active_count_for_tunnel(tunnel_id),
+-                    guard.recently_closed_for_tunnel(tunnel_id),
+-                )
+-            };
+-            let new_closed = {
+-                let mut guard = flow_collector().lock();
+-                let n_tcp = guard.ingest_closed_details(tunnel_id, &closed_tcp);
+-                let n_udp = guard.ingest_closed_udp(tunnel_id, &closed_udp);
+-                n_tcp.saturating_add(n_udp)
+-            };
+-
+-            if new_closed >= FLOW_SAMPLER_BURST_THRESHOLD {
+-                idle_ticks = 0;
+-                sleep_ms = FLOW_SAMPLER_BURST_MS;
+-            } else if new_closed > 0 || active_tcp > 0 || active_udp > 0 || traffic != last_traffic
+-            {
+-                idle_ticks = 0;
+-                sleep_ms = FLOW_SAMPLER_ACTIVE_MS;
+-            } else {
+-                idle_ticks = idle_ticks.saturating_add(1);
+-                sleep_ms = if idle_ticks >= FLOW_SAMPLER_IDLE_TICKS {
+-                    FLOW_SAMPLER_IDLE_MS
+-                } else {
+-                    FLOW_SAMPLER_ACTIVE_MS
+-                };
+-            }
+-            last_traffic = traffic;
+-        }
+-    });
+ }
+ 
+ /// Clear local flow collector and UDP flow tracker state when the engine stops
+@@ -2813,38 +2760,17 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
  /// exported. Disabling stops diagnostic export and resets diagnostics collector
  /// state without disrupting local flow statistics.
  #[no_mangle]
@@ -84,7 +149,22 @@ index 85160ca..ea9d78f 100644
          .into_raw()
  }
  
-@@ -3911,21 +3890,29 @@ mod tests {
+@@ -3757,8 +3683,14 @@ mod tests {
+         assert!(!snap3.partial);
+     }
+ 
++    fn test_global_lock() -> parking_lot::MutexGuard<'static, ()> {
++        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
++        LOCK.get_or_init(|| Mutex::new(())).lock()
++    }
++
+     #[test]
+     fn udp_tracker_lifecycle_respects_bounds_and_diagnostics_opt_in_boundary() {
++        let _global = test_global_lock();
+         let tunnel = make_tunnel();
+         let tid = Arc::as_ptr(tunnel.statistics()) as usize;
+         udp_tracker().lock().reset_for_tunnel(tid);
+@@ -3911,21 +3843,29 @@ mod tests {
              ));
          }
  
@@ -127,7 +207,7 @@ index 85160ca..ea9d78f 100644
          assert_eq!(all_ids.len(), 150);
  
          // 2. Upstream 256-entry ring wrap (previous head UUID missing & len == 256) -> MUST signal partial!
-@@ -3949,12 +3936,14 @@ mod tests {
+@@ -3949,12 +3889,14 @@ mod tests {
          let wrap_poll = fc.collect_from_parts(tid, &[], &wrapped_newest_first);
          assert_eq!(wrap_poll.flows.len(), FLOW_MAX_ROWS_PER_CALL);
          assert!(wrap_poll.partial, "ring wrap must signal partial=true");
@@ -148,7 +228,7 @@ index 85160ca..ea9d78f 100644
  
          // 3. Active sampling (> 128 active connections + pending closed) -> reports true activeTcp, reserves closed slots, signals partial!
          let mut many_active = Vec::new();
-@@ -4043,4 +4032,24 @@ mod tests {
+@@ -4043,4 +3985,199 @@ mod tests {
          assert_eq!(snap.flows.len(), FLOW_MAX_ROWS_PER_CALL);
          assert_eq!(snap.flows[0].domain, "seq-2199.example.com");
      }
@@ -171,5 +251,180 @@ index 85160ca..ea9d78f 100644
 +            .to_string();
 +        unsafe { drop(CString::from_raw(ptr)) };
 +        assert_eq!(payload, r#"{"connections":[]}"#);
++    }
++
++    #[test]
++    fn ios_on_demand_collection_avoids_background_wakeup_and_preserves_invariants() {
++        let _global = test_global_lock();
++
++        // Works outside any Tokio runtime -> proves no background tokio::spawn task exists.
++        let tunnel1 = make_tunnel();
++        tunnel1.set_connection_notes(true);
++        spawn_flow_sampler(&tunnel1);
++        let tid1 = Arc::as_ptr(tunnel1.statistics()) as usize;
++
++        let rt = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .start_paused(true)
++            .build()
++            .unwrap();
++        let live_tcp = rt.block_on(async {
++            // Also verify calling inside a Tokio runtime spawns no periodic timer wakeup.
++            spawn_flow_sampler(&tunnel1);
++            let notes = tunnel1.inner().connection_notes();
++            ConnNotes::scope(notes, async {
++                let g = ConnectionGuard::track(
++                    tunnel1.statistics(),
++                    Metadata { network: Network::Tcp, host: "closed-tcp.example.test".into(), ..Metadata::default() },
++                    "RULE-SET".into(),
++                    "AI".into(),
++                    vec![Arc::<str>::from("sg-01"), Arc::<str>::from("PROXY")].into_iter().collect(),
++                );
++                meow_common::conn_note!(Dial, "Connected in 19 ms");
++                tunnel1.statistics().record_upload(g.counters(), 100);
++                tunnel1.statistics().record_download(g.counters(), 300);
++                meow_common::conn_note!(Relay, "Closed: 100 B up, 300 B down");
++            })
++            .await;
++
++            let live = ConnectionGuard::track(
++                tunnel1.statistics(),
++                Metadata { network: Network::Tcp, host: "live-tcp.example.test".into(), ..Metadata::default() },
++                "MATCH".into(),
++                "".into(),
++                vec![Arc::<str>::from("DIRECT")].into_iter().collect(),
++            );
++            tunnel1.statistics().record_upload(live.counters(), 42);
++            live
++        });
++
++        let make_udp_active = |tid: usize, domain: String| {
++            let (id_u128, id_str) = new_uuid_v4();
++            let g = UdpFlowGuard::start(Arc::new(UdpActiveFlow {
++                id_u128,
++                id_str: id_str.clone(),
++                tunnel_id: tid,
++                started_at: 1_700_000_000_000,
++                domain,
++                route: vec!["DIRECT".into()],
++                rule: "默认".into(),
++                policy: "默认".into(),
++                outbound: "直连".into(),
++                uploaded: AtomicU64::new(0),
++                downloaded: AtomicU64::new(0),
++                outcome: AtomicU8::new(UDP_OUTCOME_CLOSED),
++            }));
++            (g, id_str)
++        };
++        let make_udp_closed = |domain: String, status: FlowStatus| {
++            let (id_u128, id_str) = new_uuid_v4();
++            UdpClosedFlow {
++                id_u128,
++                id_str,
++                started_at: 1_700_000_000_100,
++                ended_at: 1_700_000_000_200,
++                domain,
++                route: vec!["REJECT".into()],
++                rule: "完整域名".into(),
++                policy: "完整域名".into(),
++                outbound: "拦截".into(),
++                uploaded: 64,
++                downloaded: 0,
++                status,
++                latency_ms: None,
++            }
++        };
++
++        let (udp_live, udp_live_id) = make_udp_active(tid1, "quic-live.example.test".into());
++        udp_live.add_upload(500);
++        udp_live.handle().add_download(900);
++        let udp_closed = make_udp_closed("quic-closed.example.test".into(), FlowStatus::Blocked);
++        let udp_closed_id = udp_closed.id_str.clone();
++        udp_tracker().lock().record_immediate_ended(tid1, udp_closed);
++
++        // Advance virtual time past the former 2s idle interval; no background drain occurs.
++        rt.block_on(async {
++            tokio::time::advance(Duration::from_secs(10)).await;
++            for _ in 0..4 {
++                tokio::task::yield_now().await;
++            }
++        });
++        {
++            let fc = flow_collector().lock();
++            assert!(fc.pending_closed.is_empty());
++            assert_eq!(fc.last_newest_closed_id, None);
++            assert_eq!(fc.last_newest_closed_udp_id, None);
++        }
++
++        // On-demand query collects real live + closed TCP and UDP flows.
++        let snap1 = flow_collector().lock().collect_snapshot(Some(&tunnel1));
++        assert_eq!(snap1.active_tcp, 1);
++        assert!(!snap1.partial);
++        assert_eq!(snap1.flows.len(), 4);
++        assert!(snap1.flows.iter().any(|r| r.domain == "live-tcp.example.test" && r.network == FlowNetwork::Tcp && r.status == FlowStatus::Active && r.uploaded == 42));
++        assert!(snap1.flows.iter().any(|r| r.domain == "closed-tcp.example.test" && r.network == FlowNetwork::Tcp && r.status == FlowStatus::Closed && r.latency_ms == Some(19) && r.outbound == "sg-01"));
++        assert!(snap1.flows.iter().any(|r| r.id == udp_live_id && r.network == FlowNetwork::Udp && r.status == FlowStatus::Active && r.uploaded == 500 && r.downloaded == 900));
++        assert!(snap1.flows.iter().any(|r| r.id == udp_closed_id && r.network == FlowNetwork::Udp && r.status == FlowStatus::Blocked));
++
++        // Remote diagnostics remains disabled even with real closed flows present.
++        dingo_enable_diagnostics(1);
++        let ptr = dingo_recent_diagnostics();
++        let remote = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
++        unsafe { drop(CString::from_raw(ptr)) };
++        assert_eq!(remote, r#"{"connections":[]}"#);
++
++        // Cross-tunnel reset: tunnel2 starts clean; dropping tunnel1 guards never leaks.
++        let tunnel2 = make_tunnel();
++        tunnel2.set_connection_notes(true);
++        spawn_flow_sampler(&tunnel2);
++        let tid2 = Arc::as_ptr(tunnel2.statistics()) as usize;
++        assert_ne!(tid1, tid2);
++        drop(live_tcp);
++        drop(udp_live);
++        let empty = flow_collector().lock().collect_snapshot(Some(&tunnel2));
++        assert_eq!(empty.active_tcp, 0);
++        assert!(empty.flows.is_empty());
++        assert!(!empty.partial);
++
++        // On-demand overflow partial: TCP closed ring wrap on first query without prior poll.
++        let tunnel3 = make_tunnel();
++        tunnel3.set_connection_notes(true);
++        spawn_flow_sampler(&tunnel3);
++        rt.block_on(async {
++            for i in 0..RECENTLY_CLOSED_CAPACITY {
++                let g = ConnectionGuard::track(
++                    tunnel3.statistics(),
++                    Metadata { network: Network::Tcp, host: format!("tcp-wrap-{i}.example.test"), ..Metadata::default() },
++                    "MATCH".into(),
++                    "".into(),
++                    vec![Arc::<str>::from("DIRECT")].into_iter().collect(),
++                );
++                drop(g);
++            }
++        });
++        let tcp_wrap = flow_collector().lock().collect_snapshot(Some(&tunnel3));
++        assert!(tcp_wrap.partial, "first on-demand query after TCP ring wrap must signal partial");
++        assert_eq!(tcp_wrap.flows.len(), FLOW_MAX_ROWS_PER_CALL);
++
++        // On-demand overflow partial: UDP closed ring wrap and UDP active cap hit.
++        spawn_flow_sampler(&tunnel2);
++        for i in 0..=UDP_RECENTLY_CLOSED_CAPACITY {
++            udp_tracker().lock().record_immediate_ended(tid2, make_udp_closed(format!("udp-wrap-{i}.example.test"), FlowStatus::Closed));
++        }
++        let udp_wrap = flow_collector().lock().collect_snapshot(Some(&tunnel2));
++        assert!(udp_wrap.partial, "UDP ring wrap must signal partial");
++        assert_eq!(udp_wrap.flows.len(), FLOW_MAX_ROWS_PER_CALL);
++
++        spawn_flow_sampler(&tunnel2);
++        let udp_guards: Vec<_> = (0..=UDP_ACTIVE_CAPACITY)
++            .map(|i| make_udp_active(tid2, format!("udp-cap-{i}.example.test")).0)
++            .collect();
++        assert!(flow_collector().lock().collect_snapshot(Some(&tunnel2)).partial, "UDP active cap hit must signal partial");
++        drop(udp_guards);
++
++        on_engine_stop();
++        assert_eq!(udp_tracker().lock().active_count_for_tunnel(tid2), 0);
++        assert!(udp_tracker().lock().recently_closed_for_tunnel(tid2).is_empty());
++        assert!(flow_collector().lock().pending_closed.is_empty());
 +    }
  }
