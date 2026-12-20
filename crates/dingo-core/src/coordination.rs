@@ -71,6 +71,42 @@ pub struct SessionEpoch {
     pub updated_at_ms: u64,
 }
 
+/// Exclusive cross-process guard over `runtime/session-epoch.lock`.
+///
+/// Hold this guard only across fast local metadata, state-file, and Keychain updates — never
+/// across network requests, IPC, or host/provider callbacks.
+pub struct SessionEpochLock<'a> {
+    store: &'a SharedCoordinationStore,
+    _lock: std::fs::File,
+}
+
+impl SessionEpochLock<'_> {
+    pub fn read(&self) -> Option<SessionEpoch> {
+        self.store.read_session_epoch()
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.read().map_or(0, |ep| ep.epoch)
+    }
+
+    pub fn publish(
+        &mut self,
+        scope_fingerprint: &str,
+        account: Option<&str>,
+        signed_in: bool,
+        revoked: bool,
+        now_ms: u64,
+    ) -> Result<SessionEpoch, String> {
+        self.store.publish_session_epoch_locked(
+            scope_fingerprint,
+            account,
+            signed_in,
+            revoked,
+            now_ms,
+        )
+    }
+}
+
 /// File-backed atomic coordinator rooted at `<data_dir>/runtime/`.
 #[derive(Debug, Clone)]
 pub struct SharedCoordinationStore {
@@ -203,6 +239,16 @@ impl SharedCoordinationStore {
         (parsed.version == COORDINATION_VERSION).then_some(parsed)
     }
 
+    /// Acquire the cross-process lock serializing `SessionEpoch` checks, credential/state commits,
+    /// and epoch publication.
+    pub fn lock_session_epoch(&self) -> Result<SessionEpochLock<'_>, String> {
+        let lock = Self::lock_record(&self.session_epoch_path)?;
+        Ok(SessionEpochLock {
+            store: self,
+            _lock: lock,
+        })
+    }
+
     /// Atomically increment the shared session epoch and record the latest session state.
     pub fn publish_session_epoch(
         &self,
@@ -212,7 +258,18 @@ impl SharedCoordinationStore {
         revoked: bool,
         now_ms: u64,
     ) -> Result<SessionEpoch, String> {
-        let _lock = Self::lock_record(&self.session_epoch_path)?;
+        let mut lock = self.lock_session_epoch()?;
+        lock.publish(scope_fingerprint, account, signed_in, revoked, now_ms)
+    }
+
+    fn publish_session_epoch_locked(
+        &self,
+        scope_fingerprint: &str,
+        account: Option<&str>,
+        signed_in: bool,
+        revoked: bool,
+        now_ms: u64,
+    ) -> Result<SessionEpoch, String> {
         let next_epoch = self
             .read_session_epoch()
             .map_or(0, |prev| prev.epoch)
@@ -222,7 +279,11 @@ impl SharedCoordinationStore {
             version: COORDINATION_VERSION,
             epoch: next_epoch,
             scope_fingerprint: scope_fingerprint.to_owned(),
-            account: account.map(str::to_owned),
+            account: if signed_in {
+                account.map(str::to_owned)
+            } else {
+                None
+            },
             signed_in,
             revoked,
             updated_at_ms: now_ms,
@@ -346,5 +407,45 @@ mod tests {
             std::os::unix::fs::symlink(&decoy, store.session_epoch_path()).unwrap();
             assert_eq!(store.read_session_epoch(), None);
         }
+    }
+
+    #[test]
+    fn session_epoch_lock_serializes_transactions_and_clears_account_on_sign_out() {
+        let dir = TempDir::new("epoch-lock");
+        let store = SharedCoordinationStore::new(&dir.0);
+
+        let mut lock = store.lock_session_epoch().unwrap();
+        let e1 = lock
+            .publish("scope-a", Some("alice@test"), true, false, 1_000)
+            .unwrap();
+        assert_eq!(e1.epoch, 1);
+        assert_eq!(e1.account.as_deref(), Some("alice@test"));
+
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_c = std::sync::Arc::clone(&acquired);
+        let dir_path = dir.0.clone();
+        let th = std::thread::spawn(move || {
+            let store2 = SharedCoordinationStore::new(&dir_path);
+            let mut lock2 = store2.lock_session_epoch().unwrap();
+            acquired_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(lock2.current_epoch(), 1);
+            // Signed-out publication must always clear account even if caller passes Some(...).
+            lock2
+                .publish("scope-a", Some("alice@test"), false, true, 2_000)
+                .unwrap()
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !acquired.load(std::sync::atomic::Ordering::SeqCst),
+            "second lock_session_epoch must block while first guard is held"
+        );
+        drop(lock);
+
+        let e2 = th.join().unwrap();
+        assert_eq!(e2.epoch, 2);
+        assert!(!e2.signed_in);
+        assert!(e2.revoked);
+        assert_eq!(e2.account, None);
     }
 }

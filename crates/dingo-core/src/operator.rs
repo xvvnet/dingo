@@ -514,8 +514,17 @@ impl OperatorManager {
         }
     }
 
-    fn build_service(&self, state: OperatorConfigState) -> Arc<DingoService> {
+    fn build_service(
+        &self,
+        state: OperatorConfigState,
+        publish_epoch: bool,
+    ) -> Arc<DingoService> {
         let svc = (self.service_builder)(state);
+        if publish_epoch {
+            svc.publish_current_session_epoch(self.coordination.as_ref());
+        } else {
+            svc.reconcile_initial_shared_epoch(self.coordination.as_ref());
+        }
         DingoService::start_realtime(&svc);
         svc
     }
@@ -553,7 +562,7 @@ impl OperatorManager {
 
         let resolved =
             resolve_effective_operator(self.override_store.load(), (self.default_provider)());
-        let svc = self.build_service(resolved.state.clone());
+        let svc = self.build_service(resolved.state.clone(), false);
         let mut g = self
             .gate
             .state
@@ -912,21 +921,9 @@ impl OperatorManager {
             None => (0, None, false),
         };
 
-        // Publish cross-process session epoch change immediately so an active iOS Tunnel Extension
-        // observes the server switch even if the prior service was unconfigured or NE IPC races.
-        if let Some(coord) = self.coordination.as_ref() {
-            let next_fp = new_resolved
-                .state
-                .as_configured()
-                .map(OperatorConfig::scope_fingerprint)
-                .unwrap_or_else(|| "unconfigured".to_owned());
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let _ = coord.publish_session_epoch(&next_fp, None, false, false, now_ms);
+        if let Some(ref old_svc) = old_service_opt {
+            old_svc.shutdown_realtime();
         }
-
         let logout_warning = if old_was_configured && let Some(ref old_svc) = old_service_opt {
             let logout = old_svc.handle_request_with_context(ClientRequest::Logout, ctx.request_id);
             logout.error.map(|message| {
@@ -939,7 +936,9 @@ impl OperatorManager {
             None
         };
 
-        let new_service = self.build_service(new_resolved.state.clone());
+        // Build the replacement service AFTER retiring the old one so its authoritative session
+        // epoch (scope + actual signed-in state) is always the final shared epoch.
+        let new_service = self.build_service(new_resolved.state.clone(), true);
         let new_snap = Arc::new(
             new_service.handle_request_with_context(ClientRequest::Status, ctx.request_id),
         );

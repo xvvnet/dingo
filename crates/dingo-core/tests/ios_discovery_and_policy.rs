@@ -427,7 +427,7 @@ fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_sca
             version: "1.6.1".to_owned(),
             build: "42".to_owned(),
         }),
-        None,
+        Some(SharedCoordinationStore::new(&dir.0)),
     );
 
     // 1. A legacy scan request fails immediately without a host call.
@@ -482,6 +482,27 @@ fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_sca
     .unwrap();
     let loaded = file_override.load().unwrap().unwrap();
     assert_eq!(loaded.pinned_by, PinSource::Manual);
+
+    // The retiring service logs out under A. Its last write must not become B's epoch.
+    let url_b = "https://beta.example";
+    let next = parse_operator_pair(url_b, &key_b).unwrap();
+    let reply = mgr.handle_request(
+        OperatorRequest::SetServer {
+            url: url_b.to_owned(),
+            public_key: key_b,
+            source: PinSource::Manual,
+        },
+        RequestContext { request_id: 58, locale: dingo_core::i18n::Locale::En },
+    );
+    let OperatorResponse::Snapshot { snapshot, server } = reply else {
+        panic!("expected the new service snapshot");
+    };
+    assert_eq!(server.server_url, url_b);
+    let epoch = SharedCoordinationStore::new(&dir.0).read_session_epoch().unwrap();
+    assert_eq!(epoch.scope_fingerprint, next.scope_fingerprint());
+    assert_eq!(snapshot.session_epoch, epoch.epoch);
+    assert!(!epoch.signed_in);
+    assert!(epoch.account.is_none());
 }
 
 #[test]
@@ -849,4 +870,382 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     drop(svc);
     ws_stop.store(true, Ordering::Release);
     let _ = server_handle.join();
+}
+
+#[derive(Clone)]
+struct FlakyKeychain {
+    inner: SharedMemoryKeychain,
+    fail_next_set: Arc<AtomicBool>,
+}
+
+impl KeychainBackend for FlakyKeychain {
+    fn get_item(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get_item(service, account)
+    }
+
+    fn set_item(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String> {
+        if self.fail_next_set.swap(false, Ordering::SeqCst) {
+            return Err("transient keychain lock error".to_owned());
+        }
+        self.inner.set_item(service, account, value)
+    }
+
+    fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
+        self.inner.delete_item(service, account)
+    }
+}
+
+struct HookedLogoutApi {
+    signing: SigningKey,
+    token: String,
+    account: String,
+    logout_calls: AtomicUsize,
+    on_logout: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl ControlApi for HookedLogoutApi {
+    fn login(
+        &self,
+        _api_url: &str,
+        _email: &str,
+        _password: &str,
+        _device_id: &str,
+    ) -> Result<LoginApiResponse, ApiError> {
+        Ok(LoginApiResponse {
+            token: self.token.clone(),
+            account: self.account.clone(),
+        })
+    }
+
+    fn get_config(&self, _api_url: &str, _token: &str) -> Result<ConfigApiResponse, ApiError> {
+        Ok(sign_config(
+            &self.signing,
+            "00000000-0000-4000-8000-000000000001",
+            1,
+            2_000_000_000,
+            "port: 7890\n",
+        ))
+    }
+
+    fn post_report(
+        &self,
+        _api_url: &str,
+        _token: &str,
+        _report: &TrafficReport,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn post_diagnostics(
+        &self,
+        _api_url: &str,
+        _token: &str,
+        _connections: &[DiagnosticConnection],
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn logout(&self, _api_url: &str, _token: &str) -> Result<(), ApiError> {
+        self.logout_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.on_logout.lock().unwrap().take() {
+            hook();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn server_switch_a_to_b_retires_a_without_overwriting_b_shared_epoch() {
+    let (signing_a, _pk_a, key_a) = test_keypair(61);
+    let (_signing_b, _pk_b, key_b) = test_keypair(62);
+    let (_signing_c, _pk_c, key_c) = test_keypair(63);
+    let url_a = "https://alpha-switch.example";
+    let url_b = "https://beta-switch.example";
+    let url_c = "https://gamma-switch.example";
+    let op_a = parse_operator_pair(url_a, &key_a).unwrap();
+    let op_b = parse_operator_pair(url_b, &key_b).unwrap();
+    let op_c = parse_operator_pair(url_c, &key_c).unwrap();
+
+    let dir = TempDir::new("switch-a-to-b");
+    let coord = SharedCoordinationStore::new(&dir.0);
+    let keychain = SharedMemoryKeychain::default();
+    let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+    let host = Arc::new(FakeHost::default());
+
+    // Pre-seed A with fixed device_id and B with an already-saved signed-in session.
+    let scope_a = StorageScope::new(
+        "net.xvv.dingo.ios",
+        &OperatorConfigState::Configured(op_a.clone()),
+    );
+    let state_a = FileStateStore::new_scoped(dir.0.clone(), &scope_a);
+    let mut persisted_a = state_a.load().unwrap();
+    persisted_a.device_id = "00000000-0000-4000-8000-000000000001".to_owned();
+    state_a.save(&persisted_a).unwrap();
+    let secrets_a = SharedKeychainSecretStore::new(scope_a, keychain.clone());
+
+    let scope_b = StorageScope::new(
+        "net.xvv.dingo.ios",
+        &OperatorConfigState::Configured(op_b.clone()),
+    );
+    let state_b = FileStateStore::new_scoped(dir.0.clone(), &scope_b);
+    let mut persisted_b = state_b.load().unwrap();
+    persisted_b.account = Some("bob@beta.example".to_owned());
+    state_b.save(&persisted_b).unwrap();
+    let secrets_b = SharedKeychainSecretStore::new(scope_b, keychain.clone());
+    secrets_b.set_token("tok-b-existing").unwrap();
+
+    let api = Arc::new(HookedLogoutApi {
+        signing: signing_a,
+        token: "tok-a".to_owned(),
+        account: "alice@alpha.example".to_owned(),
+        logout_calls: AtomicUsize::new(0),
+        on_logout: Mutex::new(None),
+    });
+
+    let override_store = Arc::new(FileOperatorOverrideStore::new(
+        dir.0.clone(),
+        "net.xvv.dingo.ios",
+    ));
+    override_store
+        .save(&PersistedOperatorOverride::new_with_source(
+            url_a,
+            &key_a,
+            PinSource::Manual,
+        ))
+        .unwrap();
+
+    let api_c = Arc::clone(&api);
+    let host_c = Arc::clone(&host);
+    let kc_c = keychain.clone();
+    let clock_c = Arc::clone(&clock);
+    let data_dir = dir.0.clone();
+
+    let mgr = OperatorManager::new_with_extras(
+        Arc::clone(&override_store) as Arc<dyn OperatorOverrideStore>,
+        Arc::new(|| OperatorConfigState::Unconfigured("no default".to_owned())),
+        Arc::new(move |op| {
+            let scope = StorageScope::new("net.xvv.dingo.ios", &op);
+            let state_store = Arc::new(FileStateStore::new_scoped(data_dir.clone(), &scope));
+            let secret_store: Arc<dyn SecretStore> =
+                Arc::new(SharedKeychainSecretStore::new(scope, kc_c.clone()));
+            Arc::new(DingoService::new_with_options(
+                op,
+                Arc::clone(&api_c) as Arc<dyn ControlApi>,
+                Arc::clone(&host_c) as Arc<dyn HostBridge>,
+                state_store,
+                secret_store,
+                Arc::clone(&clock_c) as Arc<dyn Clock>,
+                ServicePlatformPolicy::ios_app(),
+                Some(SharedCoordinationStore::new(&data_dir)),
+            ))
+        }),
+        Arc::new(StubDiscovery {
+            result: Mutex::new(Err(ApiError::Network("unused".to_owned()))),
+        }),
+        Arc::new(|| ProductInfo {
+            version: "1.6.1".to_owned(),
+            build: "42".to_owned(),
+        }),
+        Some(coord.clone()),
+    );
+
+    // Sign into A so A has active credentials and shared epoch under scope A.
+    let login_reply = mgr.handle_request(
+        OperatorRequest::Service(ClientRequest::Login {
+            email: "alice@alpha.example".to_owned(),
+            password: "pw".to_owned(),
+        }),
+        RequestContext {
+            request_id: 1,
+            locale: dingo_core::i18n::Locale::En,
+        },
+    );
+    let OperatorResponse::Snapshot { snapshot: snap_a, .. } = login_reply else {
+        panic!("expected login snapshot");
+    };
+    assert_eq!(snap_a.account.as_deref(), Some("alice@alpha.example"));
+    assert_eq!(secrets_a.get_token().unwrap().as_deref(), Some("tok-a"));
+    let epoch_a = coord.read_session_epoch().unwrap();
+    assert_eq!(epoch_a.scope_fingerprint, op_a.scope_fingerprint());
+    assert!(epoch_a.signed_in);
+
+    // Switch A -> B: A logs out and cleans A's secrets, while B's saved session becomes the final epoch.
+    let switch_ab = mgr.handle_request(
+        OperatorRequest::SetServer {
+            url: url_b.to_owned(),
+            public_key: key_b,
+            source: PinSource::Manual,
+        },
+        RequestContext {
+            request_id: 2,
+            locale: dingo_core::i18n::Locale::En,
+        },
+    );
+    let OperatorResponse::Snapshot {
+        snapshot: snap_b,
+        server: meta_b,
+    } = switch_ab
+    else {
+        panic!("expected B snapshot");
+    };
+    assert_eq!(meta_b.server_url, url_b);
+    assert_eq!(api.logout_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(secrets_a.get_token().unwrap(), None);
+    assert_eq!(secrets_a.get_config().unwrap(), None);
+    assert_eq!(
+        secrets_b.get_token().unwrap().as_deref(),
+        Some("tok-b-existing")
+    );
+    let epoch_b = coord.read_session_epoch().unwrap();
+    assert_eq!(epoch_b.scope_fingerprint, op_b.scope_fingerprint());
+    assert!(epoch_b.signed_in);
+    assert!(!epoch_b.revoked);
+    assert_eq!(epoch_b.account.as_deref(), Some("bob@beta.example"));
+    assert_eq!(snap_b.session_epoch, epoch_b.epoch);
+    assert_eq!(snap_b.account.as_deref(), Some("bob@beta.example"));
+
+    // Switch B -> C (where C has no credentials): B cleans up and C's signed-out epoch wins.
+    let switch_bc = mgr.handle_request(
+        OperatorRequest::SetServer {
+            url: url_c.to_owned(),
+            public_key: key_c,
+            source: PinSource::Manual,
+        },
+        RequestContext {
+            request_id: 3,
+            locale: dingo_core::i18n::Locale::En,
+        },
+    );
+    let OperatorResponse::Snapshot { snapshot: snap_c, .. } = switch_bc else {
+        panic!("expected C snapshot");
+    };
+    assert_eq!(secrets_b.get_token().unwrap(), None);
+    let epoch_c = coord.read_session_epoch().unwrap();
+    assert_eq!(epoch_c.scope_fingerprint, op_c.scope_fingerprint());
+    assert!(!epoch_c.signed_in);
+    assert!(epoch_c.account.is_none());
+    assert_eq!(snap_c.session_epoch, epoch_c.epoch);
+
+    // Direct regression: if an old A service's Logout network call finishes AFTER B already
+    // published a newer shared epoch, A's final cleanup must clean A's scope WITHOUT overwriting B.
+    let dir2 = TempDir::new("late-a-logout");
+    let coord2 = SharedCoordinationStore::new(&dir2.0);
+    let kc2 = SharedMemoryKeychain::default();
+    let scope_a2 = StorageScope::new(
+        "net.xvv.dingo.ios",
+        &OperatorConfigState::Configured(op_a.clone()),
+    );
+    let state_a2 = Arc::new(FileStateStore::new_scoped(dir2.0.clone(), &scope_a2));
+    let mut pa2 = state_a2.load().unwrap();
+    pa2.device_id = "00000000-0000-4000-8000-000000000001".to_owned();
+    state_a2.save(&pa2).unwrap();
+    let secrets_a2: Arc<dyn SecretStore> =
+        Arc::new(SharedKeychainSecretStore::new(scope_a2, kc2));
+    let coord_hook = coord2.clone();
+    let fp_b = op_b.scope_fingerprint();
+    let api2 = Arc::new(HookedLogoutApi {
+        signing: test_keypair(61).0,
+        token: "tok-a2".to_owned(),
+        account: "alice@alpha.example".to_owned(),
+        logout_calls: AtomicUsize::new(0),
+        on_logout: Mutex::new(Some(Box::new(move || {
+            coord_hook
+                .publish_session_epoch(&fp_b, Some("bob@beta.example"), true, false, 1_700_000_005_000)
+                .unwrap();
+        }))),
+    });
+    let svc_a2 = DingoService::new_with_options(
+        OperatorConfigState::Configured(op_a),
+        Arc::clone(&api2) as Arc<dyn ControlApi>,
+        Arc::new(FakeHost::default()),
+        Arc::clone(&state_a2) as Arc<dyn StateStore>,
+        Arc::clone(&secrets_a2),
+        Arc::new(FakeClock::new(1_700_000_000_000)),
+        ServicePlatformPolicy::ios_app(),
+        Some(coord2.clone()),
+    );
+    let _ = svc_a2.handle_request(ClientRequest::Login {
+        email: "alice@alpha.example".to_owned(),
+        password: "pw".to_owned(),
+    });
+    let _ = svc_a2.handle_request(ClientRequest::Logout);
+    assert_eq!(secrets_a2.get_token().unwrap(), None);
+    let final_ep = coord2.read_session_epoch().unwrap();
+    assert_eq!(final_ep.scope_fingerprint, op_b.scope_fingerprint());
+    assert!(final_ep.signed_in);
+    assert_eq!(final_ep.account.as_deref(), Some("bob@beta.example"));
+}
+
+#[test]
+fn login_keychain_failure_releases_epoch_lock_and_recovers_on_retry() {
+    let (signing, pub_bytes, _key_b64) = test_keypair(64);
+    let op_cfg = OperatorConfig {
+        api_url: "https://recover.example".to_owned(),
+        config_key: pub_bytes,
+    };
+    let op_state = OperatorConfigState::Configured(op_cfg.clone());
+    let dir = TempDir::new("login-recover");
+    let coord = SharedCoordinationStore::new(&dir.0);
+    let scope = StorageScope::new("net.xvv.dingo.ios", &op_state);
+    let state_store = Arc::new(FileStateStore::new_scoped(dir.0.clone(), &scope));
+    let mut persisted = state_store.load().unwrap();
+    persisted.device_id = "00000000-0000-4000-8000-000000000001".to_owned();
+    state_store.save(&persisted).unwrap();
+
+    let fail_flag = Arc::new(AtomicBool::new(true));
+    let keychain = FlakyKeychain {
+        inner: SharedMemoryKeychain::default(),
+        fail_next_set: Arc::clone(&fail_flag),
+    };
+    let secret_store: Arc<dyn SecretStore> =
+        Arc::new(SharedKeychainSecretStore::new(scope, keychain));
+    let api = Arc::new(FakeApi {
+        signing,
+        token: "tok-recover".to_owned(),
+        account: "recover@example.com".to_owned(),
+        diagnostics_calls: AtomicUsize::new(0),
+        login_calls: AtomicUsize::new(0),
+    });
+    let svc = DingoService::new_with_options(
+        op_state,
+        Arc::clone(&api) as Arc<dyn ControlApi>,
+        Arc::new(FakeHost::default()),
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        Arc::clone(&secret_store),
+        Arc::new(FakeClock::new(1_700_000_000_000)),
+        ServicePlatformPolicy::ios_app(),
+        Some(coord.clone()),
+    );
+
+    // First login fails while saving token to Keychain -> epoch is untouched and lock is released.
+    let failed = svc.handle_request(ClientRequest::Login {
+        email: "recover@example.com".to_owned(),
+        password: "pw".to_owned(),
+    });
+    assert!(failed.account.is_none());
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("transient keychain lock error"))
+    );
+    assert_eq!(coord.read_session_epoch(), None);
+
+    // Retry immediately succeeds: proves the shared lock was released and state is recoverable.
+    let recovered = svc.handle_request(ClientRequest::Login {
+        email: "recover@example.com".to_owned(),
+        password: "pw".to_owned(),
+    });
+    assert_eq!(recovered.account.as_deref(), Some("recover@example.com"));
+    assert!(recovered.error.is_none());
+    assert_eq!(
+        secret_store.get_token().unwrap().as_deref(),
+        Some("tok-recover")
+    );
+    let ep = coord.read_session_epoch().unwrap();
+    assert_eq!(ep.epoch, 1);
+    assert_eq!(ep.scope_fingerprint, op_cfg.scope_fingerprint());
+    assert!(ep.signed_in);
+    assert_eq!(ep.account.as_deref(), Some("recover@example.com"));
+    assert_eq!(recovered.session_epoch, 1);
 }
