@@ -324,5 +324,45 @@
       "error": "Stale session. Tunnel control state changed.",
       "errorKind": "staleSession"
     }
-  }
+  },
+  "providerCommands": [
+    { "name": "macStatusPlain", "builder": "DingoIPCStatusCommand",
+      "args": { "diagnostics": false },
+      "wire": { "cmd": "status", "diagnostics": false } },
+    { "name": "macStatusRenewalNoCollect", "builder": "DingoIPCStatusCommand",
+      "args": { "diagnostics": true, "collect": false, "revision": 7, "expiresAt": 4102444800 },
+      "wire": { "cmd": "status", "diagnostics": true, "collect": false, "revision": 7, "expiresAt": 4102444800 } },
+    { "name": "macStatusRevisionNeedsPositiveValue", "builder": "DingoIPCStatusCommand",
+      "args": { "diagnostics": true, "revision": 0, "expiresAt": 4102444800 },
+      "wire": { "cmd": "status", "diagnostics": true, "expiresAt": 4102444800 } },
+    { "name": "iosStatusCorrelated", "builder": "DingoHostProviderIPC.status",
+      "args": { "revision": 7, "expiresAt": 4102444800, "includeStatusFields": true, "requestId": 501, "sessionEpoch": 9 },
+      "wire": { "cmd": "status", "diagnostics": false, "collect": true, "revision": 7, "expiresAt": 4102444800, "requestId": 501, "sessionEpoch": 9 } },
+    { "name": "iosStatusAnonymous", "builder": "DingoHostProviderIPC.status",
+      "args": { "revision": 0, "expiresAt": 0, "includeStatusFields": false, "requestId": 0, "sessionEpoch": 0 },
+      "wire": { "cmd": "status", "diagnostics": false, "collect": false, "sessionEpoch": 0 } },
+    { "name": "macReloadRenewal", "builder": "DingoIPCReloadCommand",
+      "args": { "yaml": "proxies: []", "revision": 8, "diagnostics": true, "expiresAt": 4102444800 },
+      "wire": { "cmd": "reload", "yaml": "proxies: []", "revision": 8, "diagnostics": true, "expiresAt": 4102444800 } },
+    { "name": "macReloadNoExpiry", "builder": "DingoIPCReloadCommand",
+      "args": { "yaml": "proxies: []", "revision": 8, "diagnostics": false, "expiresAt": 0 },
+      "wire": { "cmd": "reload", "yaml": "proxies: []", "revision": 8, "diagnostics": false } },
+    { "name": "iosReloadCorrelated", "builder": "DingoHostProviderIPC.reload",
+      "args": { "yaml": "proxies: []", "revision": 8, "expiresAt": 4102444800, "requestId": 502, "sessionEpoch": 10 },
+      "wire": { "cmd": "reload", "yaml": "proxies: []", "revision": 8, "diagnostics": false, "expiresAt": 4102444800, "requestId": 502, "sessionEpoch": 10 } },
+    { "name": "iosReloadAnonymous", "builder": "DingoHostProviderIPC.reload",
+      "args": { "yaml": "proxies: []", "revision": 8, "expiresAt": 0, "requestId": 0, "sessionEpoch": 0 },
+      "wire": { "cmd": "reload", "yaml": "proxies: []", "revision": 8, "diagnostics": false, "sessionEpoch": 0 } }
+  ],
+  "providerReplies": [
+    { "name": "legacyMacStatus", "kind": "status", "accepted": true,
+      "reply": { "state": "connected", "uploaded": 123, "downloaded": 456, "connectedAt": 1700000000000, "revision": 7, "error": null },
+      "expect": { "requestId": 0, "sessionEpoch": 0, "state": "connected", "uploaded": 123, "downloaded": 456, "connectedAt": 1700000000000, "revision": 7, "error": null } },
+    { "name": "iosStaleSessionReload", "kind": "reload", "accepted": false,
+      "reply": { "ok": false, "restarted": false, "requestId": 80, "sessionEpoch": 9, "state": "connected", "uploaded": 10, "downloaded": 20, "connectedAt": 1700000000000, "revision": 6, "error": "Stale session epoch. Tunnel control state changed.", "errorKind": "staleSession" },
+      "expect": { "requestId": 80, "sessionEpoch": 9, "state": "connected", "uploaded": 10, "downloaded": 20, "connectedAt": 1700000000000, "revision": 6, "error": "Stale session epoch. Tunnel control state changed.", "errorKind": "staleSession" } },
+    { "name": "iosExpiredReload", "kind": "reload", "accepted": true,
+      "reply": { "ok": false, "requestId": 81, "sessionEpoch": 9, "state": "connected", "error": "VPN configuration has expired. Please sync to renew.", "errorKind": "expired" },
+      "expect": { "requestId": 81, "sessionEpoch": 9, "state": "connected", "uploaded": 0, "downloaded": 0, "connectedAt": null, "revision": 0, "error": "VPN configuration has expired. Please sync to renew.", "errorKind": "expired" } }
+  ]
 }

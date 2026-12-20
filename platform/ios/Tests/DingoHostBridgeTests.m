@@ -1,7 +1,9 @@
 // Host bridge checks for the iOS ObjC host split. Built and run on macOS by
 // verify-ios-host.sh, which passes crates/dingo-core/tests/fixtures/host_protocol_contract.json
-// as argv[1]. That fixture is shared with the Rust test (host_protocol_contract.rs), so the
-// real DingoHostRequest / DingoHostCodec parse exactly the vectors Rust serializes.
+// as argv[1]. That fixture is shared with the Rust test (host_protocol_contract.rs and
+// apple_provider_ipc_contract.rs), so the real DingoHostRequest / DingoHostCodec parse exactly
+// the vectors Rust serializes and DingoIPC.h / DingoHostProviderIPC / DingoHostProviderReply
+// produce and read the provider IPC vectors Rust checks against HostRequest/HostResponse.
 // Also covers shared-epoch vs local opGen separation, stale-session guards, IPC
 // command/reply correlation, and redacted tracing.
 
@@ -63,7 +65,7 @@ static NSString *RunControllerOnWorker(DingoHostController *controller, NSString
 static NSDictionary *gFixture;
 
 static NSString *JSONString(id obj) {
-    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingSortedKeys error:nil];
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
@@ -305,39 +307,73 @@ static void TestCodecAndSharedEpochFile(void) {
     [[NSFileManager defaultManager] removeItemAtPath:tmpRoot error:nil];
 }
 
+/// Every `providerCommands` vector must be produced byte-for-byte (sorted-key JSON, so
+/// bool vs number matters) by the production builder it names.
+static void TestFixtureProviderCommands(void) {
+    NSArray<NSDictionary *> *vectors = gFixture[@"providerCommands"];
+    CHECK(vectors.count == 9);
+    for (NSDictionary *v in vectors) {
+        NSString *name = v[@"name"];
+        NSString *builder = v[@"builder"];
+        NSDictionary *a = v[@"args"];
+        int64_t revision = LL(a[@"revision"]);
+        int64_t expiresAt = LL(a[@"expiresAt"]);
+        uint64_t requestId = (uint64_t)LL(a[@"requestId"]);
+        uint64_t sessionEpoch = (uint64_t)LL(a[@"sessionEpoch"]);
+        NSDictionary *actual = nil;
+        if ([builder isEqualToString:@"DingoIPCStatusCommand"]) {
+            actual = DingoIPCStatusCommand([a[@"diagnostics"] boolValue], a[@"collect"], revision, expiresAt);
+        } else if ([builder isEqualToString:@"DingoIPCReloadCommand"]) {
+            actual = DingoIPCReloadCommand(a[@"yaml"], revision, [a[@"diagnostics"] boolValue], expiresAt);
+        } else if ([builder isEqualToString:@"DingoHostProviderIPC.status"]) {
+            actual = [DingoHostProviderIPC statusCommandWithRevision:revision
+                                                           expiresAt:expiresAt
+                                                 includeStatusFields:[a[@"includeStatusFields"] boolValue]
+                                                           requestId:requestId
+                                                        sessionEpoch:sessionEpoch];
+        } else if ([builder isEqualToString:@"DingoHostProviderIPC.reload"]) {
+            actual = [DingoHostProviderIPC reloadCommandWithYAML:a[@"yaml"]
+                                                        revision:revision
+                                                       expiresAt:expiresAt
+                                                       requestId:requestId
+                                                    sessionEpoch:sessionEpoch];
+        }
+        CHECK_CASE(actual != nil && [JSONString(actual) isEqualToString:JSONString(v[@"wire"])], name);
+    }
+}
+
+/// Every `providerReplies` vector is parsed by the production reply type and must carry the
+/// fixture's ControlPlaneStatus meaning, including whether the correlation guard accepts it.
+static void TestFixtureProviderReplies(void) {
+    CHECK([gFixture[@"providerReplies"] count] == 3);
+    for (NSDictionary *c in gFixture[@"providerReplies"]) {
+        NSString *name = c[@"name"];
+        NSDictionary *raw = c[@"reply"];
+        NSDictionary *e = c[@"expect"];
+        BOOL isStatus = [c[@"kind"] isEqualToString:@"status"];
+        DingoHostProviderReply *r = isStatus
+            ? [DingoHostProviderReply statusReplyFromDictionary:raw fallbackConnectedAtMs:0 includeStatusFields:YES]
+            : [DingoHostProviderReply reloadReplyFromDictionary:raw fallbackConnectedAtMs:0];
+        CHECK_CASE(r.requestId == (uint64_t)LL(e[@"requestId"]), name);
+        CHECK_CASE(r.sessionEpoch == (uint64_t)LL(e[@"sessionEpoch"]), name);
+        CHECK_CASE([r.state isEqualToString:e[@"state"]], name);
+        CHECK_CASE(r.uploaded == LL(e[@"uploaded"]) && r.downloaded == LL(e[@"downloaded"]), name);
+        CHECK_CASE(r.connectedAtMs == LL(e[@"connectedAt"]) && r.revision == LL(e[@"revision"]), name);
+        CHECK_CASE(e[@"error"] == [NSNull null] ? r.errorMessage == nil : [r.errorMessage isEqualToString:e[@"error"]], name);
+        CHECK_CASE(e[@"errorKind"] == nil ? r.errorKind == nil : [r.errorKind isEqualToString:e[@"errorKind"]], name);
+        if (!isStatus) {
+            CHECK_CASE(r.ok == [raw[@"ok"] boolValue], name);
+        }
+        NSString *reason = nil;
+        uint64_t epoch = (uint64_t)LL(e[@"sessionEpoch"]);
+        CHECK_CASE([r matchesExpectedRequestId:(uint64_t)LL(e[@"requestId"])
+                          expectedSessionEpoch:epoch
+                           currentSessionEpoch:epoch
+                           mismatchDescription:&reason] == [c[@"accepted"] boolValue], name);
+    }
+}
+
 static void TestProviderIPCAndStartOptions(void) {
-    NSDictionary *statusCmd = [DingoHostProviderIPC statusCommandWithRevision:7
-                                                                    expiresAt:4102444800
-                                                          includeStatusFields:YES
-                                                                    requestId:501
-                                                                 sessionEpoch:9];
-    CHECK([statusCmd[DingoIPCCommandKey] isEqualToString:DingoIPCCommandStatus]);
-    CHECK([statusCmd[DingoIOSIPCFieldRequestID] isEqual:@501]);
-    CHECK([statusCmd[DingoIOSIPCFieldSessionEpoch] isEqual:@9]);
-    CHECK([statusCmd[DingoIPCFieldCollect] isEqual:@YES]);
-    CHECK([statusCmd[DingoIPCFieldDiagnostics] isEqual:@NO]);
-    CHECK([statusCmd[DingoIPCFieldRevision] isEqual:@7] && [statusCmd[DingoIPCFieldExpiresAt] isEqual:@4102444800]);
-
-    // requestId is omitted when unknown (0); sessionEpoch is always sent (0 = unknown).
-    NSDictionary *anonStatus = [DingoHostProviderIPC statusCommandWithRevision:0
-                                                                     expiresAt:0
-                                                           includeStatusFields:NO
-                                                                     requestId:0
-                                                                  sessionEpoch:0];
-    CHECK(anonStatus[DingoIOSIPCFieldRequestID] == nil);
-    CHECK([anonStatus[DingoIOSIPCFieldSessionEpoch] isEqual:@0]);
-
-    NSDictionary *reloadCmd = [DingoHostProviderIPC reloadCommandWithYAML:@"proxies: []"
-                                                                 revision:8
-                                                                expiresAt:4102444800
-                                                                requestId:502
-                                                             sessionEpoch:10];
-    CHECK([reloadCmd[DingoIPCCommandKey] isEqualToString:DingoIPCCommandReload]);
-    CHECK([reloadCmd[DingoIOSIPCFieldRequestID] isEqual:@502]);
-    CHECK([reloadCmd[DingoIOSIPCFieldSessionEpoch] isEqual:@10]);
-    CHECK([reloadCmd[DingoIPCFieldDiagnostics] isEqual:@NO]);
-    CHECK([reloadCmd[DingoIPCFieldRevision] isEqual:@8]);
-
     NSDictionary *startOpts = [DingoHostTunnelCoordinator startOptionsWithYAML:@"proxies: []"
                                                                       revision:11
                                                                      expiresAt:4102444800
@@ -627,6 +663,8 @@ int main(int argc, char **argv) {
         TestFixtureRequests();
         TestFixtureResponsesAndErrorKinds();
         TestCodecAndSharedEpochFile();
+        TestFixtureProviderCommands();
+        TestFixtureProviderReplies();
         TestProviderIPCAndStartOptions();
         TestProviderReplyAndCorrelation();
         TestSharedStructuralErrorKindAndTraceFormat();
