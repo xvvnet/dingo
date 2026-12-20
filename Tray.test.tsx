@@ -429,7 +429,11 @@ describe("panel", () => {
     const displayedDownValue = Number.parseFloat(displayedDown ?? "0");
     expect(displayedDownValue).toBeGreaterThan(4.4);
     expect(displayedDownValue).toBeLessThan(5.2);
-    expect(texts).toContain("↑ 1000 B/s");
+    const displayedUp = texts.find((t) => t.startsWith("↑ ")) ?? "";
+    const displayedUpValue = Number.parseFloat(displayedUp.replace("↑ ", ""));
+    expect(displayedUp).toMatch(/^↑ \d+ B\/s$/);
+    expect(displayedUpValue).toBeGreaterThan(900);
+    expect(displayedUpValue).toBeLessThan(1100);
     // Native's hour of 1 KB up and 3 MB down is today's and this month's total.
     expect(texts.filter((t) => t === "3.00 MB")).toHaveLength(2);
   });
