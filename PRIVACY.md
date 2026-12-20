@@ -30,7 +30,7 @@ Dingo 是一套开源、可自行部署、集中管理的 VPN 与代理软件，
 
 ## 软件分发与联系
 
-桌面版可在登录前自动向 GitHub 检查和下载更新。GitHub 可能处理 IP 地址、请求时间等网络信息。使用 TestFlight 时，Apple 会处理测试安装、使用、崩溃及反馈信息，并按其规则向开发者提供测试数据。开发者仅将这些信息用于测试和改进 Dingo。[GitHub 隐私声明](https://docs.github.com/zh/site-policy/privacy-policies/github-general-privacy-statement) · [TestFlight 与隐私](https://www.apple.com/legal/privacy/data/en/test-flight/)
+桌面版可在登录前自动检查和下载更新。配置自部署 Dingo Server 时，更新请求会经过该服务器，由它以代理方式获取官方 GitHub Release；未配置时，桌面版才直接访问 GitHub。GitHub 或你的自部署服务器可能处理 IP 地址、请求时间等网络信息。使用 TestFlight 时，Apple 会处理测试安装、使用、崩溃及反馈信息，并按其规则向开发者提供测试数据。开发者仅将这些信息用于测试和改进 Dingo。[GitHub 隐私声明](https://docs.github.com/zh/site-policy/privacy-policies/github-general-privacy-statement) · [TestFlight 与隐私](https://www.apple.com/legal/privacy/data/en/test-flight/)
 
 有关本声明或软件行为的一般问题，请通过 GitHub Issues 联系项目维护者。请勿在公开帖子中附上账号、密码、设置链接、密钥或连接记录。[Dingo 项目主页](https://github.com/xvvnet/dingo) · [GitHub Issues](https://github.com/xvvnet/dingo/issues)
 
@@ -68,6 +68,6 @@ For access, corrections or deletion of account, device or usage records, contact
 
 ## Distribution and contact
 
-Desktop builds may automatically check for and download updates from GitHub before sign-in. GitHub may process network information such as IP addresses and request times. When you use TestFlight, Apple processes installation, usage, crash and feedback information and shares test data with the developer under Apple's terms. The developer uses this information only to test and improve Dingo. [GitHub Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) · [TestFlight & Privacy](https://www.apple.com/legal/privacy/data/en/test-flight/)
+Desktop builds may automatically check for and download updates before sign-in. When a self-hosted Dingo Server is configured, update requests go through that server, which relays the official GitHub Release. Without a configured server, desktop builds connect to GitHub directly. GitHub or your self-hosted server may process network information such as IP addresses and request times. When you use TestFlight, Apple processes installation, usage, crash and feedback information and shares test data with the developer under Apple's terms. The developer uses this information only to test and improve Dingo. [GitHub Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) · [TestFlight & Privacy](https://www.apple.com/legal/privacy/data/en/test-flight/)
 
 For general questions about this notice or the software, contact the project through GitHub Issues. Issues are public. Please keep account details, passwords, setup links, keys and connection records out of public posts. [Dingo project](https://github.com/xvvnet/dingo) · [GitHub Issues](https://github.com/xvvnet/dingo/issues)

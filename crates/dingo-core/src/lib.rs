@@ -15,6 +15,7 @@ pub mod service;
 pub mod storage;
 pub mod telemetry;
 pub mod types;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
 pub mod update_proxy;
 
 use std::sync::OnceLock;

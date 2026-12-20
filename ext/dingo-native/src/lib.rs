@@ -8,8 +8,11 @@ pub mod windows_update;
 
 pub use dingo_core::{
     ProductInfo, api, config, coordination, device_info, host, i18n, operator, product_info,
-    service, storage, telemetry, types, update_proxy, user_agent,
+    service, storage, telemetry, types, user_agent,
 };
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub use dingo_core::update_proxy;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -73,7 +76,7 @@ impl Dingo {
     /// server, or the official release when none is configured, never both
     /// (`dingo_core::update_proxy`); installing fetches nothing.
     pub async fn windows_update(action: String) -> String {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let nsh_data_dir = nsh_core::data_dir();
             blocking(move || {
@@ -99,10 +102,10 @@ impl Dingo {
             .await
             .unwrap_or_else(|_| r#"{"ok":false,"error":"Update worker stopped."}"#.to_owned())
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             let _ = action;
-            r#"{"ok":false,"error":"Windows updates are only supported on Windows."}"#.to_owned()
+            r#"{"ok":false,"error":"Desktop updates are not supported on this platform."}"#.to_owned()
         }
     }
 
