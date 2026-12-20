@@ -11,14 +11,27 @@
 #import <TargetConditionals.h>
 #import <dispatch/dispatch.h>
 
+/// Tunnel is down: `error` when a failure is still recorded, else `disconnected`.
+static NSString *DingoIdleState(NSString *_Nullable recordedError) {
+    return recordedError.length > 0 ? DingoStateError : DingoStateDisconnected;
+}
+
 @implementation DingoHostController {
     dispatch_queue_t _mutationQueue;
 
     BOOL _userInitiatedDisconnect;
     BOOL _sawActiveSession;
     BOOL _connectAttemptActive;
-    uint64_t _sessionEpoch;
+    // Local connect/disconnect operation counter used only to guard concurrent
+    // status observations inside this process. Strictly separate from the shared
+    // persistent auth `sessionEpoch` (`_knownSharedSessionEpoch`).
+    uint64_t _operationGeneration;
+    // Monotonic high-water mark of the shared persistent auth `sessionEpoch`
+    // (0 = unknown). Never incremented by local connect/disconnect operations.
+    uint64_t _knownSharedSessionEpoch;
+    NSString *_lastObservedState;
     NSString *_lastError;
+    NSString *_lastErrorKind;
     int64_t _pendingRevision;
     int64_t _lastRevision;
     int64_t _lastUploaded;
@@ -43,40 +56,228 @@
                                                     QOS_CLASS_USER_INITIATED,
                                                     0);
         _mutationQueue = dispatch_queue_create("net.xvv.dingo.ios.host.mutation", attr);
+        _lastObservedState = DingoStateDisconnected;
     }
     return self;
+}
+
+#pragma mark - Epoch & State Tracing Helpers
+
+- (uint64_t)currentOperationGeneration {
+    @synchronized (self) {
+        return _operationGeneration;
+    }
+}
+
+- (uint64_t)currentSharedSessionEpoch {
+    uint64_t persisted = 0;
+    uint64_t (^reader)(void) = self.sharedSessionEpochReader;
+    if (reader) {
+        persisted = reader();
+    } else {
+        persisted = DingoIOSReadSessionEpoch([DingoHostTunnelCoordinator appGroupDirectory]);
+    }
+    @synchronized (self) {
+        if (persisted > _knownSharedSessionEpoch) {
+            _knownSharedSessionEpoch = persisted;
+        }
+        return _knownSharedSessionEpoch;
+    }
+}
+
+- (uint64_t)observeSharedSessionEpoch:(uint64_t)epoch {
+    @synchronized (self) {
+        if (epoch > _knownSharedSessionEpoch) {
+            _knownSharedSessionEpoch = epoch;
+        }
+        return _knownSharedSessionEpoch;
+    }
+}
+
+/// Returns a stale-session response when the shared epoch has advanced past the
+/// request's epoch, otherwise nil. `*epoch` receives the newest known epoch.
+/// Call it before every side effect (NE preference save, tunnel start/stop,
+/// provider IPC) so a superseded account/server can never mutate the tunnel.
+- (nullable NSString *)staleResponseIfSupersededRequest:(DingoHostRequest *)request
+                                                 source:(NSString *)source
+                                                  epoch:(uint64_t *)epoch
+                                    includeStatusFields:(BOOL)includeStatusFields {
+    uint64_t current = [self currentSharedSessionEpoch];
+    if (request.sessionEpoch > current) {
+        current = [self observeSharedSessionEpoch:request.sessionEpoch];
+    }
+    *epoch = current;
+    if (request.sessionEpoch > 0 && current > request.sessionEpoch) {
+        return [self staleSessionResponseForRequest:request
+                                             source:source
+                                       currentEpoch:current
+                                includeStatusFields:includeStatusFields];
+    }
+    return nil;
+}
+
+/// Records the observed tunnel state and traces the transition (silent when unchanged).
+- (void)recordState:(NSString *)newState
+            request:(DingoHostRequest *)request
+             source:(NSString *)source
+              epoch:(uint64_t)epoch
+              opGen:(uint64_t)opGen
+           revision:(int64_t)revision {
+    if (newState.length == 0) {
+        return;
+    }
+    NSString *prevState = nil;
+    @synchronized (self) {
+        if ([_lastObservedState isEqualToString:newState]) {
+            return;
+        }
+        prevState = _lastObservedState;
+        _lastObservedState = [newState copy];
+    }
+    DingoHostEmitTrace(NO, source, request.requestId, request.sessionEpoch, epoch, opGen,
+                       prevState, newState, DingoHostTimeoutNone, nil,
+                       @"transition", revision, 0);
+}
+
+- (int64_t)observedRevision {
+    @synchronized (self) {
+        return _lastRevision > 0 ? _lastRevision : _pendingRevision;
+    }
+}
+
+/// Last observed counters for a tunnel that is still up, carrying `message`/`kind`
+/// (stale reply, IPC failure) instead of fresh provider data.
+- (NSString *)observedConnectedSnapshotForRequest:(DingoHostRequest *)request
+                                            epoch:(uint64_t)epoch
+                            fallbackConnectedAtMs:(int64_t)fallbackConnectedAtMs
+                                          message:(nullable NSString *)message
+                                             kind:(nullable NSString *)kind
+                              includeStatusFields:(BOOL)includeStatusFields {
+    int64_t up = 0, down = 0, connAt = fallbackConnectedAtMs;
+    @synchronized (self) {
+        up = _lastUploaded;
+        down = _lastDownloaded;
+        if (connAt == 0) {
+            connAt = _lastConnectedAtMs;
+        }
+    }
+    return DingoHostSerializeStatusSnapshotWithContext(request.requestId,
+                                                       epoch,
+                                                       DingoStateConnected,
+                                                       up,
+                                                       down,
+                                                       connAt,
+                                                       message,
+                                                       kind,
+                                                       [self observedRevision],
+                                                       includeStatusFields,
+                                                       0,
+                                                       includeStatusFields ? @[] : nil,
+                                                       includeStatusFields);
+}
+
+- (NSString *)staleSessionResponseForRequest:(DingoHostRequest *)request
+                                      source:(NSString *)source
+                                currentEpoch:(uint64_t)currentEpoch
+                         includeStatusFields:(BOOL)includeStatusFields {
+    uint64_t opGen = 0;
+    BOOL preserveConnected = NO;
+    @synchronized (self) {
+        opGen = _operationGeneration;
+        preserveConnected = (_sawActiveSession && !_connectAttemptActive && !_userInitiatedDisconnect);
+    }
+
+    DingoHostEmitTrace(YES,
+                       source,
+                       request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                       nil, preserveConnected ? DingoStateConnected : DingoStateError, DingoHostTimeoutNone,
+                       DingoIOSErrorKindStaleSession,
+                       @"stale", request.revision, 1026);
+
+    if (preserveConnected) {
+        return [self observedConnectedSnapshotForRequest:request
+                                                   epoch:currentEpoch
+                                   fallbackConnectedAtMs:0
+                                                 message:DingoIOSStaleSessionErrorMessage
+                                                    kind:DingoIOSErrorKindStaleSession
+                                     includeStatusFields:includeStatusFields];
+    }
+    return DingoHostSerializeErrorSnapshotWithContext(request.requestId,
+                                                      currentEpoch,
+                                                      DingoIOSStaleSessionErrorMessage,
+                                                      DingoIOSErrorKindStaleSession,
+                                                      includeStatusFields);
+}
+
+/// Traces a failed NetworkExtension/IPC step and returns its error snapshot.
+/// `record` also remembers the failure for later idle status polls.
+- (NSString *)failureSnapshotForError:(nullable NSError *)error
+                      fallbackMessage:(NSString *)fallbackMessage
+                              request:(DingoHostRequest *)request
+                               source:(NSString *)source
+                                epoch:(uint64_t)epoch
+                                opGen:(uint64_t)opGen
+                               record:(BOOL)record
+                  includeStatusFields:(BOOL)includeStatusFields {
+    NSString *msg = DingoHostFormatNEError(error, fallbackMessage);
+    NSString *errKind = DingoIOSErrorKindForError(error);
+    NSString *timeoutKind = DingoHostTimeoutKindForError(error, nil);
+    if (record) {
+        @synchronized (self) {
+            _lastError = msg;
+            _lastErrorKind = errKind;
+        }
+    }
+    DingoHostEmitTrace(YES,
+                       source,
+                       request.requestId, request.sessionEpoch, epoch, opGen,
+                       nil, DingoStateError, timeoutKind, errKind,
+                       [timeoutKind isEqualToString:DingoHostTimeoutNone] ? @"failed" : @"timeout",
+                       request.revision, (long)error.code);
+    return DingoHostSerializeErrorSnapshotWithContext(
+        request.requestId, epoch, msg, errKind, includeStatusFields);
 }
 
 #pragma mark - Request Router
 
 - (NSString *)handleRequestJSON:(NSString *)jsonString {
     if ([NSThread isMainThread]) {
-        os_log_error(DingoHostLog(), "dingo_host_request invoked on main thread; refusing to block UI");
-        return DingoHostSerializeErrorSnapshot(@"Host bridge must not be called on the main thread.", NO);
+        DingoHostEmitTrace(YES,
+                           @"host.mainThread",
+                           0, 0, [self currentSharedSessionEpoch], [self currentOperationGeneration],
+                           nil, DingoStateError, DingoHostTimeoutNone, DingoIOSErrorKindInternal,
+                           @"rejected", 0, 0);
+        return DingoHostSerializeErrorSnapshotWithContext(
+            0,
+            [self currentSharedSessionEpoch],
+            @"Host bridge must not be called on the main thread.",
+            DingoIOSErrorKindInternal,
+            NO);
     }
 
     NSString *errorResponse = nil;
     DingoHostRequest *request = [DingoHostRequest requestFromJSONString:jsonString
                                                            errorResponse:&errorResponse];
     if (!request) {
+        DingoHostEmitTrace(YES,
+                           @"host.invalid",
+                           0, 0, [self currentSharedSessionEpoch], [self currentOperationGeneration],
+                           nil, DingoStateError, DingoHostTimeoutNone, DingoIOSErrorKindInvalidRequest,
+                           @"rejected", 0, 0);
         return errorResponse;
     }
 
     switch (request.action) {
         case DingoHostActionStatus:
-            return [self handleStatusWithRevision:request.revision expiresAt:request.expiresAt];
+            return [self handleStatusWithRequest:request];
         case DingoHostActionConnect:
         case DingoHostActionReload: {
             __block NSString *result = nil;
             dispatch_sync(_mutationQueue, ^{
                 if (request.action == DingoHostActionConnect) {
-                    result = [self handleConnectLockedWithYAML:request.yaml
-                                                      revision:request.revision
-                                                     expiresAt:request.expiresAt];
+                    result = [self handleConnectLockedWithRequest:request];
                 } else {
-                    result = [self handleReloadLockedWithYAML:request.yaml
-                                                     revision:request.revision
-                                                    expiresAt:request.expiresAt];
+                    result = [self handleReloadLockedWithRequest:request];
                 }
             });
             return result;
@@ -84,12 +285,16 @@
         case DingoHostActionDisconnect: {
             __block NSString *result = nil;
             dispatch_sync(_mutationQueue, ^{
-                result = [self handleDisconnectLocked];
+                result = [self handleDisconnectLockedWithRequest:request];
             });
             return result;
         }
     }
-    return DingoHostSerializeErrorSnapshot(@"Unsupported host action", NO);
+    return DingoHostSerializeErrorSnapshotWithContext(request.requestId,
+                                                      [self currentSharedSessionEpoch],
+                                                      @"Unsupported host action",
+                                                      DingoIOSErrorKindInvalidRequest,
+                                                      NO);
 }
 
 #pragma mark - State helpers
@@ -105,22 +310,236 @@
 }
 
 /// Idle (not connected) status snapshot: the recorded error if any, else disconnected.
-- (NSString *)idleStatusSnapshotWithRecordedError:(nullable NSString *)recordedError {
+- (NSString *)idleStatusSnapshotWithRecordedError:(nullable NSString *)recordedError
+                                     recordedKind:(nullable NSString *)recordedKind
+                                        requestId:(uint64_t)requestId
+                                     sessionEpoch:(uint64_t)sessionEpoch {
     if (recordedError.length > 0) {
-        return DingoHostSerializeErrorSnapshot(recordedError, YES);
+        return DingoHostSerializeErrorSnapshotWithContext(
+            requestId, sessionEpoch, recordedError, recordedKind, YES);
     }
-    return DingoHostSerializeSimpleSnapshot(DingoStateDisconnected, 0, 0, 0, nil, 0, YES);
+    return DingoHostSerializeSimpleSnapshotWithContext(
+        requestId, sessionEpoch, DingoStateDisconnected, 0, 0, 0, nil, nil, 0, YES);
 }
 
-#pragma mark - Live Connected Session Snapshot
+#pragma mark - Live Connected Session Snapshot & Reply Processing
 
+- (NSString *)applyStatusProviderReply:(nullable NSDictionary *)replyDict
+                              ipcError:(nullable NSError *)ipcErr
+                 fallbackConnectedAtMs:(int64_t)fallbackConnectedAtMs
+                   includeStatusFields:(BOOL)includeStatusFields
+                               request:(DingoHostRequest *)request
+                         sentRequestId:(uint64_t)sentRequestId
+                          currentEpoch:(uint64_t)currentEpoch {
+    uint64_t opGen = [self currentOperationGeneration];
+
+    if (!replyDict) {
+        NSString *timeoutKind = DingoHostTimeoutKindForError(ipcErr, DingoHostTimeoutProviderStatus);
+        DingoHostEmitTrace(YES,
+                           @"host.status",
+                           request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                           nil, DingoStateConnected, timeoutKind, DingoIOSErrorKindForError(ipcErr),
+                           [timeoutKind isEqualToString:DingoHostTimeoutNone] ? @"failed" : @"timeout",
+                           request.revision, (long)ipcErr.code);
+        @synchronized (self) {
+            _sawActiveSession = YES;
+            _lastError = nil;
+            _lastErrorKind = nil;
+        }
+        [self recordState:DingoStateConnected request:request source:@"host.status"
+                    epoch:currentEpoch opGen:opGen revision:[self observedRevision]];
+        return [self observedConnectedSnapshotForRequest:request
+                                                   epoch:currentEpoch
+                                   fallbackConnectedAtMs:fallbackConnectedAtMs
+                                                 message:nil
+                                                    kind:nil
+                                     includeStatusFields:includeStatusFields];
+    }
+
+    DingoHostProviderReply *reply = [DingoHostProviderReply statusReplyFromDictionary:replyDict
+                                                                fallbackConnectedAtMs:fallbackConnectedAtMs
+                                                                  includeStatusFields:includeStatusFields];
+    uint64_t latestEpoch = currentEpoch;
+    if (reply.hasSessionEpoch && reply.sessionEpoch > 0) {
+        latestEpoch = [self observeSharedSessionEpoch:reply.sessionEpoch];
+    }
+
+    NSString *mismatchReason = nil;
+    if (![reply matchesExpectedRequestId:sentRequestId
+                    expectedSessionEpoch:request.sessionEpoch
+                     currentSessionEpoch:currentEpoch
+                     mismatchDescription:&mismatchReason]) {
+        DingoHostEmitTrace(YES,
+                           @"host.status",
+                           request.requestId, request.sessionEpoch, latestEpoch, opGen,
+                           nil, DingoStateConnected, DingoHostTimeoutNone, DingoIOSErrorKindStaleSession,
+                           @"stale", [self observedRevision], 1026);
+        return [self observedConnectedSnapshotForRequest:request
+                                                   epoch:latestEpoch
+                                   fallbackConnectedAtMs:fallbackConnectedAtMs
+                                                 message:mismatchReason ?: DingoIOSStaleSessionErrorMessage
+                                                    kind:DingoIOSErrorKindStaleSession
+                                     includeStatusFields:includeStatusFields];
+    }
+
+    NSString *errKind = reply.errorMessage.length > 0 ? reply.errorKind : nil;
+    @synchronized (self) {
+        _lastUploaded = reply.uploaded;
+        _lastDownloaded = reply.downloaded;
+        _lastConnectedAtMs = reply.connectedAtMs;
+        if (reply.revision > 0) {
+            _lastRevision = reply.revision;
+        }
+        if (!reply.errorMessage) {
+            _lastError = nil;
+            _lastErrorKind = nil;
+        }
+        _sawActiveSession = YES;
+    }
+
+    [self recordState:reply.state request:request source:@"host.status"
+                epoch:latestEpoch opGen:opGen revision:reply.revision];
+
+    if (reply.errorMessage.length > 0) {
+        DingoHostEmitTrace(YES,
+                           @"host.status",
+                           request.requestId, request.sessionEpoch, latestEpoch, opGen,
+                           nil, reply.state, DingoHostTimeoutNone, errKind,
+                           @"error", reply.revision, 0);
+    }
+
+    return DingoHostSerializeStatusSnapshotWithContext(request.requestId,
+                                                       latestEpoch,
+                                                       reply.state,
+                                                       reply.uploaded,
+                                                       reply.downloaded,
+                                                       reply.connectedAtMs,
+                                                       reply.errorMessage,
+                                                       errKind,
+                                                       reply.revision,
+                                                       includeStatusFields,
+                                                       reply.activeTcp,
+                                                       reply.flows,
+                                                       reply.partial);
+}
+
+- (NSString *)applyReloadProviderReply:(nullable NSDictionary *)replyDict
+                              ipcError:(nullable NSError *)ipcErr
+                      sessionConnected:(BOOL)sessionConnected
+                 fallbackConnectedAtMs:(int64_t)fallbackConnectedAtMs
+                               request:(DingoHostRequest *)request
+                         sentRequestId:(uint64_t)sentRequestId
+                          currentEpoch:(uint64_t)currentEpoch {
+    uint64_t opGen = [self currentOperationGeneration];
+    NSString *failedState = sessionConnected ? DingoStateConnected : DingoStateError;
+
+    // Shared failure exit: a live tunnel keeps its counters, otherwise it is an error.
+    NSString * (^failure)(uint64_t, NSString *, NSString *, BOOL) =
+        ^NSString *(uint64_t epoch, NSString *message, NSString *kind, BOOL remember) {
+            if (sessionConnected) {
+                return [self observedConnectedSnapshotForRequest:request
+                                                           epoch:epoch
+                                           fallbackConnectedAtMs:fallbackConnectedAtMs
+                                                         message:message
+                                                            kind:kind
+                                             includeStatusFields:NO];
+            }
+            if (remember) {
+                @synchronized (self) {
+                    _lastError = message;
+                    _lastErrorKind = kind;
+                }
+                [self recordState:DingoStateError request:request source:@"host.reload"
+                            epoch:epoch opGen:opGen revision:0];
+            }
+            return DingoHostSerializeErrorSnapshotWithContext(request.requestId, epoch, message, kind, NO);
+        };
+
+    if (!replyDict) {
+        NSString *msg = DingoHostFormatNEError(ipcErr, @"Reload IPC failed");
+        NSString *errKind = DingoIOSErrorKindForError(ipcErr);
+        NSString *timeoutKind = DingoHostTimeoutKindForError(ipcErr, DingoHostTimeoutProviderReload);
+        DingoHostEmitTrace(YES,
+                           @"host.reload",
+                           request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                           nil, failedState, timeoutKind, errKind,
+                           [timeoutKind isEqualToString:DingoHostTimeoutNone] ? @"failed" : @"timeout",
+                           request.revision, (long)ipcErr.code);
+        return failure(currentEpoch, msg, errKind, YES);
+    }
+
+    DingoHostProviderReply *reply =
+        [DingoHostProviderReply reloadReplyFromDictionary:replyDict
+                                    fallbackConnectedAtMs:fallbackConnectedAtMs];
+    uint64_t latestEpoch = currentEpoch;
+    if (reply.hasSessionEpoch && reply.sessionEpoch > 0) {
+        latestEpoch = [self observeSharedSessionEpoch:reply.sessionEpoch];
+    }
+
+    NSString *mismatchReason = nil;
+    if (![reply matchesExpectedRequestId:sentRequestId
+                    expectedSessionEpoch:request.sessionEpoch
+                     currentSessionEpoch:currentEpoch
+                     mismatchDescription:&mismatchReason]) {
+        DingoHostEmitTrace(YES,
+                           @"host.reload",
+                           request.requestId, request.sessionEpoch, latestEpoch, opGen,
+                           nil, failedState, DingoHostTimeoutNone, DingoIOSErrorKindStaleSession,
+                           @"stale", request.revision, 1026);
+        return failure(latestEpoch,
+                       mismatchReason ?: DingoIOSStaleSessionErrorMessage,
+                       DingoIOSErrorKindStaleSession,
+                       NO);
+    }
+
+    NSString *errKind = reply.ok ? nil : reply.errorKind;
+    @synchronized (self) {
+        _lastUploaded = reply.uploaded;
+        _lastDownloaded = reply.downloaded;
+        _lastConnectedAtMs = reply.connectedAtMs;
+        if (reply.revision > 0) {
+            _lastRevision = reply.revision;
+        }
+        if (reply.ok) {
+            _lastError = nil;
+            _lastErrorKind = nil;
+        } else if (![reply.state isEqualToString:DingoStateConnected]) {
+            _lastError = reply.errorMessage;
+            _lastErrorKind = errKind;
+        }
+    }
+
+    [self recordState:reply.state request:request source:@"host.reload"
+                epoch:latestEpoch opGen:opGen revision:reply.revision];
+
+    DingoHostEmitTrace(!reply.ok,
+                       @"host.reload",
+                       request.requestId, request.sessionEpoch, latestEpoch, opGen,
+                       nil, reply.state, DingoHostTimeoutNone, errKind,
+                       reply.ok ? @"ok" : @"rejected", reply.revision, 0);
+
+    return DingoHostSerializeSimpleSnapshotWithContext(request.requestId,
+                                                       latestEpoch,
+                                                       reply.state,
+                                                       reply.uploaded,
+                                                       reply.downloaded,
+                                                       reply.connectedAtMs,
+                                                       reply.ok ? nil : reply.errorMessage,
+                                                       errKind,
+                                                       reply.revision,
+                                                       NO);
+}
+
+#if !TARGET_OS_SIMULATOR
 - (NSString *)snapshotFromConnectedSession:(NETunnelProviderSession *)session
-                                  revision:(int64_t)reqRevision
-                                 expiresAt:(int64_t)expiresAt
+                                   request:(DingoHostRequest *)request
+                              currentEpoch:(uint64_t)currentEpoch
                        includeStatusFields:(BOOL)includeStatusFields {
-    NSDictionary *cmd = [DingoHostProviderIPC statusCommandWithRevision:reqRevision
-                                                              expiresAt:expiresAt
-                                                    includeStatusFields:includeStatusFields];
+    NSDictionary *cmd = [DingoHostProviderIPC statusCommandWithRevision:request.revision
+                                                              expiresAt:request.expiresAt
+                                                    includeStatusFields:includeStatusFields
+                                                              requestId:request.requestId
+                                                           sessionEpoch:request.sessionEpoch];
 
     NSError *ipcErr = nil;
     NSDictionary *replyDict = [DingoHostProviderIPC sendJSON:cmd
@@ -128,94 +547,59 @@
                                                      timeout:kProviderStatusTimeoutSec
                                                        error:&ipcErr];
 
-    int64_t uploaded = 0;
-    int64_t downloaded = 0;
-    int64_t connectedAtMs = DingoHostUnixMsFromDate(session.connectedDate);
-    int64_t revision = 0;
-    int64_t activeTcp = 0;
-    NSString *state = DingoStateConnected;
-    NSString *errorMsg = nil;
-    NSArray *flows = includeStatusFields ? @[] : nil;
-    BOOL partial = NO;
-
-    if (replyDict) {
-        DingoHostProviderReply *reply = [DingoHostProviderReply statusReplyFromDictionary:replyDict
-                                                                    fallbackConnectedAtMs:connectedAtMs
-                                                                      includeStatusFields:includeStatusFields];
-        uploaded = reply.uploaded;
-        downloaded = reply.downloaded;
-        connectedAtMs = reply.connectedAtMs;
-        revision = reply.revision;
-        state = reply.state;
-        errorMsg = reply.errorMessage;
-        activeTcp = reply.activeTcp;
-        flows = reply.flows;
-        partial = reply.partial;
-
-        @synchronized (self) {
-            _lastUploaded = uploaded;
-            _lastDownloaded = downloaded;
-            _lastConnectedAtMs = connectedAtMs;
-            if (revision > 0) {
-                _lastRevision = revision;
-            }
-            if (!errorMsg) {
-                _lastError = nil;
-            }
-            _sawActiveSession = YES;
-        }
-    } else {
-        os_log_error(DingoHostLog(), "Status IPC query failed while connected: %{public}@", ipcErr);
-        partial = includeStatusFields;
-        @synchronized (self) {
-            uploaded = _lastUploaded;
-            downloaded = _lastDownloaded;
-            if (connectedAtMs == 0) {
-                connectedAtMs = _lastConnectedAtMs;
-            }
-            revision = _lastRevision > 0 ? _lastRevision : _pendingRevision;
-            _sawActiveSession = YES;
-            _lastError = nil;
-        }
-    }
-
-    return DingoHostSerializeStatusSnapshot(state,
-                                            uploaded,
-                                            downloaded,
-                                            connectedAtMs,
-                                            errorMsg,
-                                            revision,
-                                            includeStatusFields,
-                                            activeTcp,
-                                            flows,
-                                            partial);
+    return [self applyStatusProviderReply:replyDict
+                                 ipcError:ipcErr
+                    fallbackConnectedAtMs:DingoHostUnixMsFromDate(session.connectedDate)
+                      includeStatusFields:includeStatusFields
+                                  request:request
+                            sentRequestId:request.requestId
+                             currentEpoch:currentEpoch];
 }
+#endif
 
 #pragma mark - VPN Action Handlers
 
-- (NSString *)handleStatusWithRevision:(int64_t)reqRevision
-                             expiresAt:(int64_t)expiresAt {
+- (NSString *)handleStatusWithRequest:(DingoHostRequest *)request {
+    uint64_t currentEpoch = 0;
+    NSString *stale = [self staleResponseIfSupersededRequest:request
+                                                      source:@"host.status"
+                                                       epoch:&currentEpoch
+                                         includeStatusFields:YES];
+    if (stale) {
+        return stale;
+    }
+
     NSString *recordedError = nil;
+    NSString *recordedKind = nil;
     @synchronized (self) {
         recordedError = _lastError;
+        recordedKind = _lastErrorKind;
     }
 
 #if TARGET_OS_SIMULATOR
     // NetworkExtension Packet Tunnel providers cannot establish tunnels on iOS Simulator.
     // Return truthful disconnected state (or any recorded error) cleanly without failing status polling.
-    (void)reqRevision;
-    (void)expiresAt;
-    return [self idleStatusSnapshotWithRecordedError:recordedError];
+    [self recordState:DingoIdleState(recordedError) request:request source:@"host.status"
+                epoch:currentEpoch opGen:[self currentOperationGeneration] revision:0];
+    return [self idleStatusSnapshotWithRecordedError:recordedError
+                                        recordedKind:recordedKind
+                                           requestId:request.requestId
+                                        sessionEpoch:currentEpoch];
 #else
-    uint64_t statusEpoch = 0;
+    uint64_t statusOpGen = 0;
     BOOL connectAttemptActive = NO;
     @synchronized (self) {
-        statusEpoch = _sessionEpoch;
+        statusOpGen = _operationGeneration;
         connectAttemptActive = _connectAttemptActive;
     }
     NSString *extBundleID = [DingoHostTunnelCoordinator tunnelExtensionBundleIdentifier];
     if (![DingoHostTunnelCoordinator hasEmbeddedTunnelExtension]) {
-        return [self idleStatusSnapshotWithRecordedError:recordedError];
+        [self recordState:DingoIdleState(recordedError) request:request source:@"host.status"
+                    epoch:currentEpoch opGen:statusOpGen revision:0];
+        return [self idleStatusSnapshotWithRecordedError:recordedError
+                                            recordedKind:recordedKind
+                                               requestId:request.requestId
+                                            sessionEpoch:currentEpoch];
     }
 
     NSError *loadErr = nil;
@@ -223,25 +607,44 @@
                                                                                    timeout:kManagerLoadTimeoutSec
                                                                                      error:&loadErr];
     if (loadErr) {
-        NSString *msg = DingoHostFormatNEError(loadErr, @"Failed to read VPN status");
-        return DingoHostSerializeErrorSnapshot(msg, YES);
+        return [self failureSnapshotForError:loadErr
+                             fallbackMessage:@"Failed to read VPN status"
+                                     request:request
+                                      source:@"host.status"
+                                       epoch:currentEpoch
+                                       opGen:statusOpGen
+                                      record:NO
+                         includeStatusFields:YES];
     }
     if (!manager) {
-        return [self idleStatusSnapshotWithRecordedError:recordedError];
+        [self recordState:DingoIdleState(recordedError) request:request source:@"host.status"
+                    epoch:currentEpoch opGen:statusOpGen revision:0];
+        return [self idleStatusSnapshotWithRecordedError:recordedError
+                                            recordedKind:recordedKind
+                                               requestId:request.requestId
+                                            sessionEpoch:currentEpoch];
     }
 
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
     NEVPNStatus status = session.status;
 
     if (status == NEVPNStatusConnected) {
+        NSString *supersededStatus = [self staleResponseIfSupersededRequest:request
+                                                                     source:@"host.status"
+                                                                      epoch:&currentEpoch
+                                                        includeStatusFields:YES];
+        if (supersededStatus) {
+            return supersededStatus;
+        }
         @synchronized (self) {
             _connectAttemptActive = NO;
             _sawActiveSession = YES;
             _lastError = nil;
+            _lastErrorKind = nil;
         }
         return [self snapshotFromConnectedSession:session
-                                         revision:reqRevision
-                                        expiresAt:expiresAt
+                                          request:request
+                                     currentEpoch:currentEpoch
                               includeStatusFields:YES];
     }
 
@@ -251,7 +654,10 @@
             _sawActiveSession = YES;
             rev = _pendingRevision > 0 ? _pendingRevision : _lastRevision;
         }
-        return DingoHostSerializeSimpleSnapshot(DingoStateConnecting, 0, 0, 0, nil, rev, YES);
+        [self recordState:DingoStateConnecting request:request source:@"host.status"
+                    epoch:currentEpoch opGen:statusOpGen revision:rev];
+        return DingoHostSerializeSimpleSnapshotWithContext(
+            request.requestId, currentEpoch, DingoStateConnecting, 0, 0, 0, nil, nil, rev, YES);
     }
 
     if (connectAttemptActive) {
@@ -262,7 +668,10 @@
         // A start request can leave NETunnelProviderSession at Disconnected until the
         // asynchronous status notification for Connecting is delivered. Keep that
         // intermediate observation inside the current attempt.
-        return DingoHostSerializeSimpleSnapshot(DingoStateConnecting, 0, 0, 0, nil, rev, YES);
+        [self recordState:DingoStateConnecting request:request source:@"host.status"
+                    epoch:currentEpoch opGen:statusOpGen revision:rev];
+        return DingoHostSerializeSimpleSnapshotWithContext(
+            request.requestId, currentEpoch, DingoStateConnecting, 0, 0, 0, nil, nil, rev, YES);
     }
 
     if (status == NEVPNStatusDisconnecting) {
@@ -273,17 +682,20 @@
             connAt = _lastConnectedAtMs;
             rev = _lastRevision;
         }
-        return DingoHostSerializeSimpleSnapshot(DingoStateDisconnecting, up, down, connAt, nil, rev, YES);
+        [self recordState:DingoStateDisconnecting request:request source:@"host.status"
+                    epoch:currentEpoch opGen:statusOpGen revision:rev];
+        return DingoHostSerializeSimpleSnapshotWithContext(
+            request.requestId, currentEpoch, DingoStateDisconnecting, up, down, connAt, nil, nil, rev, YES);
     }
 
     BOOL checkUnexpectedDisconnect = NO;
-    BOOL staleStatus = NO;
+    BOOL staleOp = NO;
     @synchronized (self) {
-        staleStatus = statusEpoch != _sessionEpoch;
-        if (!staleStatus && _sawActiveSession && !_userInitiatedDisconnect) {
+        staleOp = statusOpGen != _operationGeneration;
+        if (!staleOp && _sawActiveSession && !_userInitiatedDisconnect) {
             checkUnexpectedDisconnect = YES;
         }
-        if (!staleStatus) {
+        if (!staleOp) {
             _sawActiveSession = NO;
             _lastUploaded = 0;
             _lastDownloaded = 0;
@@ -292,60 +704,106 @@
         }
     }
 
-    if (staleStatus) {
+    if (staleOp) {
         @synchronized (self) {
             if (_connectAttemptActive) {
                 int64_t rev = _pendingRevision > 0 ? _pendingRevision : _lastRevision;
-                return DingoHostSerializeSimpleSnapshot(DingoStateConnecting, 0, 0, 0, nil, rev, YES);
+                return DingoHostSerializeSimpleSnapshotWithContext(
+                    request.requestId, currentEpoch, DingoStateConnecting, 0, 0, 0, nil, nil, rev, YES);
             }
             recordedError = _lastError;
+            recordedKind = _lastErrorKind;
         }
-        return [self idleStatusSnapshotWithRecordedError:recordedError];
+        return [self idleStatusSnapshotWithRecordedError:recordedError
+                                            recordedKind:recordedKind
+                                               requestId:request.requestId
+                                            sessionEpoch:currentEpoch];
     }
 
     if (checkUnexpectedDisconnect) {
         NSString *disconnectErr = [DingoHostTunnelCoordinator lastDisconnectErrorStringForConnection:session];
         if (disconnectErr.length > 0) {
+            // The NE disconnect error is free text: leave `errorKind` to the Rust core.
             @synchronized (self) {
-                if (statusEpoch == _sessionEpoch && !_connectAttemptActive && !_userInitiatedDisconnect) {
+                if (statusOpGen == _operationGeneration && !_connectAttemptActive && !_userInitiatedDisconnect) {
                     _lastError = disconnectErr;
+                    _lastErrorKind = nil;
                     recordedError = disconnectErr;
+                    recordedKind = nil;
                 }
             }
+            DingoHostEmitTrace(YES,
+                               @"host.status",
+                               request.requestId, request.sessionEpoch, currentEpoch, statusOpGen,
+                               nil, DingoStateError, DingoHostTimeoutNone, nil,
+                               @"unexpectedDisconnect", 0, 0);
         }
     }
 
-    return [self idleStatusSnapshotWithRecordedError:recordedError];
+    [self recordState:DingoIdleState(recordedError) request:request source:@"host.status"
+                epoch:currentEpoch opGen:statusOpGen revision:0];
+    return [self idleStatusSnapshotWithRecordedError:recordedError
+                                        recordedKind:recordedKind
+                                           requestId:request.requestId
+                                        sessionEpoch:currentEpoch];
 #endif
 }
 
-- (NSString *)handleConnectLockedWithYAML:(NSString *)yaml
-                                 revision:(int64_t)revision
-                                expiresAt:(int64_t)expiresAt {
-    NSString *extBundleID = [DingoHostTunnelCoordinator tunnelExtensionBundleIdentifier];
-    os_log_info(DingoHostLog(),
-                "connect requested (ext=%{public}@, revision=%lld, yamlBytes=%lu, expiresAt=%lld)",
-                extBundleID, revision, (unsigned long)[yaml lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
-                expiresAt);
+- (NSString *)handleConnectLockedWithRequest:(DingoHostRequest *)request {
+    uint64_t currentEpoch = 0;
+    NSString *stale = [self staleResponseIfSupersededRequest:request
+                                                      source:@"host.connect"
+                                                       epoch:&currentEpoch
+                                         includeStatusFields:NO];
+    if (stale) {
+        return stale;
+    }
 
-    // New connection generation: invalidates any in-flight status observation.
+    // New local connection operation generation: invalidates any in-flight status observation.
+    // Never modifies `_knownSharedSessionEpoch`.
+    uint64_t opGen = 0;
     @synchronized (self) {
         _userInitiatedDisconnect = NO;
         _lastError = nil;
-        _pendingRevision = revision;
-        _sessionEpoch++;
+        _lastErrorKind = nil;
+        _pendingRevision = request.revision;
+        opGen = ++_operationGeneration;
         _connectAttemptActive = NO;
     }
 
+    DingoHostEmitTrace(NO,
+                       @"host.connect",
+                       request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                       nil, DingoStateConnecting, DingoHostTimeoutNone, nil,
+                       @"begin", request.revision, 0);
+
 #if TARGET_OS_SIMULATOR
     NSString *simMsg = @"VPN tunnels are not supported on iOS Simulator. Run on a signed iOS device to connect.";
-    @synchronized (self) { _lastError = simMsg; }
-    return DingoHostSerializeErrorSnapshot(simMsg, NO);
+    @synchronized (self) {
+        _lastError = simMsg;
+        _lastErrorKind = DingoIOSErrorKindUnconfigured;
+    }
+    [self recordState:DingoStateError request:request source:@"host.connect"
+                epoch:currentEpoch opGen:opGen revision:request.revision];
+    return DingoHostSerializeErrorSnapshotWithContext(
+        request.requestId, currentEpoch, simMsg, DingoIOSErrorKindUnconfigured, NO);
 #else
+    NSString *extBundleID = [DingoHostTunnelCoordinator tunnelExtensionBundleIdentifier];
     if (![DingoHostTunnelCoordinator hasEmbeddedTunnelExtension]) {
         NSString *msg = @"Embedded Packet Tunnel extension was not found inside the application bundle.";
-        @synchronized (self) { _lastError = msg; }
-        return DingoHostSerializeErrorSnapshot(msg, NO);
+        @synchronized (self) {
+            _lastError = msg;
+            _lastErrorKind = DingoIOSErrorKindUnconfigured;
+        }
+        [self recordState:DingoStateError request:request source:@"host.connect"
+                    epoch:currentEpoch opGen:opGen revision:request.revision];
+        DingoHostEmitTrace(YES,
+                           @"host.connect",
+                           request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                           nil, DingoStateError, DingoHostTimeoutNone, DingoIOSErrorKindUnconfigured,
+                           @"failed", request.revision, 0);
+        return DingoHostSerializeErrorSnapshotWithContext(
+            request.requestId, currentEpoch, msg, DingoIOSErrorKindUnconfigured, NO);
     }
 
     NSError *loadErr = nil;
@@ -353,31 +811,76 @@
                                                                                    timeout:kManagerLoadTimeoutSec
                                                                                      error:&loadErr];
     if (loadErr) {
-        NSString *msg = DingoHostFormatNEError(loadErr, @"Failed to load VPN configuration");
-        @synchronized (self) { _lastError = msg; }
-        return DingoHostSerializeErrorSnapshot(msg, NO);
+        return [self failureSnapshotForError:loadErr
+                             fallbackMessage:@"Failed to load VPN configuration"
+                                     request:request
+                                      source:@"host.connect"
+                                       epoch:currentEpoch
+                                       opGen:opGen
+                                      record:YES
+                         includeStatusFields:NO];
     }
 
     if (!manager) {
         manager = [[NETunnelProviderManager alloc] init];
     } else if (((NETunnelProviderSession *)manager.connection).status == NEVPNStatusConnected &&
                manager.isEnabled) {
+        NSString *supersededActive = [self staleResponseIfSupersededRequest:request
+                                                                     source:@"host.connect"
+                                                                      epoch:&currentEpoch
+                                                        includeStatusFields:NO];
+        if (supersededActive) {
+            return supersededActive;
+        }
         NETunnelProviderSession *activeSession = (NETunnelProviderSession *)manager.connection;
-        os_log_info(DingoHostLog(), "Tunnel already connected; applying revision %lld via reload", revision);
-        return [self sendReloadToSession:activeSession yaml:yaml revision:revision expiresAt:expiresAt];
+        DingoHostEmitTrace(NO,
+                           @"host.connect",
+                           request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                           nil, DingoStateConnected, DingoHostTimeoutNone, nil,
+                           @"reloadActive", request.revision, 0);
+        return [self sendReloadToSession:activeSession request:request currentEpoch:currentEpoch];
+    }
+
+    // A superseded account/server must never rewrite the shared VPN preferences.
+    NSString *supersededBeforeSave = [self staleResponseIfSupersededRequest:request
+                                                                     source:@"host.connect"
+                                                                      epoch:&currentEpoch
+                                                        includeStatusFields:NO];
+    if (supersededBeforeSave) {
+        return supersededBeforeSave;
     }
 
     NSError *saveErr = nil;
     if (![DingoHostTunnelCoordinator configureAndSaveManager:manager extensionID:extBundleID error:&saveErr]) {
-        NSString *msg = DingoHostFormatNEError(saveErr, @"Failed to save VPN configuration");
-        @synchronized (self) { _lastError = msg; }
-        return DingoHostSerializeErrorSnapshot(msg, NO);
+        return [self failureSnapshotForError:saveErr
+                             fallbackMessage:@"Failed to save VPN configuration"
+                                     request:request
+                                      source:@"host.connect"
+                                       epoch:currentEpoch
+                                       opGen:opGen
+                                      record:YES
+                         includeStatusFields:NO];
+    }
+
+    // The save can block for seconds; re-check before starting the tunnel.
+    NSString *supersededBeforeStart = [self staleResponseIfSupersededRequest:request
+                                                                      source:@"host.connect"
+                                                                       epoch:&currentEpoch
+                                                         includeStatusFields:NO];
+    if (supersededBeforeStart) {
+        return supersededBeforeStart;
     }
 
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
     if (session.status == NEVPNStatusConnected) {
-        os_log_info(DingoHostLog(), "Tunnel became connected; applying revision %lld via reload", revision);
-        return [self sendReloadToSession:session yaml:yaml revision:revision expiresAt:expiresAt];
+        DingoHostEmitTrace(NO,
+                           @"host.connect",
+                           request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                           nil, DingoStateConnected, DingoHostTimeoutNone, nil,
+                           @"reloadActive", request.revision, 0);
+        return [self sendReloadToSession:session
+                                 request:request
+                            currentEpoch:currentEpoch];
     }
 
     if (session.status == NEVPNStatusDisconnecting) {
@@ -385,7 +888,11 @@
     }
 
     NSDictionary<NSString *, NSObject *> *startOptions =
-        [DingoHostTunnelCoordinator startOptionsWithYAML:yaml revision:revision expiresAt:expiresAt];
+        [DingoHostTunnelCoordinator startOptionsWithYAML:request.yaml
+                                                revision:request.revision
+                                               expiresAt:request.expiresAt
+                                               requestId:request.requestId
+                                            sessionEpoch:request.sessionEpoch];
 
     @synchronized (self) {
         _sawActiveSession = YES;
@@ -398,13 +905,20 @@
     NSError *startErr = nil;
     BOOL started = [session startTunnelWithOptions:startOptions andReturnError:&startErr];
     if (!started || startErr) {
-        NSString *msg = DingoHostFormatNEError(startErr, @"Failed to start VPN tunnel");
         @synchronized (self) {
             _connectAttemptActive = NO;
             _sawActiveSession = NO;
-            _lastError = msg;
         }
-        return DingoHostSerializeErrorSnapshot(msg, NO);
+        [self recordState:DingoStateError request:request source:@"host.connect"
+                    epoch:currentEpoch opGen:opGen revision:request.revision];
+        return [self failureSnapshotForError:startErr
+                             fallbackMessage:@"Failed to start VPN tunnel"
+                                     request:request
+                                      source:@"host.connect"
+                                       epoch:currentEpoch
+                                       opGen:opGen
+                                      record:YES
+                         includeStatusFields:NO];
     }
 
     BOOL observedActive = NO;
@@ -416,17 +930,23 @@
         @synchronized (self) {
             _connectAttemptActive = NO;
             _sawActiveSession = YES;
-            _lastRevision = revision;
+            _lastRevision = request.revision;
             _lastError = nil;
+            _lastErrorKind = nil;
         }
+        [self recordState:DingoStateConnected request:request source:@"host.connect"
+                    epoch:currentEpoch opGen:opGen revision:request.revision];
         return [self snapshotFromConnectedSession:session
-                                         revision:revision
-                                        expiresAt:expiresAt
+                                          request:request
+                                     currentEpoch:currentEpoch
                               includeStatusFields:NO];
     }
 
     if (outcome == DingoConnectObservationActive) {
-        return DingoHostSerializeSimpleSnapshot(DingoStateConnecting, 0, 0, 0, nil, revision, NO);
+        [self recordState:DingoStateConnecting request:request source:@"host.connect"
+                    epoch:currentEpoch opGen:opGen revision:request.revision];
+        return DingoHostSerializeSimpleSnapshotWithContext(
+            request.requestId, currentEpoch, DingoStateConnecting, 0, 0, 0, nil, nil, request.revision, NO);
     }
 
     BOOL timedOutBeforeActivation = outcome == DingoConnectObservationWaiting && !observedActive;
@@ -438,35 +958,68 @@
         : (!timedOutBeforeActivation
             ? @"VPN tunnel failed to start. Check VPN permissions and network connectivity."
             : @"VPN tunnel did not start before the connection timeout. Check VPN permissions and network connectivity.");
+    // Free-text start failures are classified by the Rust core (no `errorKind` sent).
+    NSString *errKind = timedOutBeforeActivation ? DingoIOSErrorKindNetwork : nil;
     @synchronized (self) {
         _connectAttemptActive = NO;
         _sawActiveSession = NO;
         _lastError = msg;
+        _lastErrorKind = errKind;
     }
-    return DingoHostSerializeErrorSnapshot(msg, NO);
+    [self recordState:DingoStateError request:request source:@"host.connect"
+                epoch:currentEpoch opGen:opGen revision:request.revision];
+    DingoHostEmitTrace(YES,
+                       @"host.connect",
+                       request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                       nil, DingoStateError,
+                       timedOutBeforeActivation ? DingoHostTimeoutTunnelStart : DingoHostTimeoutNone, errKind,
+                       timedOutBeforeActivation ? @"timeout" : @"failed", request.revision, 0);
+    return DingoHostSerializeErrorSnapshotWithContext(
+        request.requestId, currentEpoch, msg, errKind, NO);
 #endif
 }
 
-- (NSString *)handleDisconnectLocked {
-    os_log_info(DingoHostLog(), "disconnect requested");
+- (NSString *)handleDisconnectLockedWithRequest:(DingoHostRequest *)request {
+    uint64_t currentEpoch = 0;
+    NSString *stale = [self staleResponseIfSupersededRequest:request
+                                                      source:@"host.disconnect"
+                                                       epoch:&currentEpoch
+                                         includeStatusFields:NO];
+    if (stale) {
+        return stale;
+    }
 
+    uint64_t opGen = 0;
     @synchronized (self) {
         _userInitiatedDisconnect = YES;
-        _sessionEpoch++;
+        opGen = ++_operationGeneration;
         _connectAttemptActive = NO;
         _sawActiveSession = NO;
         _lastError = nil;
+        _lastErrorKind = nil;
         _pendingRevision = 0;
     }
 
+    DingoHostEmitTrace(NO,
+                       @"host.disconnect",
+                       request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                       nil, DingoStateDisconnecting, DingoHostTimeoutNone, nil,
+                       @"begin", 0, 0);
+
 #if TARGET_OS_SIMULATOR
     [self clearObservedCounters];
-    return DingoHostSerializeSimpleSnapshot(DingoStateDisconnected, 0, 0, 0, nil, 0, NO);
+    [self recordState:DingoStateDisconnected request:request source:@"host.disconnect"
+                epoch:currentEpoch opGen:opGen revision:0];
+    return DingoHostSerializeSimpleSnapshotWithContext(
+        request.requestId, currentEpoch, DingoStateDisconnected, 0, 0, 0, nil, nil, 0, NO);
 #else
     NSString *extBundleID = [DingoHostTunnelCoordinator tunnelExtensionBundleIdentifier];
     if (![DingoHostTunnelCoordinator hasEmbeddedTunnelExtension]) {
         [self clearObservedCounters];
-        return DingoHostSerializeSimpleSnapshot(DingoStateDisconnected, 0, 0, 0, nil, 0, NO);
+        [self recordState:DingoStateDisconnected request:request source:@"host.disconnect"
+                    epoch:currentEpoch opGen:opGen revision:0];
+        return DingoHostSerializeSimpleSnapshotWithContext(
+            request.requestId, currentEpoch, DingoStateDisconnected, 0, 0, 0, nil, nil, 0, NO);
     }
 
     NSError *loadErr = nil;
@@ -474,11 +1027,21 @@
                                                                                    timeout:kManagerLoadTimeoutSec
                                                                                      error:&loadErr];
     if (loadErr) {
-        NSString *msg = DingoHostFormatNEError(loadErr, @"Failed to load VPN configuration for disconnect");
-        return DingoHostSerializeErrorSnapshot(msg, NO);
+        return [self failureSnapshotForError:loadErr
+                             fallbackMessage:@"Failed to load VPN configuration for disconnect"
+                                     request:request
+                                      source:@"host.disconnect"
+                                       epoch:currentEpoch
+                                       opGen:opGen
+                                      record:NO
+                         includeStatusFields:NO];
     }
     if (!manager) {
-        return DingoHostSerializeSimpleSnapshot(DingoStateDisconnected, 0, 0, 0, nil, 0, NO);
+        [self clearObservedCounters];
+        [self recordState:DingoStateDisconnected request:request source:@"host.disconnect"
+                    epoch:currentEpoch opGen:opGen revision:0];
+        return DingoHostSerializeSimpleSnapshotWithContext(
+            request.requestId, currentEpoch, DingoStateDisconnected, 0, 0, 0, nil, nil, 0, NO);
     }
 
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
@@ -490,8 +1053,18 @@
     NEVPNStatus st = session.status;
     if (st == NEVPNStatusDisconnected || st == NEVPNStatusInvalid) {
         [self clearObservedCounters];
-        return DingoHostSerializeSimpleSnapshot(DingoStateDisconnected, 0, 0, 0, nil, 0, NO);
+        [self recordState:DingoStateDisconnected request:request source:@"host.disconnect"
+                    epoch:currentEpoch opGen:opGen revision:0];
+        return DingoHostSerializeSimpleSnapshotWithContext(
+            request.requestId, currentEpoch, DingoStateDisconnected, 0, 0, 0, nil, nil, 0, NO);
     }
+
+    NSString *stateStr = DingoHostStateStringForVPNStatus(st);
+    DingoHostEmitTrace(YES,
+                       @"host.disconnect",
+                       request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                       nil, stateStr, DingoHostTimeoutTunnelStop, DingoIOSErrorKindNetwork,
+                       @"timeout", 0, 0);
 
     int64_t up = 0, down = 0, connAt = 0, rev = 0;
     @synchronized (self) {
@@ -500,27 +1073,52 @@
         connAt = _lastConnectedAtMs;
         rev = _lastRevision;
     }
-    return DingoHostSerializeSimpleSnapshot(DingoHostStateStringForVPNStatus(st), up, down, connAt, nil, rev, NO);
+    return DingoHostSerializeSimpleSnapshotWithContext(
+        request.requestId, currentEpoch, stateStr, up, down, connAt, nil, nil, rev, NO);
 #endif
 }
 
-- (NSString *)handleReloadLockedWithYAML:(NSString *)yaml
-                                revision:(int64_t)revision
-                               expiresAt:(int64_t)expiresAt {
-    NSString *extBundleID = [DingoHostTunnelCoordinator tunnelExtensionBundleIdentifier];
-    os_log_info(DingoHostLog(),
-                "reload requested (ext=%{public}@, revision=%lld, yamlBytes=%lu, expiresAt=%lld)",
-                extBundleID, revision, (unsigned long)[yaml lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
-                expiresAt);
+- (NSString *)handleReloadLockedWithRequest:(DingoHostRequest *)request {
+    uint64_t currentEpoch = 0;
+    NSString *stale = [self staleResponseIfSupersededRequest:request
+                                                      source:@"host.reload"
+                                                       epoch:&currentEpoch
+                                         includeStatusFields:NO];
+    if (stale) {
+        return stale;
+    }
+
+    uint64_t opGen = [self currentOperationGeneration];
+    DingoHostEmitTrace(NO,
+                       @"host.reload",
+                       request.requestId, request.sessionEpoch, currentEpoch, opGen,
+                       nil, DingoStateConnected, DingoHostTimeoutNone, nil,
+                       @"begin", request.revision, 0);
 
 #if TARGET_OS_SIMULATOR
-    return DingoHostSerializeSimpleSnapshot(DingoStateDisconnected, 0, 0, 0,
-                                            @"Cannot reload: VPN tunnel is not connected.", 0, NO);
+    return DingoHostSerializeSimpleSnapshotWithContext(request.requestId,
+                                                       currentEpoch,
+                                                       DingoStateDisconnected,
+                                                       0,
+                                                       0,
+                                                       0,
+                                                       @"Cannot reload: VPN tunnel is not connected.",
+                                                       DingoIOSErrorKindEngine,
+                                                       0,
+                                                       NO);
 #else
+    NSString *extBundleID = [DingoHostTunnelCoordinator tunnelExtensionBundleIdentifier];
     if (![DingoHostTunnelCoordinator hasEmbeddedTunnelExtension]) {
-        return DingoHostSerializeSimpleSnapshot(DingoStateDisconnected, 0, 0, 0,
-                                                @"Cannot reload: VPN tunnel is not configured or connected.",
-                                                0, NO);
+        return DingoHostSerializeSimpleSnapshotWithContext(request.requestId,
+                                                           currentEpoch,
+                                                           DingoStateDisconnected,
+                                                           0,
+                                                           0,
+                                                           0,
+                                                           @"Cannot reload: VPN tunnel is not configured or connected.",
+                                                           DingoIOSErrorKindUnconfigured,
+                                                           0,
+                                                           NO);
     }
 
     NSError *loadErr = nil;
@@ -528,81 +1126,79 @@
                                                                                    timeout:kManagerLoadTimeoutSec
                                                                                      error:&loadErr];
     if (loadErr) {
-        NSString *msg = DingoHostFormatNEError(loadErr, @"Failed to load VPN configuration for reload");
-        return DingoHostSerializeErrorSnapshot(msg, NO);
+        return [self failureSnapshotForError:loadErr
+                             fallbackMessage:@"Failed to load VPN configuration for reload"
+                                     request:request
+                                      source:@"host.reload"
+                                       epoch:currentEpoch
+                                       opGen:opGen
+                                      record:NO
+                         includeStatusFields:NO];
     }
     if (!manager) {
-        return DingoHostSerializeSimpleSnapshot(DingoStateDisconnected, 0, 0, 0,
-                                                @"Cannot reload: VPN tunnel is not configured or connected.",
-                                                0, NO);
+        return DingoHostSerializeSimpleSnapshotWithContext(request.requestId,
+                                                           currentEpoch,
+                                                           DingoStateDisconnected,
+                                                           0,
+                                                           0,
+                                                           0,
+                                                           @"Cannot reload: VPN tunnel is not configured or connected.",
+                                                           DingoIOSErrorKindUnconfigured,
+                                                           0,
+                                                           NO);
     }
 
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
     if (session.status != NEVPNStatusConnected) {
         NSString *st = DingoHostStateStringForVPNStatus(session.status);
-        return DingoHostSerializeSimpleSnapshot(st, 0, 0, 0,
-                                                @"Cannot reload: VPN tunnel is not connected.",
-                                                0, NO);
+        return DingoHostSerializeSimpleSnapshotWithContext(request.requestId,
+                                                           currentEpoch,
+                                                           st,
+                                                           0,
+                                                           0,
+                                                           0,
+                                                           @"Cannot reload: VPN tunnel is not connected.",
+                                                           DingoIOSErrorKindEngine,
+                                                           0,
+                                                           NO);
     }
 
-    return [self sendReloadToSession:session yaml:yaml revision:revision expiresAt:expiresAt];
+    NSString *supersededReload = [self staleResponseIfSupersededRequest:request
+                                                                 source:@"host.reload"
+                                                                  epoch:&currentEpoch
+                                                    includeStatusFields:NO];
+    if (supersededReload) {
+        return supersededReload;
+    }
+
+    return [self sendReloadToSession:session request:request currentEpoch:currentEpoch];
 #endif
 }
 
+#if !TARGET_OS_SIMULATOR
 - (NSString *)sendReloadToSession:(NETunnelProviderSession *)session
-                             yaml:(NSString *)yaml
-                         revision:(int64_t)revision
-                        expiresAt:(int64_t)expiresAt {
-    NSDictionary *cmd = [DingoHostProviderIPC reloadCommandWithYAML:yaml
-                                                           revision:revision
-                                                          expiresAt:expiresAt];
+                          request:(DingoHostRequest *)request
+                     currentEpoch:(uint64_t)currentEpoch {
+    NSDictionary *cmd = [DingoHostProviderIPC reloadCommandWithYAML:request.yaml
+                                                           revision:request.revision
+                                                          expiresAt:request.expiresAt
+                                                          requestId:request.requestId
+                                                       sessionEpoch:request.sessionEpoch];
 
     NSError *ipcErr = nil;
     NSDictionary *replyDict = [DingoHostProviderIPC sendJSON:cmd
                                                    toSession:session
                                                      timeout:kProviderReloadTimeoutSec
                                                        error:&ipcErr];
-    if (!replyDict) {
-        NSString *msg = DingoHostFormatNEError(ipcErr, @"Reload IPC failed");
-        if (session.status == NEVPNStatusConnected) {
-            int64_t up = 0, down = 0, connAt = 0, rev = 0;
-            @synchronized (self) {
-                up = _lastUploaded;
-                down = _lastDownloaded;
-                connAt = _lastConnectedAtMs > 0 ? _lastConnectedAtMs : DingoHostUnixMsFromDate(session.connectedDate);
-                rev = _lastRevision;
-            }
-            return DingoHostSerializeSimpleSnapshot(DingoStateConnected, up, down, connAt, msg, rev, NO);
-        }
-        @synchronized (self) { _lastError = msg; }
-        return DingoHostSerializeErrorSnapshot(msg, NO);
-    }
 
-    DingoHostProviderReply *reply =
-        [DingoHostProviderReply reloadReplyFromDictionary:replyDict
-                                    fallbackConnectedAtMs:DingoHostUnixMsFromDate(session.connectedDate)];
-
-    @synchronized (self) {
-        _lastUploaded = reply.uploaded;
-        _lastDownloaded = reply.downloaded;
-        _lastConnectedAtMs = reply.connectedAtMs;
-        if (reply.revision > 0) {
-            _lastRevision = reply.revision;
-        }
-        if (reply.ok) {
-            _lastError = nil;
-        } else if (![reply.state isEqualToString:DingoStateConnected]) {
-            _lastError = reply.errorMessage;
-        }
-    }
-
-    return DingoHostSerializeSimpleSnapshot(reply.state,
-                                            reply.uploaded,
-                                            reply.downloaded,
-                                            reply.connectedAtMs,
-                                            reply.ok ? nil : reply.errorMessage,
-                                            reply.revision,
-                                            NO);
+    return [self applyReloadProviderReply:replyDict
+                                 ipcError:ipcErr
+                         sessionConnected:(session.status == NEVPNStatusConnected)
+                    fallbackConnectedAtMs:DingoHostUnixMsFromDate(session.connectedDate)
+                                  request:request
+                            sentRequestId:request.requestId
+                             currentEpoch:currentEpoch];
 }
+#endif
 
 @end

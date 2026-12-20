@@ -6,12 +6,18 @@
 
 + (NSDictionary *)statusCommandWithRevision:(int64_t)revision
                                   expiresAt:(int64_t)expiresAt
-                        includeStatusFields:(BOOL)includeStatusFields {
+                        includeStatusFields:(BOOL)includeStatusFields
+                                  requestId:(uint64_t)requestId
+                               sessionEpoch:(uint64_t)sessionEpoch {
     NSMutableDictionary *cmd = [@{
         DingoIPCCommandKey: DingoIPCCommandStatus,
         DingoIPCFieldDiagnostics: @NO,
         DingoIPCFieldCollect: @(includeStatusFields),
+        DingoIOSIPCFieldSessionEpoch: @(sessionEpoch),
     } mutableCopy];
+    if (requestId > 0) {
+        cmd[DingoIOSIPCFieldRequestID] = @(requestId);
+    }
     if (expiresAt > 0) {
         cmd[DingoIPCFieldExpiresAt] = @(expiresAt);
         if (revision > 0) {
@@ -23,13 +29,19 @@
 
 + (NSDictionary *)reloadCommandWithYAML:(NSString *)yaml
                                revision:(int64_t)revision
-                              expiresAt:(int64_t)expiresAt {
+                              expiresAt:(int64_t)expiresAt
+                              requestId:(uint64_t)requestId
+                           sessionEpoch:(uint64_t)sessionEpoch {
     NSMutableDictionary *cmd = [@{
         DingoIPCCommandKey: DingoIPCCommandReload,
         DingoIPCFieldYAML: yaml,
         DingoIPCFieldRevision: @(revision),
         DingoIPCFieldDiagnostics: @NO,
+        DingoIOSIPCFieldSessionEpoch: @(sessionEpoch),
     } mutableCopy];
+    if (requestId > 0) {
+        cmd[DingoIOSIPCFieldRequestID] = @(requestId);
+    }
     if (expiresAt > 0) {
         cmd[DingoIPCFieldExpiresAt] = @(expiresAt);
     }

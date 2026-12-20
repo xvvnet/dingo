@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <stdint.h>
 
 #import "DingoHostInternal.h"
 
@@ -18,6 +19,11 @@ typedef NS_ENUM(NSUInteger, DingoHostAction) {
 DINGO_HOST_INTERNAL
 @interface DingoHostRequest : NSObject
 @property (nonatomic, readonly) DingoHostAction action;
+/// Correlation ID from Rust (0 when omitted by legacy callers).
+@property (nonatomic, readonly) uint64_t requestId;
+/// Shared persistent auth session epoch from Rust (0 = unknown/omitted).
+/// Strictly distinct from DingoHostController's local operation generation.
+@property (nonatomic, readonly) uint64_t sessionEpoch;
 /// connect/reload only.
 @property (nonatomic, readonly, copy, nullable) NSString *yaml;
 /// connect/reload: positive. status: optional (0 when absent).

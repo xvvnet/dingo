@@ -14,8 +14,48 @@ BOOL DingoHostExtractNonNegativeInt64(id _Nullable obj, int64_t *_Nullable outVa
     if (![obj isKindOfClass:[NSNumber class]] || DingoHostIsJSONBoolean(obj)) {
         return NO;
     }
-    int64_t val = [(NSNumber *)obj longLongValue];
+    NSNumber *num = (NSNumber *)obj;
+    const char *type = num.objCType;
+    if (!type || type[0] == '\0') {
+        return NO;
+    }
+    if (type[0] == 'f' || type[0] == 'd') {
+        double d = num.doubleValue;
+        if (!isfinite(d) || d < 0.0 || floor(d) != d || d >= 9223372036854775808.0) {
+            return NO;
+        }
+        if (outValue) {
+            *outValue = (int64_t)d;
+        }
+        return YES;
+    }
+    int64_t val = num.longLongValue;
     if (val < 0) {
+        return NO;
+    }
+    if (outValue) {
+        *outValue = val;
+    }
+    return YES;
+}
+
+BOOL DingoHostExtractUnsignedInt64(id _Nullable obj, uint64_t *_Nullable outValue) {
+    return DingoIOSExtractUnsignedInt64(obj, outValue);
+}
+
+BOOL DingoHostExtractOptionalUnsignedInt64(id _Nullable obj, uint64_t *_Nullable outValue) {
+    return DingoIOSExtractOptionalUnsignedInt64(obj, outValue);
+}
+
+BOOL DingoHostExtractOptionalPositiveUnsignedInt64(id _Nullable obj, uint64_t *_Nullable outValue) {
+    if (!obj || obj == [NSNull null]) {
+        if (outValue) {
+            *outValue = 0;
+        }
+        return YES;
+    }
+    uint64_t val = 0;
+    if (!DingoHostExtractUnsignedInt64(obj, &val) || val == 0) {
         return NO;
     }
     if (outValue) {
@@ -121,16 +161,19 @@ NSArray<NSDictionary<NSString *, id> *> *DingoHostFilterBoundedFlowRows(id _Null
     return filtered;
 }
 
-NSString *DingoHostSerializeStatusSnapshot(NSString *_Nullable state,
-                                           int64_t uploaded,
-                                           int64_t downloaded,
-                                           int64_t connectedAtMs,
-                                           NSString *_Nullable errorMsg,
-                                           int64_t revision,
-                                           BOOL includeStatusFields,
-                                           int64_t activeTcp,
-                                           NSArray *_Nullable flows,
-                                           BOOL partial) {
+NSString *DingoHostSerializeStatusSnapshotWithContext(uint64_t requestId,
+                                                      uint64_t sessionEpoch,
+                                                      NSString *_Nullable state,
+                                                      int64_t uploaded,
+                                                      int64_t downloaded,
+                                                      int64_t connectedAtMs,
+                                                      NSString *_Nullable errorMsg,
+                                                      NSString *_Nullable errorKind,
+                                                      int64_t revision,
+                                                      BOOL includeStatusFields,
+                                                      int64_t activeTcp,
+                                                      NSArray *_Nullable flows,
+                                                      BOOL partial) {
     NSString *safeState = state ?: DingoStateDisconnected;
     if (![safeState isEqualToString:DingoStateDisconnected] &&
         ![safeState isEqualToString:DingoStateConnecting] &&
@@ -140,12 +183,19 @@ NSString *DingoHostSerializeStatusSnapshot(NSString *_Nullable state,
         safeState = DingoStateError;
     }
 
+    // Only kinds the bridge knows structurally are reported; the Rust core
+    // classifies free-text errors when `errorKind` is absent.
+    NSString *resolvedErrorKind = DingoIOSNormalizeErrorKind(errorKind);
+
     NSMutableDictionary *dict = [@{
+        DingoIOSIPCFieldRequestID: @(requestId),
+        DingoIOSIPCFieldSessionEpoch: @(sessionEpoch),
         DingoIPCFieldState: safeState,
         DingoIPCFieldUploaded: @(uploaded >= 0 ? uploaded : 0),
         DingoIPCFieldDownloaded: @(downloaded >= 0 ? downloaded : 0),
         DingoIPCFieldConnectedAt: connectedAtMs > 0 ? @(connectedAtMs) : [NSNull null],
         DingoIPCFieldError: errorMsg.length > 0 ? errorMsg : [NSNull null],
+        DingoIOSIPCFieldErrorKind: resolvedErrorKind ?: [NSNull null],
         DingoIPCFieldRevision: @(revision >= 0 ? revision : 0),
     } mutableCopy];
     if (includeStatusFields) {
@@ -157,22 +207,53 @@ NSString *DingoHostSerializeStatusSnapshot(NSString *_Nullable state,
         dict[DingoIPCFieldPartial] = @(partial);
     }
     NSString *fallback = includeStatusFields
-        ? @"{\"state\":\"error\",\"uploaded\":0,\"downloaded\":0,\"connectedAt\":null,\"error\":\"JSON serialization failed\",\"revision\":0,\"connections\":[],\"activeTcp\":0,\"flows\":[],\"partial\":false}"
-        : @"{\"state\":\"error\",\"uploaded\":0,\"downloaded\":0,\"connectedAt\":null,\"error\":\"JSON serialization failed\",\"revision\":0}";
+        ? [NSString stringWithFormat:
+           @"{\"requestId\":%llu,\"sessionEpoch\":%llu,\"state\":\"error\",\"uploaded\":0,\"downloaded\":0,\"connectedAt\":null,\"error\":\"JSON serialization failed\",\"errorKind\":\"internal\",\"revision\":0,\"connections\":[],\"activeTcp\":0,\"flows\":[],\"partial\":false}",
+           (unsigned long long)requestId, (unsigned long long)sessionEpoch]
+        : [NSString stringWithFormat:
+           @"{\"requestId\":%llu,\"sessionEpoch\":%llu,\"state\":\"error\",\"uploaded\":0,\"downloaded\":0,\"connectedAt\":null,\"error\":\"JSON serialization failed\",\"errorKind\":\"internal\",\"revision\":0}",
+           (unsigned long long)requestId, (unsigned long long)sessionEpoch];
     return DingoHostSerializeJSONDictionary(dict, fallback);
 }
 
-NSString *DingoHostSerializeSimpleSnapshot(NSString *state,
-                                           int64_t uploaded,
-                                           int64_t downloaded,
-                                           int64_t connectedAtMs,
-                                           NSString *_Nullable errorMsg,
-                                           int64_t revision,
-                                           BOOL includeStatusFields) {
-    return DingoHostSerializeStatusSnapshot(state, uploaded, downloaded, connectedAtMs, errorMsg, revision,
-                                            includeStatusFields, 0, includeStatusFields ? @[] : nil, NO);
+NSString *DingoHostSerializeSimpleSnapshotWithContext(uint64_t requestId,
+                                                      uint64_t sessionEpoch,
+                                                      NSString *state,
+                                                      int64_t uploaded,
+                                                      int64_t downloaded,
+                                                      int64_t connectedAtMs,
+                                                      NSString *_Nullable errorMsg,
+                                                      NSString *_Nullable errorKind,
+                                                      int64_t revision,
+                                                      BOOL includeStatusFields) {
+    return DingoHostSerializeStatusSnapshotWithContext(requestId,
+                                                       sessionEpoch,
+                                                       state,
+                                                       uploaded,
+                                                       downloaded,
+                                                       connectedAtMs,
+                                                       errorMsg,
+                                                       errorKind,
+                                                       revision,
+                                                       includeStatusFields,
+                                                       0,
+                                                       includeStatusFields ? @[] : nil,
+                                                       NO);
 }
 
-NSString *DingoHostSerializeErrorSnapshot(NSString *message, BOOL includeStatusFields) {
-    return DingoHostSerializeSimpleSnapshot(DingoStateError, 0, 0, 0, message, 0, includeStatusFields);
+NSString *DingoHostSerializeErrorSnapshotWithContext(uint64_t requestId,
+                                                     uint64_t sessionEpoch,
+                                                     NSString *message,
+                                                     NSString *_Nullable errorKind,
+                                                     BOOL includeStatusFields) {
+    return DingoHostSerializeSimpleSnapshotWithContext(requestId,
+                                                       sessionEpoch,
+                                                       DingoStateError,
+                                                       0,
+                                                       0,
+                                                       0,
+                                                       message,
+                                                       errorKind,
+                                                       0,
+                                                       includeStatusFields);
 }

@@ -2,6 +2,7 @@
 
 #import "DingoHostAsyncBox.h"
 #import "DingoHostLog.h"
+#import "DingoSharedKeychain.h"
 
 NSString *DingoHostFormatNEError(NSError *_Nullable error, NSString *context) {
     if (!error) {
@@ -81,6 +82,18 @@ NSString *DingoHostStateStringForVPNStatus(NEVPNStatus status) {
         }
     }
     return NO;
+}
+
++ (nullable NSString *)appGroupDirectory {
+    // Same resolver Rust uses through the C ABI, so the App reads the very
+    // `runtime/` directory the core publishes `session-epoch.json` into.
+    char *raw = dingo_ios_app_group_dir();
+    if (!raw) {
+        return nil;
+    }
+    NSString *path = [NSString stringWithUTF8String:raw];
+    dingo_host_free(raw);
+    return path.length > 0 ? path : nil;
 }
 
 #pragma mark - Manager discovery / configuration
@@ -205,12 +218,25 @@ NSString *DingoHostStateStringForVPNStatus(NEVPNStatus status) {
 #pragma mark - Session waits
 
 + (nullable NSString *)lastDisconnectErrorStringForConnection:(NEVPNConnection *)connection {
-    if (@available(iOS 16.0, *)) {
+    if (@available(iOS 16.0, macOS 13.0, *)) {
         DingoHostAsyncBox *box = [[DingoHostAsyncBox alloc] init];
         [connection fetchLastDisconnectErrorWithCompletionHandler:^(NSError *_Nullable error) {
             [box completeWithValue:error error:nil];
         }];
         if (![box waitWithTimeout:kDisconnectErrorTimeoutSec]) {
+            DingoHostEmitTrace(YES,
+                               @"host.disconnectError",
+                               0,
+                               0,
+                               0,
+                               0,
+                               nil,
+                               nil,
+                               DingoHostTimeoutDisconnectError,
+                               DingoIOSErrorKindNetwork,
+                               @"timeout",
+                               0,
+                               0);
             return nil;
         }
         NSError *err = [box.value isKindOfClass:[NSError class]] ? (NSError *)box.value : nil;
@@ -353,12 +379,18 @@ NSString *DingoHostStateStringForVPNStatus(NEVPNStatus status) {
 
 + (NSDictionary<NSString *, NSObject *> *)startOptionsWithYAML:(NSString *)yaml
                                                       revision:(int64_t)revision
-                                                     expiresAt:(int64_t)expiresAt {
+                                                     expiresAt:(int64_t)expiresAt
+                                                     requestId:(uint64_t)requestId
+                                                  sessionEpoch:(uint64_t)sessionEpoch {
     NSMutableDictionary<NSString *, NSObject *> *startOptions = [@{
         DingoTunnelOptionYAMLKey: yaml,
         DingoTunnelOptionRevisionKey: @(revision),
         DingoTunnelOptionDiagnosticsKey: @NO,
+        DingoIOSTunnelOptionSessionEpochKey: @(sessionEpoch),
     } mutableCopy];
+    if (requestId > 0) {
+        startOptions[DingoIOSTunnelOptionRequestIDKey] = @(requestId);
+    }
     if (expiresAt > 0) {
         startOptions[DingoTunnelOptionExpiresAtKey] = @(expiresAt);
     }

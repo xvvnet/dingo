@@ -9,7 +9,7 @@
 #import <time.h>
 #import <unistd.h>
 
-#import "../../../apple/DingoIPC.h"
+#import "../../Shared/DingoIOSIPC.h"
 #import "../../../apple/Tunnel/DingoEngineFFI.h"
 #import "../../../apple/Tunnel/DingoPacketWriter.h"
 #import "../../../apple/Tunnel/DingoTunnelEngine.h"
@@ -268,8 +268,11 @@ struct DingoTunnelControl {
 
 static struct DingoTunnelControl *gLastControl = NULL;
 static int gCtrlCreateCalls = 0;
+static BOOL gCtrlCreateFails = NO;
 static int gCtrlPrepareCalls = 0;
 static int gCtrlStartCalls = 0;
+static int32_t gCtrlStartRC = 0;
+static void (^gCtrlStartHook)(void);
 static uint64_t gCtrlStartRev = 0;
 static uint64_t gCtrlStartExp = 0;
 static _Atomic int gCtrlWakeCalls = 0;
@@ -297,8 +300,11 @@ static BOOL gDestroyedWhileSyncActive = NO;
 static void ResetMockControlFFI(void) {
     gLastControl = NULL;
     gCtrlCreateCalls = 0;
+    gCtrlCreateFails = NO;
     gCtrlPrepareCalls = 0;
     gCtrlStartCalls = 0;
+    gCtrlStartRC = 0;
+    gCtrlStartHook = nil;
     gCtrlStartRev = 0;
     gCtrlStartExp = 0;
     gCtrlWakeCalls = 0;
@@ -326,7 +332,7 @@ DingoTunnelControl *dingo_tunnel_control_create(
     const DingoTunnelControlConfig *config,
     const DingoTunnelControlCallbacks *callbacks) {
     gCtrlCreateCalls++;
-    if (!config || !callbacks || !config->app_group_dir) {
+    if (gCtrlCreateFails || !config || !callbacks || !config->app_group_dir) {
         return NULL;
     }
     struct DingoTunnelControl *ctrl = calloc(1, sizeof(*ctrl));
@@ -384,7 +390,10 @@ int32_t dingo_tunnel_control_start(
     gCtrlStartCalls++;
     gCtrlStartRev = active_revision;
     gCtrlStartExp = active_expires_at_secs;
-    return 0;
+    if (gCtrlStartHook) {
+        gCtrlStartHook();
+    }
+    return gCtrlStartRC;
 }
 
 void dingo_tunnel_control_notify_wake(DingoTunnelControl *handle) {
@@ -632,6 +641,7 @@ static void TestMobilePacketBurstsAndBackpressure(void) {
 @end
 
 @interface DingoPacketTunnelProvider (TestingHooks)
++ (void)setTraceObserver:(nullable void (^)(NSString *line, BOOL isError))observer;
 - (nullable NSString *)engineHomeDirectory;
 - (nullable NSString *)appGroupDirectory;
 - (NSString *)canonicalAppBundleIdentifier;
@@ -1203,6 +1213,340 @@ static void TestValidateReloadRollbackAndConcurrentSyncStop(void) {
     [[NSFileManager defaultManager] removeItemAtPath:base error:nil];
 }
 
+static void WriteSharedSessionEpochFile(NSString *groupDir, uint64_t epoch) {
+    NSString *runtimeDir = [groupDir stringByAppendingPathComponent:@"runtime"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:runtimeDir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    NSString *path = [runtimeDir stringByAppendingPathComponent:@"session-epoch.json"];
+    NSString *json = [NSString stringWithFormat:
+        @"{\"version\":1,\"epoch\":%llu,\"scopeFingerprint\":\"scope-test\",\"account\":\"alice@private.example\",\"signedIn\":true,\"revoked\":false,\"updatedAtMs\":1000}",
+        (unsigned long long)epoch];
+    [json writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static void TestContractCorrelationStaleGuardAndRedactedTrace(void) {
+    InstallNEProviderTestInitBypass();
+    ResetMockEngineFFI();
+    ResetMockControlFFI();
+
+    NSMutableArray<NSString *> *traceLines = [NSMutableArray array];
+    [DingoPacketTunnelProvider setTraceObserver:^(NSString *line, BOOL isError) {
+        (void)isError;
+        @synchronized (traceLines) {
+            [traceLines addObject:line];
+        }
+    }];
+
+    NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"dingo-ios-test6-%u", arc4random()]];
+    NSString *homeDir = [base stringByAppendingPathComponent:@"home"];
+    NSString *groupDir = [base stringByAppendingPathComponent:@"group"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:groupDir withIntermediateDirectories:YES attributes:nil error:nil];
+    WriteSharedSessionEpochFile(groupDir, 7);
+
+    TestIOSPacketTunnelProvider *provider = [[TestIOSPacketTunnelProvider alloc] initWithHomeDir:homeDir groupDir:groupDir];
+    provider.mockServerURL = @"https://secret.example.invalid/token=TOPSECRET";
+    provider.mockServerKey = @"SECRET_SERVER_KEY_BASE64";
+    provider.mockDefaultPath = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"wifi-1"];
+
+    int64_t futureExp = (int64_t)time(NULL) + 3600;
+    NSString *yamlV1 = @"proxies:\n  - name: secret-node-v1\n    type: direct\nrules:\n  - MATCH,secret-node-v1\n";
+
+    // 1. Inline start with matching requestId & sessionEpoch=7 succeeds.
+    NSError *startErr = StartProviderSync(provider, @{
+        DingoTunnelOptionYAMLKey: yamlV1,
+        DingoTunnelOptionRevisionKey: @5,
+        DingoTunnelOptionExpiresAtKey: @(futureExp),
+        DingoIOSTunnelOptionRequestIDKey: @50,
+        DingoIOSTunnelOptionSessionEpochKey: @7,
+    });
+    CHECK(startErr == nil, "start with matching epoch=7 succeeded");
+
+    // get_stats populates shared session_epoch=7.
+    DingoTunnelEngineStats stats;
+    memset(&stats, 0, sizeof(stats));
+    CHECK(gLastControl->callbacks.get_stats(gLastControl->callbacks.ctx, &stats) &&
+          stats.session_epoch == 7,
+          "get_stats reports shared session_epoch=7 (got=%llu)",
+          (unsigned long long)stats.session_epoch);
+
+    // Matching status IPC returns requestId=51, sessionEpoch=7, errorKind=null, and local flows.
+    NSDictionary *statusOK = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIPCFieldCollect: @YES,
+        DingoIOSIPCFieldRequestID: @51,
+        DingoIOSIPCFieldSessionEpoch: @7,
+    });
+    CHECK([statusOK[DingoIPCFieldOK] boolValue] &&
+          [statusOK[DingoIOSIPCFieldRequestID] unsignedLongLongValue] == 51 &&
+          [statusOK[DingoIOSIPCFieldSessionEpoch] unsignedLongLongValue] == 7 &&
+          statusOK[DingoIOSIPCFieldErrorKind] == [NSNull null] &&
+          [(NSArray *)statusOK[DingoIPCFieldFlows] count] == 1 &&
+          [(NSArray *)statusOK[DingoIPCFieldConnections] count] == 0,
+          "matching status preserves requestId, sessionEpoch, errorKind=null, and local flows");
+
+    // Steady-state unchanged status poll produces zero extra trace lines (low noise).
+    NSUInteger traceBeforeSteady = traceLines.count;
+    NSDictionary *statusSteady = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIPCFieldCollect: @NO,
+        DingoIOSIPCFieldRequestID: @52,
+        DingoIOSIPCFieldSessionEpoch: @7,
+    });
+    CHECK([statusSteady[DingoIPCFieldOK] boolValue] && traceLines.count == traceBeforeSteady,
+          "steady-state status poll is low-noise (before=%lu after=%lu)",
+          (unsigned long)traceBeforeSteady, (unsigned long)traceLines.count);
+
+    // 2. Advance shared persistent session-epoch.json to epoch=8.
+    WriteSharedSessionEpochFile(groupDir, 8);
+    int reloadsBefore = gEngineReloads;
+    int startsBefore = gEngineStarts;
+    int stopsBefore = gEngineStops;
+    int flowsBefore = gFlowsRecentCalls;
+    int syncsBefore = gCtrlSyncCalls;
+
+    // Stale reload (epoch=7) MUST be rejected BEFORE applying YAML or disturbing connection!
+    NSString *staleYAML = @"proxies:\n  - name: stale-secret-node\n    type: direct\nrules:\n  - MATCH,stale-secret-node\n";
+    NSDictionary *staleReload = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandReload,
+        DingoIPCFieldYAML: staleYAML,
+        DingoIPCFieldRevision: @99,
+        DingoIPCFieldExpiresAt: @(futureExp + 100),
+        DingoIOSIPCFieldRequestID: @53,
+        DingoIOSIPCFieldSessionEpoch: @7,
+    });
+    CHECK(![staleReload[DingoIPCFieldOK] boolValue] &&
+          [staleReload[DingoIOSIPCFieldRequestID] unsignedLongLongValue] == 53 &&
+          [staleReload[DingoIOSIPCFieldSessionEpoch] unsignedLongLongValue] == 8 &&
+          [staleReload[DingoIOSIPCFieldErrorKind] isEqualToString:DingoIOSErrorKindStaleSession] &&
+          [staleReload[DingoIPCFieldState] isEqualToString:DingoStateConnected] &&
+          [staleReload[DingoIPCFieldRevision] longLongValue] == 5 &&
+          gEngineReloads == reloadsBefore && gEngineStarts == startsBefore,
+          "stale reload rejected as staleSession without applying YAML or disrupting tunnel");
+
+    // Stale status (epoch=7) MUST NOT drain local flows or renew expiry!
+    NSDictionary *staleStatus = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIPCFieldCollect: @YES,
+        DingoIPCFieldRevision: @5,
+        DingoIPCFieldExpiresAt: @(futureExp + 5000),
+        DingoIOSIPCFieldRequestID: @54,
+        DingoIOSIPCFieldSessionEpoch: @7,
+    });
+    CHECK(![staleStatus[DingoIPCFieldOK] boolValue] &&
+          [staleStatus[DingoIOSIPCFieldRequestID] unsignedLongLongValue] == 54 &&
+          [staleStatus[DingoIOSIPCFieldSessionEpoch] unsignedLongLongValue] == 8 &&
+          [staleStatus[DingoIOSIPCFieldErrorKind] isEqualToString:DingoIOSErrorKindStaleSession] &&
+          [staleStatus[DingoIPCFieldState] isEqualToString:DingoStateConnected] &&
+          gFlowsRecentCalls == flowsBefore,
+          "stale status rejected as staleSession without draining flows");
+
+    // Stale sync (epoch=7) MUST be rejected BEFORE invoking Rust network sync!
+    NSDictionary *staleSync = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandSync,
+        DingoIOSIPCFieldRequestID: @55,
+        DingoIOSIPCFieldSessionEpoch: @7,
+    });
+    CHECK(![staleSync[DingoIPCFieldOK] boolValue] &&
+          [staleSync[DingoIOSIPCFieldRequestID] unsignedLongLongValue] == 55 &&
+          [staleSync[DingoIOSIPCFieldSessionEpoch] unsignedLongLongValue] == 8 &&
+          [staleSync[DingoIOSIPCFieldErrorKind] isEqualToString:DingoIOSErrorKindStaleSession] &&
+          gCtrlSyncCalls == syncsBefore,
+          "stale sync rejected as staleSession before calling control sync");
+
+    // Stale validate (epoch=7) rejected as staleSession.
+    NSDictionary *staleVal = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandValidate,
+        DingoIPCFieldYAML: yamlV1,
+        DingoIOSIPCFieldRequestID: @56,
+        DingoIOSIPCFieldSessionEpoch: @7,
+    });
+    CHECK(![staleVal[DingoIPCFieldOK] boolValue] &&
+          [staleVal[DingoIOSIPCFieldErrorKind] isEqualToString:DingoIOSErrorKindStaleSession],
+          "stale validate rejected as staleSession");
+
+    // Stale startTunnelWithOptions (epoch=7) MUST NOT stop existing engine or apply YAML!
+    NSError *staleStartErr = StartProviderSync(provider, @{
+        DingoTunnelOptionYAMLKey: staleYAML,
+        DingoTunnelOptionRevisionKey: @100,
+        DingoTunnelOptionExpiresAtKey: @(futureExp),
+        DingoIOSTunnelOptionRequestIDKey: @57,
+        DingoIOSTunnelOptionSessionEpochKey: @7,
+    });
+    CHECK(staleStartErr != nil && staleStartErr.code == 3012 &&
+          gEngineStops == stopsBefore && gEngineStarts == startsBefore && gEngineRunning == 1,
+          "stale startTunnel rejected with code 3012 without tearing down active tunnel");
+
+    // Invalid requestId=0 or negative sessionEpoch rejected as invalidRequest.
+    NSDictionary *badReqId = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIOSIPCFieldRequestID: @0,
+    });
+    CHECK(![badReqId[DingoIPCFieldOK] boolValue] &&
+          [badReqId[DingoIOSIPCFieldErrorKind] isEqualToString:DingoIOSErrorKindInvalidRequest],
+          "requestId=0 rejected as invalidRequest");
+
+    NSDictionary *badEpoch = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIOSIPCFieldRequestID: @58,
+        DingoIOSIPCFieldSessionEpoch: @(-1),
+    });
+    CHECK(![badEpoch[DingoIPCFieldOK] boolValue] &&
+          [badEpoch[DingoIOSIPCFieldErrorKind] isEqualToString:DingoIOSErrorKindInvalidRequest],
+          "negative sessionEpoch rejected as invalidRequest");
+
+    // 3. Fresh reload at epoch=8 succeeds and returns requestId=59, sessionEpoch=8, errorKind=null.
+    NSString *yamlV2 = @"proxies:\n  - name: fresh-node-v2\n    type: direct\nrules:\n  - MATCH,fresh-node-v2\n";
+    NSDictionary *freshReload = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandReload,
+        DingoIPCFieldYAML: yamlV2,
+        DingoIPCFieldRevision: @6,
+        DingoIPCFieldExpiresAt: @(futureExp + 200),
+        DingoIOSIPCFieldRequestID: @59,
+        DingoIOSIPCFieldSessionEpoch: @8,
+    });
+    CHECK([freshReload[DingoIPCFieldOK] boolValue] &&
+          [freshReload[DingoIOSIPCFieldRequestID] unsignedLongLongValue] == 59 &&
+          [freshReload[DingoIOSIPCFieldSessionEpoch] unsignedLongLongValue] == 8 &&
+          freshReload[DingoIOSIPCFieldErrorKind] == [NSNull null] &&
+          [freshReload[DingoIPCFieldRevision] longLongValue] == 6,
+          "fresh epoch=8 reload applied cleanly");
+
+    // Legacy reload omitting requestId & sessionEpoch remains compatible.
+    NSDictionary *legacyReload = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandReload,
+        DingoIPCFieldYAML: yamlV2,
+        DingoIPCFieldRevision: @7,
+        DingoIPCFieldExpiresAt: @(futureExp + 300),
+    });
+    CHECK([legacyReload[DingoIPCFieldOK] boolValue] &&
+          [legacyReload[DingoIOSIPCFieldRequestID] unsignedLongLongValue] > 0 &&
+          [legacyReload[DingoIOSIPCFieldSessionEpoch] unsignedLongLongValue] == 8,
+          "legacy reload omitting requestId/sessionEpoch remains compatible");
+
+    // Trigger one health-probe timeout trace to verify timeout classification.
+    gProbeTimeouts = 1;
+    FakeNWPath *wifi2 = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"wifi-2"];
+    provider.mockDefaultPath = wifi2;
+    [provider handleDefaultPathChange:(NWPath *)wifi2];
+    CHECK(WaitUntil(2.0, ^BOOL { return gCtrlWakeCalls == 1; }), "probe timeout recovered");
+
+    StopProviderSync(provider);
+    [DingoPacketTunnelProvider setTraceObserver:nil];
+
+    // 4. Verify redacted provider traces contain required metadata and ZERO sensitive strings.
+    BOOL sawStartTransition = NO;
+    BOOL sawStaleReload = NO;
+    BOOL sawHealthTimeout = NO;
+    for (NSString *line in traceLines) {
+        if ([line containsString:@"src=provider.start.inline"] &&
+            [line containsString:@"state=connecting->connected"]) {
+            sawStartTransition = YES;
+        }
+        if ([line containsString:@"src=provider.ipc.reload"] &&
+            [line containsString:@"reqId=53"] &&
+            [line containsString:@"reqEpoch=7"] &&
+            [line containsString:@"curEpoch=8"] &&
+            [line containsString:@"errKind=staleSession"]) {
+            sawStaleReload = YES;
+        }
+        if ([line containsString:@"timeout=healthProbe"] &&
+            [line containsString:@"errKind=network"]) {
+            sawHealthTimeout = YES;
+        }
+        CHECK(![line containsString:@"secret-node"], "trace leaked YAML node: %s", line.UTF8String);
+        CHECK(![line containsString:@"stale-secret"], "trace leaked stale YAML: %s", line.UTF8String);
+        CHECK(![line containsString:@"TOPSECRET"], "trace leaked URL token: %s", line.UTF8String);
+        CHECK(![line containsString:@"SECRET_SERVER_KEY"], "trace leaked server key: %s", line.UTF8String);
+        CHECK(![line containsString:@"alice@private"], "trace leaked account: %s", line.UTF8String);
+        CHECK(![line containsString:@"https://"], "trace leaked URL: %s", line.UTF8String);
+    }
+    CHECK(sawStartTransition && sawStaleReload && sawHealthTimeout,
+          "provider trace captured state transition (%d), stale reload (%d), and probe timeout (%d)",
+          sawStartTransition, sawStaleReload, sawHealthTimeout);
+
+    [[NSFileManager defaultManager] removeItemAtPath:base error:nil];
+}
+
+static void TestStartFailsClosedWithoutWatchingControlPlane(void) {
+    InstallNEProviderTestInitBypass();
+    ResetMockEngineFFI();
+    ResetMockControlFFI();
+
+    NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"dingo-ios-test7-%u", arc4random()]];
+    NSString *groupDir = [base stringByAppendingPathComponent:@"group"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:groupDir withIntermediateDirectories:YES attributes:nil error:nil];
+    WriteSharedSessionEpochFile(groupDir, 7);
+
+    TestIOSPacketTunnelProvider *provider =
+        [[TestIOSPacketTunnelProvider alloc] initWithHomeDir:[base stringByAppendingPathComponent:@"home"]
+                                                    groupDir:groupDir];
+    provider.mockServerURL = @"https://example.invalid";
+    provider.mockServerKey = @"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    provider.mockDefaultPath = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"wifi-1"];
+
+    NSString *yaml = @"proxies:\n  - name: p1\n    type: direct\nrules:\n  - MATCH,p1\n";
+    NSDictionary *options = @{
+        DingoTunnelOptionYAMLKey: yaml,
+        DingoTunnelOptionRevisionKey: @5,
+        DingoTunnelOptionExpiresAtKey: @((int64_t)time(NULL) + 3600),
+        DingoIOSTunnelOptionRequestIDKey: @60,
+        DingoIOSTunnelOptionSessionEpochKey: @7,
+    };
+
+    // Even a valid inline configuration needs a live session monitor.
+    gCtrlCreateFails = YES;
+    NSError *creationError = StartProviderSync(provider, options);
+    CHECK(creationError.code == 3020 && gCtrlCreateCalls == 1 && gCtrlStartCalls == 0 &&
+          provider.networkSettingsApplyCount == 0 && gEngineStarts == 0,
+          "missing control handle must fail before applying network settings or starting the engine");
+    ResetMockControlFFI();
+
+    // 1. Control plane refuses to start (e.g. signed out meanwhile): never stay up unwatched.
+    gCtrlStartRC = -1;
+    NSError *err = StartProviderSync(provider, options);
+    CHECK(err != nil && err.code == 3020 && [err.domain isEqualToString:DingoTunnelErrorDomain],
+          "failed control start fails the tunnel start (code=%ld)", (long)err.code);
+    CHECK(gCtrlStartCalls == 1 && gEngineStops >= 1 &&
+          WaitUntil(2, ^BOOL { return gCtrlDestroyCalls == 1; }),
+          "engine stopped and control handle destroyed (stops=%d)", gEngineStops);
+    NSDictionary *down = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIOSIPCFieldRequestID: @61,
+        DingoIOSIPCFieldSessionEpoch: @7,
+    });
+    CHECK(![down[DingoIPCFieldState] isEqualToString:DingoStateConnected], "status is not connected after abort");
+
+    // 2. The session changes while the engine is starting: the new epoch must not inherit the tunnel.
+    ResetMockEngineFFI();
+    ResetMockControlFFI();
+    gCtrlStartHook = ^{ WriteSharedSessionEpochFile(groupDir, 8); };
+    err = StartProviderSync(provider, options);
+    CHECK(err != nil && err.code == 3012, "epoch change during startup is stale (code=%ld)", (long)err.code);
+    CHECK(gEngineStops >= 1 && WaitUntil(2, ^BOOL { return gCtrlDestroyCalls == 1; }),
+          "stale startup tears the tunnel down");
+
+    // 3. A healthy start reports the epoch it runs under even after the file advances,
+    //    so Rust can still attribute final counters to the retiring session.
+    ResetMockEngineFFI();
+    ResetMockControlFFI();
+    WriteSharedSessionEpochFile(groupDir, 8);
+    NSMutableDictionary *okOptions = [options mutableCopy];
+    okOptions[DingoIOSTunnelOptionSessionEpochKey] = @8;
+    err = StartProviderSync(provider, okOptions);
+    CHECK(err == nil, "healthy start succeeds (err=%s)", err.localizedDescription.UTF8String ?: "none");
+    WriteSharedSessionEpochFile(groupDir, 9);
+    DingoTunnelEngineStats stats;
+    memset(&stats, 0, sizeof(stats));
+    CHECK(gLastControl->callbacks.get_stats(gLastControl->callbacks.ctx, &stats) && stats.session_epoch == 8,
+          "get_stats keeps the start epoch (got=%llu)", (unsigned long long)stats.session_epoch);
+    StopProviderSync(provider);
+    [[NSFileManager defaultManager] removeItemAtPath:base error:nil];
+}
+
 int main(void) {
     @autoreleasepool {
         RUN_TEST(TestMobilePacketBurstsAndBackpressure);
@@ -1211,6 +1555,8 @@ int main(void) {
         RUN_TEST(TestControlReloadIPv6RenewAndTerminate);
         RUN_TEST(TestPathChangesRecoveryWakeAndMemoryPressure);
         RUN_TEST(TestValidateReloadRollbackAndConcurrentSyncStop);
+        RUN_TEST(TestContractCorrelationStaleGuardAndRedactedTrace);
+        RUN_TEST(TestStartFailsClosedWithoutWatchingControlPlane);
         printf("DingoIOSProviderTests: %d run, %d failed\n", gTestsRun, gTestsFailed);
         return gTestsFailed == 0 ? 0 : 1;
     }

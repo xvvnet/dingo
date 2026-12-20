@@ -214,7 +214,7 @@ SWIFT
 env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
     xcrun --sdk macosx swift "$TMP_DIR/router.swift"
 
-echo "==> 6. Run Foundation-only host bridge checks on macOS (request validation, snapshot format, IPC reply parsing)"
+echo "==> 6. Run Foundation/macOS host bridge checks (request validation, snapshot contract, epoch guard, IPC reply correlation, redacted trace)"
 env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
     xcrun --sdk macosx clang \
     -fobjc-arc -fblocks -Wall -Wextra -Werror \
@@ -222,9 +222,17 @@ env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
     -I "$REPO_ROOT/platform/ios/App" \
     -I "$REPO_ROOT/platform/apple" \
     -framework Foundation \
+    -framework NetworkExtension \
+    -framework Security \
+    "$REPO_ROOT/platform/ios/Shared/DingoSharedKeychain.m" \
+    "$REPO_ROOT/platform/ios/App/DingoHostAsyncBox.m" \
     "$REPO_ROOT/platform/ios/App/DingoHostCodec.m" \
-    "$REPO_ROOT/platform/ios/App/DingoHostRequest.m" \
+    "$REPO_ROOT/platform/ios/App/DingoHostController.m" \
+    "$REPO_ROOT/platform/ios/App/DingoHostLog.m" \
+    "$REPO_ROOT/platform/ios/App/DingoHostProviderIPC.m" \
     "$REPO_ROOT/platform/ios/App/DingoHostProviderReply.m" \
+    "$REPO_ROOT/platform/ios/App/DingoHostRequest.m" \
+    "$REPO_ROOT/platform/ios/App/DingoHostTunnelCoordinator.m" \
     "$REPO_ROOT/platform/ios/Tests/DingoHostBridgeTests.m" \
     -o "$TMP_DIR/DingoHostBridgeTests"
 "$TMP_DIR/DingoHostBridgeTests"

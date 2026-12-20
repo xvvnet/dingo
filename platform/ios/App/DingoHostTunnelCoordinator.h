@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <NetworkExtension/NetworkExtension.h>
+#import <stdint.h>
 
 #import "DingoHostInternal.h"
 
@@ -18,13 +19,14 @@ DINGO_HOST_INTERNAL NSString *DingoHostFormatNEError(NSError *_Nullable error, N
 DINGO_HOST_INTERNAL NSString *DingoHostStateStringForVPNStatus(NEVPNStatus status);
 
 /// Stateless NetworkExtension helpers: manager discovery/configuration and bounded
-/// waits on `NETunnelProviderSession`. Connection-generation (session epoch)
-/// bookkeeping lives in DingoHostController, never here.
+/// waits on `NETunnelProviderSession`. Local operation generation and shared
+/// session epoch bookkeeping live in DingoHostController, never here.
 DINGO_HOST_INTERNAL
 @interface DingoHostTunnelCoordinator : NSObject
 
 + (NSString *)tunnelExtensionBundleIdentifier;
 + (BOOL)hasEmbeddedTunnelExtension;
++ (nullable NSString *)appGroupDirectory;
 
 /// Returns nil with `error` unset when no manager exists for the extension.
 + (nullable NETunnelProviderManager *)loadManagerForExtension:(NSString *)extBundleID
@@ -51,7 +53,10 @@ DINGO_HOST_INTERNAL
 /// In-memory start options passed to `startTunnelWithOptions:` (never persisted).
 + (NSDictionary<NSString *, NSObject *> *)startOptionsWithYAML:(NSString *)yaml
                                                       revision:(int64_t)revision
-                                                     expiresAt:(int64_t)expiresAt;
+                                                     expiresAt:(int64_t)expiresAt
+                                                     requestId:(uint64_t)requestId
+                                                  sessionEpoch:(uint64_t)sessionEpoch;
+
 @end
 
 NS_ASSUME_NONNULL_END
