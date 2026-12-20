@@ -1592,29 +1592,38 @@ impl DingoService {
         self.try_recover_storage_locked();
         let now_ms = self.clock.now_ms();
 
-        let Some(pre_status) = self.request_host(request_id, HostRequest::status(false)) else {
+        // A final sample is optional. A late status reply must not cancel the user's
+        // disconnect. request_host checks the session again before sending the command.
+        let sample = self
+            .request_host(request_id, HostRequest::status(false))
+            .map(|status| {
+                let yielded = self.sync_ws_yield_state(status.state, now_ms);
+                (status, yielded)
+            });
+        if sample.is_none() && self.session_superseded() {
             return self.stale_snapshot();
-        };
-        let pre_yielded = self.sync_ws_yield_state(pre_status.state, now_ms);
+        }
         if let Ok(mut st) = self.state.lock() {
             st.last_error = None;
             if !st.persisted.diagnostics_auto {
                 st.diagnostics = false;
             }
             st.expired_config_pending_disconnect = false;
-            let baseline_only = !st.has_observed_host;
-            self.observe_host_response(
-                &mut st,
-                pre_status,
-                now_ms,
-                ObserveOpts {
-                    apply_flows: true,
-                    baseline_only,
-                },
-                pre_yielded,
-            );
-            if !pre_yielded {
-                self.finalize_active_session(&mut st, now_ms);
+            if let Some((status, yielded)) = sample {
+                let baseline_only = !st.has_observed_host;
+                self.observe_host_response(
+                    &mut st,
+                    status,
+                    now_ms,
+                    ObserveOpts {
+                        apply_flows: true,
+                        baseline_only,
+                    },
+                    yielded,
+                );
+                if !yielded {
+                    self.finalize_active_session(&mut st, now_ms);
+                }
             }
         }
 

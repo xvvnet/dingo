@@ -202,6 +202,7 @@ fn discovery_sends_no_credentials_validates_key_and_rejects_redirects_and_bad_pa
 #[derive(Default)]
 struct FakeHost {
     state: Mutex<HostResponse>,
+    next_status: Mutex<Option<HostResponse>>,
     requests: Mutex<Vec<HostRequest>>,
 }
 
@@ -218,6 +219,11 @@ impl FakeHost {
 impl HostBridge for FakeHost {
     fn request(&self, req: &HostRequest) -> HostResponse {
         self.requests.lock().unwrap().push(req.clone());
+        if req.action == "status"
+            && let Some(reply) = self.next_status.lock().unwrap().take()
+        {
+            return reply;
+        }
         self.state.lock().unwrap().clone()
     }
 }
@@ -805,6 +811,25 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     clock.set(now_ms + WS_LEASE_TTL_MS + 1_000);
     let _ = svc.handle_request(ClientRequest::Status);
     assert!(!svc.is_ws_yielded(), "App should reclaim WS after stale Extension lease expires");
+
+    // A stale final sample must neither update totals nor swallow an explicit disconnect.
+    *host.next_status.lock().unwrap() = Some(HostResponse {
+        request_id: 105,
+        session_epoch: shared_epoch,
+        state: TunnelState::Connected,
+        downloaded: 999_999,
+        ..HostResponse::default()
+    });
+    host.take_requests();
+    let stopped = svc.handle_request_with_context(ClientRequest::Disconnect, 106);
+    assert_eq!(stopped.state, TunnelState::Disconnected);
+    assert_eq!(stopped.error_kind, None);
+    assert_eq!(stopped.hours, ext_snap.hours);
+    assert!(host.take_requests().iter().any(|req| {
+        req.action == "disconnect"
+            && req.request_id == Some(106)
+            && req.session_epoch == Some(shared_epoch)
+    }));
 
     // 6. Simulate Extension background revocation via shared SessionEpoch -> App signs out cleanly!
     coord
