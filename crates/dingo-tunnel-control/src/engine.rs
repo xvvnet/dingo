@@ -755,8 +755,8 @@ impl TunnelControlEngine {
 
     /// Return the shared status contract for one request.
     pub fn status(&self, request_id: ControlRequestId) -> ControlPlaneStatus {
-        let epoch = self.current_session_epoch();
         let stats = self.provider.get_stats().unwrap_or_default();
+        let epoch = self.current_session_epoch();
         let stale_worker = self
             .session
             .lock()
@@ -886,24 +886,38 @@ impl TunnelControlEngine {
         }
     }
 
-    fn session_ws_target(&self) -> Option<(String, String, String)> {
+    fn session_ws_target(&self, session_id: &str) -> Option<(String, String)> {
         let guard = self.session.lock().ok()?;
-        let rt = guard.as_ref()?;
-        Some((
-            rt.operator.api_url.clone(),
-            rt.token.clone(),
-            rt.scope_fp.clone(),
-        ))
+        let rt = guard.as_ref().filter(|rt| rt.session_id == session_id)?;
+        Some((rt.operator.api_url.clone(), rt.token.clone()))
     }
 
-    fn build_heartbeat_event(&self, device_info: Option<dingo_core::types::DeviceInfo>) -> Option<ClientEvent> {
+    fn refresh_lease(&self, session_id: &str) -> bool {
+        // Transient file errors (e.g. a locked device) are retried on the next tick.
+        // Only an observed change of ownership ends this worker.
+        self.coordination
+            .refresh_extension_ws_lease(session_id, self.clock.now_ms())
+            .unwrap_or(true)
+    }
+
+    fn build_heartbeat_event(
+        &self,
+        session_id: &str,
+        device_info: Option<dingo_core::types::DeviceInfo>,
+    ) -> Option<ClientEvent> {
         let stats = self.provider.get_stats();
-        let active_rev = self
-            .session
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|rt| rt.active_revision))
-            .unwrap_or(0);
+        let epoch = self.current_session_epoch();
+        let active_rev = {
+            let guard = self.session.lock().ok()?;
+            let rt = guard.as_ref()?;
+            if rt.session_id != session_id
+                || !rt.owns_epoch(epoch)
+                || stats.is_some_and(|s| s.session_epoch != 0 && !rt.owns_epoch(s.session_epoch))
+            {
+                return None;
+            }
+            rt.active_revision
+        };
         let (state, uploaded, downloaded, revision, active_tcp) = match stats {
             Some(s) => (
                 s.state,
@@ -1060,6 +1074,7 @@ impl TunnelControlEngine {
 
     fn observe_stats_and_schedule(&self, session_id: &str) -> (bool, bool, bool) {
         let stats = self.provider.get_stats();
+        let epoch = self.current_session_epoch();
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
 
@@ -1071,6 +1086,7 @@ impl TunnelControlEngine {
         };
 
         if rt.session_id != session_id
+            || !rt.owns_epoch(epoch)
             || stats.is_some_and(|s| s.session_epoch != 0 && !rt.owns_epoch(s.session_epoch))
         {
             return (false, false, false);
@@ -1233,6 +1249,13 @@ impl TunnelControlEngine {
     fn finalize_and_flush_on_shutdown(&self, session_id: &str) {
         let now_ms = self.clock.now_ms();
         let stats = self.provider.get_stats();
+        if self
+            .coordination
+            .read_ws_lease()
+            .is_some_and(|lease| lease.session_id != session_id)
+        {
+            return;
+        }
         let epoch = self.current_session_epoch();
         if let Ok(mut guard) = self.session.lock()
             && let Some(rt) = guard.as_mut()
@@ -1630,14 +1653,12 @@ impl TunnelControlEngine {
                 break 'outer;
             }
 
-            let Some((api_url, token, scope_fp)) = self.session_ws_target() else {
+            let Some((api_url, token)) = self.session_ws_target(session_id) else {
                 break 'outer;
             };
-            let _ = self.coordination.upsert_extension_ws_lease(
-                session_id,
-                &scope_fp,
-                self.clock.now_ms(),
-            );
+            if !self.refresh_lease(session_id) {
+                break 'outer;
+            }
 
             let Ok(ws_url) = build_events_ws_url(&api_url) else {
                 // Invalid WS URL: keep monitor + lease loop running until stop.
@@ -1646,7 +1667,6 @@ impl TunnelControlEngine {
                     &mut lease_interval,
                     &mut monitor_interval,
                     session_id,
-                    &scope_fp,
                 )
                 .await;
                 break 'outer;
@@ -1667,11 +1687,9 @@ impl TunnelControlEngine {
                         break 'outer;
                     }
                     _ = lease_interval.tick() => {
-                        let _ = self.coordination.upsert_extension_ws_lease(
-                            session_id,
-                            &scope_fp,
-                            self.clock.now_ms(),
-                        );
+                        if !self.refresh_lease(session_id) {
+                            break 'outer;
+                        }
                     }
                     _ = monitor_interval.tick() => {
                         let eng = Arc::clone(&self);
@@ -1704,7 +1722,6 @@ impl TunnelControlEngine {
                             &mut lease_interval,
                             &mut monitor_interval,
                             session_id,
-                            &scope_fp,
                             is_reconnect,
                         )
                         .await;
@@ -1728,7 +1745,6 @@ impl TunnelControlEngine {
                             &mut lease_interval,
                             &mut monitor_interval,
                             session_id,
-                            &scope_fp,
                         )
                         .await
                     {
@@ -1750,7 +1766,6 @@ impl TunnelControlEngine {
                             &mut lease_interval,
                             &mut monitor_interval,
                             session_id,
-                            &scope_fp,
                         )
                         .await
                     {
@@ -1771,7 +1786,6 @@ impl TunnelControlEngine {
                             &mut lease_interval,
                             &mut monitor_interval,
                             session_id,
-                            &scope_fp,
                         )
                         .await
                     {
@@ -1792,7 +1806,6 @@ impl TunnelControlEngine {
         let _ = self.coordination.release_extension_ws_lease(session_id);
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_connected_ws(
         self: &Arc<Self>,
         ws: &mut tokio_tungstenite::WebSocketStream<
@@ -1802,7 +1815,6 @@ impl TunnelControlEngine {
         lease_interval: &mut tokio::time::Interval,
         monitor_interval: &mut tokio::time::Interval,
         session_id: &str,
-        scope_fp: &str,
         is_reconnect: bool,
     ) -> bool {
         let cfg = &self.timing.realtime;
@@ -1811,7 +1823,7 @@ impl TunnelControlEngine {
         // First heartbeat per connection/reconnect carries privacy-minimal `deviceInfo`
         // (omitting name, model, and modelId on iOS).
         let initial_device_info = resolve_initial_device_info(cfg).await;
-        if let Some(hb) = self.build_heartbeat_event(initial_device_info)
+        if let Some(hb) = self.build_heartbeat_event(session_id, initial_device_info)
             && let Ok(json) = serde_json::to_string(&hb)
             && !send_ws_text(ws, json, write_timeout).await
         {
@@ -1885,7 +1897,7 @@ impl TunnelControlEngine {
                         }
                     }
                     if sig.heartbeat_seq != last_seen_signal.heartbeat_seq
-                        && let Some(hb) = self.build_heartbeat_event(None)
+                        && let Some(hb) = self.build_heartbeat_event(session_id, None)
                         && let Ok(json) = serde_json::to_string(&hb)
                         && !send_ws_text(ws, json, write_timeout).await
                     {
@@ -1895,11 +1907,9 @@ impl TunnelControlEngine {
                 }
 
                 _ = lease_interval.tick() => {
-                    let _ = self.coordination.upsert_extension_ws_lease(
-                        session_id,
-                        scope_fp,
-                        self.clock.now_ms(),
-                    );
+                    if !self.refresh_lease(session_id) {
+                        return false;
+                    }
                 }
 
                 _ = monitor_interval.tick() => {
@@ -1989,7 +1999,7 @@ impl TunnelControlEngine {
                             {
                                 return true;
                             }
-                            if let Some(hb) = self.build_heartbeat_event(None)
+                            if let Some(hb) = self.build_heartbeat_event(session_id, None)
                                 && let Ok(json) = serde_json::to_string(&hb)
                                 && !send_ws_text(ws, json, write_timeout).await
                             {
@@ -2003,7 +2013,7 @@ impl TunnelControlEngine {
                             {
                                 return true;
                             }
-                            if let Some(hb) = self.build_heartbeat_event(None)
+                            if let Some(hb) = self.build_heartbeat_event(session_id, None)
                                 && let Ok(json) = serde_json::to_string(&hb)
                                 && !send_ws_text(ws, json, write_timeout).await
                             {
@@ -2030,7 +2040,7 @@ impl TunnelControlEngine {
                 }
 
                 _ = heartbeat_interval.tick() => {
-                    if let Some(hb) = self.build_heartbeat_event(None)
+                    if let Some(hb) = self.build_heartbeat_event(session_id, None)
                         && let Ok(json) = serde_json::to_string(&hb)
                         && !send_ws_text(ws, json, write_timeout).await
                     {
@@ -2068,7 +2078,6 @@ impl TunnelControlEngine {
         lease_interval: &mut tokio::time::Interval,
         monitor_interval: &mut tokio::time::Interval,
         session_id: &str,
-        scope_fp: &str,
     ) -> bool {
         let deadline = tokio::time::Instant::now() + delay;
         let mut last_seen = *signal_rx.borrow_and_update();
@@ -2098,11 +2107,9 @@ impl TunnelControlEngine {
                     last_seen = sig;
                 }
                 _ = lease_interval.tick() => {
-                    let _ = self.coordination.upsert_extension_ws_lease(
-                        session_id,
-                        scope_fp,
-                        self.clock.now_ms(),
-                    );
+                    if !self.refresh_lease(session_id) {
+                        return false;
+                    }
                 }
                 _ = monitor_interval.tick() => {
                     let eng = Arc::clone(self);
@@ -2127,7 +2134,6 @@ impl TunnelControlEngine {
         lease_interval: &mut tokio::time::Interval,
         monitor_interval: &mut tokio::time::Interval,
         session_id: &str,
-        scope_fp: &str,
     ) {
         loop {
             if self.shutdown.load(Ordering::Acquire) {
@@ -2149,11 +2155,9 @@ impl TunnelControlEngine {
                     }
                 }
                 _ = lease_interval.tick() => {
-                    let _ = self.coordination.upsert_extension_ws_lease(
-                        session_id,
-                        scope_fp,
-                        self.clock.now_ms(),
-                    );
+                    if !self.refresh_lease(session_id) {
+                        return;
+                    }
                 }
                 _ = monitor_interval.tick() => {
                     let eng = Arc::clone(self);

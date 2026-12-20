@@ -95,13 +95,33 @@ impl SharedCoordinationStore {
         &self.session_epoch_path
     }
 
-    /// Acquire or refresh the extension WebSocket ownership lease atomically.
+    fn lock_record(path: &Path) -> Result<std::fs::File, String> {
+        // A rename replaces the data inode. Serialize the entire read/modify/write on a stable sibling.
+        let lock_path = path.with_extension("lock");
+        crate::storage::ensure_private_dir(lock_path.parent().expect("runtime directory"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let lock = options
+            .open(lock_path)
+            .map_err(|e| format!("Open coordination lock: {e}"))?;
+        lock.lock()
+            .map_err(|e| format!("Lock coordination file: {e}"))?;
+        Ok(lock)
+    }
+
+    /// Only a newly started tunnel may take ownership from another session.
     pub fn upsert_extension_ws_lease(
         &self,
         session_id: &str,
         scope_fingerprint: &str,
         now_ms: u64,
     ) -> Result<WsLease, String> {
+        let _lock = Self::lock_record(&self.ws_lease_path)?;
         let lease = WsLease {
             version: COORDINATION_VERSION,
             owner: "extension".to_owned(),
@@ -110,18 +130,48 @@ impl SharedCoordinationStore {
             updated_at_ms: now_ms,
             pid: std::process::id(),
         };
-        let bytes = serde_json::to_vec(&lease)
-            .map_err(|e| format!("Failed to serialize WS lease: {e}"))?;
-        atomic_write_private(&self.ws_lease_path, &bytes)?;
+        self.write_ws_lease(&lease)?;
         Ok(lease)
+    }
+
+    /// A delayed heartbeat cannot recreate a released lease or replace its successor.
+    pub fn refresh_extension_ws_lease(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let _lock = Self::lock_record(&self.ws_lease_path)?;
+        let Some(mut lease) = self.load_ws_lease()? else {
+            return Ok(false);
+        };
+        if lease.session_id != session_id {
+            return Ok(false);
+        }
+        lease.updated_at_ms = now_ms;
+        self.write_ws_lease(&lease)?;
+        Ok(true)
+    }
+
+    fn write_ws_lease(&self, lease: &WsLease) -> Result<(), String> {
+        let bytes =
+            serde_json::to_vec(lease).map_err(|e| format!("Failed to serialize WS lease: {e}"))?;
+        atomic_write_private(&self.ws_lease_path, &bytes)
     }
 
     /// Read the current WS lease, if present and valid.
     pub fn read_ws_lease(&self) -> Option<WsLease> {
-        let bytes = read_bounded_regular_file(&self.ws_lease_path, MAX_COORDINATION_FILE_BYTES)
-            .ok()??;
-        let lease: WsLease = serde_json::from_slice(&bytes).ok()?;
-        (lease.version == COORDINATION_VERSION).then_some(lease)
+        self.load_ws_lease().ok().flatten()
+    }
+
+    fn load_ws_lease(&self) -> Result<Option<WsLease>, String> {
+        let Some(bytes) =
+            read_bounded_regular_file(&self.ws_lease_path, MAX_COORDINATION_FILE_BYTES)?
+        else {
+            return Ok(None);
+        };
+        let lease: WsLease =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid WS lease: {e}"))?;
+        Ok((lease.version == COORDINATION_VERSION).then_some(lease))
     }
 
     /// Return `true` if a Packet Tunnel Extension currently owns the active WebSocket lease
@@ -134,8 +184,10 @@ impl SharedCoordinationStore {
     /// Release the extension WS lease ONLY if it still belongs to `session_id` (prevents a slow
     /// shutting-down extension instance from clobbering a newer extension session's lease).
     pub fn release_extension_ws_lease(&self, session_id: &str) -> Result<(), String> {
-        if let Some(current) = self.read_ws_lease()
-            && current.session_id != session_id
+        let _lock = Self::lock_record(&self.ws_lease_path)?;
+        if self
+            .load_ws_lease()?
+            .is_none_or(|current| current.session_id != session_id)
         {
             return Ok(());
         }
@@ -160,22 +212,7 @@ impl SharedCoordinationStore {
         revoked: bool,
         now_ms: u64,
     ) -> Result<SessionEpoch, String> {
-        // The data file is atomically replaced. Lock a stable sibling so independent
-        // App and extension writers serialize the full read/increment/rename sequence.
-        let lock_path = self.session_epoch_path.with_extension("lock");
-        crate::storage::ensure_private_dir(lock_path.parent().expect("runtime directory"))?;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let lock = options
-            .open(lock_path)
-            .map_err(|e| format!("Open session lock: {e}"))?;
-        lock.lock()
-            .map_err(|e| format!("Lock session epoch: {e}"))?;
+        let _lock = Self::lock_record(&self.session_epoch_path)?;
         let next_epoch = self
             .read_session_epoch()
             .map_or(0, |prev| prev.epoch)
@@ -238,11 +275,16 @@ mod tests {
         store
             .upsert_extension_ws_lease("sess-2", "scope-a", 35_000)
             .unwrap();
+        assert!(!store.refresh_extension_ws_lease("sess-1", 36_000).unwrap());
         store.release_extension_ws_lease("sess-1").unwrap();
+        assert_eq!(store.read_ws_lease().unwrap().session_id, "sess-2");
+        assert!(store.refresh_extension_ws_lease("sess-2", 38_000).unwrap());
+        assert_eq!(store.read_ws_lease().unwrap().updated_at_ms, 38_000);
         assert!(store.is_extension_ws_active(40_000, WS_LEASE_TTL_MS));
 
         // Matching session release clears lease cleanly.
         store.release_extension_ws_lease("sess-2").unwrap();
+        assert!(!store.refresh_extension_ws_lease("sess-2", 41_000).unwrap());
         assert!(!store.is_extension_ws_active(40_000, WS_LEASE_TTL_MS));
     }
 

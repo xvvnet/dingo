@@ -992,6 +992,14 @@ fn cross_process_logout_and_server_switch_terminate_active_tunnel_promptly() {
             ws.active_conns.load(Ordering::SeqCst) == 1
         }));
 
+        // Wait for two heartbeats so the monitor has sampled the initial counters.
+        assert!(wait_until(Duration::from_secs(2), || {
+            ws.received()
+                .iter()
+                .filter(|m| m["type"] == "heartbeat")
+                .count()
+                >= 2
+        }));
         // A second login to the same account also supersedes the old tunnel.
         env.coord
             .publish_session_epoch(
@@ -1002,11 +1010,26 @@ fn cross_process_logout_and_server_switch_terminate_active_tunnel_promptly() {
                 now_ms + 500,
             )
             .unwrap();
+        provider.stats.lock().unwrap().uploaded = 500_000;
+        let next_hours = [dingo_core::types::Hour {
+            at: now_ms / 3_600_000 * 3_600_000,
+            uploaded: 23,
+            downloaded: 42,
+        }];
+        env.state_store
+            .save_hours("ios@example.com", &next_hours)
+            .unwrap();
         assert!(wait_until(Duration::from_secs(2), || {
             !provider.terminations().is_empty()
         }));
         assert_eq!(provider.terminations()[0].0, REASON_LOGGED_OUT_OR_SWITCHED);
         eng.stop();
+        assert_eq!(
+            env.state_store.load_hours("ios@example.com").unwrap(),
+            next_hours
+        );
+        assert!(api.reports().is_empty());
+        assert!(!ws.received().iter().any(|m| m["uploaded"] == 500_000));
         assert_eq!(env.coord.read_session_epoch().unwrap().epoch, 2);
         assert_eq!(
             env.secret_store.get_token().unwrap().as_deref(),
