@@ -132,12 +132,12 @@ jobs:
           rustup update stable --no-self-update
           rustup target add aarch64-apple-ios
           echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder" >> "$GITHUB_ENV"
-      - name: Verify iOS host on device and simulator SDKs
-        run: ./platform/ios/Tests/verify-ios-host.sh
       - id: cache
         uses: ./.github/actions/ios-cache
         with:
           sdk: iphoneos
+      - name: Verify iOS host on device and simulator SDKs
+        run: ./platform/ios/Tests/verify-ios-host.sh
       - name: Build static iOS engine (iphoneos)
         if: steps.cache.outputs.engine_hit != 'true'
         run: |

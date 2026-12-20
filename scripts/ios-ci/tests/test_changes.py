@@ -42,6 +42,7 @@ class ChangesTests(unittest.TestCase):
                 self.assertEqual(self.changes.affected(path), {"ios"})
 
     def test_mobile_tsx_and_locales_stay_linux_only_gui(self):
+        self.assertEqual(self.changes.affected("Mobile.tsx"), {"client", "ios"})
         linux_only = [
             "src/mobile/App.tsx",
             "src/mobile/Overview.tsx",

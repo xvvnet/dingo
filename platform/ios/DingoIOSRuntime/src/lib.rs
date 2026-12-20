@@ -11,8 +11,8 @@ use std::sync::Once;
 #[cfg(target_os = "ios")]
 static REGISTER_UI_SETS: Once = Once::new();
 
-/// Re-export `nsh_platform_ios::embed` so its `#[unsafe(no_mangle)]` `nsh_*`
-/// C ABI symbols are retained in `libdingo_ios_runtime.a`.
+/// Re-export `nsh_platform_ios::embed` so the official `NativeShell.swift`
+/// wrapper can call its standard C ABI from the app target.
 #[cfg(target_os = "ios")]
 pub use nsh_platform_ios::embed as _nsh_embed_exports;
 
@@ -28,28 +28,6 @@ pub extern "C" fn dingo_nsh_register_ui_sets() {
             dingo_native::__nsh_native_module(),
         ]);
     });
-}
-
-/// Creates an NSH app view configured with generous standalone-class limits
-/// (matching the native iOS app runner while keeping the host UIKit lifecycle
-/// and scene delegate under Swift control).
-#[cfg(target_os = "ios")]
-#[unsafe(no_mangle)]
-pub extern "C" fn dingo_nsh_app_create(
-    frame: objc2_core_foundation::CGRect,
-    trace: bool,
-) -> *mut nsh_platform_ios::embed::NshApp {
-    dingo_nsh_register_ui_sets();
-    let app = nsh_platform_ios::embed::nsh_app_create(frame, trace);
-    if !app.is_null() {
-        // Ensure every embed C symbol we use from Swift stays reachable and give the
-        // standalone iOS app ample JS heap/node budgets (512 MB heap, 4 MB stack,
-        // 30s load, 5s call, 500k nodes).
-        unsafe {
-            nsh_platform_ios::embed::nsh_app_set_limits(app, 512, 4096, 30_000, 5_000, 500_000);
-        }
-    }
-    app
 }
 
 // Keep a harmless placeholder symbol when checked on non-iOS host triples.

@@ -28,7 +28,7 @@ function fakeNative(initial: Record<string, unknown> = {}) {
   const request = (json: string): string => {
     const req = JSON.parse(json) as Record<string, unknown>;
     if (req.action === "productInfo") return JSON.stringify({ ok: true, version: "1.6.1", build: "42" });
-    if (req.action === "discoverServer" || req.action === "scanSetupLink") return JSON.stringify({ ok: false, error: "offline" });
+    if (req.action === "discoverServer") return JSON.stringify({ ok: false, error: "offline" });
     if (req.action !== "status") wire.error = null;
     return JSON.stringify(wire);
   };

@@ -170,6 +170,15 @@ class VerifyBundleTests(unittest.TestCase):
             plistlib.dump(ext_info, handle)
         return app
 
+    def test_rejects_desktop_modules_in_mobile_bytecode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            for module in ("nsh/desktop", "nsh/updater"):
+                with self.subTest(module=module):
+                    (app / "nsh/bundle.nshc").write_bytes(b"NSHC" + module.encode("ascii"))
+                    with self.assertRaisesRegex(ValueError, module):
+                        self.mod.verify_bundle(app, expected_build="42", expected_product_version="1.6.1")
+
     def test_rejects_desktop_manifest_in_mobile_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = self._build_fake_app(tmp)

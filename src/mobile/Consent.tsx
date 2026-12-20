@@ -8,7 +8,7 @@ import { openUrl, signal, Storage, Text, untracked, View } from "nsh";
 import { AlertDialog, Button } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
-import { fingerprint } from "../setup";
+import { fingerprint } from "../setupLink";
 import { palette, SPACE } from "./theme";
 import { addressText, confirmTrust, verdict, type Candidate } from "./service";
 

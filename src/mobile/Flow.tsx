@@ -11,7 +11,7 @@ import type { Bounds, CanvasRenderingContext2D, MouseEvent, PressEvent } from "n
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
-import { EMPTY_CELL, FUTURE_EDGE, heat } from "../desktop";
+import { EMPTY_CELL, FUTURE_EDGE, heat } from "../ui/heat";
 import {
   aggregate,
   applyPath,

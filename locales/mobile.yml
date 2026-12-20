@@ -120,9 +120,15 @@ mobile.err.discoverNoDetail:
 mobile.err.mismatch:
   zh: "该地址的回复与所填地址不符，已忽略。请填写公钥。"
   en: "The reply didn't match the address entered, so it was ignored. Enter the key instead."
-mobile.err.scan:
-  zh: "未能扫描：%{message}"
-  en: "Couldn't scan: %{message}"
+mobile.scan.instruction:
+  zh: "将相机对准 Dingo 服务器的设置二维码。"
+  en: "Point the camera at a Dingo server setup QR code."
+mobile.scan.invalid:
+  zh: "这不是 Dingo 设置二维码，请扫描服务器显示的二维码。"
+  en: "Scan the setup QR code shown by your Dingo server."
+mobile.scan.permission:
+  zh: "请在 iOS 设置中允许 Dingo 使用相机，或粘贴设置链接。"
+  en: "Allow camera access for Dingo in iOS Settings or paste the setup link."
 mobile.err.scanUnavailable:
   zh: "此设备无法扫码。请粘贴设置链接，或手动填写。"
   en: "Scanning isn't available here. Paste the setup link or fill in the fields."

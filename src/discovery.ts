@@ -32,12 +32,6 @@ export async function discoverServer(url: string): Promise<{ url: string; key: s
   return { url: text(r.url), key: text(r.key) };
 }
 
-/** Opens the camera until it reads a Dingo setup link (iOS), and returns the link text. Rejects when cancelled. */
-export async function scanSetupLink(): Promise<string> {
-  const r = await call({ action: "scanSetupLink" });
-  return text(r.link);
-}
-
 /** The product's version (`nsh.json`) and the platform's build number. */
 export async function productInfo(): Promise<{ version: string; build: string }> {
   const r = await call({ action: "productInfo" });

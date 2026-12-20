@@ -19,7 +19,6 @@ nsh-engine = { version = "=0.10.0", default-features = false, features = ["js-co
 [target.'cfg(target_os = "ios")'.dependencies]
 # Full NSH 0.10.0 UIKit embed runtime WITHOUT desktop updater or development server.
 nsh-platform-ios = { version = "=0.10.0", default-features = false, features = ["embed", "js", "svg", "crypto", "websocket", "zlib"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 
 [profile.release]
 lto = "thin"

@@ -446,6 +446,16 @@ def verify_bundle(
         if not target.is_file() or target.stat().st_size == 0:
             errors.append(f"App missing non-empty NSH bundle file: {rel}")
 
+    # NSH's release compiler retains imported module names as bytecode atoms.
+    bytecode_path = app_path / "nsh/bundle.nshc"
+    if bytecode_path.is_file():
+        bytecode = bytecode_path.read_bytes()
+        for module in ("nsh/updater", "nsh/desktop"):
+            if module.encode("ascii") in bytecode:
+                errors.append(f"iOS bytecode contains desktop module {module}")
+    if (app_path / "nsh/assets/nsh-updater.json").exists():
+        errors.append("iOS bundle contains desktop updater settings")
+
     manifest_path = app_path / "nsh/app.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

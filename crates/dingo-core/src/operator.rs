@@ -217,7 +217,7 @@ type ServiceBuilder = dyn Fn(OperatorConfigState) -> Arc<DingoService> + Send + 
 type ProductInfoProvider = dyn Fn() -> ProductInfo + Send + Sync;
 
 /// Owns the active `DingoService`, serializes server switches (`setServer` / `resetServer`),
-/// provides pre-trust `discoverServer`, native `scanSetupLink`, and `productInfo` actions,
+/// provides pre-trust `discoverServer` and `productInfo` actions,
 /// ensures retired services are logged out synchronously and dropped without lingering strong
 /// references, and suppresses stale in-flight request responses across switches.
 pub struct OperatorManager {
@@ -340,7 +340,7 @@ impl OperatorManager {
     }
 
     /// Dispatch a raw JSON `Dingo.request` payload:
-    /// - Utility actions (`discoverServer`, `scanSetupLink`, `productInfo`) return
+    /// - Utility actions (`discoverServer`, `productInfo`) return
     ///   `{"ok":true,...}` or `{"ok":false,"error":"..."}` without touching account credentials.
     /// - Control actions (`status`, `login`, `connect`, `disconnect`, `sync`, `logout`,
     ///   `reporting`, `diagnostics`, `setServer`, `resetServer`) return a JSON `Snapshot` enriched
@@ -353,7 +353,8 @@ impl OperatorManager {
                 let env = envelope.expect("matched Some");
                 self.handle_discover_server(env.url, locale)
             }
-            Some("scanSetupLink") => self.handle_scan_setup_link(locale),
+            // Older bundles expect a utility reply. Only a mounted camera view can scan.
+            Some("scanSetupLink") => utility_error_json("QR scanner unavailable.", locale),
             Some("productInfo") => self.handle_product_info(),
             Some("setServer") => {
                 let env = envelope.expect("matched Some");
@@ -393,27 +394,6 @@ impl OperatorManager {
                 .to_string()
             }
             Err(err) => utility_error_json(&err.user_message(), locale),
-        }
-    }
-
-    fn handle_scan_setup_link(&self, locale: Locale) -> String {
-        if let Err(err) = self.ensure_initialized() {
-            return utility_error_json(err, locale);
-        }
-        let svc = match self.gate.state.lock() {
-            Ok(g) => g.active.as_ref().map(|a| Arc::clone(&a.service)),
-            Err(_) => None,
-        };
-        let Some(svc) = svc else {
-            return utility_error_json("Dingo internal operator lock failed.", locale);
-        };
-        match svc.scan_setup_link() {
-            Ok(link) => json!({
-                "ok": true,
-                "link": link,
-            })
-            .to_string(),
-            Err(err) => utility_error_json(&err, locale),
         }
     }
 

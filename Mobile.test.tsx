@@ -23,6 +23,7 @@ const DISCLOSED_KEY = "dingo.mobile.disclosed";
 const link = (url: string, key: string) => `dingo://setup?url=${encodeURIComponent(url)}&key=${encodeURIComponent(key)}`;
 
 const ZH = { platform: "ios", width: 390, height: 844, locale: "zh-CN", safeArea: { top: 47, bottom: 34, left: 0, right: 0 } } as const;
+const SCANNER = { params: { qrScanner: true } };
 const EN = { ...ZH, locale: "en-US" } as const;
 
 /** Connections recorded on the device, as native reports them (synthetic). */
@@ -68,15 +69,12 @@ function fakeNative(initial: Partial<Wire> = {}) {
   };
   const log: Record<string, unknown>[] = [];
   let discover: (url: string) => Record<string, unknown> = () => ({ ok: false, error: "offline" });
-  let scan: () => Record<string, unknown> = () => ({ ok: false, error: "cancelled" });
   const request = (json: string): string => {
     const req = JSON.parse(json) as Record<string, unknown>;
     log.push(req);
     switch (req.action) {
       case "discoverServer":
         return JSON.stringify(discover(String(req.url)));
-      case "scanSetupLink":
-        return JSON.stringify(scan());
       case "productInfo":
         return JSON.stringify({ ok: true, version: "1.6.1", build: "42" });
     }
@@ -121,9 +119,6 @@ function fakeNative(initial: Partial<Wire> = {}) {
     log,
     onDiscover: (f: (url: string) => Record<string, unknown>) => {
       discover = f;
-    },
-    onScan: (f: () => Record<string, unknown>) => {
-      scan = f;
     },
     actions: () => log.filter((r) => r.action !== "status").map((r) => r.action),
     statusCount: () => log.filter((r) => r.action === "status").length,
@@ -548,13 +543,17 @@ describe("setup links and scanning", () => {
 
   test("the camera is asked for only on a tap; what it reads fills the fields", async () => {
     const native = fakeNative();
-    native.onScan(() => ({ ok: true, link: link(OTHER_URL, KEY_B) }));
-    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
+    const app = await open("./Mobile.tsx", { host: SCANNER, ...ZH, modules: native.modules });
     await app.waitFor("id:login-scan");
-    expect(native.actions()).toEqual([]);
+    expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
     await app.press("id:login-scan");
+    await app.waitFor("id:login-qr-scanner");
+    expect(app.nativeProps("id:login-qr-scanner")?.name).toBe("dingo.qr-scanner");
+    expect(app.layout("id:login-qr-scanner")!.width).toBeGreaterThan(200);
+    expect(app.layout("id:login-qr-scanner")!.height).toBeGreaterThan(200);
+    await app.nativeEvent("id:login-qr-scanner", "scan", { link: link(OTHER_URL, KEY_B) });
     await app.waitFor("id:login-key");
-    expect(native.actions()).toEqual(["scanSetupLink"]);
+    expect(native.actions()).toEqual([]);
     expect(app.value("id:login-key")).toBe(KEY_B);
     await app.type("id:login-email", "me@example.com");
     await app.type("id:login-password", PASSWORD);
@@ -566,14 +565,71 @@ describe("setup links and scanning", () => {
 
   test("a cancelled scan says nothing; an unsupported one degrades gracefully", async () => {
     const native = fakeNative();
-    const app = await open("./App.tsx", { ...EN, modules: native.modules });
+    const app = await open("./Mobile.tsx", { host: SCANNER, ...EN, modules: native.modules });
     await app.waitFor("id:login-scan");
     await app.press("id:login-scan");
+    await app.waitFor("id:login-qr-scanner");
+    await app.press("id:scan-cancel");
     expect(app.shows("id:login-error")).toBe(false);
-    native.onScan(() => ({ ok: false, error: "unknown action: scanSetupLink" }));
     await app.press("id:login-scan");
+    await app.waitFor("id:login-qr-scanner");
+    await app.nativeEvent("id:login-qr-scanner", "error", { reason: "unavailable" });
     await app.waitFor("id:login-error");
     expect(app.texts().some((s) => s.includes("Scanning isn't available here"))).toBe(true);
+    expect(native.actions()).toEqual([]);
+  });
+
+  test("camera permission denial leaves manual setup available", async () => {
+    const native = fakeNative();
+    const app = await open("./Mobile.tsx", { ...EN, host: SCANNER, modules: native.modules });
+    await app.waitFor("id:login-scan");
+    await app.press("id:login-scan");
+    await app.waitFor("id:login-qr-scanner");
+    await app.nativeEvent("id:login-qr-scanner", "error", { reason: "permission" });
+    await app.waitFor("id:login-error");
+    expect(app.texts()).toContain("Allow camera access for Dingo in iOS Settings or paste the setup link.");
+    expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
+    await app.clear("id:login-server");
+    await app.type("id:login-server", link(OTHER_URL, KEY_B));
+    expect(app.value("id:login-key")).toBe(KEY_B);
+    expect(native.actions()).toEqual([]);
+  });
+
+  test("changing service keeps scanning after an unrelated QR code and waits for confirmation", async () => {
+    const { app, native } = await signedIn({}, { ...EN, host: SCANNER });
+    await app.keyboard.press("mod+3");
+    await app.press("id:service-change");
+    await app.waitFor("id:service-scan");
+    await app.press("id:service-scan");
+    await app.waitFor("id:service-qr-scanner");
+    await app.nativeEvent("id:service-qr-scanner", "invalid", null);
+    expect(app.texts()).toContain("Scan the setup QR code shown by your Dingo server.");
+    await app.nativeEvent("id:service-qr-scanner", "scan", { link: link(OTHER_URL, KEY_B) });
+    await app.waitFor("id:service-key");
+    expect(app.value("id:service-server")).toBe("vpn.example.net");
+    expect(app.value("id:service-key")).toBe(KEY_B);
+    expect(native.actions()).toEqual(["productInfo"]);
+  });
+
+  test("a host without the scanner offers manual setup", async () => {
+    const app = await open("./App.tsx", { ...EN, modules: fakeNative().modules });
+    await app.waitFor("id:login-scan");
+    await app.press("id:login-scan");
+    await app.waitFor("id:login-error");
+    expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
+  });
+
+  test("backgrounding closes the scanner, but a permission prompt does not", async () => {
+    const app = await open("./App.tsx", { ...EN, host: SCANNER, modules: fakeNative().modules });
+    await app.waitFor("id:login-scan");
+    await app.press("id:login-scan");
+    await app.waitFor("id:login-qr-scanner");
+    await app.setLifecycle("inactive");
+    expect(app.shows("id:login-qr-scanner")).toBe(true);
+    await app.setLifecycle("background");
+    await app.setLifecycle("active");
+    expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
+    expect(app.shows("id:login-error")).toBe(false);
   });
 
   test("signed in, a link opens the change-service page and waits there", async () => {

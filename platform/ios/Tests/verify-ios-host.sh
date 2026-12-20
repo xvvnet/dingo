@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Isolated offline verification of Dingo iOS host artifacts:
+# Isolated verification of Dingo iOS host artifacts:
 # 1. Validates Info.plist & entitlements files (both App and Tunnel Extension)
 # 2. Verifies exact bundle IDs, App Group, Keychain access group, URL scheme,
 #    Apple marketing version, no duplicate DingoProductVersion literal, and no default
@@ -131,6 +131,7 @@ for sdk_spec in "iphonesimulator:arm64-apple-ios17.0-simulator" "iphoneos:arm64-
         -c "$REPO_ROOT/platform/ios/App/DingoHostBridge.m" \
         -o "$TMP_DIR/DingoHostBridge.$SDK_NAME.o"
 
+    bash "$REPO_ROOT/platform/ios/build-nativeshell.sh" "$SDK_NAME" "$TMP_DIR/$SDK_NAME"
     xcrun --sdk "$SDK_NAME" swiftc \
         -typecheck -warnings-as-errors \
         -target "$TARGET_TRIPLE" \
@@ -138,11 +139,13 @@ for sdk_spec in "iphonesimulator:arm64-apple-ios17.0-simulator" "iphoneos:arm64-
         -import-objc-header "$REPO_ROOT/platform/ios/App/DingoHostBridge.h" \
         -I "$REPO_ROOT/platform/ios/Shared" \
         -I "$REPO_ROOT/platform/ios/App" \
+        -I "$TMP_DIR/$SDK_NAME" \
         -I "$REPO_ROOT/platform/apple" \
         "$REPO_ROOT/platform/ios/App/AppDelegate.swift" \
+        "$REPO_ROOT/platform/ios/App/DingoQRScannerComponent.swift" \
         "$REPO_ROOT/platform/ios/App/SceneDelegate.swift" \
         "$REPO_ROOT/platform/ios/App/RootViewController.swift" \
-        "$REPO_ROOT/platform/ios/App/QRScannerViewController.swift"
+        "$REPO_ROOT/platform/ios/App/DingoSetupQRValidator.swift"
 
     # Verify exported C ABI symbols required by crates/dingo-core and crates/dingo-tunnel-control
     nm -gU "$TMP_DIR/DingoSharedKeychain.$SDK_NAME.o" | grep -q " _dingo_keychain_get$"
@@ -175,28 +178,15 @@ if IOS_SDK="macos" "$REPO_ROOT/scripts/build-ios.sh" build >/dev/null 2>&1; then
 fi
 
 echo "==> 4. Verify DingoSetupQRValidator logic on macOS Swift runner"
-xcrun --sdk macosx swift - <<'SWIFT'
-import Foundation
-
-enum DingoSetupQRValidator {
-    static func normalizedSetupLink(from raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 4096 else {
-            return nil
-        }
-        let lower = trimmed.lowercased()
-        guard lower.hasPrefix("dingo://setup?") || lower.hasPrefix("dingo://setup/?") else {
-            return nil
-        }
-        return trimmed
-    }
-}
-
+cp "$REPO_ROOT/platform/ios/App/DingoSetupQRValidator.swift" "$TMP_DIR/validator.swift"
+cat >>"$TMP_DIR/validator.swift" <<'SWIFT'
 assert(DingoSetupQRValidator.normalizedSetupLink(from: "dingo://setup?url=https%3A%2F%2Fexample.com&key=abc") != nil)
 assert(DingoSetupQRValidator.normalizedSetupLink(from: "  DINGO://SETUP/?url=a&key=b \n") == "DINGO://SETUP/?url=a&key=b")
 assert(DingoSetupQRValidator.normalizedSetupLink(from: "https://example.com") == nil)
 assert(DingoSetupQRValidator.normalizedSetupLink(from: "") == nil)
+assert(DingoSetupQRValidator.normalizedSetupLink(from: "dingo://setup?" + String(repeating: "x", count: 4096)) == nil)
 print("DingoSetupQRValidator checks PASSED.")
 SWIFT
+xcrun --sdk macosx swift "$TMP_DIR/validator.swift"
 
 echo "ALL ISOLATED iOS HOST VERIFICATION CHECKS PASSED!"

@@ -9,7 +9,7 @@ import { t } from "nsh/i18n";
 import { busy, dismissError, logout, resetServer, snapshot, sync } from "../client";
 import { languageName, languagePreference } from "../language";
 import { productInfo } from "../discovery";
-import { displayUrl, fingerprint } from "../setup";
+import { displayUrl, fingerprint } from "../setupLink";
 import { openNotice } from "./Consent";
 import { Banner, Page, PrimaryButton, Row, Section } from "./parts";
 import { confirmTrust, resolveService, useService, verdict } from "./service";

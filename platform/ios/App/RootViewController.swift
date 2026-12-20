@@ -1,142 +1,87 @@
 import OSLog
+import NativeShell
 import UIKit
 
-/// Root UIViewController hosting the production NSH 0.10.0 app (`bundle.nshc`)
-/// with `dingo-native` registered in the Rust runtime.
+/// Root controller for the production NSH bundle.
+///
+/// NSH owns the view tree and its app lifecycle. This controller only provides
+/// the UIKit container, deep-link delivery, and host-level error presentation.
 @MainActor
 final class RootViewController: UIViewController {
     private static let logger = Logger(subsystem: "net.xvv.dingo.ios", category: "ui")
 
-    private var nshApp: OpaquePointer?
+    private let nshApp: NshAppView = {
+        dingo_nsh_register_ui_sets()
+        let app = NshAppView()
+        app.limits = NshLimits(memoryMB: 512, stackKB: 4096, loadBudget: 30, callBudget: 5, maxNodes: 500_000)
+        app.register(component: "dingo.qr-scanner") { DingoQRScannerComponent(context: $0) }
+        app.params = ["qrScanner": true]
+        return app
+    }()
     private var errorLabel: UILabel?
-    private var pendingURLs: [URL] = []
-    private var isBundleLoaded = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(named: "LaunchBackground") ?? .systemBackground
 
-        // Register `nsh/base` + `dingo-native` UI sets before creating the NSH surface.
-        dingo_nsh_register_ui_sets()
-
-        let app = dingo_nsh_app_create(view.bounds, false)
-        nshApp = app
-
-        let appView = nsh_app_view(app)
-        appView.frame = view.bounds
-        appView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(appView)
-
-        let rawSelf = Unmanaged.passUnretained(self).toOpaque()
-        nsh_app_set_error_handler(
-            app,
-            { context, cMessage in
-                guard let context else { return }
-                let vc = Unmanaged<RootViewController>.fromOpaque(context).takeUnretainedValue()
-                let message = String(cString: cMessage)
-                DispatchQueue.main.async {
-                    vc.handleFatalAppError(message)
-                }
-            },
-            rawSelf,
-            nil
-        )
-
+        nshApp.frame = view.bounds
+        nshApp.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        nshApp.onError = { [weak self] message in self?.handleFatalAppError(message) }
+        view.addSubview(nshApp)
         loadShippedBundle()
     }
 
-    deinit {
-        if let app = nshApp {
-            nsh_app_set_error_handler(app, nil, nil, nil)
-            nsh_app_destroy(app)
-            nshApp = nil
-        }
-    }
-
     override var preferredStatusBarStyle: UIStatusBarStyle {
-        nsh_status_bar_style()
+        NshAppView.preferredStatusBarStyle
     }
 
     override var prefersStatusBarHidden: Bool {
-        nsh_status_bar_hidden()
+        NshAppView.prefersStatusBarHidden
     }
 
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
-        nsh_status_bar_animation()
+        NshAppView.preferredStatusBarUpdateAnimation
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        let mask = nsh_supported_orientations()
-        if mask.rawValue != 0 {
-            return mask
-        }
-        return super.supportedInterfaceOrientations
+        NshAppView.supportedInterfaceOrientations ?? super.supportedInterfaceOrientations
     }
 
     func openDeepLink(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased(), scheme == "dingo" else {
-            return
-        }
-        if let app = nshApp, isBundleLoaded {
-            deliverURL(url, to: app)
-        } else {
-            pendingURLs.append(url)
-        }
-    }
-
-    private func deliverURL(_ url: URL, to app: OpaquePointer) {
-        let abs = url.absoluteString
-        abs.withCString { cStr in
-            if let err = nsh_app_open_url(app, cStr) {
-                let message = String(cString: err)
-                nsh_string_free(err)
-                Self.logger.error("Failed to deliver deep link to NSH app: \(message, privacy: .public)")
-            }
-        }
+        guard url.scheme?.lowercased() == "dingo" else { return }
+        nshApp.openURL(url)
     }
 
     private func loadShippedBundle() {
-        guard let app = nshApp else { return }
         guard let bundleURL = Bundle.main.url(forResource: "bundle", withExtension: "nshc", subdirectory: "nsh") else {
             handleFatalAppError("App bundle resource nsh/bundle.nshc is missing.")
             return
         }
 
-        let errPtr = bundleURL.path.withCString { cPath in
-            nsh_app_load_bundle(app, cPath)
-        }
-        if let errPtr {
-            let message = String(cString: errPtr)
-            nsh_string_free(errPtr)
-            handleFatalAppError(message)
-            return
-        }
-
-        isBundleLoaded = true
-        let queued = pendingURLs
-        pendingURLs.removeAll()
-        for url in queued {
-            deliverURL(url, to: app)
+        do {
+            try nshApp.loadBundle(at: bundleURL)
+        } catch {
+            handleFatalAppError(error.localizedDescription)
         }
     }
 
     private func handleFatalAppError(_ message: String) {
-        Self.logger.error("NSH app error: \(message, privacy: .public)")
+        Self.logger.error("NSH app error: \(message, privacy: .private)")
         let label = errorLabel ?? {
-            let lbl = UILabel()
-            lbl.translatesAutoresizingMaskIntoConstraints = false
-            lbl.numberOfLines = 0
-            lbl.textAlignment = .center
-            lbl.textColor = .secondaryLabel
-            lbl.font = .preferredFont(forTextStyle: .footnote)
-            view.addSubview(lbl)
+            let label = UILabel()
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.numberOfLines = 0
+            label.textAlignment = .center
+            label.textColor = .secondaryLabel
+            label.font = .preferredFont(forTextStyle: .footnote)
+            view.addSubview(label)
             NSLayoutConstraint.activate([
-                lbl.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
-                lbl.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
-                lbl.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                label.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
+                label.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+                label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             ])
-            errorLabel = lbl
-            return lbl
+            errorLabel = label
+            return label
         }()
         label.text = message
         label.isHidden = false

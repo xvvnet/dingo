@@ -2,7 +2,7 @@ import UIKit
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
-    private var rootViewController: RootViewController?
+    private var rootViewController: RootViewController? { window?.rootViewController as? RootViewController }
 
     func scene(
         _ scene: UIScene,
@@ -15,19 +15,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
         let window = UIWindow(windowScene: windowScene)
         let root = RootViewController()
-        self.rootViewController = root
         self.window = window
         window.rootViewController = root
         window.makeKeyAndVisible()
-
-        // Wire on-demand native QR scanner hook for `dingo_host_request({"action":"scanSetupLink"})`.
-        DingoHostRegisterQRScanHandler { [weak root] completion in
-            DispatchQueue.main.async {
-                QRScannerCoordinator.shared.presentScanner(from: root) { link, error in
-                    completion(link, error)
-                }
-            }
-        }
 
         // Cold-launch custom URL scheme (`dingo://setup?...`).
         for context in connectionOptions.urlContexts {
@@ -51,23 +41,5 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
         guard let root = rootViewController, let url = userActivity.webpageURL else { return }
         root.openDeepLink(url)
-    }
-
-    func sceneDidBecomeActive(_ scene: UIScene) {
-        DingoHostNotifyLifecycleEvent(true)
-    }
-
-    func sceneWillResignActive(_ scene: UIScene) {
-        DingoHostNotifyLifecycleEvent(false)
-    }
-
-    func sceneDidEnterBackground(_ scene: UIScene) {
-        DingoHostNotifyLifecycleEvent(false)
-        // Ensure camera session is released if the app is backgrounded while QR sheet was open.
-        QRScannerCoordinator.shared.dismissActiveIfNeeded(reason: "QR scan cancelled.")
-    }
-
-    func sceneDidDisconnect(_ scene: UIScene) {
-        DingoHostRegisterQRScanHandler(nil)
     }
 }

@@ -19,7 +19,6 @@ static const NSTimeInterval kTunnelStopWaitTimeoutSec   = 8.0;
 static const NSTimeInterval kProviderStatusTimeoutSec   = 3.0;
 static const NSTimeInterval kProviderReloadTimeoutSec   = 15.0;
 static const NSTimeInterval kDisconnectErrorTimeoutSec  = 2.0;
-static const NSTimeInterval kQRScanTimeoutSec           = 180.0;
 
 static const NSUInteger kMaxYAMLBytes          = 16U * 1024U * 1024U; // 16 MiB safety cap
 static const NSUInteger kMaxProviderReplyBytes = 512U * 1024U;        // 512 KiB IPC reply safety cap
@@ -241,22 +240,6 @@ static NSString *DingoSerializeStatusSnapshot(NSString *state,
     return DingoSerializeJSONDictionary(dict, fallback);
 }
 
-static NSString *DingoSerializeActionResult(BOOL ok,
-                                            NSString *_Nullable key,
-                                            NSString *_Nullable value,
-                                            NSString *_Nullable errorMsg) {
-    NSMutableDictionary *dict = [@{
-        DingoIPCFieldOK: @(ok),
-    } mutableCopy];
-    if (ok && key.length > 0 && value) {
-        dict[key] = value;
-    }
-    if (!ok) {
-        dict[DingoIPCFieldError] = errorMsg.length > 0 ? errorMsg : @"Action failed.";
-    }
-    return DingoSerializeJSONDictionary(dict, @"{\"ok\":false,\"error\":\"JSON serialization failed\"}");
-}
-
 #pragma mark - Bounded Async Wait Box
 
 @interface DingoIOSAsyncBox : NSObject
@@ -300,8 +283,6 @@ static NSString *DingoSerializeActionResult(BOOL ok,
 
 @interface DingoIOSHostController : NSObject
 + (instancetype)sharedController;
-- (void)setQRScanHandler:(nullable DingoQRScanHandler)handler;
-- (void)notifyLifecycleActive:(BOOL)isActive;
 - (NSString *)handleRequestJSON:(NSString *)jsonString;
 @end
 
@@ -314,7 +295,6 @@ typedef NS_ENUM(NSUInteger, DingoConnectObservation) {
 
 @implementation DingoIOSHostController {
     dispatch_queue_t _mutationQueue;
-    DingoQRScanHandler _qrScanHandler;
 
     BOOL _userInitiatedDisconnect;
     BOOL _sawActiveSession;
@@ -347,20 +327,6 @@ typedef NS_ENUM(NSUInteger, DingoConnectObservation) {
         _mutationQueue = dispatch_queue_create("net.xvv.dingo.ios.host.mutation", attr);
     }
     return self;
-}
-
-- (void)setQRScanHandler:(nullable DingoQRScanHandler)handler {
-    @synchronized (self) {
-        _qrScanHandler = [handler copy];
-    }
-}
-
-- (void)notifyLifecycleActive:(BOOL)isActive {
-    if (isActive) {
-        os_log_info(DingoIOSHostLog(), "App became active");
-    } else {
-        os_log_info(DingoIOSHostLog(), "App entered background/inactive");
-    }
 }
 
 - (NSString *)tunnelExtensionBundleIdentifier {
@@ -429,10 +395,6 @@ typedef NS_ENUM(NSUInteger, DingoConnectObservation) {
                                             @"Missing or invalid 'action' field", 0, NO, 0, nil, NO);
     }
     NSString *action = (NSString *)actionObj;
-
-    if ([action isEqualToString:DingoIOSActionScanSetupLink]) {
-        return [self handleScanSetupLink];
-    }
 
     if ([action isEqualToString:@"status"]) {
         // Remote diagnostics uploads are disabled on iOS (never forwarded as true),
@@ -521,45 +483,6 @@ typedef NS_ENUM(NSUInteger, DingoConnectObservation) {
     return DingoSerializeStatusSnapshot(DingoStateError, 0, 0, 0,
                                         [NSString stringWithFormat:@"Unsupported host action: %@", action],
                                         0, NO, 0, nil, NO);
-}
-
-#pragma mark - QR Scan Action
-
-- (NSString *)handleScanSetupLink {
-    DingoQRScanHandler handler = nil;
-    @synchronized (self) {
-        handler = _qrScanHandler;
-    }
-    if (!handler) {
-        return DingoSerializeActionResult(NO, nil, nil, @"Camera QR scanner is unavailable.");
-    }
-
-    DingoIOSAsyncBox *box = [[DingoIOSAsyncBox alloc] init];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        handler(^(NSString *_Nullable link, NSString *_Nullable errorMessage) {
-            if (link.length > 0) {
-                [box completeWithValue:link error:nil];
-            } else {
-                NSError *err = [NSError errorWithDomain:DingoIOSHostErrorDomain
-                                                   code:2001
-                                               userInfo:@{
-                    NSLocalizedDescriptionKey: errorMessage.length > 0 ? errorMessage : @"QR scan cancelled."
-                }];
-                [box completeWithValue:nil error:err];
-            }
-        });
-    });
-
-    if (![box waitWithTimeout:kQRScanTimeoutSec]) {
-        return DingoSerializeActionResult(NO, nil, nil, @"QR code scan timed out.");
-    }
-
-    NSString *link = [box.value isKindOfClass:[NSString class]] ? (NSString *)box.value : nil;
-    if (link.length > 0) {
-        return DingoSerializeActionResult(YES, @"link", link, nil);
-    }
-    NSString *msg = box.error.localizedDescription ?: @"QR scan cancelled.";
-    return DingoSerializeActionResult(NO, nil, nil, msg);
 }
 
 #pragma mark - NetworkExtension Helpers
@@ -1485,14 +1408,6 @@ typedef NS_ENUM(NSUInteger, DingoConnectObservation) {
 @end
 
 #pragma mark - C & ObjC Entry Points
-
-void DingoHostRegisterQRScanHandler(DingoQRScanHandler _Nullable handler) {
-    [[DingoIOSHostController sharedController] setQRScanHandler:handler];
-}
-
-void DingoHostNotifyLifecycleEvent(BOOL isActive) {
-    [[DingoIOSHostController sharedController] notifyLifecycleActive:isActive];
-}
 
 char *dingo_host_request(const char *json) {
     @autoreleasepool {

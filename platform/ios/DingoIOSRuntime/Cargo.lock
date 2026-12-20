@@ -867,7 +867,6 @@ dependencies = [
  "nsh-core",
  "nsh-engine",
  "nsh-platform-ios",
- "objc2-core-foundation",
 ]
 
 [[package]]

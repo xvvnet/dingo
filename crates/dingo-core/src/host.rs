@@ -1,5 +1,3 @@
-use serde::Deserialize;
-
 use crate::types::{HostRequest, HostResponse};
 
 /// Local named pipe endpoint exposed by the privileged Windows `DingoService`.
@@ -17,43 +15,6 @@ pub const MAX_PIPE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Abstract tunnel host bridge called on a blocking worker thread.
 pub trait HostBridge: Send + Sync {
     fn request(&self, req: &HostRequest) -> HostResponse;
-
-    /// Forward an on-demand native QR setup link scan request (`{"action":"scanSetupLink"}`) to
-    /// the iOS Host when supported. Desktop and non-iOS platforms return an unsupported error.
-    fn scan_setup_link(&self) -> Result<String, String> {
-        Err("QR code scanning is only supported on iOS.".to_owned())
-    }
-}
-
-#[derive(Deserialize)]
-struct ScanLinkHostReply {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    link: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// Parse a raw JSON string returned by the iOS Host for `{"action":"scanSetupLink"}`.
-pub fn parse_scan_setup_link_reply(raw: &str) -> Result<String, String> {
-    let parsed = serde_json::from_str::<ScanLinkHostReply>(raw)
-        .map_err(|e| format!("iOS host bridge returned invalid JSON response: {e}"))?;
-    if parsed.ok {
-        let link = parsed
-            .link
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "iOS host bridge returned an empty setup link.".to_owned())?;
-        Ok(link)
-    } else {
-        let err = parsed
-            .error
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "QR scan cancelled.".to_owned());
-        Err(err)
-    }
 }
 
 /// Production macOS host bridge backed by `platform/macos/DingoHost.m` (`dingo_host_request`).
@@ -112,9 +73,6 @@ impl HostBridge for AppleHostBridge {
 
 /// Production iOS host bridge backed by the iOS app host C ABI (`dingo_host_request` +
 /// `dingo_host_free`) provided by `platform/ios/App/DingoHostBridge.m` + `DingoSharedKeychain.m`.
-///
-/// Forwards tunnel lifecycle requests (`status`, `connect`, `disconnect`, `reload`) AND
-/// on-demand QR setup link scanning (`scanSetupLink`).
 #[cfg(all(target_os = "ios", feature = "native-apple-host"))]
 pub struct IosHostBridge;
 
@@ -171,11 +129,6 @@ impl HostBridge for IosHostBridge {
                 "iOS host bridge returned invalid JSON response: {e}"
             ))
         })
-    }
-
-    fn scan_setup_link(&self) -> Result<String, String> {
-        let raw = Self::invoke_raw(r#"{"action":"scanSetupLink"}"#)?;
-        parse_scan_setup_link_reply(&raw)
     }
 }
 
@@ -896,26 +849,6 @@ mod tests {
         fn round_trip(&self, frame: &[u8], deadline: Instant) -> Result<Vec<u8>, PipeError> {
             (self.handler.lock().unwrap())(frame, deadline)
         }
-    }
-
-    #[test]
-    fn parse_scan_setup_link_reply_validates_ok_link_and_errors() {
-        assert_eq!(
-            parse_scan_setup_link_reply(r#"{"ok":true,"link":"  dingo://setup?url=a&key=b  "}"#)
-                .unwrap(),
-            "dingo://setup?url=a&key=b"
-        );
-        assert!(parse_scan_setup_link_reply(r#"{"ok":true,"link":"  "}"#).is_err());
-        assert_eq!(
-            parse_scan_setup_link_reply(r#"{"ok":false,"error":"Camera access denied"}"#)
-                .unwrap_err(),
-            "Camera access denied"
-        );
-        assert_eq!(
-            parse_scan_setup_link_reply(r#"{"ok":false}"#).unwrap_err(),
-            "QR scan cancelled."
-        );
-        assert!(parse_scan_setup_link_reply("not-json").is_err());
     }
 
     #[test]

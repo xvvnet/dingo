@@ -203,16 +203,11 @@ fn discovery_sends_no_credentials_validates_key_and_rejects_redirects_and_bad_pa
 struct FakeHost {
     state: Mutex<HostResponse>,
     requests: Mutex<Vec<HostRequest>>,
-    scan_reply: Mutex<Option<Result<String, String>>>,
 }
 
 impl FakeHost {
     fn set_response(&self, resp: HostResponse) {
         *self.state.lock().unwrap() = resp;
-    }
-
-    fn set_scan_reply(&self, reply: Result<String, String>) {
-        *self.scan_reply.lock().unwrap() = Some(reply);
     }
 
     fn take_requests(&self) -> Vec<HostRequest> {
@@ -224,13 +219,6 @@ impl HostBridge for FakeHost {
     fn request(&self, req: &HostRequest) -> HostResponse {
         self.requests.lock().unwrap().push(req.clone());
         self.state.lock().unwrap().clone()
-    }
-
-    fn scan_setup_link(&self) -> Result<String, String> {
-        match self.scan_reply.lock().unwrap().clone() {
-            Some(res) => res,
-            None => Err("QR code scanning is only supported on iOS.".to_owned()),
-        }
     }
 }
 
@@ -391,10 +379,6 @@ fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_sca
         PersistedOperatorOverride::new_with_source(url_a, &key_a, PinSource::Manual),
     )));
     let host = Arc::new(FakeHost::default());
-    host.set_scan_reply(Ok(format!(
-        "dingo://setup?url=https%3A%2F%2Fbeta.example&key={}",
-        key_b.replace('+', "%2B").replace('=', "%3D")
-    )));
     let api = Arc::new(FakeApi {
         signing: signing_a,
         token: "tok-1".to_owned(),
@@ -440,7 +424,14 @@ fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_sca
         None,
     );
 
-    // 1. discoverServer returns discovered key WITHOUT overwriting manual pin or sending credentials.
+    // 1. A legacy scan request fails immediately without a host call.
+    let scan_raw = mgr.handle_request_json(r#"{"action":"scanSetupLink"}"#);
+    let scan: Value = serde_json::from_str(&scan_raw).unwrap();
+    assert_eq!(scan["ok"], false);
+    assert!(scan["error"].is_string());
+    assert!(host.take_requests().is_empty());
+
+    // 2. discoverServer returns discovered key WITHOUT overwriting manual pin or sending credentials.
     let disc_raw = mgr.handle_request_json(&json!({"action": "discoverServer", "url": url_a}).to_string());
     let disc: Value = serde_json::from_str(&disc_raw).unwrap();
     assert_eq!(disc["ok"], true);
@@ -451,18 +442,12 @@ fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_sca
     assert_eq!(stored.public_key, key_a, "discoverServer must NEVER overwrite manual pin");
     assert_eq!(stored.pinned_by, PinSource::Manual);
 
-    // 2. Setting the SAME (url, key) with source="discovered" must NEVER downgrade Manual pin.
+    // 3. Setting the SAME (url, key) with source="discovered" must NEVER downgrade Manual pin.
     let _ = mgr.handle_request_json(
         &json!({"action": "setServer", "url": url_a, "publicKey": key_a, "source": "discovered"})
             .to_string(),
     );
     assert_eq!(override_store.snapshot().unwrap().pinned_by, PinSource::Manual);
-
-    // 3. scanSetupLink forwards via HostBridge and returns {ok:true, link}.
-    let scan_raw = mgr.handle_request_json(r#"{"action":"scanSetupLink"}"#);
-    let scan: Value = serde_json::from_str(&scan_raw).unwrap();
-    assert_eq!(scan["ok"], true);
-    assert!(scan["link"].as_str().unwrap().starts_with("dingo://setup?"));
 
     // 4. productInfo returns {ok:true, version, build}.
     let info_raw = mgr.handle_request_json(r#"{"action":"productInfo"}"#);

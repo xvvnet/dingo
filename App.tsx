@@ -23,10 +23,6 @@ import { startMobile } from "./src/mobile/App";
 /** iPhone, iPad (Mac Catalyst included) and Android: the mobile client, with none of the desktop's windows, tray or updates. */
 const MOBILE = platform.os === "ios" || platform.os === "android";
 
-applyTheme();
-// The saved language, or the system's: read before the window shows any text.
-void initLanguage();
-
 const page = signal<Page>("overview");
 /** The page Settings goes back to. */
 let home: Page = "overview";
@@ -263,6 +259,8 @@ if (MOBILE) startMobile();
 else mountDesktop();
 
 function mountDesktop() {
+  applyTheme();
+  void initLanguage();
   mount(() => (
     <>
       <Window

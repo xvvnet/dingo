@@ -65,6 +65,8 @@ def affected(path):
         "scripts/check-container.py", "scripts/archive-server.sh",
     ):
         return {"server"}
+    if path == "Mobile.tsx":
+        return {"client", "ios"}
     if path.startswith(("src/", "assets/", "locales/")) or (
         path.endswith(".tsx") and not path.startswith("platform/")
     ) or path in (

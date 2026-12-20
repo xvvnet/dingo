@@ -101,14 +101,12 @@ fn match_exact_zh(msg: &str) -> Option<&'static str> {
         "Configuration reload failed" => "配置重载失败。",
 
         // discovery / scanSetupLink / iOS
-        "QR code scanning is only supported on iOS." => "仅 iOS 支持扫描二维码。",
-        "QR scan cancelled." => "已取消二维码扫描。",
+        "QR scanner unavailable." => "二维码扫描不可用。",
         "Service discovery endpoint returned an unexpected redirect." => {
             "服务发现接口返回了意外的重定向。"
         }
         "Server URL must be a string." => "服务器地址必须是字符串。",
         "iOS host bridge returned a null response." => "iOS 主机桥接返回空响应。",
-        "iOS host bridge returned an empty setup link." => "iOS 主机桥接返回了空的配置链接。",
 
         // config.rs
         "Operator service is not configured (missing DINGO_API_URL and DINGO_CONFIG_KEY)." => {

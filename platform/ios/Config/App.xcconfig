@@ -11,7 +11,8 @@ SWIFT_OBJC_BRIDGING_HEADER = App/DingoHostBridge.h
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
 
 HEADER_SEARCH_PATHS = $(inherited) "$(SRCROOT)/Shared" "$(SRCROOT)/App" "$(SRCROOT)/../apple"
+SWIFT_INCLUDE_PATHS = $(inherited) "$(DINGO_IOS_TARGET_DIR)/runtime/$(PLATFORM_NAME)"
 LIBRARY_SEARCH_PATHS = $(inherited) "$(DINGO_IOS_TARGET_DIR)/runtime/$(PLATFORM_NAME)"
 
 // Link full NSH 0.10.0 + dingo-native Rust runtime staticlib and required Apple system frameworks.
-OTHER_LDFLAGS = $(inherited) -ldingo_ios_runtime -framework Foundation -framework UIKit -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -framework Security -framework Network -framework NetworkExtension -framework AuthenticationServices -framework AVFoundation -framework Metal -framework CoreLocation -liconv -lc++ -lz -lresolv
+OTHER_LDFLAGS = $(inherited) -lNativeShell -ldingo_ios_runtime -framework Foundation -framework UIKit -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -framework Security -framework Network -framework NetworkExtension -framework AuthenticationServices -framework AVFoundation -framework Metal -framework CoreLocation -liconv -lc++ -lz -lresolv

@@ -3,43 +3,13 @@
 // It lives at NSH's `desktopIcon` window level: above the wallpaper, level with the desktop's
 // icons and below every ordinary window, so it never covers one. It is off until the menu bar
 // menu turns it on, shows only while signed in, and a click opens the menu bar panel at its month.
-// The heat colors here are the panel's (`tray.tsx` draws its grids with them too).
 
 import { computed, effect, signal, Storage, Text, token, untracked, View, type Bounds } from "nsh";
 import { currentWindow, displays, isAvailable, Window } from "nsh/desktop";
 import { snapshot } from "./client";
 import { formatBytes, monthName, tr, trCount, weekdays } from "./format";
 import { hourly, monthGrid } from "./telemetry";
-
-// ── Heat colors (the design's ember ramp) ──────────────────────────────────────
-
-export const EMBER = "#FF5A36";
-const RAMP = ["#F3E7DE", "#FFD0A3", "#FF9E5C", "#F2662B", "#C2381B", "#7E2412"] as const;
-/** A cell with no traffic: faint on light and on dark. */
-export const EMPTY_CELL = "rgba(128,128,136,0.14)";
-export const FUTURE_EDGE = "rgba(128,128,136,0.22)";
-
-function channel(hex: string, at: number): number {
-  return parseInt(hex.slice(at, at + 2), 16);
-}
-
-/** The ember ramp at `t` in 0..1. */
-export function ramp(t: number): string {
-  const x = Math.min(1, Math.max(0, t)) * (RAMP.length - 1);
-  const i = Math.min(RAMP.length - 2, Math.floor(x));
-  const f = x - i;
-  const a = RAMP[i];
-  const b = RAMP[i + 1];
-  const mix = (at: number) => Math.round(channel(a, at) + (channel(b, at) - channel(a, at)) * f);
-  return `rgb(${mix(1)},${mix(3)},${mix(5)})`;
-}
-
-/** A heat cell's fill: the ramp on a square-root scale, so quiet hours still show. */
-export function heat(bytes: number | null, max: number): string {
-  if (bytes === null) return "transparent";
-  if (bytes <= 0 || max <= 0) return EMPTY_CELL;
-  return ramp(Math.sqrt(bytes / max));
-}
+import { EMBER, FUTURE_EDGE, heat } from "./ui/heat";
 
 // ── Whether it is on ───────────────────────────────────────────────────────────
 

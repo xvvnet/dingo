@@ -8,7 +8,6 @@
 NS_ASSUME_NONNULL_BEGIN
 
 static NSString *const DingoIOSHostErrorDomain = @"net.xvv.dingo.ios.host";
-static NSString *const DingoIOSActionScanSetupLink = @"scanSetupLink";
 
 NS_ASSUME_NONNULL_END
 

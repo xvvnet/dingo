@@ -12,7 +12,8 @@ import { currentWindow, displays, isAvailable, Menu, Tray, Window, type TrayClic
 import { busy, snapshot, toggle } from "./client";
 import { formatBytes, formatDuration, formatRate, monthDay, monthName, stateText, tr, trCount, truncate, weekdayCompact, weekdays, weekdayShort } from "./format";
 import { hourly, monthGrid, rates, series, totals, weekGrid, type MonthGrid, type WeekGrid } from "./telemetry";
-import { DesktopCalendar, desktopCalendarOn, EMBER, EMPTY_CELL, FUTURE_EDGE, heat, loadDesktopCalendar, ramp, setDesktopCalendar } from "./desktop";
+import { DesktopCalendar, desktopCalendarOn, loadDesktopCalendar, setDesktopCalendar } from "./desktop";
+import { EMBER, EMPTY_CELL, FUTURE_EDGE, heat, ramp } from "./ui/heat";
 import { buildTrayMenu, trayAction, trayIcon, trayTitle, trayTooltip } from "./trayMenu";
 import { IS_WINDOWS, shortcutLabel } from "./platform";
 

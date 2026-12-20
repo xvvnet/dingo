@@ -580,11 +580,6 @@ impl DingoService {
         }
     }
 
-    /// Forward an on-demand QR setup link scan request to the underlying host bridge.
-    pub fn scan_setup_link(&self) -> Result<String, String> {
-        self.host.scan_setup_link()
-    }
-
     /// Dispatch a raw JSON request string from JS (`Dingo.request`) and always return a JSON `Snapshot`.
     pub fn handle_request_json(&self, raw: &str) -> String {
         let locale = Locale::from_request_json(raw);

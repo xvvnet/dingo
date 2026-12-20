@@ -2,14 +2,14 @@
 // link pasted into it), an optional public key, and scanning a setup code. The camera opens only when the
 // user taps Scan; a link only fills the fields in.
 
-import { effect, signal, Text, untracked, View, type Signal } from "nsh";
+import { effect, host, platform, signal, Text, untracked, View, type Signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
-import { scanSetupLink } from "../discovery";
-import { fingerprint } from "../setup";
+import { ScanDialog } from "./ScanDialog";
+import { fingerprint } from "../setupLink";
 import { palette, RADIUS, SPACE } from "./theme";
 import { addressText, isLink, readLink } from "./service";
-import { putOffer, takeOffer, type Offer } from "./state";
+import { takeOffer, type Offer } from "./state";
 
 export interface ServiceForm {
   address: Signal<string>;
@@ -34,20 +34,6 @@ export function applyOffer(form: ServiceForm, o: Offer): void {
   form.problem.set(null);
 }
 
-/** Opens the camera (only now) and offers what it read. A cancelled scan says nothing. */
-export async function scan(): Promise<void> {
-  let link: string;
-  try {
-    link = await scanSetupLink();
-  } catch (error) {
-    const message = error instanceof Error ? error.message.trim() : "";
-    if (message === "" || /cancel/i.test(message)) return;
-    putOffer({ problem: () => (/unsupported|unavailable|unknown action|not available/i.test(message) ? t("mobile.err.scanUnavailable") : t("mobile.err.scan", { message })) });
-    return;
-  }
-  putOffer(readLink(link));
-}
-
 export const INPUT = "min-h-[44px] text-[16px]";
 
 export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; testPrefix: string; onEdit?: () => void }) {
@@ -56,7 +42,10 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
   // A link opened from the system or scanned fills the fields in (the page that shows them takes it).
   effect(() => {
     const o = takeOffer();
-    if (o) untracked(() => applyOffer(f, o));
+    if (o) {
+      scanning.set(false);
+      untracked(() => applyOffer(f, o));
+    }
   });
   const pinned = () => {
     const fp = f.key().trim() ? fingerprint(f.key().trim()) : null;
@@ -66,6 +55,16 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
 
   return (
     <View style={{ gap: SPACE.compact }}>
+      <If when={scanning()}>
+        <ScanDialog
+          testID={props.testPrefix + "-qr-scanner"}
+          onFinish={(result) => {
+            if (!untracked(scanning)) return;
+            scanning.set(false);
+            if (result) applyOffer(f, result);
+          }}
+        />
+      </If>
       <View class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
         <View class="flex-row items-center" style={{ gap: SPACE.compact, paddingLeft: SPACE.card, paddingRight: SPACE.compact }}>
           <Input
@@ -96,8 +95,8 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
             disabled={props.disabled || scanning()}
             hitSlop={SPACE.compact}
             onPress={() => {
-              scanning.set(true);
-              void scan().finally(() => scanning.set(false));
+              if (platform.os === "ios" && host.params.qrScanner === true) scanning.set(true);
+              else f.problem.set(() => t("mobile.err.scanUnavailable"));
             }}
             class="min-h-[36px] shrink-0 items-center justify-center active:opacity-60 disabled:opacity-40"
             style={{ backgroundColor: palette().fill, borderRadius: RADIUS.pill, paddingLeft: SPACE.control, paddingRight: SPACE.control }}

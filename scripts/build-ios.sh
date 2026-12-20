@@ -255,7 +255,7 @@ import os, shutil, sys
 src_root, dst_root = sys.argv[1], sys.argv[2]
 
 copy_files = [
-    "App.tsx",
+    "Mobile.tsx",
     "nsh.json",
     "nsh.lock",
     "tsconfig.json",
@@ -301,7 +301,7 @@ PY
         cd "$NSH_STAGE"
         env -u DINGO_API_URL -u DINGO_CONFIG_KEY \
             CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-            nsh build --release --out "$NSH_STAGE/out"
+            nsh build Mobile.tsx --release --out "$NSH_STAGE/out"
     )
 
     rm -rf "$NSH_OUT_DIR"
@@ -410,6 +410,8 @@ PY
 else
     echo "==> Skipping Rust staticlib builds (DINGO_SKIP_RUST_BUILD=1)"
 fi
+
+bash "$REPO_ROOT/platform/ios/build-nativeshell.sh" "$IOS_SDK" "$RUNTIME_OUT_DIR"
 
 # Step 4: Build or verify iOS Packet Tunnel engine staticlib (`libmeow_core.a`).
 if [[ "$DINGO_SKIP_ENGINE_BUILD" != "1" ]]; then

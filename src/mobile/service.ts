@@ -13,7 +13,7 @@ import type { TranslationKey } from "nsh/i18n";
 import { setServer, snapshot } from "../client";
 import type { ServerSource } from "../client";
 import { discoverServer } from "../discovery";
-import { checkKey, checkUrl, displayUrl, fingerprint, parseLink } from "../setup";
+import { checkKey, checkUrl, displayUrl, fingerprint, parseLink } from "../setupLink";
 
 export interface Candidate {
   url: string;
