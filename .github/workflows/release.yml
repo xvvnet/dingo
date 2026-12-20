@@ -114,6 +114,8 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           kind: tests
+      - name: Check the mobile entry point and NSH host boundaries
+        run: python3 scripts/ios-ci/verify-architecture.py --repo-check
       - run: nsh check
       - name: Run NSH tests
         shell: bash

@@ -65,7 +65,7 @@ def affected(path):
         "scripts/check-container.py", "scripts/archive-server.sh",
     ):
         return {"server"}
-    if path == "Mobile.tsx":
+    if path in ("Mobile.tsx", "crates/dingo-core/tests/fixtures/host_protocol_contract.json"):
         return {"client", "ios"}
     if path.startswith(("src/", "assets/", "locales/")) or (
         path.endswith(".tsx") and not path.startswith("platform/")
