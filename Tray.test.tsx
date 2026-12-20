@@ -5,7 +5,7 @@
 // the app is opened in it), the English ones `en`, and one test switches the language of an open app.
 
 import { beforeEach, describe, expect, open, test } from "nsh/test";
-import { formatDuration, formatRate, monthDay, monthName, shortRate, stateText, weekdayCompact, weekdays, weekdayShort } from "./src/format";
+import { formatBytes, formatDuration, formatRate, monthDay, monthName, shortRate, stateText, weekdayCompact, weekdays, weekdayShort } from "./src/format";
 import { activeTcp, flows, hourly, monthGrid, partial, rates, record, resetTelemetry, series, totals, weekGrid } from "./src/telemetry";
 import { placePanel } from "./src/tray";
 import { calendarSize, placeCalendar } from "./src/desktop";
@@ -394,9 +394,17 @@ function native(initial: Partial<Wire> = {}, step = { up: 2000, down: 10000 }) {
   return { wire, log, modules: { "dingo-native": { "Dingo.request": request } } };
 }
 
-async function opened(initial: Partial<Wire> = {}, storage: Record<string, string> = {}, locale = "zh-CN") {
+async function opened(initial: Partial<Wire> = {}, storage: Record<string, string> = {}, locale = "zh-CN", fixedTime?: number) {
   const n = native(initial);
-  const app = await open("./TrayHarness.tsx", { ...WINDOW, locale, modules: n.modules, clock: {}, storage });
+  const app = await open("./TrayHarness.tsx", {
+    ...WINDOW,
+    locale,
+    modules: n.modules,
+    clock: fixedTime === undefined ? {} : { time: fixedTime },
+    storage,
+  });
+  // A fixed moment is held still: steps do not move the clock while native's answer is on its way.
+  if (fixedTime !== undefined) app.clock!.pause();
   await app.waitFor("id:icon");
   return { app, n };
 }
@@ -417,12 +425,27 @@ describe("panel", () => {
   });
 
   test("it shows the rate and the totals of the connected tunnel", async () => {
-    const { app } = await opened({ hours: [{ at: Math.floor(Date.now() / 3600000) * 3600000, uploaded: 1024, downloaded: 3 * MB }] });
-    await app.wait(6000);
+    // Local noon fixes the hour and the day of the totals, whatever the machine's clock reads.
+    const T0 = new Date(2026, 2, 18, 12, 0, 0).getTime();
+    const hour = Math.floor(T0 / 3600000) * 3600000;
+    const { app } = await opened(
+      { connectedAt: T0, hours: [{ at: hour, uploaded: 1024, downloaded: 3 * MB }] },
+      {},
+      "zh-CN",
+      T0,
+    );
     await app.press("id:icon");
     await app.waitFor("id:tray-down");
+    // The first poll set the baseline at T0; each of the next four moves the counters by 2000 up and 10000 down.
+    // With the clock held between ticks, every poll lands on its exact 2-second mark and its answer is rendered
+    // before the next one: the sample is always T0 + 8000, never an arbitrary frame of a running clock.
+    const sessionBytes = (polls: number) => formatBytes(12000 * polls);
+    await app.waitUntil(() => app.texts().includes(sessionBytes(1)));
+    for (let polls = 2; polls <= 5; polls += 1) {
+      await app.clock!.runFor(2000);
+      await app.waitUntil(() => app.texts().includes(sessionBytes(polls)));
+    }
     const texts = app.texts();
-    // Each poll moves the counters by 2000 up and 10000 down, two seconds apart.
     expect(texts.some((t) => t.startsWith("已连接"))).toBe(true);
     const displayedDown = texts.find((t) => t.endsWith(" KB/s"));
     const displayedDownValue = Number.parseFloat(displayedDown ?? "0");
