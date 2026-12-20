@@ -1,4 +1,4 @@
-import { effect, lifecycle, nativeComponent, safeAreaInsets, signal, Text, View } from "nsh";
+import { nativeComponent, safeAreaInsets, signal, Text, View } from "nsh";
 import { Button, Dialog } from "nsh/base";
 import { t } from "nsh/i18n";
 import { readLink } from "./service";
@@ -14,10 +14,6 @@ export function ScanDialog(props: { testID: string; onFinish: (offer?: Offer) =>
   const insets = safeAreaInsets();
   const invalid = signal(false);
   const cancel = () => props.onFinish();
-  effect(() => {
-    // Camera permission temporarily makes the scene inactive.
-    if (lifecycle() === "background") cancel();
-  });
 
   return (
     <Dialog presentation="fullScreen" accessibilityLabel={t("mobile.login.scan")} onCancel={cancel} class="flex-1 bg-black">

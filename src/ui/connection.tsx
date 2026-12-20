@@ -40,11 +40,17 @@ export function elapsedText(now: () => number): string {
 /** The status light: green when up, amber while moving, red after a failure, grey when off. */
 export function StatusLight(props: { size?: number }) {
   const size = props.size ?? 7;
-  const color = () => (tunnel.failed() ? "bg-[#FF453A]" : tunnel.on() ? "bg-[#3BD671]" : tunnel.moving() ? "bg-[#FFC25E]" : "bg-[#6b6b72]");
+  // A memo of its own: the light can be mounted while a change of the snapshot is still being applied, and a memo
+  // that nothing watched yet is then brought up to date by whoever reads it first. In a computation that is routine;
+  // read straight from the class binding (an effect) it is a write from inside a run.
+  const look = computed(() => {
+    const color = tunnel.failed() ? "bg-[#FF453A]" : tunnel.on() ? "bg-[#3BD671]" : tunnel.moving() ? "bg-[#FFC25E]" : "bg-[#6b6b72]";
+    return `rounded-full ${color} ${tunnel.moving() ? "animate-pulse" : ""}`;
+  });
   return (
     <View
       accessibilityElementsHidden
-      class={`rounded-full ${color()} ${tunnel.moving() ? "animate-pulse" : ""}`}
+      class={look()}
       style={{ width: size, height: size }}
     />
   );
@@ -60,13 +66,13 @@ export function ConnectSwitch(props: { large?: boolean; surface?: "glass" | "pap
   const hint = computed(() => (tunnel.on() ? t("connect.disconnect") : tunnel.connecting() ? t("connect.cancel") : tunnel.state() === "disconnecting" ? "" : t("connect.connect")));
   const large = props.large === true;
   const off = props.surface === "paper" ? "bg-[rgba(120,120,128,0.24)]" : "bg-white/15";
-  const track = () =>
+  const track = computed(() =>
     [
       large ? "w-[50px] h-[30px]" : "w-[40px] h-[24px]",
       "rounded-full p-[2px] flex-row items-center transition-colors",
       tunnel.moving() ? "bg-[#FF8A3D]/60" : off,
       "checked:bg-[#FF5A36] disabled:opacity-60 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/60",
-    ].join(" ");
+    ].join(" "));
   const thumb = large
     ? "h-[26px] w-[28px] rounded-full bg-white shadow-md transition-transform checked:translate-x-[18px]"
     : "h-[20px] w-[22px] rounded-full bg-white shadow-md transition-transform checked:translate-x-[14px]";

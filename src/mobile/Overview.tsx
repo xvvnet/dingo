@@ -81,6 +81,10 @@ export function Overview() {
 /** The live card: every part of it follows the appearance: its text, the waveform, the switch and the range control. */
 function LiveCard(props: { now: () => number; range: Signal<Range>; width: number }) {
   const sub = computed(() => (tunnel.failed() ? "" : elapsedText(props.now)));
+  // Read through a memo of this card's own, like the lines above: the card can be mounted while a change of the
+  // snapshot is still being applied, and a module-level memo that nothing watched yet is then brought up to date by
+  // the first thing that reads it. A memo's computation may do that; a binding (an effect) must not.
+  const status = computed(() => tunnel.label());
   const big = computed(() => (tunnel.on() ? rateParts(rates().down) : { n: "—", u: "" }));
   // Under ~350pt the rate and its two captions no longer share a line: the captions go under it, side by side.
   const stacked = () => props.width < 350;
@@ -96,7 +100,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
           <View class="flex-row items-center" style={{ gap: SPACE.compact }}>
             <StatusLight size={8} />
             <Text testID="status-title" role="header" class={`${TYPE.headline} font-semibold`} style={{ color: tunnel.failed() ? ink().failed : ink().ink }}>
-              {tunnel.label()}
+              {status()}
             </Text>
           </View>
           <Text

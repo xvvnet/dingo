@@ -2,14 +2,14 @@
 // link pasted into it), an optional public key, and scanning a setup code. The camera opens only when the
 // user taps Scan; a link only fills the fields in.
 
-import { effect, host, platform, signal, Text, untracked, View, type Signal } from "nsh";
+import { cleanup, computed, host, lifecycle, linkedSignal, platform, signal, Text, untracked, View, type Signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { ScanDialog } from "./ScanDialog";
 import { fingerprint } from "../setupLink";
 import { palette, RADIUS, SPACE } from "./theme";
 import { addressText, isLink, readLink } from "./service";
-import { takeOffer, type Offer } from "./state";
+import { receiveOffers, takePendingOffer, type Offer } from "./state";
 
 export interface ServiceForm {
   address: Signal<string>;
@@ -18,8 +18,19 @@ export interface ServiceForm {
   problem: Signal<(() => string) | null>;
 }
 
+/** What a link's service puts in the fields, or why it was refused. */
+function offerFields(o: Offer): { address: string; key: string; showKey: boolean; problem: (() => string) | null } {
+  if ("problem" in o) return { address: "", key: "", showKey: false, problem: o.problem };
+  return { address: addressText(o.server.url), key: o.server.key, showKey: true, problem: null };
+}
+
+/** A form starts out filled in by a link that was waiting for it (nothing is written: the fields are born with it). */
 export function serviceForm(address = ""): ServiceForm {
-  return { address: signal(address), key: signal(""), showKey: signal(false), problem: signal(null) };
+  const o = takePendingOffer();
+  if (!o) return { address: signal(address), key: signal(""), showKey: signal(false), problem: signal(null) };
+  const f = offerFields(o);
+  // A refused link leaves the address the page began with.
+  return { address: signal("problem" in o ? address : f.address), key: signal(f.key), showKey: signal(f.showKey), problem: signal(f.problem) };
 }
 
 /** Fills the form from a link's service, pinning its key, or shows why the link was refused. */
@@ -38,15 +49,21 @@ export const INPUT = "min-h-[44px] text-[16px]";
 
 export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; testPrefix: string; onEdit?: () => void }) {
   const f = props.form;
-  const scanning = signal(false);
-  // A link opened from the system or scanned fills the fields in (the page that shows them takes it).
-  effect(() => {
-    const o = takeOffer();
-    if (o) {
-      scanning.set(false);
-      untracked(() => applyOffer(f, o));
-    }
+  // The scanner closes when the app goes to the background (and again on its return). Camera permission only makes the
+  // scene inactive: that is not a change of `away`, so a prompt leaves the scanner as it is.
+  const away = computed(() => lifecycle() === "background");
+  const scanning = linkedSignal(() => {
+    away();
+    return false;
   });
+  // A link opened from the system fills the fields in, from the listener that got it (one that came before this page
+  // was shown filled them in when the form was made).
+  cleanup(
+    receiveOffers((o) => {
+      scanning.set(false);
+      applyOffer(f, o);
+    }),
+  );
   const pinned = () => {
     const fp = f.key().trim() ? fingerprint(f.key().trim()) : null;
     return fp ? t("mobile.login.keyPinned", { fingerprint: fp }) : null;

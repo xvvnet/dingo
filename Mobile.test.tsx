@@ -644,6 +644,20 @@ describe("setup links and scanning", () => {
     expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
   });
 
+  test("a link that arrives while the scanner is open closes it and fills the fields", async () => {
+    const native = fakeNative();
+    const app = await open("./Mobile.tsx", { host: SCANNER, ...ZH, modules: native.modules });
+    await app.waitFor("id:login-scan");
+    await app.press("id:login-scan");
+    await app.waitFor("id:login-qr-scanner");
+    await app.openWithUrl(link(OTHER_URL, KEY_B));
+    await app.waitFor("id:login-key");
+    expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
+    expect(app.value("id:login-server")).toBe("vpn.example.net");
+    expect(app.value("id:login-key")).toBe(KEY_B);
+    expect(native.actions()).toEqual([]);
+  });
+
   test("backgrounding closes the scanner, but a permission prompt does not", async () => {
     const app = await open("./App.tsx", { ...EN, host: SCANNER, modules: fakeNative().modules });
     await app.waitFor("id:login-scan");

@@ -6,7 +6,7 @@
 // the background. Setup links (opened from the system or scanned) only fill in the service's fields: they are
 // confirmed on the login page, or on the change-service page while signed in, never applied as they come.
 
-import { cleanup, computed, effect, keymap, lifecycle, mount, signal, Text, untracked, UrlScheme, View } from "nsh";
+import { cleanup, computed, effect, keymap, lifecycle, mount, Text, untracked, UrlScheme, View } from "nsh";
 import type { JSX } from "nsh";
 import { NavPage, NavStack, Button } from "nsh/base";
 import { Icon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
@@ -57,11 +57,11 @@ function usePolling(): void {
     if (mode === "off") return;
     return untracked(() => {
       if (mode === "initial") {
-        void refresh();
+        void refresh().finally(openLinkPage);
         return;
       }
-      void refresh({ fresh: true });
-      const timer = setInterval(() => void refresh(), POLL_MS);
+      void refresh({ fresh: true }).finally(openLinkPage);
+      const timer = setInterval(() => void refresh().finally(openLinkPage), POLL_MS);
       return () => clearInterval(timer);
     });
   });
@@ -80,28 +80,34 @@ const view = computed<"loading" | "login" | "tabs">(() => {
  * before the first status (a cold start) is only noted; once it is known who is signed in, an account is taken to the
  * change-service page, which takes the offer, and no account leaves it to the login page. Noted once, so a later
  * poll or a return from the background navigates nowhere.
+ *
+ * Nothing here is written from an effect: the link is noted in the listener that got it, and the page opens in
+ * the listener (a link that comes when it is known who is signed in) or when the first status has been taken in
+ * (a poll that ended).
  */
+let linkWaiting = false;
+
+/** Takes an account to the change-service page for the link noted, once it is known who is signed in. */
+function openLinkPage(): void {
+  if (!linkWaiting) return;
+  const shown = untracked(view);
+  if (shown === "loading") return;
+  linkWaiting = false;
+  if (shown !== "tabs") return;
+  tab.set("settings");
+  const top = untracked(stacks.settings.routes).at(-1);
+  if (top?.page !== "service") stacks.settings.push({ page: "service" });
+}
+
 function useLinks(): void {
-  const waiting = signal(false);
-  effect(() => {
-    if (!waiting()) return;
-    const shown = view();
-    if (shown === "loading") return;
-    untracked(() => {
-      waiting.set(false);
-      if (shown !== "tabs") return;
-      tab.set("settings");
-      const top = untracked(stacks.settings.routes).at(-1);
-      if (top?.page !== "service") stacks.settings.push({ page: "service" });
-    });
-  });
   effect(() =>
     untracked(() => {
       try {
         return UrlScheme.on("open", ({ url }) => {
           if (!/^dingo:/i.test(url)) return;
           putOffer(readLink(url));
-          waiting.set(true);
+          linkWaiting = true;
+          openLinkPage();
         });
       } catch {
         return undefined;

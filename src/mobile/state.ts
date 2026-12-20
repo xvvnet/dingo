@@ -32,23 +32,32 @@ export const stacks = {
 /** A setup link's service, or why it was refused, waiting for the page that shows it. */
 export type Offer = { server: Candidate } | { problem: () => string };
 
-/** The newest offer; `seq` tells a page that one arrived, even the same twice. */
-export const offer = signal<{ seq: number; value: Offer } | null>(null);
-let seq = 0;
+/** The newest offer that no page showed yet, kept for the page that will show it (a cold start, or signed in on another tab). */
+let pending: Offer | null = null;
+/** The pages that show service fields now, the newest last: a new offer goes to it at once, in the listener that got it. */
+const sinks: Array<(o: Offer) => void> = [];
 
-let taken = 0;
-
+/** Hands an offer to the page showing the fields, or keeps it for the next one; a newer offer replaces an unshown one. */
 export function putOffer(value: Offer): void {
-  seq += 1;
-  offer.set({ seq, value });
+  const sink = sinks.at(-1);
+  if (sink) sink(value);
+  else pending = value;
 }
 
-/** The offer not yet shown, taken by the page that shows it (reactive: an effect reading it runs for each new one). */
-export function takeOffer(): Offer | null {
-  const o = offer();
-  if (!o || o.seq <= taken) return null;
-  taken = o.seq;
-  return o.value;
+/** The offer not yet shown, taken by the page that is built to show it (a form starts out filled in, nothing written). */
+export function takePendingOffer(): Offer | null {
+  const o = pending;
+  pending = null;
+  return o;
+}
+
+/** Shows the offers that come while the caller lives; returns how to stop. Offers are written in the listener that got them, never in an effect. */
+export function receiveOffers(sink: (o: Offer) => void): () => void {
+  sinks.push(sink);
+  return () => {
+    const at = sinks.lastIndexOf(sink);
+    if (at >= 0) sinks.splice(at, 1);
+  };
 }
 
 /** Back to the first page of every tab, at the overview: after signing out, the next sign-in starts clean. */
