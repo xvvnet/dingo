@@ -41,18 +41,20 @@ import {
   type Order,
   type RangeDef,
   type Step,
+  TABLE_LIMIT,
 } from "./model";
+import { SERIES } from "../ui/palette";
 import { INK, measureLabels, MUTED, paint, paintEmpty, summarize } from "./paint";
 
 const SURFACE = "#F6F6F8";
 const CARD = "#FFFFFF";
 const LINE = "#E5E5E9";
 const ACCENT = "#ED5B34";
-const COLD = "#2F6DA8";
+const COLD = SERIES.live.light;
 const FAINT = "#9A9AA3";
 
-/** The table never shows more than this many rows; the search and the graph still cover all of them. */
-export const TABLE_LIMIT = 80;
+// Defined with the model, which the phone's page shares; kept exported from here for the importers that have it from this page.
+export { TABLE_LIMIT };
 
 /**
  * The search field sits on this view's own light card, whatever the app's theme: its ink and placeholder are set

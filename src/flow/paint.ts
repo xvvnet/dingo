@@ -24,6 +24,8 @@ export interface PaintTheme {
   ink: string;
   muted: string;
   heading: string;
+  /** The empty canvas's one line. */
+  empty: string;
   /** The card's own colour, around each word. */
   halo: string;
   /** A ribbon's strength at rest, lit (hovered, or of the hovered node) and dimmed (the rest, while one is lit). */
@@ -44,6 +46,7 @@ export const LIGHT: PaintTheme = {
   ink: INK,
   muted: "rgba(60,60,67,0.62)",
   heading: "rgba(60,60,67,0.5)",
+  empty: FAINT,
   halo: "rgba(255,255,255,0.95)",
   rest: 0.34,
   lit: 0.62,
@@ -68,6 +71,7 @@ export const DARK: PaintTheme = {
   ink: "rgba(255,255,255,0.92)",
   muted: "rgba(235,235,245,0.6)",
   heading: "rgba(235,235,245,0.5)",
+  empty: "rgba(235,235,245,0.5)",
   halo: "rgba(28,28,30,0.95)",
   rest: 0.42,
   lit: 0.74,
@@ -77,6 +81,24 @@ export const DARK: PaintTheme = {
   tip: { fill: "#2C2C2E", line: "rgba(255,255,255,0.14)", ink: "rgba(255,255,255,0.92)", shadow: "rgba(0,0,0,0.5)" },
   bar: (c) => LIFT[c.toUpperCase()] ?? c,
 };
+
+/** What a page shows on the card the graph sits on: its ink, its muted ink and the card's own color. */
+export interface Surface {
+  ink: string;
+  muted: string;
+  card: string;
+}
+
+/**
+ * `base` (the strengths, the lifted bars, the headings) drawn with a page's own surface: its ink for names and the
+ * tooltip, its muted ink for figures, and its card's color for the halo around each word, so the canvas follows the
+ * palette the page does and cannot drift from the card it is drawn on. Draws on a card whose color is `#rrggbb`
+ * with the halo's 0.95; any other form of color is used as it is.
+ */
+export function onSurface(base: PaintTheme, surface: Surface): PaintTheme {
+  const halo = /^#[0-9a-f]{6}$/i.test(surface.card) ? rgba(surface.card, 0.95) : surface.card;
+  return { ...base, ink: surface.ink, muted: surface.muted, halo, tip: { ...base.tip, ink: surface.ink } };
+}
 
 /** `#rrggbb` as `rgba(...)`. */
 export function rgba(hex: string, alpha: number): string {
@@ -307,7 +329,7 @@ export function paint(cx: CanvasRenderingContext2D, lay: Layout, state: PaintSta
 /** The empty canvas: one muted line, centred. */
 export function paintEmpty(cx: CanvasRenderingContext2D, width: number, height: number, message: string, theme: PaintTheme = LIGHT): void {
   cx.font = `400 12.5px ${SANS}`;
-  cx.fillStyle = theme === LIGHT ? FAINT : theme.heading;
+  cx.fillStyle = theme.empty;
   cx.textAlign = "center";
   cx.textBaseline = "middle";
   cx.fillText(message, width / 2, height / 2);

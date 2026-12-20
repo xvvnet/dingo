@@ -52,7 +52,8 @@ import {
   type Metric,
   type Step,
 } from "./src/flow/model";
-import { DARK, describe as hitText, INK, LIGHT, nodeName, paint, rgba, summarize } from "./src/flow/paint";
+import { DARK, describe as hitText, INK, LIGHT, nodeName, onSurface, paint, paintEmpty, rgba, summarize } from "./src/flow/paint";
+import { heatInk, seriesInk } from "./src/ui/heat";
 import { activeTcp, flowDetail, flows as telemetryFlows, record, resetTelemetry, type FlowNetwork, type FlowStatus } from "./src/telemetry";
 
 interface Row {
@@ -1587,5 +1588,72 @@ describe("graph on a dark card", () => {
     for (const n of [...l.left, ...l.right]) expect(halo.some((h) => h.includes(nodeName(n).slice(0, 2)))).toBe(true);
     expect(text.length).toBeGreaterThanOrEqual(halo.length);
     expect(log.dash).toBe(l.links.filter((k) => k.h >= 3).length);
+  });
+});
+
+describe("graph on a page's own surface", () => {
+  const items = normalize(synthetic(NOW, { domains: 30, rules: 6, exits: 3, rows: 200 }));
+  const lay = () => viewOf(items, "rule", 366, 220);
+  const PAGE = { ink: "#102030", muted: "rgba(1,2,3,0.5)", card: "#336699" };
+
+  test("the page's ink, muted ink and card color are what is drawn, over the strengths and lifted bars of the appearance", () => {
+    const themed = onSurface(DARK, PAGE);
+    expect(themed.ink).toBe(PAGE.ink);
+    expect(themed.muted).toBe(PAGE.muted);
+    expect(themed.halo).toBe(rgba(PAGE.card, 0.95));
+    expect(themed.tip.ink).toBe(PAGE.ink);
+    // What the surface does not say stays the appearance's own.
+    expect(themed.rest).toBe(DARK.rest);
+    expect(themed.heading).toBe(DARK.heading);
+    expect(themed.tip.fill).toBe(DARK.tip.fill);
+    expect(themed.bar("#5B6776")).toBe(DARK.bar("#5B6776"));
+    const { cx, log } = recorder();
+    paint(cx, lay(), { hit: null, pointer: null, theme: themed });
+    expect(log.fills).toContain(PAGE.ink);
+    expect(log.fills).toContain(PAGE.muted);
+    expect(log.fills).toContain(themed.heading);
+    expect(log.strokes).toContain(rgba(PAGE.card, 0.95));
+    expect(log.fills).not.toContain(DARK.ink);
+    expect(log.strokes).not.toContain(DARK.halo);
+  });
+
+  test("a card color that is not #rrggbb is the halo as it is, and the base theme is left alone", () => {
+    const themed = onSurface(LIGHT, { ...PAGE, card: "rgba(9,9,9,1)" });
+    expect(themed.halo).toBe("rgba(9,9,9,1)");
+    expect(LIGHT.halo).toBe("rgba(255,255,255,0.95)");
+    expect(LIGHT.ink).toBe(INK);
+  });
+
+  test("the page's own cards halo exactly as the appearance's did, so nothing on the phone moved", () => {
+    expect(onSurface(LIGHT, { ink: "#1D1D1F", muted: "rgba(60,60,67,0.62)", card: "#FFFFFF" }).halo).toBe(LIGHT.halo);
+    expect(onSurface(DARK, { ink: "rgba(255,255,255,0.92)", muted: "rgba(235,235,245,0.6)", card: "#1C1C1E" }).halo).toBe(DARK.halo);
+  });
+
+  test("the empty line is the theme's own, so a theme made on a surface keeps the light card's fainter grey", () => {
+    for (const base of [LIGHT, DARK]) {
+      const { cx, log } = recorder();
+      paintEmpty(cx, 300, 200, "nothing", onSurface(base, PAGE));
+      expect(log.fills).toEqual([base.empty]);
+    }
+    expect(LIGHT.empty).not.toBe(LIGHT.heading);
+  });
+
+  test("a heat cell's number is white over the ramp's deep end and brown over its pale end, and none on an empty cell", () => {
+    expect(heatInk(null, 100)).toBeNull();
+    expect(heatInk(0, 100)).toBeNull();
+    expect(heatInk(10, 0)).toBeNull();
+    expect(heatInk(100, 100)).toBe("#FFFFFF");
+    expect(heatInk(49, 100)).toBe("#FFFFFF");
+    expect(heatInk(35, 100)).toBe("#3A1A0C");
+  });
+
+  test("download, upload and an open connection each have a color for the light card and one for the dark", () => {
+    const light = seriesInk(false);
+    const dark = seriesInk(true);
+    for (const k of ["down", "up", "live"] as const) expect(light[k]).not.toBe(dark[k]);
+    expect(dark.up).toBe("#8FDCFF");
+    expect(light.up).toBe("#0A6FD6");
+    expect(light.liveWash).toBe("rgba(47,109,168,0.14)");
+    expect(dark.liveWash).toBe("rgba(143,220,255,0.14)");
   });
 });

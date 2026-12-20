@@ -11,7 +11,7 @@ import type { Bounds, CanvasRenderingContext2D, MouseEvent, PressEvent } from "n
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
-import { EMPTY_CELL, FUTURE_EDGE, heat } from "../ui/heat";
+import { FUTURE_EDGE, heat, heatInk, seriesInk } from "../ui/heat";
 import {
   aggregate,
   applyPath,
@@ -43,13 +43,13 @@ import {
   type RangeDef,
   type Step,
 } from "../flow/model";
-import { TABLE_LIMIT } from "../flow/Flow";
-import { DARK, LIGHT, measureLabels, paint, paintEmpty, summarize } from "../flow/paint";
+import { TABLE_LIMIT } from "../flow/model";
+import { DARK, LIGHT, measureLabels, onSurface, paint, paintEmpty, summarize } from "../flow/paint";
 import { formatBytes, monthDay, monthName, tr, trCount, weekdayCompact, weekdays, weekdayShort } from "../format";
 import { flows, hourly, monthGrid, partial, totals, weekGrid, type Hour, type MonthGrid, type WeekGrid } from "../telemetry";
 import { Page, Row, Section, Segmented, TextButton } from "./parts";
 import { stacks } from "./state";
-import { EMBER, isDark, palette, RADIUS, SPACE } from "./theme";
+import { isDark, palette, RADIUS, SPACE } from "./theme";
 
 type HeatView = "week" | "month";
 
@@ -228,7 +228,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
                       borderRadius: RADIUS.cell,
                       backgroundColor: heat(cell().bytes, props.grid().max),
                       borderWidth: cell().bytes === null || cell().now || on() ? 1 : 0,
-                      borderColor: on() ? palette().ink : cell().now ? EMBER.deep : FUTURE_EDGE,
+                      borderColor: on() ? palette().ink : cell().now ? palette().brand : FUTURE_EDGE,
                     }}
                   />
                 );
@@ -268,15 +268,8 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
               {(col) => {
                 const cell = computed(() => props.grid().cells[row() * 7 + col()]);
                 const blank = computed(() => !cell() || cell().day === 0);
-                const strength = computed(() => {
-                  const c = cell();
-                  return !c || c.bytes === null || props.grid().max <= 0 ? 0 : Math.sqrt(c.bytes / props.grid().max);
-                });
-                const ink = computed(() => {
-                  const c = cell();
-                  if (!c || c.bytes === null || c.bytes === 0) return palette().muted;
-                  return strength() > 0.6 ? "#FFFFFF" : "#3A1A0C";
-                });
+                // The number follows its cell's heat (the ramp is the same in both appearances); with no traffic it is the page's muted ink.
+                const ink = computed(() => heatInk(cell()?.bytes ?? null, props.grid().max) ?? palette().muted);
                 return (
                   <Button
                     testID={`flow-day-${row() * 7 + col()}`}
@@ -299,7 +292,7 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
                       height: cellHeight(),
                       backgroundColor: blank() ? "transparent" : heat(cell().bytes, props.grid().max),
                       borderWidth: !blank() && (cell().now || cell().bytes === null) ? 1 : 0,
-                      borderColor: cell()?.now ? EMBER.deep : FUTURE_EDGE,
+                      borderColor: cell()?.now ? palette().brand : FUTURE_EDGE,
                     }}
                   >
                     <If when={!blank()}>
@@ -330,14 +323,12 @@ export function dayHours(hours: readonly Hour[], year: number, month: number, da
   return out;
 }
 
-/** Upload's cold blue, readable on the light and the dark grouped card. */
-const UP = "#5AC8FA";
-
 /** A day of the month, hour by hour: download in ember, upload in cold blue. */
 export function DayPage(props: { year: number; month: number; day: number }) {
   const rows = computed(() => dayHours(hourly(), props.year, props.month, props.day));
   const max = computed(() => Math.max(0, ...rows().map((r) => r.up + r.down)));
   const total = computed(() => rows().reduce((n, r) => n + r.up + r.down, 0));
+  const series = computed(() => seriesInk(isDark()));
   const box = useWidth(640);
   // With the room, each hour also reads its download and upload: the figures the bar's two colors stand for.
   const split = computed(() => box.width() >= 520);
@@ -359,9 +350,9 @@ export function DayPage(props: { year: number; month: number; day: number }) {
                   <Text class="w-[46px] text-[14px] font-mono" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
                     {t("mobile.flow.hourRow", { hour: String(r().hour).padStart(2, "0") })}
                   </Text>
-                  <View class="flex-1 flex-row h-[8px] overflow-hidden" style={{ backgroundColor: EMPTY_CELL, borderRadius: RADIUS.pill, minWidth: 40 }}>
-                    <View style={{ flex: max() > 0 ? r().down / max() : 0, backgroundColor: EMBER.mid }} />
-                    <View style={{ flex: max() > 0 ? r().up / max() : 0, backgroundColor: UP }} />
+                  <View class="flex-1 flex-row h-[8px] overflow-hidden" style={{ backgroundColor: palette().fill, borderRadius: RADIUS.pill, minWidth: 40 }}>
+                    <View testID={`day-hour-${r().hour}-bar-down`} style={{ flex: max() > 0 ? r().down / max() : 0, backgroundColor: series().down }} />
+                    <View testID={`day-hour-${r().hour}-bar-up`} style={{ flex: max() > 0 ? r().up / max() : 0, backgroundColor: series().up }} />
                     <View style={{ flex: max() > 0 ? 1 - (r().up + r().down) / max() : 1 }} />
                   </View>
                   <If when={split()}>
@@ -386,9 +377,6 @@ export function DayPage(props: { year: number; month: number; day: number }) {
 }
 
 // ── connections recorded on the device ───────────────────────────────────────────────────────────
-
-/** Open connections, in a blue that reads on either card. */
-const LIVE = { light: "#2F6DA8", dark: "#8FDCFF" } as const;
 
 const DIMS: readonly { id: LeftDim; readonly label: string }[] = [
   {
@@ -435,7 +423,8 @@ function resolve(h: Hover | null, lay: Layout): Hit | null {
   return l ? { kind: "link", link: l } : null;
 }
 
-const dark = isDark;
+/** The graph's ink on the card it sits on: the page's own surface (ink, muted ink, card) over the graph's strengths. */
+const graphTheme = computed(() => onSurface(isDark() ? DARK : LIGHT, palette()));
 
 /**
  * Connections recorded on this device, if native reports any: the desktop's flow graph and its drill-down
@@ -508,7 +497,7 @@ export function ConnectionsPage() {
     if (a.total <= 0) {
       current = null;
       cached = null;
-      paintEmpty(cx, size.width, size.height, emptyText(), dark() ? DARK : LIGHT);
+      paintEmpty(cx, size.width, size.height, emptyText(), graphTheme());
       queueMicrotask(() => outline.set(""));
       return;
     }
@@ -524,7 +513,7 @@ export function ConnectionsPage() {
       order = lay.order;
     }
     current = lay;
-    paint(cx, lay, { hit: resolve(hov, lay), pointer: ptr, theme: dark() ? DARK : LIGHT });
+    paint(cx, lay, { hit: resolve(hov, lay), pointer: ptr, theme: graphTheme() });
     const text = summarize(lay);
     queueMicrotask(() => {
       if (outline() !== text) outline.set(text);
@@ -581,7 +570,8 @@ export function ConnectionsPage() {
     current = null;
   });
 
-  const live = () => (dark() ? LIVE.dark : LIVE.light);
+  const series = computed(() => seriesInk(isDark()));
+  const live = () => series().live;
   const summary = () => `${partial() ? "≥ " : ""}${connections(agg().connections)} · ${formatBytes(agg().bytes)}`;
 
   return (
@@ -639,7 +629,7 @@ export function ConnectionsPage() {
                   hitSlop={SPACE.compact}
                   class="min-h-[32px] flex-row items-center gap-1.5 active:opacity-60"
                   style={{
-                    backgroundColor: "rgba(237,91,52,0.14)",
+                    backgroundColor: palette().accentSoft,
                     borderRadius: RADIUS.pill,
                     paddingLeft: SPACE.control,
                     paddingRight: SPACE.control,
@@ -681,7 +671,7 @@ export function ConnectionsPage() {
                 <View
                   testID="flow-partial"
                   class="h-[22px] justify-center"
-                  style={{ backgroundColor: "rgba(47,109,168,0.14)", borderRadius: RADIUS.pill, paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}
+                  style={{ backgroundColor: series().liveWash, borderRadius: RADIUS.pill, paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}
                 >
                   <Text class="text-[11px] line-clamp-1" style={{ color: live() }}>
                     {tr("flow.partial")}

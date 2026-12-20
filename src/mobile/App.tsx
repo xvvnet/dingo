@@ -13,7 +13,6 @@ import { Icon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import { ready, refresh, snapshot } from "../client";
 import { initLanguage, languageReady } from "../language";
-import { applyTheme } from "../ui/theme";
 import { DingoMark } from "../ui/glyphs";
 import { ConnectionsPage, DayPage, FlowHome } from "./Flow";
 import { Login } from "./Login";
@@ -296,7 +295,6 @@ function FallbackTabs() {
 
 /** Mounts the mobile client as the app's one surface. */
 export function startMobile(): () => void {
-  applyTheme();
   applyMobileTheme();
   void initLanguage();
   return mount(MobileApp);

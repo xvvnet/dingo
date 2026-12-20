@@ -9,9 +9,10 @@
 
 import { colorScheme, computed, horizontalSizeClass, setTheme, windowSize } from "nsh";
 import type { Theme } from "nsh";
-import { COLD, EMBER, GLASS } from "../ui/theme";
 
-export { COLD, EMBER, GLASS } from "../ui/theme";
+import { COLD, EMBER, GLASS, SERIES } from "../ui/palette";
+
+export { COLD, EMBER, GLASS };
 
 const LIGHT = {
   page: "#F2F2F7",
@@ -21,7 +22,7 @@ const LIGHT = {
   faint: "rgba(60,60,67,0.32)",
   line: "rgba(60,60,67,0.18)",
   fill: "rgba(118,118,128,0.12)",
-  accent: "#E8461F",
+  accent: SERIES.down.light,
   danger: "#D70015",
   good: "#248A3D",
   /** The live card: a light card, as the grouped cards below it. */
@@ -95,11 +96,7 @@ export const mobileTheme: Theme = { cssVars: { light: tokens(LIGHT), dark: token
 
 let applied = false;
 
-/**
- * Makes the mobile theme the app's, once; called as the first mobile page mounts. It follows the desktop's
- * `applyTheme` (a theme replaces the one before it), so it carries that one's ember, and it is applied before the
- * first frame is drawn, so no page shows NSH's default colors first. A host that cannot set a theme keeps its own.
- */
+/** Install all mobile tokens once before the first frame. */
 export function applyMobileTheme(): void {
   if (applied) return;
   applied = true;
@@ -155,12 +152,12 @@ const LIVE_LIGHT: LiveInk = {
   rate: "#1D1D1F",
   rateOff: "rgba(60,60,67,0.3)",
   unit: "rgba(60,60,67,0.6)",
-  up: "#0A6FD6",
+  up: SERIES.up.light,
   peak: "rgba(29,29,31,0.88)",
   failed: "#D70015",
 };
 
-const LIVE_DARK: LiveInk = {
+export const LIVE_DARK: LiveInk = {
   ink: GLASS.ink,
   muted: GLASS.muted,
   rate: "#FFE9DC",

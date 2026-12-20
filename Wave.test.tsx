@@ -408,3 +408,23 @@ describe("the keyboard", () => {
     expect(stepFrom(points, 11_000, 14_000, -5)).toEqual({ current: 2, next: 1 });
   });
 });
+
+describe("the chips over the chart follow the card", () => {
+  test("the phone's reading is a light chip on the light card and a dark one on the dark card", async () => {
+    const seen: Record<string, { fill: string | null | undefined; ink: string }> = {};
+    for (const colorScheme of ["light", "dark"] as const) {
+      const app = await flowing({ ...PHONE, colorScheme }, STEP, 30);
+      await app.touch([finger(1, { down: 0.9 }, { to: 0.85 })]);
+      await app.waitFor("id:wave-tip");
+      const down = app.texts().find((t) => t.startsWith("↓ ") && t.endsWith("/s"))!;
+      seen[colorScheme] = { fill: app.viewStyle("id:wave-tip")?.backgroundColor, ink: app.spanStyle(`text:${down}`).color };
+      await app.waitFor("id:wave-selection");
+      expect(app.spanStyle("text:" + selection(app)!).color).not.toBe(seen[colorScheme].ink);
+    }
+    expect(seen.light.fill?.toLowerCase().startsWith("#ffffff")).toBe(true);
+    expect(seen.dark.fill?.toLowerCase().startsWith("#28262c")).toBe(true);
+    // The numbers keep their ember on both: deep on the white, light on the dark.
+    expect(seen.light.ink.toLowerCase()).toBe("#d9480fff");
+    expect(seen.dark.ink.toLowerCase()).toBe("#ffc25eff");
+  });
+});

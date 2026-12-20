@@ -1,5 +1,5 @@
 import { Canvas, Path2D } from "nsh";
-import { EMBER } from "./theme";
+import { EMBER } from "./palette";
 
 /** The dingo head: two upright ears over a tapered muzzle, on a 24-point grid. */
 const HEAD = "M4.5 3.5 L9.6 8.2 L14.4 8.2 L19.5 3.5 L19.5 11.6 C19.5 15.6 16.1 18.9 12 21 C7.9 18.9 4.5 15.6 4.5 11.6 Z";

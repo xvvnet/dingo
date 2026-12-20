@@ -21,12 +21,16 @@ import { formatBytes } from "../format";
 import { series } from "../telemetry";
 import { tunnel } from "./connection";
 import { formatAgo, formatRate, formatSpan } from "./format";
-import { COLD, EMBER, GLASS } from "./theme";
+import { COLD, EMBER, GLASS, SERIES } from "./palette";
 import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, trace, valueAt, xOf } from "./waveMath";
 
 export type Range = "1m" | "5m" | "session";
 
-/** What the chart is drawn in: for the dark glass (the desktop, the phone in the dark) or for a light card. */
+/**
+ * What the chart is drawn in: for the dark glass (the desktop, the phone in the dark) or for a light card. Every
+ * color of the chart and of the reading and selection chips over it is here, so an appearance is one table and a
+ * canvas never takes a color from the page it sits on by accident.
+ */
 interface Ink {
   grid: string;
   baseline: string;
@@ -47,6 +51,11 @@ interface Ink {
   curveEdge: string;
   down: string;
   up: string;
+  /** The ends of the fills that fade to nothing, in their own hue (a gradient to clear black would pass through grey). */
+  upClear: string;
+  connectingClear: string;
+  /** The chips over the chart: the reading's numbers and the selected span's. */
+  chip: { fill: string; line: string; muted: string; down: string; up: string; ink: string; close: string; closeInk: string };
 }
 
 const DARK_INK: Ink = {
@@ -69,6 +78,18 @@ const DARK_INK: Ink = {
   curveEdge: "rgba(30,27,31,0.9)",
   down: EMBER.light,
   up: COLD,
+  upClear: "rgba(100,210,255,0)",
+  connectingClear: "rgba(255,180,100,0)",
+  chip: {
+    fill: "rgba(40,38,44,0.88)",
+    line: "rgba(255,255,255,0.15)",
+    muted: "rgba(235,235,245,0.5)",
+    down: EMBER.light,
+    up: COLD,
+    ink: "rgba(255,255,255,0.85)",
+    close: "rgba(255,255,255,0.15)",
+    closeInk: "#FFFFFF",
+  },
 };
 
 const LIGHT_INK: Ink = {
@@ -89,8 +110,20 @@ const LIGHT_INK: Ink = {
   head: "#E8461F",
   cursor: "rgba(60,60,67,0.3)",
   curveEdge: "#FFFFFF",
-  down: "#E8461F",
-  up: "#0A6FD6",
+  down: SERIES.down.light,
+  up: SERIES.up.light,
+  upClear: "rgba(10,132,255,0)",
+  connectingClear: "rgba(255,140,60,0)",
+  chip: {
+    fill: "rgba(255,255,255,0.94)",
+    line: "rgba(60,60,67,0.16)",
+    muted: "rgba(60,60,67,0.62)",
+    down: "#D9480F",
+    up: SERIES.up.light,
+    ink: "rgba(29,29,31,0.85)",
+    close: "rgba(60,60,67,0.12)",
+    closeInk: "#1D1D1F",
+  },
 };
 
 /** The ranges of the picker. `label` is read where it is shown, so it follows the app's language. */
@@ -405,7 +438,7 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
 
       // Upload: cold blue, mirrored below.
       const ufill = cx.createLinearGradient(0, base, 0, bottom);
-      ufill.addColorStop(0, "rgba(100,210,255,0)");
+      ufill.addColorStop(0, k.upClear);
       ufill.addColorStop(1, k.upFill);
       cx.beginPath();
       cx.moveTo(pu[0][0], base);
@@ -426,7 +459,7 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
     if (tunnel.connecting()) {
       const glow = cx.createRadialGradient(w / 2, base, 0, w / 2, base, 90);
       glow.addColorStop(0, k.connecting);
-      glow.addColorStop(1, "rgba(255,180,100,0)");
+      glow.addColorStop(1, k.connectingClear);
       cx.fillStyle = glow;
       cx.fillRect(w / 2 - 90, base - 45, 180, 90);
       cx.fillStyle = k.connectingLine;
@@ -754,15 +787,15 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
         <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawSelection} />
         <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawChart} />
         <Canvas class="absolute inset-0" style={{ pointerEvents: "none" }} accessibilityElementsHidden draw={drawReading} />
-        <If when={reading()}>{(r) => <Tip reading={r} width={width} light={light} />}</If>
+        <If when={reading()}>{(r) => <Tip reading={r} width={width} chip={() => ink().chip} />}</If>
       </View>
-      <SelectionBar summary={summary} clear={() => selection.set(null)} light={light} />
+      <SelectionBar summary={summary} clear={() => selection.set(null)} chip={() => ink().chip} />
     </View>
   );
 }
 
 /** The numbers of the moment being read, beside its line: on the right of it, or on the left where the right has no room. */
-function Tip(props: { reading: () => { x: number; at: number; down: number; up: number; d: Domain }; width: () => number; light: () => boolean }) {
+function Tip(props: { reading: () => { x: number; at: number; down: number; up: number; d: Domain }; width: () => number; chip: () => Ink["chip"] }) {
   const tipWidth = signal(0);
   const left = () => {
     const w = props.width();
@@ -780,17 +813,17 @@ function Tip(props: { reading: () => { x: number; at: number; down: number; up: 
       style={{
         left: left(),
         pointerEvents: "none",
-        backgroundColor: props.light() ? "rgba(255,255,255,0.94)" : "rgba(40,38,44,0.88)",
-        borderColor: props.light() ? "rgba(60,60,67,0.16)" : "rgba(255,255,255,0.15)",
+        backgroundColor: props.chip().fill,
+        borderColor: props.chip().line,
       }}
     >
-      <Text class="text-[11px]" style={{ color: props.light() ? "rgba(60,60,67,0.62)" : "rgba(235,235,245,0.5)" }}>
+      <Text class="text-[11px]" style={{ color: props.chip().muted }}>
         {formatAgo(props.reading().d.to - props.reading().at)}
       </Text>
-      <Text class="text-[11px] font-semibold" style={{ color: props.light() ? "#D9480F" : "#FFC25E", fontVariant: ["tabular-nums"] }}>
+      <Text class="text-[11px] font-semibold" style={{ color: props.chip().down, fontVariant: ["tabular-nums"] }}>
         {`↓ ${formatRate(props.reading().down)}`}
       </Text>
-      <Text class="text-[11px] font-semibold" style={{ color: props.light() ? "#0A6FD6" : "#8FDCFF", fontVariant: ["tabular-nums"] }}>
+      <Text class="text-[11px] font-semibold" style={{ color: props.chip().up, fontVariant: ["tabular-nums"] }}>
         {`↑ ${formatRate(props.reading().up)}`}
       </Text>
     </View>
@@ -798,18 +831,18 @@ function Tip(props: { reading: () => { x: number; at: number; down: number; up: 
 }
 
 /** The selected span's length and bytes, with a button that clears it. Shown only while a span is selected. */
-function SelectionBar(props: { summary: () => { span: number; up: number; down: number } | null; clear: () => void; light: () => boolean }) {
+function SelectionBar(props: { summary: () => { span: number; up: number; down: number } | null; clear: () => void; chip: () => Ink["chip"] }) {
   return (
     <If when={props.summary()}>
       {(s) => (
         <View
           class="absolute right-[18px] bottom-[22px] flex-row items-center gap-2 rounded-full pl-3 pr-1 py-1 border"
           style={{
-            backgroundColor: props.light() ? "rgba(255,255,255,0.94)" : "rgba(40,38,44,0.88)",
-            borderColor: props.light() ? "rgba(60,60,67,0.16)" : "rgba(255,255,255,0.15)",
+            backgroundColor: props.chip().fill,
+            borderColor: props.chip().line,
           }}
         >
-          <Text testID="wave-selection" class="text-[11px]" style={{ color: props.light() ? "rgba(29,29,31,0.85)" : "rgba(255,255,255,0.85)", fontVariant: ["tabular-nums"] }}>
+          <Text testID="wave-selection" class="text-[11px]" style={{ color: props.chip().ink, fontVariant: ["tabular-nums"] }}>
             {t("wave.selected", { span: formatSpan(s().span), down: formatBytes(s().down), up: formatBytes(s().up) })}
           </Text>
           <Button
@@ -817,9 +850,9 @@ function SelectionBar(props: { summary: () => { span: number; up: number; down: 
             accessibilityLabel={t("wave.clear")}
             onPress={props.clear}
             class="w-[18px] h-[18px] rounded-full items-center justify-center hover:bg-white/25"
-            style={{ backgroundColor: props.light() ? "rgba(60,60,67,0.12)" : "rgba(255,255,255,0.15)" }}
+            style={{ backgroundColor: props.chip().close }}
           >
-            <Text class="text-[10px]" style={{ color: props.light() ? "#1D1D1F" : "#FFFFFF" }}>
+            <Text class="text-[10px]" style={{ color: props.chip().closeInk }}>
               ✕
             </Text>
           </Button>

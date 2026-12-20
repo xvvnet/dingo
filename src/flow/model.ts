@@ -14,6 +14,9 @@ import type { TranslationKey } from "nsh/i18n";
 import { formatBytes, tr, trCount } from "../format";
 import { flowDetail, type FlowNetwork, type FlowRow, type FlowStatus } from "../telemetry";
 
+/** The table never shows more than this many rows; the search and the graph still cover all of them. */
+export const TABLE_LIMIT = 80;
+
 export type Dim = "policy" | "rule" | "domain" | "outbound";
 /** The dimensions the left column can show; the right column is always the outbound. */
 export type LeftDim = "policy" | "rule" | "domain";

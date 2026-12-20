@@ -3,7 +3,9 @@
 // `text-destructive`, `text-primary`). The look is the one 1.6.3 shipped.
 
 import { describe, expect, open, test } from "nsh/test";
-import { applyMobileTheme, mobileTheme, TYPE } from "./src/mobile/theme";
+import { applyMobileTheme, LIVE_DARK, mobileTheme, TYPE } from "./src/mobile/theme";
+import { COLD, EMBER, GLASS } from "./src/ui/theme";
+import { seriesInk } from "./src/ui/heat";
 
 const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const SCHEMES = ["light", "dark"] as const;
@@ -48,7 +50,7 @@ describe("the theme", () => {
     expect(dark?.card).toBe("#1C1C1E");
     expect(light?.background).toBe("#F2F2F7");
     expect(dark?.background).toBe("#000000");
-    // The desktop's `applyTheme` is replaced by this one, so the ember it set must be here too.
+    // Mobile installs its own brand colors before the first frame.
     expect(light?.primary).toBe("#E8461F");
     expect(dark?.primary).toBe("#FF5A36");
     expect(light?.["primary-foreground"]).toBe("#FFFFFF");
@@ -94,6 +96,69 @@ describe("the pages read the theme", () => {
       expect(app.viewStyle("id:login-error")?.borderColors).toEqual([seen.line, seen.line, seen.line, seen.line]);
       expect(app.spanStyle("text:!").color).toBe(seen.danger);
       expect(app.spanStyle("text:Could not sign in").color).toBe(seen.ink);
+    }
+  });
+});
+
+describe("the mobile theme stands on its own", () => {
+  test("mobile focus rings and the dark live card use the shared brand colors", () => {
+    expect(mobileTheme.cssVars.light?.ring).toBe(EMBER.deep);
+    expect(LIVE_DARK.ink).toBe(GLASS.ink);
+    expect(LIVE_DARK.muted).toBe(GLASS.muted);
+    expect(LIVE_DARK.up).toBe(COLD);
+    expect(seriesInk(true).up).toBe(COLD);
+  });
+});
+
+describe("the flow pages follow the appearance", () => {
+  const HOURS = () => {
+    const now = new Date();
+    return [{ at: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0).getTime(), uploaded: 2 * 1024 * 1024, downloaded: 3 * 1024 * 1024 }];
+  };
+
+  async function flow(colorScheme: (typeof SCHEMES)[number]) {
+    const wire = { configured: true, account: "me@example.com", state: "connected", uploaded: 0, downloaded: 0, connectedAt: Date.now() - 60_000, revision: 3, error: null, serverUrl: "https://dingo.example.com", serverKey: KEY, hasDefaultServer: true, isCustomServer: true, flows: [], hours: HOURS() };
+    const app = await open("./App.tsx", { platform: "ios", width: 390, height: 844, locale: "en-US", colorScheme, modules: { "dingo-native": { "Dingo.request": () => ({ kind: "snapshot", snapshot: wire }) } } });
+    await app.waitFor("id:connect-toggle");
+    await app.keyboard.press("mod+2");
+    await app.waitFor("id:flow-week");
+    return app;
+  }
+
+  test("the current hour's edge is the brand ember, and a day's bars are the series of the appearance shown", async () => {
+    const now = new Date();
+    const cell = `id:flow-cell-${(now.getDay() + 6) % 7}-${now.getHours()}`;
+    const bars: Record<string, { down: string | null | undefined; up: string | null | undefined }> = {};
+    for (const scheme of SCHEMES) {
+      const app = await flow(scheme);
+      expect(app.viewStyle(cell)?.borderColors).toEqual(Array(4).fill(SEEN[scheme].brand));
+      await app.press("id:flow-view-month");
+      const lead = (new Date(now.getFullYear(), now.getMonth(), 1).getDay() + 6) % 7;
+      await app.press(`id:flow-day-${lead + now.getDate() - 1}`);
+      await app.waitFor("id:day-hour-0");
+      bars[scheme] = { down: app.viewStyle("id:day-hour-0-bar-down")?.backgroundColor, up: app.viewStyle("id:day-hour-0-bar-up")?.backgroundColor };
+      const series = seriesInk(scheme === "dark");
+      expect(bars[scheme].down).toBe(`${series.down.toLowerCase()}ff`);
+      expect(bars[scheme].up).toBe(`${series.up.toLowerCase()}ff`);
+    }
+    expect(bars.light.up).not.toBe(bars.dark.up);
+    expect(bars.light.down).not.toBe(bars.dark.down);
+  });
+
+  test("a day's number over the heat keeps its own ink in both appearances, and a quiet day takes the page's muted ink", async () => {
+    const now = new Date();
+    for (const scheme of SCHEMES) {
+      const app = await flow(scheme);
+      await app.press("id:flow-view-month");
+      // The one day with traffic is the heat's peak: white on the ramp's deep end, whatever the appearance.
+      const count = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+      const colorOf = (day: number) => {
+        // The month's numbers come first on the page, so the day is the nth of those that hold its digits.
+        const same = Array.from({ length: count }, (_, i) => i + 1).filter((d) => String(d).includes(String(day)));
+        return app.spanStyle(`text:${day} >> nth=${same.indexOf(day)}`).color;
+      };
+      expect(colorOf(now.getDate())).toBe("#ffffffff");
+      expect(colorOf(now.getDate() === 1 ? 2 : 1)).toBe(SEEN[scheme].muted);
     }
   });
 });
