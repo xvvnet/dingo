@@ -13,7 +13,7 @@ WINDOWS = {"win_gui", "win_service", "installer"}
 DESKTOP = {"client", "server"} | MAC | WINDOWS
 ALL = DESKTOP | IOS
 WARMUPS = {
-    "all": {"client", "win_gui", "win_service"} | MAC | IOS,
+    "all": ALL,
     "linux-client": {"client"},
     "macos": MAC,
     "ios": IOS,
