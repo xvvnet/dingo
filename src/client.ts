@@ -4,12 +4,14 @@
 // Snapshot, plus `busy` for user actions. No tokens, configs or passwords are
 // kept here: `login` forwards the password once and drops it.
 
-import { signal, untracked } from "nsh";
+import { computed, signal, untracked } from "nsh";
 import { t } from "nsh/i18n";
-import { Dingo, type Request as NativeRequest, type Response as NativeResponse } from "dingo-native";
+import { Dingo, type NativeSnapshot, type Request as NativeRequest, type Response as NativeResponse } from "dingo-native";
 import { currentLanguage } from "./language";
 import type { TunnelState } from "./format";
-import { flowDetail, record, type FlowRow, type Hour, type Sample } from "./telemetry";
+import { createGate, isPermanent, shallowEqual, stampOf, type Origin, type Stamp, type Verdict } from "./replies";
+import { clip, count, MAX_URL, parseFlows, parseHours, text } from "./readings";
+import { record, type FlowRow, type Hour, type Sample } from "./telemetry";
 
 export interface Snapshot {
   configured: boolean;
@@ -56,15 +58,28 @@ const EMPTY: Snapshot & ServerInfo = {
 
 const STATES: readonly TunnelState[] = ["disconnected", "connecting", "connected", "disconnecting", "error"];
 
-const current = signal<Snapshot & ServerInfo>(EMPTY);
+// An equal snapshot is not a change: a poll that brings nothing new wakes nobody.
+const current = signal<Snapshot & ServerInfo>(EMPTY, { equals: shallowEqual });
 const loaded = signal(false);
 const running = signal(0);
+const working = computed(() => running() > 0);
+
+/** Which replies of native may still change what is shown (see replies.ts). */
+const gate = createGate();
+/** Retain the previous lists so unchanged rows keep their identity. */
+const kept: { hours: Hour[] | null; flows: FlowRow[] | null } = { hours: null, flows: null };
 
 /** Bumped when a user action starts and when it ends: a status poll that began before either is stale. */
 let epoch = 0;
+/** Counts the polls started: only the newest one's answer counts once another was started on purpose. */
+let pollSeq = 0;
 /** The newest user action: only its result is shown (a cancelled connect's late answer is not). */
 let newest = 0;
 let connecting = false;
+/** Polls in a row that showed "connecting" over a "disconnected" or failed answer with no action of ours running. */
+let hidden = 0;
+/** How many such polls the end of an action's window may still hide (about ten seconds at the 2 s cadence). */
+const HIDE_LIMIT = 5;
 let cancelling = false;
 let polling: Promise<void> | null = null;
 
@@ -93,17 +108,25 @@ function say(m: Message): string {
 }
 
 /** The client's own error now on screen, with the text it had when it was set (how to tell it from native's). */
-let own: { message: Message; text: string } | null = null;
+const own = signal<{ message: Message; text: string } | null>(null);
+
+const shown = computed(
+  () => {
+    const s = current();
+    const mine = own();
+    return mine && s.error === mine.text ? { ...s, error: say(mine.message) } : s;
+  },
+  { equals: shallowEqual },
+);
 
 /** The last state native reported (reactive). The client's own errors read in the current language. */
 export function snapshot(): Snapshot & ServerInfo {
-  const s = current();
-  return own && s.error === own.text ? { ...s, error: say(own.message) } : s;
+  return shown();
 }
 
 /** Whether a user action (login, toggle, logout, sync, setServer, ...) is running (reactive). */
 export function busy(): boolean {
-  return running() > 0;
+  return working();
 }
 
 /** Whether the first snapshot arrived (reactive), even if it carries an error. */
@@ -111,96 +134,37 @@ export function ready(): boolean {
   return loaded();
 }
 
-function text(value: unknown): string | null {
-  return typeof value === "string" && value.trim() !== "" ? value : null;
-}
-
-function count(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-/** The most connection rows native may send, and the oldest hour it may name, as far as the UI keeps them. */
-const MAX_FLOWS = 2000;
-const MAX_HOURS = 24 * 36;
-const MAX_TEXT = 256;
-/** A server address may be up to 2048 bytes, so it is never cut at MAX_TEXT. */
-const MAX_URL = 2048;
-
-function clip(value: unknown, max = MAX_TEXT): string {
-  return typeof value === "string" ? Array.from(value).slice(0, max).join("") : "";
-}
-
-/** `hours` from native: oldest first, one entry per hour. Anything that is not a list reads as absent. */
-function parseHours(value: unknown): Hour[] | null {
-  if (!Array.isArray(value)) return null;
-  const byHour = new Map<number, Hour>();
-  for (const item of value) {
-    if (typeof item !== "object" || item === null) continue;
-    const h = item as Record<string, unknown>;
-    const at = count(h.at);
-    if (at <= 0) continue;
-    byHour.set(at, { at, uploaded: count(h.uploaded), downloaded: count(h.downloaded) });
-  }
-  return [...byHour.values()].sort((a, b) => a.at - b.at).slice(-MAX_HOURS);
-}
-
-/** `flows` from native, in the order it sent them (newest first). Rows without an id are dropped. */
-function parseFlows(value: unknown): FlowRow[] | null {
-  if (!Array.isArray(value)) return null;
-  const rows: FlowRow[] = [];
-  for (const item of value) {
-    if (rows.length >= MAX_FLOWS) break;
-    if (typeof item !== "object" || item === null) continue;
-    const f = item as Record<string, unknown>;
-    const id = text(f.id);
-    if (id === null) continue;
-    rows.push({
-      id: clip(id),
-      startedAt: count(f.startedAt),
-      endedAt: count(f.endedAt),
-      domain: clip(f.domain),
-      rule: clip(f.rule),
-      policy: clip(f.policy),
-      outbound: clip(f.outbound),
-      uploaded: count(f.uploaded),
-      downloaded: count(f.downloaded),
-      count: Math.max(1, Math.floor(count(f.count))),
-      ...flowDetail(f),
-    });
-  }
-  return rows;
-}
-
-/** What `parse` reads besides the Snapshot: native's own traffic history, absent from older builds. */
+/** What a reply carries besides the Snapshot: native's own traffic history, absent from older builds. */
 type Extras = Pick<Sample, "activeTcp" | "hours" | "flows" | "partial">;
 
-interface Parsed {
-  snapshot: Snapshot & ServerInfo;
-  /** Null when native's answer was unusable: nothing is recorded from it. */
-  extras: Extras | null;
-}
-
-function invalid(message: Message): Parsed {
-  return { snapshot: { ...untracked(current), error: claim(message) }, extras: null };
-}
+/**
+ * A reply of native, read. `raw` is kept so that the hours and connections, the bulk of it, are read only for a
+ * reply that is shown.
+ */
+type Parsed =
+  | { ok: true; snapshot: Snapshot & ServerInfo; raw: NativeSnapshot; stamp: Stamp }
+  /** Native's answer was unusable: only this error is shown, on whatever state is shown by then. */
+  | { ok: false; message: Message };
 
 /** Marks `message` as the client's own and returns its text. */
 function claim(message: Message): string {
   const text = untracked(() => say(message));
-  own = { message, text };
+  own.set({ message, text });
   return text;
 }
 
 /** Validates what native returned. Anything unrecognizable becomes an error, never a fake state. */
 function parse(response: NativeResponse): Parsed {
-  if (response.kind !== "snapshot") return invalid({ key: "err.invalid" });
+  if (response.kind !== "snapshot") return { ok: false, message: { key: "err.invalid" } };
   const d = response.snapshot;
   const state = STATES.includes(d.state as TunnelState) ? (d.state as TunnelState) : null;
-  if (state === null) {
-    return invalid({ key: "err.invalidState" });
-  }
+  if (state === null) return { ok: false, message: { key: "err.invalidState" } };
+  const stamp = stampOf(d);
   const connectedAt = typeof d.connectedAt === "number" && Number.isFinite(d.connectedAt) && d.connectedAt > 0 ? d.connectedAt : null;
   return {
+    ok: true,
+    stamp,
+    raw: d,
     snapshot: {
       configured: d.configured === true,
       account: text(d.account),
@@ -211,24 +175,33 @@ function parse(response: NativeResponse): Parsed {
       revision: Math.floor(count(d.revision)),
       reporting: d.reporting === true,
       diagnostics: d.diagnostics === true,
-      error: text(d.error),
+      // A cancelled connect is what the user asked for, not a failure to report.
+      error: stamp.errorKind === "cancelled" ? null : text(d.error),
       serverUrl: typeof d.serverUrl === "string" ? clip(d.serverUrl.trim(), MAX_URL) : "",
       serverKey: typeof d.serverKey === "string" ? clip(d.serverKey.trim()) : "",
       hasDefaultServer: d.hasDefaultServer === true,
       isCustomServer: d.isCustomServer === true,
     },
-    extras: {
-      activeTcp: d.activeTcp === undefined ? null : Math.floor(count(d.activeTcp)),
-      hours: parseHours(d.hours),
-      flows: parseFlows(d.flows),
-      partial: d.partial === true,
-    },
   };
 }
 
-function failure(error: unknown): Snapshot & ServerInfo {
+/** The hours and connections of a reply that is shown; those equal to the ones shown before are those very lists. */
+function readExtras(d: NativeSnapshot): Extras {
+  const hours = parseHours(d.hours, kept.hours);
+  const flows = parseFlows(d.flows, kept.flows);
+  kept.hours = hours;
+  kept.flows = flows;
+  return {
+    activeTcp: d.activeTcp === undefined ? null : Math.floor(count(d.activeTcp)),
+    hours,
+    flows,
+    partial: d.partial === true,
+  };
+}
+
+function failure(error: unknown): Message {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return { ...untracked(current), error: claim(message.trim() !== "" ? { key: "err.bridge", message } : { key: "err.bridgeNoDetail" }) };
+  return message.trim() !== "" ? { key: "err.bridge", message } : { key: "err.bridgeNoDetail" };
 }
 
 type ControlRequest = Exclude<NativeRequest, { action: "discoverServer" | "productInfo" | "scanSetupLink" }>;
@@ -239,7 +212,7 @@ async function send(request: NativeRequest): Promise<Parsed> {
     const locale = untracked(currentLanguage);
     return parse(await Dingo.request({ ...request, locale }));
   } catch (error) {
-    return { snapshot: failure(error), extras: null };
+    return { ok: false, message: failure(error) };
   }
 }
 
@@ -267,6 +240,12 @@ function show(message: Message): void {
   current.set({ ...untracked(current), error: text });
 }
 
+/** Shows `error` on the state that is shown now, which is not replaced: a reply that failed, or came too late to say more. */
+function surface(error: string): void {
+  if (held?.message !== error) hold(error);
+  current.set({ ...untracked(current), error });
+}
+
 /** What to show for a snapshot: a fresh error is held; a poll that no longer carries it keeps the held one while the tunnel is down. */
 function settle(next: Snapshot & ServerInfo, poll: boolean): Snapshot & ServerInfo {
   if (next.error) {
@@ -278,33 +257,85 @@ function settle(next: Snapshot & ServerInfo, poll: boolean): Snapshot & ServerIn
   return next;
 }
 
-function apply({ snapshot: next, extras }: Parsed, poll: boolean): void {
-  current.set(settle(next, poll));
+/**
+ * Shows a reply of native, unless it is older than what was shown (see `Gate`). Returns what became of it: only
+ * `take` replaced the state, `drop` showed nothing at all (the caller reads again). An unusable answer replaces
+ * nothing but its error, unless it is the answer of an action that began under a session that has changed since
+ * (`since`: the gate's session at that start): then it is old too.
+ */
+function apply(parsed: Parsed, origin: Origin, since?: number): Verdict {
+  const sessionChanged = since !== undefined && gate.session() !== since;
+  if (!parsed.ok) {
+    if (sessionChanged) return "drop";
+    surface(claim(parsed.message));
+    loaded.set(true);
+    return "take";
+  }
+  // A terminated worker can only report the request id. Its failure belongs to the session that started it.
+  if (sessionChanged && parsed.stamp.sessionEpoch === 0 && parsed.snapshot.error !== null) return "drop";
+  const verdict = gate.check(parsed.stamp, origin, parsed.snapshot.error !== null);
+  if (verdict === "drop") return verdict;
+  let next = parsed.snapshot;
+  if (verdict === "keep") {
+    if (next.error !== null) surface(next.error);
+    return verdict;
+  }
+  const before = untracked(current);
+  const advanced = gate.commit(parsed.stamp);
+  // Another session, account or service (or key): what was said about the one before is not said about this one.
+  const sameSession = !advanced && next.account === before.account && next.serverUrl === before.serverUrl && next.serverKey === before.serverKey;
+  if (origin === "poll") {
+    // Between pressing connect and the tunnel coming up NetworkExtension may still say disconnected, or a status
+    // poll may carry the previous attempt's error. The active user action owns this intermediate window, and after
+    // it ends (the tunnel still coming up) only a few polls may be hidden: a real failure is applied by `act`
+    // after the connect request completes, and a permanent one (revoked, expired, signed out...), a session that
+    // changed, or a failure that outlasts the window, is never hidden.
+    const connectInProgress = connecting || (before.state === "connecting" && hidden < HIDE_LIMIT);
+    const down = next.state === "disconnected" || next.state === "error";
+    if (connectInProgress && down && sameSession && !isPermanent(parsed.stamp.errorKind)) {
+      next = { ...next, state: "connecting", error: null };
+      if (!connecting) hidden += 1;
+    } else {
+      hidden = 0;
+    }
+  } else {
+    hidden = 0;
+  }
+  if (!next.error && !sameSession) release();
+  current.set(settle(next, origin === "poll"));
   loaded.set(true);
-  if (extras) record({ account: next.account, state: next.state, uploaded: next.uploaded, downloaded: next.downloaded, connectedAt: next.connectedAt, ...extras });
+  record({
+    account: next.account,
+    scope: `${next.serverUrl}\n${next.serverKey}`,
+    epoch: parsed.stamp.sessionEpoch,
+    state: next.state,
+    uploaded: next.uploaded,
+    downloaded: next.downloaded,
+    connectedAt: next.connectedAt,
+    ...readExtras(parsed.raw),
+  });
+  return verdict;
 }
 
-/** Polls native once. Overlapping calls share one request; a result overtaken by a user action is dropped. */
-export function refresh(): Promise<void> {
-  if (polling) return polling;
+/**
+ * Polls native once. Overlapping calls share one request; a result overtaken by a user action, or by a newer
+ * request native has answered, is dropped. `fresh` starts a request even while one is out (the app came back to
+ * the front, and what that one was asked before is old): it alone answers then.
+ */
+export function refresh(options: { fresh?: boolean } = {}): Promise<void> {
+  if (polling && !options.fresh) return polling;
+  const seq = ++pollSeq;
   const started = epoch;
   const run = (async () => {
     const parsed = await send({ action: "status" });
-    let next = parsed.snapshot;
-    // Between pressing connect and the tunnel coming up NetworkExtension may still say
-    // disconnected, or a status poll may carry the previous attempt's error. The active
-    // user action owns this intermediate window. A real failure is applied by `act` after
-    // the connect request completes.
-    const connectInProgress = connecting || untracked(current).state === "connecting";
-    if (connectInProgress && (next.state === "disconnected" || next.state === "error")) {
-      next = { ...next, state: "connecting", error: null };
-    }
-    if (started === epoch || !untracked(loaded)) apply({ ...parsed, snapshot: next }, true);
+    if (seq !== pollSeq) return;
+    if (started === epoch || !untracked(loaded)) apply(parsed, "poll");
   })();
-  polling = run.finally(() => {
-    polling = null;
+  const mine: Promise<void> = run.finally(() => {
+    if (polling === mine) polling = null;
   });
-  return polling;
+  polling = mine;
+  return mine;
 }
 
 /**
@@ -319,20 +350,27 @@ async function act(request: ControlRequest): Promise<boolean> {
   running.update((n) => n + 1);
   release();
   const before = untracked(current);
+  hidden = 0;
+  const since = gate.session();
   // The user asked to connect: say so until native answers, instead of showing a dead switch.
   current.set({ ...before, error: null, state: request.action === "connect" && before.state !== "connected" ? "connecting" : before.state });
   if (request.action === "connect") connecting = true;
   if (cancel) cancelling = true;
+  let reconcile = false;
   try {
     const next = await send(request);
     if (mine !== newest) return false;
-    apply(next, false);
-    return next.extras !== null && next.snapshot.error === null;
+    // An answer older than what a poll showed meanwhile leaves that state alone (its error still shows): read again.
+    const verdict = apply(next, "action", since);
+    reconcile = verdict !== "take";
+    // An answer of a session that is gone is no success to navigate on.
+    return verdict !== "drop" && next.ok && next.snapshot.error === null;
   } finally {
     epoch += 1;
     if (request.action === "connect") connecting = false;
     if (cancel) cancelling = false;
     running.update((n) => n - 1);
+    if (reconcile) void refresh({ fresh: true });
   }
 }
 
@@ -368,7 +406,7 @@ export async function disconnectForQuit(timeoutMs = 8_000): Promise<void> {
     timer = setTimeout(resolve, timeoutMs);
   });
   try {
-    await Promise.race([send({ action: "disconnect" }).then((next) => apply(next, false)), late]);
+    await Promise.race([send({ action: "disconnect" }).then((next) => void apply(next, "action")), late]);
   } finally {
     clearTimeout(timer);
   }

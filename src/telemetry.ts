@@ -6,6 +6,7 @@
 // user's local time zone.
 
 import { signal } from "nsh";
+import { sameList } from "./replies";
 
 /** Bytes per second over the interval that ended at `at`. */
 export interface Point {
@@ -60,9 +61,38 @@ export function flowDetail(raw: Record<string, unknown>): Pick<FlowRow, "network
   return out;
 }
 
+/** Whether two connection rows are the same row with the same figures. */
+export function sameFlow(a: FlowRow, b: FlowRow): boolean {
+  return (
+    a.id === b.id &&
+    a.startedAt === b.startedAt &&
+    a.endedAt === b.endedAt &&
+    a.domain === b.domain &&
+    a.rule === b.rule &&
+    a.policy === b.policy &&
+    a.outbound === b.outbound &&
+    a.uploaded === b.uploaded &&
+    a.downloaded === b.downloaded &&
+    a.count === b.count &&
+    a.network === b.network &&
+    a.status === b.status &&
+    a.latencyMs === b.latencyMs
+  );
+}
+
+/** Whether two hours are the same hour with the same bytes. */
+export function sameHour(a: Hour, b: Hour): boolean {
+  return a.at === b.at && a.uploaded === b.uploaded && a.downloaded === b.downloaded;
+}
+
+const sameFlows = (a: FlowRow[], b: FlowRow[]): boolean => sameList(a, b, sameFlow);
+const sameHours = (a: Hour[], b: Hour[]): boolean => sameList(a, b, sameHour);
+
 /** One status poll's worth of what native knows. Optional fields are absent when native predates them. */
 export interface Sample {
   account: string | null;
+  /** What else the figures belong to besides the account (the service in use): a change of it starts over, like another account. */
+  scope?: string | null;
   state: string;
   /** Session totals in bytes, from the tunnel. */
   uploaded: number;
@@ -73,6 +103,12 @@ export interface Sample {
   partial?: boolean;
   /** When the tunnel session began (UTC ms), from the snapshot. A new value is a new session. */
   connectedAt?: number | null;
+  /**
+   * Native's sign-in session epoch. A different value (a sign-in again, even as the same account on the same
+   * service) starts everything over: the counters, hours and connections of the session before are not this one's.
+   * Absent or 0: native did not say, nothing is inferred.
+   */
+  epoch?: number;
 }
 
 /** How long the rate series is kept, and its hard size limit. */
@@ -126,9 +162,11 @@ interface DisplayTransition {
 const pointsSignal = signal<Point[]>([]);
 const peakSignal = signal(0);
 const rateSignal = signal({ up: 0, down: 0 });
-const hoursSignal = signal<Hour[]>([]);
+// Lists are written only when their content changed: a poll that brings the same hours or connections tells nobody.
+const NO_FLOWS: FlowRow[] = [];
+const hoursSignal = signal<Hour[]>([], { equals: sameHours });
 const activeSignal = signal(0);
-const flowsSignal = signal<FlowRow[]>([]);
+const flowsSignal = signal<FlowRow[]>(NO_FLOWS, { equals: sameFlows });
 const partialSignal = signal(false);
 
 let entries: Entry[] = [];
@@ -140,7 +178,12 @@ let session: number | null = null;
 let sessionSeen = false;
 /** Hours counted here from the tunnel's counters: what is shown until native sends its own. */
 let localHours = new Map<number, { uploaded: number; downloaded: number }>();
+/** `localHours` sorted and cut to the kept window, made again only when they or the hour changed. */
+let localView: { key: number; hours: Hour[] } | null = null;
 let nativeHours: Hour[] | null = null;
+let scope: string | null = null;
+/** The sign-in session epoch of the figures shown (0: none said). */
+let seenEpoch = 0;
 let rateFrame: number | null = null;
 let lastRateFrameAt: number | null = null;
 let display: DisplayTransition = {
@@ -211,7 +254,9 @@ export function resetTelemetry(): void {
   session = null;
   sessionSeen = false;
   localHours = new Map();
+  localView = null;
   nativeHours = null;
+  seenEpoch = 0;
   lastRateFrameAt = null;
   pointsSignal.set([]);
   peakSignal.set(0);
@@ -219,7 +264,7 @@ export function resetTelemetry(): void {
   display = zeroDisplay();
   hoursSignal.set([]);
   activeSignal.set(0);
-  flowsSignal.set([]);
+  flowsSignal.set(NO_FLOWS);
   partialSignal.set(false);
 }
 
@@ -243,11 +288,20 @@ function hourStart(ms: number): number {
 }
 
 function localHoursSorted(now: number): Hour[] {
-  const floor = hourStart(now) - HOURS_KEPT_MS;
-  return [...localHours.entries()]
+  const key = hourStart(now);
+  if (localView !== null && localView.key === key) return localView.hours;
+  const floor = key - HOURS_KEPT_MS;
+  const hours = [...localHours.entries()]
     .filter(([at]) => at >= floor)
     .sort((a, b) => a[0] - b[0])
     .map(([at, v]) => ({ at, uploaded: v.uploaded, downloaded: v.downloaded }));
+  localView = { key, hours };
+  return hours;
+}
+
+/** `hours` without those before `floor`: the list itself (no copy) when none is. */
+function within(hours: Hour[], floor: number): Hour[] {
+  return hours.every((h) => h.at >= floor) ? hours : hours.filter((h) => h.at >= floor);
 }
 
 function lowerMedian(values: readonly number[]): number {
@@ -380,9 +434,16 @@ function setDisplayRate(target: Rate, now: number, live: boolean): void {
  */
 export function record(sample: Sample, now: number = Date.now()): void {
   const account = sample.account;
-  if (account !== owner) {
+  const place = sample.scope ?? null;
+  if (account !== owner || (sample.scope !== undefined && place !== scope)) {
     owner = account;
+    scope = place;
     resetTelemetry();
+  }
+  const epoch = typeof sample.epoch === "number" && Number.isSafeInteger(sample.epoch) && sample.epoch > 0 ? sample.epoch : 0;
+  if (epoch > 0) {
+    if (seenEpoch > 0 && epoch !== seenEpoch) resetTelemetry();
+    seenEpoch = epoch;
   }
 
   const up = nonNegative(sample.uploaded);
@@ -412,6 +473,7 @@ export function record(sample: Sample, now: number = Date.now()): void {
       bin.uploaded += du;
       bin.downloaded += dd;
       localHours.set(at, bin);
+      localView = null;
     }
     if (!live && sessionSeen) {
       // Stopped: the last session's waveform stays as it was until the next one.
@@ -431,9 +493,9 @@ export function record(sample: Sample, now: number = Date.now()): void {
 
   if (sample.hours !== undefined) nativeHours = sample.hours;
   const floor = hourStart(now) - HOURS_KEPT_MS;
-  hoursSignal.set(nativeHours !== null ? nativeHours.filter((h) => h.at >= floor) : localHoursSorted(now));
+  hoursSignal.set(nativeHours !== null ? within(nativeHours, floor) : localHoursSorted(now));
   activeSignal.set(Math.floor(nonNegative(sample.activeTcp ?? 0)));
-  flowsSignal.set(sample.flows ?? []);
+  flowsSignal.set(sample.flows ?? NO_FLOWS);
   partialSignal.set(sample.partial === true);
 }
 

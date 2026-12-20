@@ -39,12 +39,18 @@ const SYMBOLS: Record<TabId, { icon: string; selected: string }> = {
   settings: { icon: "gearshape", selected: "gearshape.fill" },
 };
 
-/** Reads native now and then every two seconds while the app is active; stops in the background. */
+/** Whether native is read now: the language is known and the app is in front. A memo, so that going from inactive to background (neither polls) wakes nothing. */
+const polling = computed(() => languageReady() && lifecycle() === "active");
+
+/**
+ * Reads native now and then every two seconds while the app is active; stops in the background, with no timer left.
+ * Coming to the front asks again at once: a request still out from before is old, and its answer is not used.
+ */
 function usePolling(): void {
   effect(() => {
-    if (!languageReady() || lifecycle() !== "active") return;
+    if (!polling()) return;
     return untracked(() => {
-      void refresh();
+      void refresh({ fresh: true });
       const timer = setInterval(() => void refresh(), POLL_MS);
       return () => clearInterval(timer);
     });
@@ -77,16 +83,19 @@ export function MobileApp() {
   useLinks();
 
   // Signing out lands on the login page; the next sign-in starts at the overview.
+  // Memos of the two things read: a snapshot that changes only its byte counts wakes neither.
+  const account = computed(() => snapshot().account);
+  const configured = computed(() => snapshot().configured);
   let had = false;
   effect(() => {
-    const account = snapshot().account;
-    if (had && !account) untracked(resetNavigation);
-    had = !!account;
+    const signedIn = !!account();
+    if (had && !signedIn) untracked(resetNavigation);
+    had = signedIn;
   });
 
   const view = computed<"loading" | "login" | "tabs">(() => {
     if (!ready() || !languageReady()) return "loading";
-    return snapshot().configured && snapshot().account ? "tabs" : "login";
+    return configured() && account() ? "tabs" : "login";
   });
 
   return (
