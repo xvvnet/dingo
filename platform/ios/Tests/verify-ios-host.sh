@@ -8,6 +8,8 @@ set -euo pipefail
 #    embedded server URL/Key in tracked config files
 # 3. Verifies ObjC & Swift compilation with -Werror for both iphonesimulator and iphoneos
 # 4. Verifies scripts/build-ios.sh CLI/env validation guards without signing or devices
+# 5. Runs macOS-hosted checks for the Foundation-only host bridge pieces and the
+#    deep-link router (NetworkExtension paths still need a signed device)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -121,15 +123,21 @@ for sdk_spec in "iphonesimulator:arm64-apple-ios17.0-simulator" "iphoneos:arm64-
         -c "$REPO_ROOT/platform/ios/Shared/DingoSharedKeychain.m" \
         -o "$TMP_DIR/DingoSharedKeychain.$SDK_NAME.o"
 
-    /usr/bin/clang \
-        -isysroot "$SDK_PATH" \
-        -target "$TARGET_TRIPLE" \
-        -fobjc-arc -fblocks -Wall -Wextra -Werror \
-        -I "$REPO_ROOT/platform/ios/Shared" \
-        -I "$REPO_ROOT/platform/ios/App" \
-        -I "$REPO_ROOT/platform/apple" \
-        -c "$REPO_ROOT/platform/ios/App/DingoHostBridge.m" \
-        -o "$TMP_DIR/DingoHostBridge.$SDK_NAME.o"
+    # The host bridge is split across several Objective-C files; compile every one.
+    HOST_OBJS=()
+    for src in "$REPO_ROOT"/platform/ios/App/*.m; do
+        obj="$TMP_DIR/$(basename "$src" .m).$SDK_NAME.o"
+        /usr/bin/clang \
+            -isysroot "$SDK_PATH" \
+            -target "$TARGET_TRIPLE" \
+            -fobjc-arc -fblocks -Wall -Wextra -Werror \
+            -I "$REPO_ROOT/platform/ios/Shared" \
+            -I "$REPO_ROOT/platform/ios/App" \
+            -I "$REPO_ROOT/platform/apple" \
+            -c "$src" \
+            -o "$obj"
+        HOST_OBJS+=("$obj")
+    done
 
     bash "$REPO_ROOT/platform/ios/build-nativeshell.sh" "$SDK_NAME" "$TMP_DIR/$SDK_NAME"
     xcrun --sdk "$SDK_NAME" swiftc \
@@ -141,11 +149,7 @@ for sdk_spec in "iphonesimulator:arm64-apple-ios17.0-simulator" "iphoneos:arm64-
         -I "$REPO_ROOT/platform/ios/App" \
         -I "$TMP_DIR/$SDK_NAME" \
         -I "$REPO_ROOT/platform/apple" \
-        "$REPO_ROOT/platform/ios/App/AppDelegate.swift" \
-        "$REPO_ROOT/platform/ios/App/DingoQRScannerComponent.swift" \
-        "$REPO_ROOT/platform/ios/App/SceneDelegate.swift" \
-        "$REPO_ROOT/platform/ios/App/RootViewController.swift" \
-        "$REPO_ROOT/platform/ios/App/DingoSetupQRValidator.swift"
+        "$REPO_ROOT"/platform/ios/App/*.swift
 
     # Verify exported C ABI symbols required by crates/dingo-core and crates/dingo-tunnel-control
     nm -gU "$TMP_DIR/DingoSharedKeychain.$SDK_NAME.o" | grep -q " _dingo_keychain_get$"
@@ -155,6 +159,14 @@ for sdk_spec in "iphonesimulator:arm64-apple-ios17.0-simulator" "iphoneos:arm64-
     nm -gU "$TMP_DIR/DingoSharedKeychain.$SDK_NAME.o" | grep -q " _dingo_ios_app_group_dir$"
     nm -gU "$TMP_DIR/DingoSharedKeychain.$SDK_NAME.o" | grep -q " _dingo_host_free$"
     nm -gU "$TMP_DIR/DingoHostBridge.$SDK_NAME.o" | grep -q " _dingo_host_request$"
+    # `dingo_host_request` must stay the App's only non-hidden exported symbol; the
+    # split-out helper files are DINGO_HOST_INTERNAL (private external).
+    EXPORTED="$(nm -m -gU "${HOST_OBJS[@]}" | grep -E '\) external ' | awk '{print $NF}' | sort -u | grep -v '^_dingo_host_request$' || true)"
+    if [ -n "$EXPORTED" ]; then
+        echo "error: unexpected exported symbols from iOS host bridge objects:" >&2
+        echo "$EXPORTED" >&2
+        exit 1
+    fi
 done
 
 echo "==> 3. Verify scripts/build-ios.sh syntax and guardrails"
@@ -188,5 +200,30 @@ assert(DingoSetupQRValidator.normalizedSetupLink(from: "dingo://setup?" + String
 print("DingoSetupQRValidator checks PASSED.")
 SWIFT
 xcrun --sdk macosx swift "$TMP_DIR/validator.swift"
+
+echo "==> 5. Verify DingoDeepLinkRouter on macOS Swift runner"
+cp "$REPO_ROOT/platform/ios/App/DingoDeepLinkRouter.swift" "$TMP_DIR/router.swift"
+cat >>"$TMP_DIR/router.swift" <<'SWIFT'
+assert(DingoDeepLinkRouter.deepLink(from: URL(string: "dingo://setup?url=a&key=b")!) != nil)
+assert(DingoDeepLinkRouter.deepLink(from: URL(string: "DINGO://setup?url=a&key=b")!) != nil)
+assert(DingoDeepLinkRouter.deepLink(from: URL(string: "https://example.com/setup")!) == nil)
+assert(DingoDeepLinkRouter.deepLink(from: URL(string: "dingo-other://setup")!) == nil)
+print("DingoDeepLinkRouter checks PASSED.")
+SWIFT
+xcrun --sdk macosx swift "$TMP_DIR/router.swift"
+
+echo "==> 6. Run Foundation-only host bridge checks on macOS (request validation, snapshot format, IPC reply parsing)"
+xcrun --sdk macosx clang \
+    -fobjc-arc -fblocks -Wall -Wextra -Werror \
+    -I "$REPO_ROOT/platform/ios/Shared" \
+    -I "$REPO_ROOT/platform/ios/App" \
+    -I "$REPO_ROOT/platform/apple" \
+    -framework Foundation \
+    "$REPO_ROOT/platform/ios/App/DingoHostCodec.m" \
+    "$REPO_ROOT/platform/ios/App/DingoHostRequest.m" \
+    "$REPO_ROOT/platform/ios/App/DingoHostProviderReply.m" \
+    "$REPO_ROOT/platform/ios/Tests/DingoHostBridgeTests.m" \
+    -o "$TMP_DIR/DingoHostBridgeTests"
+"$TMP_DIR/DingoHostBridgeTests"
 
 echo "ALL ISOLATED iOS HOST VERIFICATION CHECKS PASSED!"

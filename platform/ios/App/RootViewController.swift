@@ -48,8 +48,8 @@ final class RootViewController: UIViewController {
     }
 
     func openDeepLink(_ url: URL) {
-        guard url.scheme?.lowercased() == "dingo" else { return }
-        nshApp.openURL(url)
+        guard let link = DingoDeepLinkRouter.deepLink(from: url) else { return }
+        nshApp.openURL(link)
     }
 
     private func loadShippedBundle() {
