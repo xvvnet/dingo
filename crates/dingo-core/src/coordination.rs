@@ -160,9 +160,27 @@ impl SharedCoordinationStore {
         revoked: bool,
         now_ms: u64,
     ) -> Result<SessionEpoch, String> {
+        // The data file is atomically replaced. Lock a stable sibling so independent
+        // App and extension writers serialize the full read/increment/rename sequence.
+        let lock_path = self.session_epoch_path.with_extension("lock");
+        crate::storage::ensure_private_dir(lock_path.parent().expect("runtime directory"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let lock = options
+            .open(lock_path)
+            .map_err(|e| format!("Open session lock: {e}"))?;
+        lock.lock()
+            .map_err(|e| format!("Lock session epoch: {e}"))?;
         let next_epoch = self
             .read_session_epoch()
-            .map_or(1, |prev| prev.epoch.saturating_add(1));
+            .map_or(0, |prev| prev.epoch)
+            .checked_add(1)
+            .ok_or("Session epoch exhausted")?;
         let next = SessionEpoch {
             version: COORDINATION_VERSION,
             epoch: next_epoch,
@@ -226,6 +244,34 @@ mod tests {
         // Matching session release clears lease cleanly.
         store.release_extension_ws_lease("sess-2").unwrap();
         assert!(!store.is_extension_ws_active(40_000, WS_LEASE_TTL_MS));
+    }
+
+    #[test]
+    fn independent_writers_publish_distinct_session_epochs() {
+        let dir = TempDir::new("epoch-race");
+        let barrier = std::sync::Barrier::new(8);
+        let mut epochs = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let store = SharedCoordinationStore::new(&dir.0);
+                        barrier.wait();
+                        store
+                            .publish_session_epoch("scope", None, false, false, 1000)
+                            .unwrap()
+                            .epoch
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        epochs.sort_unstable();
+        assert_eq!(epochs, (1..=8).collect::<Vec<_>>());
+        let store = SharedCoordinationStore::new(&dir.0);
+        assert_eq!(store.read_session_epoch().unwrap().epoch, 8);
     }
 
     #[test]

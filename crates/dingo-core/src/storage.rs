@@ -1664,7 +1664,7 @@ pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<O
         .map_err(|e| format!("Failed to read stored secret: {e}"))
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     if !dir.exists() {
         fs::create_dir_all(dir)
             .map_err(|e| format!("Failed to create directory {}: {e}", dir.display()))?;
