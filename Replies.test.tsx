@@ -304,6 +304,21 @@ const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const ME = "me@example.com";
 const IOS = { platform: "ios", width: 390, height: 844, locale: "zh-CN", safeArea: { top: 47, bottom: 34, left: 0, right: 0 }, clock: {} } as const;
 
+/** How often the client reads native while it is in front (`POLL_MS` of src/mobile/App.tsx). */
+const POLL_MS = 2000;
+/**
+ * How much real time one wait for a condition may take before the test fails with a diagnosis. Every condition here
+ * is met within milliseconds on an idle machine; the bound only has to outlast a machine under heavy load, so that
+ * what ends a wait is the condition, never the time. It is shorter than a test's own limit (30 s), so that a hang
+ * is reported with what was asked of native and what was on screen.
+ */
+const WAIT_MS = 12_000;
+/** How often a wait looks at its condition, in real time. */
+const LOOK_MS = 4;
+/** How long what a failed test left behind is given to end. */
+const CLEANUP_MS = 5_000;
+
+type App = Awaited<ReturnType<typeof open>>;
 type Patch = Record<string, unknown>;
 
 interface Hand {
@@ -336,7 +351,8 @@ function stamped(initial: Patch = {}) {
   let nextId = 1;
   const log: Record<string, unknown>[] = [];
   const holding = new Set<string>();
-  const hands: Hand[] = [];
+  /** The held requests no answer was given to yet, in the order they came. */
+  let hands: Hand[] = [];
   const scripted: Patch[] = [];
   const snap = (id: number, patch: Patch = {}) => ({ kind: "snapshot", snapshot: { ...wire, requestId: id, ...patch } });
   const request = (req: Record<string, unknown>) => {
@@ -344,12 +360,20 @@ function stamped(initial: Patch = {}) {
     log.push({ ...req, id });
     if (holding.has(String(req.action))) {
       return new Promise((resolve, reject) => {
-        hands.push({
+        const leave = () => void (hands = hands.filter((h) => h !== hand));
+        const hand: Hand = {
           id,
           action: String(req.action),
-          answer: (patch) => resolve(snap(id, patch)),
-          fail: (message) => reject(new Error(message)),
-        });
+          answer: (patch) => {
+            leave();
+            resolve(snap(id, patch));
+          },
+          fail: (message) => {
+            leave();
+            reject(new Error(message));
+          },
+        };
+        hands.push(hand);
       });
     }
     // A scripted answer is used once, for the next status request, and changes nothing in native.
@@ -375,116 +399,233 @@ function stamped(initial: Patch = {}) {
     hold: (action: string) => holding.add(action),
     release: (action: string) => holding.delete(action),
     nextStatus: (patch: Patch) => scripted.push(patch),
+    /** The requests of `action` held and not answered yet, in the order they came. */
     pending: (action: string) => hands.filter((h) => h.action === action),
     /** Answers everything held, as native would at last: the steps waiting for it can end. */
     drain: () => {
       holding.clear();
-      for (const h of hands.splice(0)) h.answer();
+      for (const h of [...hands]) h.answer();
     },
     count: (action: string) => log.filter((r) => r.action === action).length,
+    /** What native was asked and what it still holds, for the report of a wait that ran out. */
+    describe: () => `requests: ${log.map((r) => `#${r.id} ${r.action}`).join(", ") || "none"}\n  held: ${hands.map((h) => `#${h.id} ${h.action}`).join(", ") || "none"}`,
     modules: { "dingo-native": { "Dingo.request": request } },
   };
 }
 
-async function signedIn(initial: Patch = {}) {
-  const native = stamped(initial);
-  const app = await open("./App.tsx", { ...IOS, modules: native.modules });
-  await app.waitFor("id:connect-toggle");
-  return { app, native };
+type Native = ReturnType<typeof stamped>;
+
+/**
+ * What a test waits with. While native holds a request back, a step that must wait for every request out (a clock
+ * move, a press) cannot end before the test answers it, so such a step is started with `go` and not awaited; the
+ * test waits for what it needs to see instead, with `wait`, on a condition that names the request that came or the
+ * screen that shows it. A step that does end meanwhile is awaited with `step`, which is how the test knows that
+ * the app took what it was told. `finish` answers what is still held and lets every step end.
+ *
+ * No wait here is a stretch of time: the app's clock stands still (see `launch`), so only a step moves it, and a
+ * wait ends when its condition holds or fails with a report once `WAIT_MS` of real time went by, whatever the load.
+ *
+ * The engine and the test hear of each other only while a step runs: an answer given between steps is not taken,
+ * and a request the app makes just as a step ends may not reach the test before the next step starts. Two things
+ * carry that over, both of them steps that move no time: `reply` and `refuse` start one with every answer they
+ * give, and a wait starts one whenever a step ended since the last. Neither is a delay: they end with the
+ * condition, and a clock that stands still is not moved by them.
+ */
+function waits(app: App, native: Native) {
+  type Started = { label: string; state: "running" | "ended" | "failed"; error?: unknown };
+  const started: Started[] = [];
+  const report = (what: string) =>
+    `${what}\n  ${native.describe()}\n  steps: ${started.map((s) => `${s.label} (${s.state})`).join(", ") || "none"}\n  on screen: ${app.texts().join(" | ")}`;
+  // A step may end before what the app asked of native reached the test, and then nothing would carry it over:
+  // whenever a step ended since the last look, the wait starts one more that moves no time.
+  let ends = 0;
+  let seen = 0;
+  const kick = () => {
+    if (ends === seen) return;
+    seen = ends;
+    const end = () => void (ends += 1);
+    app.clock!.fastForward(0).then(end, end);
+  };
+  const wait = async (what: string, condition: () => boolean, bound = WAIT_MS) => {
+    const deadline = Date.now() + bound;
+    for (;;) {
+      const failed = started.find((s) => s.state === "failed");
+      if (failed) throw new Error(report(`the step "${failed.label}" failed while waiting for ${what}: ${failed.error instanceof Error ? failed.error.message : String(failed.error)}`));
+      if (condition()) return;
+      if (Date.now() >= deadline) throw new Error(report(`gave up waiting for ${what} after ${bound} ms`));
+      kick();
+      await new Promise<void>((resolve) => setTimeout(resolve, LOOK_MS));
+    }
+  };
+  const go = (label: string, step: Promise<void>) => {
+    const mine: Started = { label, state: "running" };
+    started.push(mine);
+    step.then(
+      () => {
+        mine.state = "ended";
+        ends += 1;
+      },
+      (error) => {
+        mine.state = "failed";
+        mine.error = error;
+        ends += 1;
+      },
+    );
+    return mine;
+  };
+  const deliver = () => void go("deliver", app.clock!.fastForward(0));
+  return {
+    wait,
+    go: (label: string, step: Promise<void>) => void go(label, step),
+    /** Answers a request native holds, and lets the app take the answer. */
+    reply: (hand: Hand, patch?: Patch) => {
+      hand.answer(patch);
+      deliver();
+    },
+    /** Fails a request native holds (the bridge threw), and lets the app take the failure. */
+    refuse: (hand: Hand, message: string) => {
+      hand.fail(message);
+      deliver();
+    },
+    step: (label: string, step: Promise<void>) => {
+      const mine = go(label, step);
+      return wait(`the step "${label}" to end`, () => mine.state === "ended");
+    },
+    finish: async (bound = WAIT_MS) => {
+      native.drain();
+      deliver();
+      await wait("every step to end once native answered everything", () => started.every((s) => s.state === "ended"), bound);
+    },
+  };
 }
 
-/** Real time for the app to act on what the test just did: a step waits for every request out to be answered, so these tests do not await such steps until the end. */
-const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 150));
+/**
+ * Opens the client on a fake native. From then on its clock stands still: time moves only as the test moves it, and
+ * the waits (which would move a running manual clock by as many frames as the load makes them take) wait in real
+ * time alone. Which poll comes when, and how long an error is held, is then the same on every machine.
+ */
+async function launch(initial: Patch = {}, prepare: (native: Native) => void = () => {}) {
+  const native = stamped(initial);
+  prepare(native);
+  const app = await open("./App.tsx", { ...IOS, modules: native.modules });
+  app.clock!.pause();
+  return { app, native, ...waits(app, native) };
+}
+
+async function signedIn(initial: Patch = {}) {
+  const run = await launch(initial);
+  await run.wait("the connect switch", () => run.app.shows("id:connect-toggle"));
+  return run;
+}
+
+type Run = Awaited<ReturnType<typeof signedIn>>;
+
+/** The moment of the next read: one poll's worth of time at once, so that the timer runs once and no part of the move is left to run behind the test's back. */
+const tick = (app: App) => app.clock!.fastForward(POLL_MS);
+
+/**
+ * A test that holds native's answers back. Whatever happens in `body`, what native still holds is answered and the
+ * steps are let end afterwards, so that a failure is the one error that shows.
+ */
+function held(name: string, body: (run: Run) => Promise<void>, start: Patch | (() => Promise<Run>) = {}) {
+  test(name, async () => {
+    const run = await (typeof start === "function" ? start() : signedIn(start));
+    let failure: { error: unknown } | null = null;
+    try {
+      await body(run);
+    } catch (error) {
+      failure = { error };
+    }
+    try {
+      await run.finish(failure ? CLEANUP_MS : WAIT_MS);
+    } catch (error) {
+      failure ??= { error };
+    }
+    if (failure) throw failure.error;
+  });
+}
+
+/** Presses the switch and waits until native holds the `connect` it asked for. */
+async function pressConnect({ app, native, go, wait }: Run) {
+  native.hold("connect");
+  go("press the switch", app.press("id:connect-toggle"));
+  await wait("the connect request native holds", () => native.pending("connect").length === 1);
+}
 
 describe("answers that come late", () => {
-  test("a poll left out when the app went to the background does not cover the one made on return", async () => {
-    const { app, native } = await signedIn();
+  held("a poll left out when the app went to the background does not cover the one made on return", async (run) => {
+    const { app, native, go, wait, step, reply } = run;
     native.hold("status");
-    const steps: Promise<void>[] = [app.clock!.runFor(2000)];
-    await settle();
+    go("poll", tick(app));
+    await wait("the poll native holds", () => native.pending("status").length === 1);
     expect(native.pending("status").length).toBe(1);
-    steps.push(app.setLifecycle("background"));
-    await settle();
-    steps.push(app.setLifecycle("active"));
-    await settle();
+    await step("to the background", app.setLifecycle("background"));
+    go("back to the front", app.setLifecycle("active"));
+    await wait("the poll made on return", () => native.pending("status").length === 2);
     expect(native.pending("status").length).toBe(2);
     const [old, fresh] = native.pending("status");
-    fresh.answer({ state: "connected", connectedAt: Date.now(), uploaded: 10, downloaded: 20 });
-    await settle();
+    reply(fresh, { state: "connected", connectedAt: Date.now(), uploaded: 10, downloaded: 20 });
+    await wait("the fresh answer on screen", () => app.texts().includes("已连接"));
+    reply(old, { state: "disconnected", connectedAt: null, uploaded: 0, downloaded: 0 });
+    // Every request is answered now, so that the steps end only when the app is quiet again: it has seen the old answer.
+    await run.finish();
     expect(app.texts()).toContain("已连接");
-    old.answer({ state: "disconnected", connectedAt: null, uploaded: 0, downloaded: 0 });
-    await settle();
-    expect(app.texts()).toContain("已连接");
-    native.drain();
-    await Promise.all(steps);
   });
 
-  test("an answer to a user action that is older than a poll shown meanwhile leaves the state, and the state is read again", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
-    expect(native.pending("connect").length).toBe(1);
+  held("an answer to a user action that is older than a poll shown meanwhile leaves the state, and the state is read again", async (run) => {
+    const { app, native, go, wait, reply } = run;
+    await pressConnect(run);
     native.wire.state = "connected";
     native.wire.connectedAt = Date.now();
-    steps.push(app.clock!.runFor(2000));
-    await settle();
-    expect(app.texts()).toContain("已连接");
+    go("poll", tick(app));
+    await wait("the poll on screen", () => app.texts().includes("已连接"));
     const polls = native.count("status");
-    native.pending("connect")[0].answer({ state: "connecting", connectedAt: null });
-    await settle();
+    // The read that follows the old answer is held, to see what the old answer alone left on screen.
+    native.hold("status");
+    reply(native.pending("connect")[0], { state: "connecting", connectedAt: null });
+    await wait("the state read again", () => native.pending("status").length === 1);
+    expect(native.count("status")).toBeGreaterThan(polls);
     expect(app.texts()).toContain("已连接");
     expect(app.texts()).not.toContain("正在连接…");
-    steps.push(app.clock!.runFor(50));
-    await settle();
-    expect(native.count("status")).toBeGreaterThan(polls);
-    native.drain();
-    await Promise.all(steps);
   });
 
-  test("an old answer to an action still shows its error, on the state that is shown", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
+  held("an old answer to an action still shows its error, on the state that is shown", async (run) => {
+    const { app, native, go, wait, reply } = run;
+    await pressConnect(run);
     native.wire.state = "connected";
     native.wire.connectedAt = Date.now();
-    steps.push(app.clock!.runFor(2000));
-    await settle();
+    go("poll", tick(app));
+    await wait("the poll on screen", () => app.texts().includes("已连接"));
+    native.hold("status");
+    reply(native.pending("connect")[0], { state: "connecting", connectedAt: null, error: "无法启动隧道", errorKind: "engine" });
+    await wait("the state read again", () => native.pending("status").length === 1);
     expect(app.texts()).toContain("已连接");
-    native.pending("connect")[0].answer({ state: "connecting", connectedAt: null, error: "无法启动隧道", errorKind: "engine" });
-    await settle();
-    expect(app.texts()).toContain("已连接");
-    native.drain();
-    await Promise.all(steps);
+    await run.finish();
     // The tunnel is up, so the banner (shown for a tunnel that failed) does not appear; the error is held on the state.
     expect(app.texts()).toContain("已连接");
   });
 
-  test("an answer from before the session changed does not bring the old session back", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
+  held("an answer from before the session changed does not bring the old session back", async (run) => {
+    const { app, native, go, wait, reply } = run;
+    await pressConnect(run);
     // Elsewhere the session was revoked: epoch 4, nobody signed in. No ids here: the epoch alone tells.
     native.wire.account = null;
     native.wire.sessionEpoch = 4;
-    steps.push(app.clock!.runFor(2000));
-    await settle();
+    go("poll", tick(app));
+    await wait("the login page", () => app.shows("id:mobile-login"));
     expect(app.shows("id:mobile-login")).toBe(true);
-    native.pending("connect")[0].answer({ requestId: 0, sessionEpoch: 3, account: ME, state: "connected", connectedAt: Date.now() });
-    await settle();
+    native.hold("status");
+    reply(native.pending("connect")[0], { requestId: 0, sessionEpoch: 3, account: ME, state: "connected", connectedAt: Date.now() });
+    await wait("the state read again", () => native.pending("status").length === 1);
     expect(app.shows("id:mobile-login")).toBe(true);
     expect(app.shows("id:connect-toggle")).toBe(false);
-    native.drain();
-    await Promise.all(steps);
   });
 
   test("a newer session is taken at once, and what was said about the old account is not kept for the new one", async () => {
-    const { app, native } = await signedIn();
+    const { app, native, wait } = await signedIn();
     native.wire.error = "同步失败";
     await app.clock!.runFor(2000);
-    await app.waitFor("id:overview-error");
+    await wait("the error banner", () => app.shows("id:overview-error"));
     native.wire.error = null;
     await app.clock!.runFor(2000);
     // The tunnel is down and native has stopped saying it: the message is still being kept readable.
@@ -498,75 +639,66 @@ describe("answers that come late", () => {
 });
 
 describe("answers of a session that is gone", () => {
-  test("an action's error from the old account is not shown on the new one, and the state is read again", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
+  held("an action's error from the old account is not shown on the new one, and the state is read again", async (run) => {
+    const { app, native, wait, step, reply } = run;
+    await pressConnect(run);
     // Meanwhile another account signed in on this device (epoch 4).
     native.wire.account = "other@example.com";
     native.wire.sessionEpoch = 4;
-    steps.push(app.clock!.runFor(2000));
-    await settle();
+    await step("poll", tick(app));
     const polls = native.count("status");
-    native.pending("connect")[0].answer({ requestId: 1, sessionEpoch: 3, account: ME, state: "disconnected", error: "旧账号的错误", errorKind: "network" });
-    await settle();
-    expect(app.texts()).not.toContain("旧账号的错误");
-    steps.push(app.clock!.runFor(50));
-    await settle();
+    native.hold("status");
+    reply(native.pending("connect")[0], { requestId: 1, sessionEpoch: 3, account: ME, state: "disconnected", error: "旧账号的错误", errorKind: "network" });
+    await wait("the state read again", () => native.pending("status").length === 1);
     expect(native.count("status")).toBeGreaterThan(polls);
-    native.drain();
-    await Promise.all(steps);
+    expect(app.texts()).not.toContain("旧账号的错误");
+    await run.finish();
     expect(app.texts()).not.toContain("旧账号的错误");
   });
 
-  test("an old action's bridge failure after the session changed is not shown either", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
+  held("an old action's bridge failure after the session changed is not shown either", async (run) => {
+    const { app, native, wait, step, refuse } = run;
+    await pressConnect(run);
     native.wire.account = "other@example.com";
     native.wire.sessionEpoch = 4;
-    steps.push(app.clock!.runFor(2000));
-    await settle();
-    native.pending("connect")[0].fail("旧账号的错误");
-    await settle();
+    await step("poll", tick(app));
+    native.hold("status");
+    refuse(native.pending("connect")[0], "旧账号的错误");
+    await wait("the state read again", () => native.pending("status").length === 1);
     expect(app.texts()).not.toContain("旧账号的错误");
     expect(app.shows("id:overview-error")).toBe(false);
-    native.drain();
-    await Promise.all(steps);
   });
 
-  test("an old worker failure without an epoch stays out of the new session", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
+  held("an old worker failure without an epoch stays out of the new session", async (run) => {
+    const { app, native, go, wait, step, reply } = run;
+    await pressConnect(run);
     native.wire.sessionEpoch = 4;
-    steps.push(app.clock!.runFor(2000));
-    await settle();
+    await step("poll", tick(app));
     // A poll already in flight at the end of the action will be discarded. Reconciliation needs a fresh one.
     native.hold("status");
-    steps.push(app.clock!.runFor(2000));
-    await settle();
+    go("second poll", tick(app));
+    await wait("the poll in flight", () => native.pending("status").length === 1);
     expect(native.pending("status").length).toBe(1);
     const polls = native.count("status");
-    native.release("status");
-    native.pending("connect")[0].answer({ sessionEpoch: 0, account: null, state: "error", errorKind: "internal", error: "旧任务失败" });
-    steps.push(app.clock!.runFor(50));
-    await settle();
+    reply(native.pending("connect")[0], { sessionEpoch: 0, account: null, state: "error", errorKind: "internal", error: "旧任务失败" });
+    await wait("the state read again", () => native.pending("status").length === 2);
     expect(native.count("status")).toBeGreaterThan(polls);
     expect(app.shows("id:overview-error")).toBe(false);
     expect(app.shows("id:connect-toggle")).toBe(true);
-    native.drain();
-    await Promise.all(steps);
+    // The fresh read is answered first; the poll that was in flight answers last, and is not used.
+    const [inFlight, fresh] = native.pending("status");
+    reply(fresh);
+    reply(inFlight);
+    await run.finish();
+    expect(app.shows("id:overview-error")).toBe(false);
+    expect(app.shows("id:connect-toggle")).toBe(true);
   });
 
   test("signing in again as the same account clears what was said and the traffic of the session before", async () => {
-    const { app, native } = await signedIn();
+    const { app, native, wait } = await signedIn();
     native.wire.error = "同步失败";
     await app.clock!.runFor(2000);
-    await app.waitFor("id:overview-error");
+    await wait("the error banner", () => app.shows("id:overview-error"));
     native.wire.error = null;
     await app.clock!.runFor(2000);
     expect(app.shows("id:overview-error")).toBe(true);
@@ -577,10 +709,10 @@ describe("answers of a session that is gone", () => {
   });
 
   test("another public key on the same address clears the error held for the old one", async () => {
-    const { app, native } = await signedIn();
+    const { app, native, wait } = await signedIn();
     native.wire.error = "同步失败";
     await app.clock!.runFor(2000);
-    await app.waitFor("id:overview-error");
+    await wait("the error banner", () => app.shows("id:overview-error"));
     native.wire.error = null;
     native.wire.serverKey = "BBECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     await app.clock!.runFor(2000);
@@ -589,46 +721,36 @@ describe("answers of a session that is gone", () => {
 });
 
 describe("the window while connecting", () => {
-  test("a poll that says disconnected while connect runs still reads as connecting", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
-    steps.push(app.clock!.runFor(2000));
-    await settle();
+  held("a poll that says disconnected while connect runs still reads as connecting", async (run) => {
+    const { app, native, step } = run;
+    await pressConnect(run);
+    const polls = native.count("status");
+    await step("poll", tick(app));
+    expect(native.count("status")).toBeGreaterThan(polls);
     expect(app.texts()).toContain("正在连接…");
-    native.drain();
-    await Promise.all(steps);
   });
 
-  test("a session revoked while connecting is shown at once, not hidden behind connecting", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
+  held("a session revoked while connecting is shown at once, not hidden behind connecting", async (run) => {
+    const { app, native, go, wait } = run;
+    await pressConnect(run);
     native.wire.account = null;
     native.wire.sessionEpoch = 4;
     native.wire.state = "disconnected";
-    steps.push(app.clock!.runFor(2000));
-    await settle();
+    go("poll", tick(app));
+    await wait("the login page", () => app.shows("id:mobile-login"));
     expect(app.shows("id:mobile-login")).toBe(true);
-    native.drain();
-    await Promise.all(steps);
+    await run.finish();
     expect(app.shows("id:mobile-login")).toBe(true);
   });
 
-  test("a permanent failure of the same session is shown while connecting", async () => {
-    const { app, native } = await signedIn();
-    native.hold("connect");
-    const steps: Promise<void>[] = [app.press("id:connect-toggle")];
-    await settle();
+  held("a permanent failure of the same session is shown while connecting", async (run) => {
+    const { app, native, go, wait } = run;
+    await pressConnect(run);
     native.nextStatus({ state: "error", error: "凭据已过期", errorKind: "expired" });
-    steps.push(app.clock!.runFor(2000));
-    await settle();
+    go("poll", tick(app));
+    await wait("the failure on screen", () => app.texts().includes("凭据已过期"));
     expect(app.texts()).toContain("凭据已过期");
     expect(app.texts()).not.toContain("正在连接…");
-    native.drain();
-    await Promise.all(steps);
   });
 
   test("connecting does not stick when native keeps failing after the action ended", async () => {
@@ -647,43 +769,39 @@ describe("the window while connecting", () => {
 
 describe("what native says that is not an alarm", () => {
   test("a poll native calls stale is not shown, the next one is", async () => {
-    const native = stamped();
-    native.nextStatus({ account: null, error: "会话已变更", errorKind: "staleSession" });
-    const app = await open("./App.tsx", { ...IOS, modules: native.modules });
-    await app.waitFor("id:loading");
+    const { app, wait } = await launch({}, (native) => native.nextStatus({ account: null, error: "会话已变更", errorKind: "staleSession" }));
+    await wait("the loading page", () => app.shows("id:loading"));
     expect(app.texts()).not.toContain("会话已变更");
     await app.clock!.runFor(2000);
-    await app.waitFor("id:connect-toggle");
+    await wait("the connect switch", () => app.shows("id:connect-toggle"));
     expect(app.texts()).not.toContain("会话已变更");
   });
 
   test("a cancelled connect left in the first answer is no error", async () => {
-    const native = stamped();
-    native.nextStatus({ state: "disconnected", error: "连接已取消", errorKind: "cancelled" });
-    const app = await open("./App.tsx", { ...IOS, modules: native.modules });
-    await app.waitFor("id:connect-toggle");
+    const { app, wait } = await launch({}, (native) => native.nextStatus({ state: "disconnected", error: "连接已取消", errorKind: "cancelled" }));
+    await wait("the connect switch", () => app.shows("id:connect-toggle"));
     expect(app.shows("id:overview-error")).toBe(false);
     expect(app.texts()).not.toContain("连接已取消");
   });
 
   test("a failure that names no session shows its error and does not sign the user out", async () => {
-    const { app, native } = await signedIn();
+    const { app, native, wait } = await signedIn();
     native.nextStatus({ account: null, configured: true, state: "disconnected", error: "后台任务意外终止", errorKind: "internal", sessionEpoch: 0 });
     await app.clock!.runFor(2000);
-    await app.waitFor("id:overview-error");
+    await wait("the error banner", () => app.shows("id:overview-error"));
     expect(app.texts()).toContain("后台任务意外终止");
     expect(app.shows("id:connect-toggle")).toBe(true);
     expect(app.shows("id:mobile-login")).toBe(false);
   });
 
   test("a native without ids or epochs works as before", async () => {
-    const { app, native } = await signedIn({ sessionEpoch: 0 });
+    const { app, native, wait } = await signedIn({ sessionEpoch: 0 });
     await app.press("id:connect-toggle");
-    await app.waitFor("text:已连接");
+    await wait("connected on screen", () => app.texts().includes("已连接"));
     native.wire.state = "disconnected";
     native.wire.connectedAt = null;
     await app.clock!.runFor(2000);
-    await app.waitFor("text:未连接");
+    await wait("disconnected on screen", () => app.texts().includes("未连接"));
   });
 });
 
@@ -709,15 +827,13 @@ describe("incremental lists", () => {
   const asked = (native: ReturnType<typeof stamped>) => native.log.filter((r) => r.action === "status").map((r) => r.baseline);
 
   async function connected(first: Patch = full(11), initial: Patch = {}) {
-    const native = stamped({ state: "connected", connectedAt: at, ...initial });
-    native.nextStatus(first);
-    const app = await open("./App.tsx", { ...IOS, modules: native.modules });
-    await app.waitFor("id:connect-toggle");
-    await app.keyboard.press("mod+2");
-    await app.waitFor("id:flow-connections");
-    return { app, native };
+    const run = await launch({ state: "connected", connectedAt: at, ...initial }, (native) => native.nextStatus(first));
+    await run.wait("the connect switch", () => run.app.shows("id:connect-toggle"));
+    await run.app.keyboard.press("mod+2");
+    await run.wait("the list of connections", () => run.app.shows("id:flow-connections"));
+    return run;
   }
-  const poll = async (app: Awaited<ReturnType<typeof open>>, native: ReturnType<typeof stamped>, patch: Patch) => {
+  const poll = async (app: App, native: Native, patch: Patch) => {
     native.nextStatus(patch);
     await app.clock!.runFor(2000);
   };
@@ -777,27 +893,26 @@ describe("incremental lists", () => {
     expect(asked(native)).toEqual([undefined, 11, undefined, 31]);
   });
 
-  test("an older poll answered after a newer one shows nothing and holds nothing", async () => {
-    const { app, native } = await connected();
-    native.hold("status");
-    const steps: Promise<void>[] = [app.clock!.runFor(2000)];
-    await settle();
-    steps.push(app.setLifecycle("background"));
-    await settle();
-    steps.push(app.setLifecycle("active"));
-    await settle();
-    const [old, fresh] = native.pending("status");
-    expect(asked(native).slice(-2)).toEqual([11, 11]);
-    fresh.answer({ ...quiet(11, 12), flows: [row("r1"), row("r2")] });
-    await settle();
-    old.answer(quiet(11));
-    await settle();
-    native.release("status");
-    steps.push(app.clock!.runFor(2000));
-    await settle();
-    native.drain();
-    await Promise.all(steps);
-    // What the old answer said changed nothing: the baseline held is the newer one.
-    expect(asked(native).slice(-1)).toEqual([12]);
-  });
+  held(
+    "an older poll answered after a newer one shows nothing and holds nothing",
+    async (run) => {
+      const { app, native, go, wait, step, reply } = run;
+      native.hold("status");
+      go("poll", tick(app));
+      await wait("the poll native holds", () => native.pending("status").length === 1);
+      await step("to the background", app.setLifecycle("background"));
+      go("back to the front", app.setLifecycle("active"));
+      await wait("the poll made on return", () => native.pending("status").length === 2);
+      const [old, fresh] = native.pending("status");
+      expect(asked(native).slice(-2)).toEqual([11, 11]);
+      reply(fresh, { ...quiet(11, 12), flows: [row("r1"), row("r2")] });
+      reply(old, quiet(11));
+      // Every request is answered now, so that the steps end only when the app is quiet again: it has seen both answers.
+      await run.finish();
+      await step("poll", tick(app));
+      // What the old answer said changed nothing: the baseline held is the newer one.
+      expect(asked(native).slice(-1)).toEqual([12]);
+    },
+    () => connected(),
+  );
 });
