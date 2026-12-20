@@ -23,7 +23,7 @@ use dingo_core::config::{
 };
 use dingo_core::coordination::{SharedCoordinationStore, WS_LEASE_TTL_MS};
 use dingo_core::host::HostBridge;
-use dingo_core::operator::OperatorManager;
+use dingo_core::operator::{OperatorManager, OperatorRequest, OperatorResponse, RequestContext};
 use dingo_core::service::realtime::RealtimeConfig;
 use dingo_core::service::{Clock, DingoService, ServicePlatformPolicy};
 use dingo_core::storage::{
@@ -411,7 +411,7 @@ fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_sca
                 secret_store,
                 Arc::clone(&clock_c) as Arc<dyn Clock>,
                 ServicePlatformPolicy::ios_app(),
-                None,
+                Some(SharedCoordinationStore::new(&data_dir)),
             ))
         }),
         Arc::new(StubDiscovery {
@@ -453,6 +453,19 @@ fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_sca
     let info_raw = mgr.handle_request_json(r#"{"action":"productInfo"}"#);
     let info: Value = serde_json::from_str(&info_raw).unwrap();
     assert_eq!(info, json!({"ok": true, "version": "1.6.1", "build": "42"}));
+
+    host.take_requests();
+    let reply = mgr.handle_request(
+        OperatorRequest::Service(ClientRequest::Status),
+        RequestContext { request_id: 57, locale: dingo_core::i18n::Locale::En },
+    );
+    let OperatorResponse::Snapshot { snapshot, .. } = reply else {
+        panic!("expected a status snapshot");
+    };
+    assert_eq!(snapshot.request_id, 57);
+    let requests = host.take_requests();
+    assert!(requests.iter().any(|req| req.request_id == Some(57)));
+    assert!(requests.iter().all(|req| req.session_epoch == Some(snapshot.session_epoch)));
 
     // 5. Legacy persisted override JSON without `pinnedBy` loads cleanly as PinSource::Manual.
     let file_override = FileOperatorOverrideStore::new(dir.0.clone(), "net.xvv.dingo.ios");

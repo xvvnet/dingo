@@ -21,9 +21,11 @@ use crate::storage::{
     FileOperatorOverrideStore, FileStateStore, OperatorOverrideStore, PersistedOperatorOverride,
     PinSource, SecretStore, StorageScope, default_secret_store, resolve_bundle_id,
 };
-use crate::types::{ClientRequest, Snapshot};
+use crate::types::{
+    ClientRequest, ControlErrorKind, DiscoveredService, Snapshot, classify_control_error,
+};
 
-/// Top-level server metadata fields attached to every JSON object returned by `Dingo.request`.
+/// Server metadata attached to each operator snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerMeta {
@@ -231,17 +233,100 @@ pub struct OperatorManager {
     gate: Arc<SharedGate>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// NSH-independent actions. Credentials can only reach the authenticated service path.
+pub enum OperatorRequest {
+    Service(ClientRequest),
+    SetServer {
+        url: String,
+        public_key: String,
+        source: PinSource,
+    },
+    ResetServer,
+    DiscoverServer {
+        url: String,
+    },
+    ProductInfo,
+    ScanSetupLink,
+}
+
+#[derive(Debug)]
+pub enum OperatorResponse {
+    Snapshot {
+        snapshot: Arc<Snapshot>,
+        server: ServerMeta,
+    },
+    Discovery(DiscoveredService),
+    ProductInfo(ProductInfo),
+    Error {
+        error: String,
+        request_id: u64,
+        error_kind: ControlErrorKind,
+    },
+}
+
+/// Correlation and presentation belong to the caller, including when serving a cached snapshot.
+#[derive(Clone, Copy)]
+pub struct RequestContext {
+    pub request_id: u64,
+    pub locale: Locale,
+}
+
+impl RequestContext {
+    fn snapshot(
+        self,
+        mut snapshot: Arc<Snapshot>,
+        error_override: Option<(&str, ControlErrorKind)>,
+        server: ServerMeta,
+    ) -> OperatorResponse {
+        // Most replies already have the right id. Copy on write only for another reader,
+        // a translated message, or an operator error superseding the service error.
+        if snapshot.request_id != self.request_id {
+            Arc::make_mut(&mut snapshot).request_id = self.request_id;
+        }
+        if let Some((message, kind)) = error_override {
+            let result = Arc::make_mut(&mut snapshot);
+            result.error_kind = Some(kind);
+            result.error = Some(localize_error(message, self.locale));
+        } else if let Some(message) = snapshot.error.as_deref()
+            && (snapshot.error_kind.is_none() || self.locale != Locale::En)
+        {
+            let kind = snapshot
+                .error_kind
+                .unwrap_or_else(|| classify_control_error(message));
+            let localized = localize_error(message, self.locale);
+            let result = Arc::make_mut(&mut snapshot);
+            result.error_kind = Some(kind);
+            result.error = Some(localized);
+        }
+        OperatorResponse::Snapshot { snapshot, server }
+    }
+
+    fn operator_error(self, message: &str, server: ServerMeta) -> OperatorResponse {
+        self.snapshot(
+            Arc::new(Snapshot::error_snapshot(false, message)),
+            None,
+            server,
+        )
+    }
+
+    fn utility_error(self, message: &str, error_kind: ControlErrorKind) -> OperatorResponse {
+        OperatorResponse::Error {
+            error: localize_error(message, self.locale),
+            request_id: self.request_id,
+            error_kind,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct ActionEnvelope {
-    #[serde(default)]
-    action: Option<String>,
-    #[serde(default)]
-    url: Option<Value>,
-    #[serde(default)]
-    public_key: Option<Value>,
-    #[serde(default)]
-    source: Option<Value>,
+    action: Value,
+    request_id: Value,
+    locale: Value,
+    url: Value,
+    public_key: Value,
+    source: Value,
 }
 
 enum PersistOp {
@@ -349,72 +434,84 @@ impl OperatorManager {
             .unwrap_or_default()
     }
 
-    /// Dispatch a raw JSON `Dingo.request` payload:
-    /// - Utility actions (`discoverServer`, `productInfo`) return
-    ///   `{"ok":true,...}` or `{"ok":false,"error":"..."}` without touching account credentials.
-    /// - Control actions (`status`, `login`, `connect`, `disconnect`, `sync`, `logout`,
-    ///   `reporting`, `diagnostics`, `setServer`, `resetServer`) return a JSON `Snapshot` enriched
-    ///   with `serverUrl`, `serverKey`, `hasDefaultServer`, and `isCustomServer`.
-    pub fn handle_request_json(&self, raw: &str) -> String {
-        let locale = Locale::from_request_json(raw);
-        let envelope = serde_json::from_str::<ActionEnvelope>(raw).ok();
-        match envelope.as_ref().and_then(|e| e.action.as_deref()) {
-            Some("discoverServer") => {
-                let env = envelope.expect("matched Some");
-                self.handle_discover_server(env.url, locale)
+    /// Execute a typed request without serializing credentials or telemetry.
+    pub fn handle_request(
+        &self,
+        request: OperatorRequest,
+        ctx: RequestContext,
+    ) -> OperatorResponse {
+        match request {
+            OperatorRequest::Service(request) => {
+                let is_status = matches!(request, ClientRequest::Status);
+                self.handle_service_request(is_status, ctx, |svc| {
+                    svc.handle_request_with_context(request, ctx.request_id)
+                })
+            }
+            OperatorRequest::SetServer {
+                url,
+                public_key,
+                source,
+            } => self.handle_set_server(Some((&url, &public_key)), source, ctx),
+            OperatorRequest::ResetServer => self.handle_reset_server(ctx),
+            OperatorRequest::DiscoverServer { url } => self.handle_discover_server(&url, ctx),
+            OperatorRequest::ProductInfo => {
+                OperatorResponse::ProductInfo((self.product_info_provider)())
             }
             // Older bundles expect a utility reply. Only a mounted camera view can scan.
-            Some("scanSetupLink") => utility_error_json("QR scanner unavailable.", locale),
-            Some("productInfo") => self.handle_product_info(),
-            Some("setServer") => {
-                let env = envelope.expect("matched Some");
-                self.handle_set_server(env.url, env.public_key, env.source, locale)
-            }
-            Some("resetServer") => self.handle_reset_server(locale),
-            action => {
-                let is_status = action == Some("status");
-                self.handle_service_request(raw, is_status, locale)
+            OperatorRequest::ScanSetupLink => {
+                ctx.utility_error("QR scanner unavailable.", ControlErrorKind::Internal)
             }
         }
     }
 
-    fn handle_discover_server(&self, url_val: Option<Value>, locale: Locale) -> String {
-        let raw_url = match url_val {
-            Some(Value::String(u)) => u,
-            _ => {
-                return utility_error_json("Server URL must be a string.", locale);
-            }
+    /// Compatibility adapter for callers that still exchange JSON snapshots and utility replies.
+    pub fn handle_request_json(&self, raw: &str) -> String {
+        let env = serde_json::from_str::<ActionEnvelope>(raw).unwrap_or_default();
+        let ctx = RequestContext {
+            request_id: env.request_id.as_u64().unwrap_or_default(),
+            locale: env.locale.as_str().map(Locale::parse).unwrap_or_default(),
         };
-
-        // Pure read-only unauthenticated HTTPS GET /v1/service — NEVER saves or overwrites pins,
-        // NEVER sends credentials or tokens before user trust confirmation.
-        match self.discovery.discover_service(&raw_url) {
-            Ok(found) => json!({
-                "ok": true,
-                "url": found.url,
-                "key": found.key,
-            })
-            .to_string(),
-            Err(ApiError::Protocol(reason)) => {
-                let formatted = format_server_validation_error(&reason, locale);
-                json!({
-                    "ok": false,
-                    "error": formatted,
-                })
-                .to_string()
-            }
-            Err(err) => utility_error_json(&err.user_message(), locale),
-        }
+        let response = match env.action.as_str() {
+            Some("discoverServer") => match env.url.as_str() {
+                Some(url) => self.handle_discover_server(url, ctx),
+                None => ctx.utility_error(
+                    "Server URL must be a string.",
+                    ControlErrorKind::InvalidRequest,
+                ),
+            },
+            Some("scanSetupLink") => self.handle_request(OperatorRequest::ScanSetupLink, ctx),
+            Some("productInfo") => self.handle_request(OperatorRequest::ProductInfo, ctx),
+            Some("setServer") => self.handle_set_server(
+                env.url.as_str().zip(env.public_key.as_str()),
+                PinSource::parse_optional(env.source.as_str()),
+                ctx,
+            ),
+            Some("resetServer") => self.handle_reset_server(ctx),
+            action => self.handle_service_request(action == Some("status"), ctx, |svc| {
+                svc.handle_payload(raw)
+            }),
+        };
+        response.to_json(ctx.locale)
     }
 
-    fn handle_product_info(&self) -> String {
-        let info = (self.product_info_provider)();
-        json!({
-            "ok": true,
-            "version": info.version,
-            "build": info.build,
-        })
-        .to_string()
+    fn handle_discover_server(&self, url: &str, ctx: RequestContext) -> OperatorResponse {
+        // Discovery never initializes the account service or persists a pin before confirmation.
+        match self.discovery.discover_service(url) {
+            Ok(found) => OperatorResponse::Discovery(found),
+            Err(ApiError::Protocol(reason)) => ctx.utility_error(
+                &format_server_validation_error(&reason, Locale::En),
+                ControlErrorKind::InvalidRequest,
+            ),
+            Err(ApiError::Network(message)) => {
+                ctx.utility_error(&message, ControlErrorKind::Network)
+            }
+            Err(ApiError::Unauthorized(message)) => {
+                ctx.utility_error(&message, ControlErrorKind::Unauthorized)
+            }
+            Err(err @ ApiError::HttpStatus { .. }) => {
+                ctx.utility_error(&err.user_message(), ControlErrorKind::Server)
+            }
+        }
     }
 
     fn build_service(&self, state: OperatorConfigState) -> Arc<DingoService> {
@@ -472,26 +569,27 @@ impl OperatorManager {
         Ok(())
     }
 
-    fn handle_service_request(&self, raw: &str, is_status: bool, locale: Locale) -> String {
+    fn handle_service_request(
+        &self,
+        is_status: bool,
+        ctx: RequestContext,
+        execute: impl FnOnce(&DingoService) -> Snapshot,
+    ) -> OperatorResponse {
         if let Err(err) = self.ensure_initialized() {
-            return error_response_json(false, err, &self.cached_server_meta(), locale);
+            return ctx.operator_error(err, self.cached_server_meta());
         }
 
         let (generation, mut guard, svc, meta) = {
             let Ok(mut g) = self.gate.state.lock() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             let Some(active) = g.active.as_ref() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             if g.switching {
@@ -504,10 +602,13 @@ impl OperatorManager {
                 let err_override = if is_status {
                     None
                 } else {
-                    Some("Server configuration switch is currently in progress; please retry.")
+                    Some((
+                        "Server configuration switch is currently in progress; please retry.",
+                        ControlErrorKind::StaleSession,
+                    ))
                 };
                 drop(g);
-                return snapshot_json(&base, err_override, &meta, locale);
+                return ctx.snapshot(base, err_override, meta);
             }
             let generation = active.generation;
             let svc = Arc::clone(&active.service);
@@ -517,17 +618,12 @@ impl OperatorManager {
             (generation, guard, svc, meta)
         };
 
-        let snapshot = Arc::new(svc.handle_payload(raw));
+        let snapshot = Arc::new(execute(&svc));
         drop(svc);
 
         let Ok(mut g) = self.gate.state.lock() else {
             guard.disarm();
-            return error_response_json(
-                false,
-                "Dingo internal operator lock failed.",
-                &meta,
-                locale,
-            );
+            return ctx.operator_error("Dingo internal operator lock failed.", meta);
         };
         g.in_flight = g.in_flight.saturating_sub(1);
         guard.disarm();
@@ -541,11 +637,9 @@ impl OperatorManager {
                 match self.gate.condvar.wait(g) {
                     Ok(next) => g = next,
                     Err(_) => {
-                        return error_response_json(
-                            false,
+                        return ctx.operator_error(
                             "Dingo internal operator lock failed.",
-                            &ServerMeta::default(),
-                            locale,
+                            ServerMeta::default(),
                         );
                     }
                 }
@@ -562,10 +656,13 @@ impl OperatorManager {
             let err_override = if is_status {
                 None
             } else {
-                Some("Server configuration changed while the request was in progress; please retry.")
+                Some((
+                    "Server configuration changed while the request was in progress; please retry.",
+                    ControlErrorKind::StaleSession,
+                ))
             };
             drop(g);
-            return snapshot_json(&base, err_override, &new_meta, locale);
+            return ctx.snapshot(base, err_override, new_meta);
         }
 
         let latest_meta = g
@@ -573,48 +670,46 @@ impl OperatorManager {
             .as_ref()
             .map(|a| a.resolved.meta.clone())
             .unwrap_or(meta);
-        g.last_snapshot = Some(Arc::clone(&snapshot));
+        // A rejected IPC reply is specific to this caller. It must not become the
+        // cached response served to another reader while the server is switching.
+        if snapshot.error_kind != Some(ControlErrorKind::StaleSession)
+            && g.last_snapshot.as_ref().is_none_or(|last| last.session_epoch <= snapshot.session_epoch)
+        {
+            g.last_snapshot = Some(Arc::clone(&snapshot));
+        }
         drop(g);
 
-        snapshot_json(&snapshot, None, &latest_meta, locale)
+        ctx.snapshot(snapshot, None, latest_meta)
     }
 
     fn handle_set_server(
         &self,
-        url_val: Option<Value>,
-        key_val: Option<Value>,
-        source_val: Option<Value>,
-        locale: Locale,
-    ) -> String {
+        pair: Option<(&str, &str)>,
+        pin_source: PinSource,
+        ctx: RequestContext,
+    ) -> OperatorResponse {
         let Ok(_switch) = self.switch_lock.lock() else {
-            return error_response_json(
-                false,
+            return ctx.operator_error(
                 "Dingo internal operator lock failed.",
-                &self.cached_server_meta(),
-                locale,
+                self.cached_server_meta(),
             );
         };
         if let Err(err) = self.ensure_initialized_under_switch_lock() {
-            return error_response_json(false, err, &self.cached_server_meta(), locale);
+            return ctx.operator_error(err, self.cached_server_meta());
         }
 
-        let (raw_url, raw_key) = match (url_val, key_val) {
-            (Some(Value::String(u)), Some(Value::String(k))) => (u, k),
-            _ => {
-                return self.current_status_with_error(
-                    Some("Server URL and public key must be strings."),
-                    locale,
-                );
-            }
+        let Some((raw_url, raw_key)) = pair else {
+            return self.current_status_with_error(
+                Some("Server URL and public key must be strings."),
+                ctx,
+            );
         };
 
-        let pin_source = PinSource::parse_optional(source_val.as_ref().and_then(Value::as_str));
-
-        let target = match parse_operator_pair(&raw_url, &raw_key) {
+        let target = match parse_operator_pair(raw_url, raw_key) {
             Ok(cfg) => cfg,
             Err(reason) => {
-                let msg = format_server_validation_error(&reason, locale);
-                return self.current_status_with_error(Some(&msg), locale);
+                let msg = format_server_validation_error(&reason, Locale::En);
+                return self.current_status_with_error(Some(&msg), ctx);
             }
         };
 
@@ -627,19 +722,15 @@ impl OperatorManager {
 
         let (same_server, already_custom, current_meta) = {
             let Ok(g) = self.gate.state.lock() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             let Some(active) = g.active.as_ref() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             let same = active.resolved.state.as_configured() == Some(&target);
@@ -657,7 +748,7 @@ impl OperatorManager {
                 if self.override_store.save(&persisted).is_err() {
                     return self.current_status_with_error(
                         Some("Failed to save server configuration."),
-                        locale,
+                        ctx,
                     );
                 }
                 if let Ok(mut g) = self.gate.state.lock()
@@ -682,24 +773,22 @@ impl OperatorManager {
                     active.resolved.meta.has_default_server = has_default;
                 }
             }
-            return self.current_status_with_error(None, locale);
+            return self.current_status_with_error(None, ctx);
         }
 
         let new_resolved = ResolvedOperator::from_override(target, has_default);
-        self.switch_operator_locked(PersistOp::Save(persisted), new_resolved, locale)
+        self.switch_operator_locked(PersistOp::Save(persisted), new_resolved, ctx)
     }
 
-    fn handle_reset_server(&self, locale: Locale) -> String {
+    fn handle_reset_server(&self, ctx: RequestContext) -> OperatorResponse {
         let Ok(_switch) = self.switch_lock.lock() else {
-            return error_response_json(
-                false,
+            return ctx.operator_error(
                 "Dingo internal operator lock failed.",
-                &self.cached_server_meta(),
-                locale,
+                self.cached_server_meta(),
             );
         };
         if let Err(err) = self.ensure_initialized_under_switch_lock() {
-            return error_response_json(false, err, &self.cached_server_meta(), locale);
+            return ctx.operator_error(err, self.cached_server_meta());
         }
 
         let default_state = (self.default_provider)();
@@ -707,19 +796,15 @@ impl OperatorManager {
 
         let (same_state, same_configured, was_custom) = {
             let Ok(g) = self.gate.state.lock() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             let Some(active) = g.active.as_ref() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             let same_state = active.resolved.state == default_state;
@@ -735,20 +820,16 @@ impl OperatorManager {
 
         if !was_custom && same_state {
             if self.override_store.clear().is_err() {
-                return self.current_status_with_error(
-                    Some("Failed to reset server configuration."),
-                    locale,
-                );
+                return self
+                    .current_status_with_error(Some("Failed to reset server configuration."), ctx);
             }
-            return self.current_status_with_error(None, locale);
+            return self.current_status_with_error(None, ctx);
         }
 
         if same_configured {
             if self.override_store.clear().is_err() {
-                return self.current_status_with_error(
-                    Some("Failed to reset server configuration."),
-                    locale,
-                );
+                return self
+                    .current_status_with_error(Some("Failed to reset server configuration."), ctx);
             }
             if let Ok(mut g) = self.gate.state.lock()
                 && let Some(active) = g.active.as_mut()
@@ -756,24 +837,24 @@ impl OperatorManager {
                 active.resolved.meta.is_custom_server = false;
                 active.resolved.meta.has_default_server = new_resolved.meta.has_default_server;
             }
-            return self.current_status_with_error(None, locale);
+            return self.current_status_with_error(None, ctx);
         }
 
-        self.switch_operator_locked(PersistOp::Clear, new_resolved, locale)
+        self.switch_operator_locked(PersistOp::Clear, new_resolved, ctx)
     }
 
     fn switch_operator_locked(
         &self,
         persist_op: PersistOp,
         new_resolved: ResolvedOperator,
-        locale: Locale,
-    ) -> String {
+        ctx: RequestContext,
+    ) -> OperatorResponse {
         match &persist_op {
             PersistOp::Save(ov) => {
                 if self.override_store.save(ov).is_err() {
                     return self.current_status_with_error(
                         Some("Failed to save server configuration."),
-                        locale,
+                        ctx,
                     );
                 }
             }
@@ -781,7 +862,7 @@ impl OperatorManager {
                 if self.override_store.clear().is_err() {
                     return self.current_status_with_error(
                         Some("Failed to reset server configuration."),
-                        locale,
+                        ctx,
                     );
                 }
             }
@@ -789,11 +870,9 @@ impl OperatorManager {
 
         let mut switching_guard = {
             let Ok(mut g) = self.gate.state.lock() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             g.switching = true;
@@ -802,11 +881,9 @@ impl OperatorManager {
                 match self.gate.condvar.wait(g) {
                     Ok(next) => g = next,
                     Err(_) => {
-                        return error_response_json(
-                            false,
+                        return ctx.operator_error(
                             "Dingo internal operator lock failed.",
-                            &ServerMeta::default(),
-                            locale,
+                            ServerMeta::default(),
                         );
                     }
                 }
@@ -816,11 +893,9 @@ impl OperatorManager {
 
         let old_active = {
             let Ok(g) = self.gate.state.lock() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             g.active.as_ref().map(|a| {
@@ -852,26 +927,27 @@ impl OperatorManager {
             let _ = coord.publish_session_epoch(&next_fp, None, false, false, now_ms);
         }
 
-        let logout_warning = if old_was_configured
-            && let Some(ref old_svc) = old_service_opt
-        {
-            old_svc.handle_request(ClientRequest::Logout).error
+        let logout_warning = if old_was_configured && let Some(ref old_svc) = old_service_opt {
+            let logout = old_svc.handle_request_with_context(ClientRequest::Logout, ctx.request_id);
+            logout.error.map(|message| {
+                let kind = logout
+                    .error_kind
+                    .unwrap_or_else(|| classify_control_error(&message));
+                (message, kind)
+            })
         } else {
             None
         };
 
         let new_service = self.build_service(new_resolved.state.clone());
-        let new_snap = Arc::new(new_service.handle_request(ClientRequest::Status));
+        let new_snap = Arc::new(
+            new_service.handle_request_with_context(ClientRequest::Status, ctx.request_id),
+        );
         let new_meta = new_resolved.meta.clone();
 
         let previous_slot = {
             let Ok(mut g) = self.gate.state.lock() else {
-                return error_response_json(
-                    false,
-                    "Dingo internal operator lock failed.",
-                    &new_meta,
-                    locale,
-                );
+                return ctx.operator_error("Dingo internal operator lock failed.", new_meta);
             };
             let prev = g.active.replace(ActiveService {
                 generation: old_gen.saturating_add(1),
@@ -889,54 +965,54 @@ impl OperatorManager {
         drop(old_service_opt);
 
         let err_override = if new_snap.error.is_none() {
-            logout_warning.as_deref()
+            logout_warning
+                .as_ref()
+                .map(|(message, kind)| (message.as_str(), *kind))
         } else {
             None
         };
-        snapshot_json(&new_snap, err_override, &new_meta, locale)
+        ctx.snapshot(new_snap, err_override, new_meta)
     }
 
-    fn current_status_with_error(&self, error_override: Option<&str>, locale: Locale) -> String {
+    fn current_status_with_error(
+        &self,
+        error_override: Option<&str>,
+        ctx: RequestContext,
+    ) -> OperatorResponse {
         let (svc, meta) = {
             let Ok(g) = self.gate.state.lock() else {
-                return error_response_json(
-                    false,
+                return ctx.operator_error(
                     "Dingo internal operator lock failed.",
-                    &ServerMeta::default(),
-                    locale,
+                    ServerMeta::default(),
                 );
             };
             match g.active.as_ref() {
                 Some(active) => (Arc::clone(&active.service), active.resolved.meta.clone()),
                 None => {
-                    return error_response_json(
-                        false,
+                    return ctx.operator_error(
                         "Dingo internal operator lock failed.",
-                        &ServerMeta::default(),
-                        locale,
+                        ServerMeta::default(),
                     );
                 }
             }
         };
 
-        let snap = svc.handle_request(ClientRequest::Status);
-        snapshot_json(&snap, error_override, &meta, locale)
+        let snap = svc.handle_request_with_context(ClientRequest::Status, ctx.request_id);
+        let error = error_override.map(|message| (message, classify_control_error(message)));
+        ctx.snapshot(Arc::new(snap), error, meta)
     }
-}
-
-fn utility_error_json(message: &str, locale: Locale) -> String {
-    json!({
-        "ok": false,
-        "error": localize_error(message, locale),
-    })
-    .to_string()
 }
 
 /// Attach `serverUrl`, `serverKey`, `hasDefaultServer`, and `isCustomServer` to a raw snapshot
 /// JSON string, localizing `error` when needed for `locale`.
 pub fn attach_server_meta(raw_json: &str, meta: &ServerMeta, locale: Locale) -> String {
     let Ok(Value::Object(mut fields)) = serde_json::from_str(raw_json) else {
-        return error_response_json(false, "Failed to serialize Dingo snapshot.", meta, locale);
+        return RequestContext {
+            request_id: 0,
+            locale,
+        }
+        .operator_error("Failed to serialize Dingo snapshot.", meta.clone())
+        .to_json(locale);
     };
     if let Some(Value::String(error)) = fields.get_mut("error") {
         *error = localize_error(error, locale);
@@ -956,39 +1032,39 @@ struct OperatorSnapshot<'a> {
     server: &'a ServerMeta,
 }
 
-fn snapshot_json(
-    snapshot: &Snapshot,
-    error_override: Option<&str>,
-    server: &ServerMeta,
-    locale: Locale,
-) -> String {
-    // The common status path borrows both arrays and serializes directly to the wire.
-    // Only localize on the way out, so concurrent readers may use different languages.
-    let mut localized;
-    let snapshot = match error_override.or(snapshot.error.as_deref()) {
-        Some(error) if error_override.is_some() || locale != Locale::En => {
-            localized = snapshot.clone();
-            localized.error = Some(localize_error(error, locale));
-            &localized
+impl OperatorResponse {
+    fn to_json(&self, locale: Locale) -> String {
+        match self {
+            Self::Snapshot { snapshot, server } => {
+                serde_json::to_string(&OperatorSnapshot { snapshot, server }).unwrap_or_else(|_| {
+                    let error = localize_error("Failed to serialize Dingo snapshot.", locale);
+                    let mut fallback = Snapshot::error_snapshot(false, error);
+                    fallback.request_id = snapshot.request_id;
+                    fallback.session_epoch = snapshot.session_epoch;
+                    fallback.state = crate::types::TunnelState::Error;
+                    attach_server_meta(&fallback.to_json_string(), server, locale)
+                })
+            }
+            Self::Discovery(found) => {
+                json!({"ok": true, "url": found.url, "key": found.key}).to_string()
+            }
+            Self::ProductInfo(info) => {
+                json!({"ok": true, "version": info.version, "build": info.build}).to_string()
+            }
+            Self::Error {
+                error,
+                request_id,
+                error_kind,
+            } => {
+                let mut reply = json!({"ok": false, "error": error});
+                if *request_id != 0 {
+                    reply["requestId"] = json!(request_id);
+                    reply["errorKind"] = json!(error_kind);
+                }
+                reply.to_string()
+            }
         }
-        _ => snapshot,
-    };
-    serde_json::to_string(&OperatorSnapshot { snapshot, server }).unwrap_or_else(|_| {
-        let error = localize_error("Failed to serialize Dingo snapshot.", locale);
-        let mut fallback = Snapshot::error_snapshot(false, error);
-        fallback.state = crate::types::TunnelState::Error;
-        attach_server_meta(&fallback.to_json_string(), server, locale)
-    })
-}
-
-fn error_response_json(
-    configured: bool,
-    message: &str,
-    meta: &ServerMeta,
-    locale: Locale,
-) -> String {
-    let snapshot = Snapshot::error_snapshot(configured, message);
-    snapshot_json(&snapshot, None, meta, locale)
+    }
 }
 
 /// Convert a canonical `config.rs` validation error into a user-facing bilingual message for
@@ -1139,8 +1215,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn utility_requests_preserve_legacy_replies_and_never_open_account_storage() {
+        struct Discovery;
+        impl ServiceDiscovery for Discovery {
+            fn discover_service(&self, url: &str) -> Result<DiscoveredService, ApiError> {
+                if url.is_empty() {
+                    return Err(ApiError::Protocol("DINGO_API_URL cannot be empty.".into()));
+                }
+                Ok(DiscoveredService {
+                    url: url.into(),
+                    key: "key".into(),
+                })
+            }
+        }
+
+        let store = Arc::new(crate::storage::MemoryOperatorOverrideStore::new(None));
+        let manager = OperatorManager::new_with_extras(
+            store.clone(),
+            Arc::new(|| panic!("utility requests must not resolve the operator")),
+            Arc::new(|_| panic!("utility requests must not initialize a service")),
+            Arc::new(Discovery),
+            Arc::new(|| ProductInfo {
+                version: "1.2.3".into(),
+                build: "42".into(),
+            }),
+            None,
+        );
+        let ctx = RequestContext {
+            request_id: 9,
+            locale: Locale::Zh,
+        };
+        let discover = |url: &str| {
+            manager.handle_request(OperatorRequest::DiscoverServer { url: url.into() }, ctx)
+        };
+        assert!(
+            matches!(discover("https://example.test"), OperatorResponse::Discovery(found)
+            if found.url == "https://example.test" && found.key == "key")
+        );
+        assert!(matches!(discover(""), OperatorResponse::Error {
+            request_id: 9, error_kind: ControlErrorKind::InvalidRequest, error
+        } if error == "服务器地址不能为空。"));
+        let legacy =
+            |raw| serde_json::from_str::<Value>(&manager.handle_request_json(raw)).unwrap();
+        assert_eq!(
+            legacy(r#"{"action":"discoverServer","url":"","locale":"zh"}"#),
+            json!({"ok": false, "error": "服务器地址不能为空。"})
+        );
+        assert_eq!(
+            legacy(r#"{"action":"productInfo"}"#),
+            json!({"ok": true, "version": "1.2.3", "build": "42"})
+        );
+        assert_eq!(
+            legacy(r#"{"action":"scanSetupLink","requestId":10}"#)["requestId"],
+            10
+        );
+        assert!(store.snapshot().is_none());
+    }
+
+    #[test]
     fn shared_snapshot_localizes_per_reader_without_changing_cached_data() {
         let mut snapshot = Snapshot::error_snapshot(true, "Server URL cannot be empty.");
+        snapshot.request_id = 13;
+        snapshot.session_epoch = 42;
+        snapshot.error_kind = Some(ControlErrorKind::Network);
         snapshot.hours.push(crate::types::Hour {
             at: 3_600_000,
             uploaded: 17,
@@ -1151,17 +1288,36 @@ mod tests {
             is_custom_server: true,
             ..ServerMeta::default()
         };
-        let read = |locale, error| {
-            serde_json::from_str::<Value>(&snapshot_json(&snapshot, error, &server, locale)).unwrap()
+        let snapshot = Arc::new(snapshot);
+        let read = |request_id, locale, error| {
+            let response = RequestContext { locale, request_id }.snapshot(
+                Arc::clone(&snapshot),
+                error,
+                server.clone(),
+            );
+            serde_json::from_str::<Value>(&response.to_json(locale)).unwrap()
         };
-        let zh = read(Locale::Zh, None);
+        let zh = read(14, Locale::Zh, None);
+        assert_eq!(zh["requestId"], 14);
+        assert_eq!(zh["sessionEpoch"], 42);
+        assert_eq!(zh["errorKind"], "network");
         assert_eq!(zh["error"], "服务器地址不能为空。");
         assert_eq!(zh["hours"][0]["downloaded"], 43);
         assert_eq!(zh["serverUrl"], server.server_url);
         assert_eq!(zh["isCustomServer"], true);
-        assert_eq!(read(Locale::En, Some("retry"))["error"], "retry");
-        let english = read(Locale::En, None);
+        let retry = read(
+            15,
+            Locale::En,
+            Some(("retry", ControlErrorKind::StaleSession)),
+        );
+        assert_eq!(retry["error"], "retry");
+        assert_eq!(retry["requestId"], 15);
+        assert_eq!(retry["errorKind"], "staleSession");
+        let english = read(13, Locale::En, None);
         assert_eq!(english["error"], "Server URL cannot be empty.");
-        assert_eq!(serde_json::from_value::<Snapshot>(english).unwrap(), snapshot);
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(english).unwrap(),
+            *snapshot
+        );
     }
 }

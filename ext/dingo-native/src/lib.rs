@@ -15,36 +15,44 @@ pub use dingo_core::{
 pub use dingo_core::update_proxy;
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::operator::{OperatorManager, attach_server_meta};
-use crate::types::{ControlErrorKind, FlowRow, Hour, Snapshot, TunnelState};
+use crate::i18n::Locale;
+use crate::operator::{OperatorManager, OperatorRequest, OperatorResponse, RequestContext};
+use crate::storage::PinSource;
+use crate::types::{ClientRequest, ControlErrorKind, FlowRow, Hour, Snapshot, TunnelState};
 
 static MANAGER: OnceLock<OperatorManager> = OnceLock::new();
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 fn control_error_kind_name(kind: ControlErrorKind) -> String {
-    serde_json::to_value(kind)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "internal".to_owned())
+    match kind {
+        ControlErrorKind::InvalidRequest => "invalidRequest",
+        ControlErrorKind::Unconfigured => "unconfigured",
+        ControlErrorKind::Unauthorized => "unauthorized",
+        ControlErrorKind::Revoked => "revoked",
+        ControlErrorKind::Expired => "expired",
+        ControlErrorKind::StaleSession => "staleSession",
+        ControlErrorKind::Cancelled => "cancelled",
+        ControlErrorKind::Network => "network",
+        ControlErrorKind::Server => "server",
+        ControlErrorKind::Engine => "engine",
+        ControlErrorKind::Internal => "internal",
+    }
+    .to_owned()
 }
 
-fn attach_request_id(raw: &str, request_id: u64) -> String {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return raw.to_owned();
-    };
-    if let Some(object) = value.as_object_mut() {
-        object
-            .entry("requestId".to_owned())
-            .or_insert_with(|| serde_json::json!(request_id));
-        return value.to_string();
+fn next_request_id() -> u64 {
+    loop {
+        let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
     }
-    raw.to_owned()
 }
 
 /// Initialize or retrieve the global `OperatorManager` on a background worker thread.
@@ -348,6 +356,112 @@ impl From<FlowRow> for NativeFlowRow {
     }
 }
 
+impl Request {
+    fn into_operator(self) -> (OperatorRequest, RequestContext) {
+        use OperatorRequest::Service;
+        let (action, locale) = match self {
+            Self::Status { locale } => (Service(ClientRequest::Status), locale),
+            Self::Login {
+                email,
+                password,
+                locale,
+            } => (Service(ClientRequest::Login { email, password }), locale),
+            Self::Connect { locale } => (Service(ClientRequest::Connect), locale),
+            Self::Disconnect { locale } => (Service(ClientRequest::Disconnect), locale),
+            Self::Sync { locale } => (Service(ClientRequest::Sync), locale),
+            Self::Logout { locale } => (Service(ClientRequest::Logout), locale),
+            Self::Reporting { enabled, locale } => {
+                (Service(ClientRequest::Reporting { enabled }), locale)
+            }
+            Self::Diagnostics { enabled, locale } => {
+                (Service(ClientRequest::Diagnostics { enabled }), locale)
+            }
+            Self::SetServer {
+                url,
+                public_key,
+                source,
+                locale,
+            } => (
+                OperatorRequest::SetServer {
+                    url,
+                    public_key,
+                    source: PinSource::parse_optional(source.as_deref()),
+                },
+                locale,
+            ),
+            Self::ResetServer { locale } => (OperatorRequest::ResetServer, locale),
+            Self::DiscoverServer { url, locale } => {
+                (OperatorRequest::DiscoverServer { url }, locale)
+            }
+            Self::ProductInfo { locale } => (OperatorRequest::ProductInfo, locale),
+            Self::ScanSetupLink { locale } => (OperatorRequest::ScanSetupLink, locale),
+        };
+        let context = RequestContext {
+            request_id: next_request_id(),
+            locale: locale.as_deref().map(Locale::parse).unwrap_or_default(),
+        };
+        (action, context)
+    }
+}
+
+impl From<OperatorResponse> for Response {
+    fn from(response: OperatorResponse) -> Self {
+        match response {
+            OperatorResponse::Snapshot { snapshot, server } => Self::Snapshot {
+                snapshot: NativeSnapshot {
+                    server_url: server.server_url,
+                    server_key: server.server_key,
+                    has_default_server: server.has_default_server,
+                    is_custom_server: server.is_custom_server,
+                    ..Arc::unwrap_or_clone(snapshot).into()
+                },
+            },
+            OperatorResponse::Discovery(found) => Self::Discovery {
+                url: found.url,
+                key: found.key,
+            },
+            OperatorResponse::ProductInfo(info) => Self::ProductInfo {
+                version: info.version,
+                build: info.build,
+            },
+            OperatorResponse::Error {
+                error,
+                request_id,
+                error_kind,
+            } => Self::Error {
+                error,
+                request_id,
+                error_kind: Some(control_error_kind_name(error_kind)),
+            },
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_failure(ctx: RequestContext, utility: bool) -> Response {
+    let message = "Dingo background worker task terminated unexpectedly.";
+    let error = operator::localize_error(message, ctx.locale);
+    if utility {
+        return Response::Error {
+            error,
+            request_id: ctx.request_id,
+            error_kind: Some(control_error_kind_name(ControlErrorKind::Internal)),
+        };
+    }
+    let server = MANAGER
+        .get()
+        .map(OperatorManager::cached_server_meta)
+        .unwrap_or_default();
+    let mut snapshot = Snapshot::error_snapshot(!server.server_url.is_empty(), message);
+    snapshot.request_id = ctx.request_id;
+    snapshot.error = Some(error);
+    OperatorResponse::Snapshot {
+        snapshot: Arc::new(snapshot),
+        server,
+    }
+    .into()
+}
+
 #[cfg(test)]
 mod contract_tests {
     use super::*;
@@ -374,131 +488,101 @@ mod contract_tests {
     }
 
     #[test]
-    fn typed_response_converts_utility_and_snapshot_replies() {
-        let discovery = response_from_json(
-            &Request::DiscoverServer {
-                url: "https://dingo.example.com".to_owned(),
-                locale: None,
-            },
-            r#"{"ok":true,"url":"https://dingo.example.com","key":"key"}"#,
+    fn native_requests_get_distinct_ids_and_forward_the_typed_fields() {
+        let (action, ctx) = Request::Login {
+            email: "alice@example.test".into(),
+            password: "test".into(),
+            locale: Some("zh-Hans".into()),
+        }
+        .into_operator();
+        assert!(
+            matches!(action, OperatorRequest::Service(ClientRequest::Login { email, password })
+            if email == "alice@example.test" && password == "test")
         );
+        assert_eq!(ctx.locale, Locale::Zh);
+        assert_ne!(ctx.request_id, 0);
+        let (action, next) = Request::SetServer {
+            url: "https://example.test".into(),
+            public_key: "key".into(),
+            source: Some("discovered".into()),
+            locale: None,
+        }
+        .into_operator();
+        assert!(
+            matches!(action, OperatorRequest::SetServer { url, public_key, source: PinSource::Discovered }
+            if url == "https://example.test" && public_key == "key")
+        );
+        assert_eq!(next.locale, Locale::En);
+        assert!(next.request_id > ctx.request_id);
+    }
+
+    #[test]
+    fn typed_response_converts_utility_and_snapshot_replies() {
+        let discovery = OperatorResponse::Discovery(types::DiscoveredService {
+            url: "https://dingo.example.com".into(),
+            key: "key".into(),
+        });
         assert!(matches!(
-            discovery,
+            Response::from(discovery),
             Response::Discovery { url, key } if url == "https://dingo.example.com" && key == "key"
         ));
-
-        let snapshot = response_from_json(
-            &Request::Status { locale: None },
-            r#"{
-                "configured":true,
-                "requestId":7,
-                "sessionEpoch":9,
-                "account":null,
-                "state":"connected",
-                "uploaded":1,
-                "downloaded":2,
-                "connectedAt":3,
-                "revision":4,
-                "reporting":false,
-                "diagnostics":false,
-                "error":null,
-                "activeTcp":0,
-                "hours":[],
-                "flows":[],
-                "partial":false,
-                "serverUrl":"https://dingo.example.com",
-                "serverKey":"key",
-                "hasDefaultServer":true,
-                "isCustomServer":false
-            }"#,
-        );
-        assert!(matches!(
-            snapshot,
-            Response::Snapshot { snapshot }
-                if snapshot.state == NativeTunnelState::Connected
-                    && snapshot.server_url == "https://dingo.example.com"
-                    && snapshot.request_id == 7
-                    && snapshot.session_epoch == 9
-        ));
-    }
-}
-
-fn response_from_json(request: &Request, raw: &str) -> Response {
-    match request {
-        Request::DiscoverServer { .. } | Request::ScanSetupLink { .. } => {
-            #[derive(Deserialize)]
-            struct Reply {
-                ok: bool,
-                url: Option<String>,
-                key: Option<String>,
-                error: Option<String>,
-                #[serde(rename = "requestId")]
-                request_id: Option<u64>,
-                #[serde(rename = "errorKind")]
-                error_kind: Option<String>,
-            }
-            match serde_json::from_str::<Reply>(raw) {
-                Ok(reply) if reply.ok => match (reply.url, reply.key) {
-                    (Some(url), Some(key)) => Response::Discovery { url, key },
-                    _ => Response::Error {
-                        error: String::new(),
-                        request_id: reply.request_id.unwrap_or(0),
-                        error_kind: reply.error_kind,
-                    },
-                },
-                Ok(reply) => Response::Error {
-                    error: reply.error.unwrap_or_default(),
-                    request_id: reply.request_id.unwrap_or(0),
-                    error_kind: reply.error_kind,
-                },
-                Err(_) => Response::Error {
-                    error: String::new(),
-                    request_id: 0,
-                    error_kind: None,
-                },
-            }
-        }
-        Request::ProductInfo { .. } => {
-            #[derive(Deserialize)]
-            struct Reply {
-                ok: bool,
-                version: Option<String>,
-                build: Option<String>,
-                error: Option<String>,
-                #[serde(rename = "requestId")]
-                request_id: Option<u64>,
-                #[serde(rename = "errorKind")]
-                error_kind: Option<String>,
-            }
-            match serde_json::from_str::<Reply>(raw) {
-                Ok(reply) if reply.ok => match (reply.version, reply.build) {
-                    (Some(version), Some(build)) => Response::ProductInfo { version, build },
-                    _ => Response::Error {
-                        error: String::new(),
-                        request_id: reply.request_id.unwrap_or(0),
-                        error_kind: reply.error_kind,
-                    },
-                },
-                Ok(reply) => Response::Error {
-                    error: reply.error.unwrap_or_default(),
-                    request_id: reply.request_id.unwrap_or(0),
-                    error_kind: reply.error_kind,
-                },
-                Err(_) => Response::Error {
-                    error: String::new(),
-                    request_id: 0,
-                    error_kind: None,
-                },
-            }
-        }
-        _ => match serde_json::from_str::<NativeSnapshot>(raw) {
-            Ok(snapshot) => Response::Snapshot { snapshot },
-            Err(_) => Response::Error {
-                error: String::new(),
-                request_id: 0,
-                error_kind: None,
+        let mut snapshot = Snapshot::error_snapshot(true, "Session changed.");
+        snapshot.request_id = 7;
+        snapshot.session_epoch = 9;
+        snapshot.state = TunnelState::Connected;
+        snapshot.hours.push(Hour {
+            at: 1,
+            uploaded: 2,
+            downloaded: 3,
+        });
+        snapshot.flows.push(FlowRow {
+            domain: "example.test".into(),
+            ..FlowRow::default()
+        });
+        let response = OperatorResponse::Snapshot {
+            snapshot: Arc::new(snapshot),
+            server: operator::ServerMeta {
+                server_url: "https://dingo.example.com".into(),
+                server_key: "key".into(),
+                has_default_server: true,
+                is_custom_server: false,
             },
-        },
+        };
+        let Response::Snapshot { snapshot } = response.into() else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(snapshot.state, NativeTunnelState::Connected);
+        assert_eq!(snapshot.server_url, "https://dingo.example.com");
+        assert_eq!(snapshot.server_key, "key");
+        assert!(snapshot.has_default_server);
+        assert!(!snapshot.is_custom_server);
+        assert_eq!(snapshot.request_id, 7);
+        assert_eq!(snapshot.session_epoch, 9);
+        assert_eq!(snapshot.error_kind.as_deref(), Some("staleSession"));
+        assert_eq!(snapshot.hours[0].downloaded, 3);
+        assert_eq!(snapshot.flows[0].domain, "example.test");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn worker_failures_keep_response_shape_locale_and_id() {
+        let ctx = RequestContext {
+            request_id: 37,
+            locale: Locale::Zh,
+        };
+        let Response::Snapshot { snapshot } = worker_failure(ctx, false) else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(snapshot.request_id, 37);
+        assert_eq!(snapshot.error_kind.as_deref(), Some("internal"));
+        assert_eq!(
+            snapshot.error.as_deref(),
+            Some("Dingo 后台工作任务意外终止。")
+        );
+        assert!(
+            matches!(worker_failure(ctx, true), Response::Error { request_id: 37, error, error_kind }
+            if Some(&error) == snapshot.error.as_ref() && error_kind == snapshot.error_kind)
+        );
     }
 }
 
@@ -545,60 +629,39 @@ impl Dingo {
         }
     }
 
-    /// Execute a typed request prop and resolve with a typed response prop. The worker converts the
-    /// props at this native boundary to the existing `dingo-core` JSON adapter.
+    /// Execute a typed request and convert the core response on the worker.
     ///
     /// Captures `nsh_core::data_dir()` cheaply on the engine thread and defers service
     /// construction (Keychain + disk I/O), network requests, and platform NetworkExtension/service
     /// bridge calls onto a blocking worker thread. Never exposes tokens, passwords, raw YAML
     /// configurations, or raw diagnostic connection records to JavaScript.
     pub async fn request(payload: Request) -> Response {
-        let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        let payload_json = serde_json::to_value(&payload)
-            .ok()
-            .and_then(|mut value| {
-                let object = value.as_object_mut()?;
-                object.insert("requestId".to_owned(), serde_json::json!(request_id));
-                Some(value.to_string())
-            })
-            .unwrap_or_else(|| "{}".to_owned());
+        let (request, ctx) = payload.into_operator();
         // Only resolve NSH's data_dir handle on the engine thread (no disk or Keychain I/O here).
         let nsh_data_dir = nsh_core::data_dir();
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let locale = crate::i18n::Locale::from_request_json(&payload_json);
-            match blocking(move || {
-                let manager = global_manager_on_worker(nsh_data_dir);
-                manager.handle_request_json(&payload_json)
+            let utility = matches!(
+                request,
+                OperatorRequest::DiscoverServer { .. }
+                    | OperatorRequest::ProductInfo
+                    | OperatorRequest::ScanSetupLink
+            );
+            blocking(move || {
+                global_manager_on_worker(nsh_data_dir)
+                    .handle_request(request, ctx)
+                    .into()
             })
             .await
-            {
-                Ok(json) => response_from_json(&payload, &attach_request_id(&json, request_id)),
-                Err(_) => {
-                    let meta = MANAGER
-                        .get()
-                        .map(OperatorManager::cached_server_meta)
-                        .unwrap_or_default();
-                    let snap = Snapshot::error_snapshot(
-                        !meta.server_url.is_empty(),
-                        "Dingo background worker task terminated unexpectedly.",
-                    );
-                    let mut snap = snap;
-                    snap.request_id = request_id;
-                    let raw = attach_server_meta(&snap.to_json_string(), &meta, locale);
-                    response_from_json(&payload, &attach_request_id(&raw, request_id))
-                }
-            }
+            .unwrap_or_else(|_| worker_failure(ctx, utility))
         }
 
         #[cfg(target_arch = "wasm32")]
         {
-            let manager = global_manager_on_worker(nsh_data_dir);
-            response_from_json(
-                &payload,
-                &attach_request_id(&manager.handle_request_json(&payload_json), request_id),
-            )
+            global_manager_on_worker(nsh_data_dir)
+                .handle_request(request, ctx)
+                .into()
         }
     }
 }

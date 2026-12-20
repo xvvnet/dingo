@@ -15,15 +15,18 @@ use dingo_native::config::{
     verify_config_signature,
 };
 use dingo_native::host::HostBridge;
-use dingo_native::operator::{OperatorManager, resolve_effective_operator};
+use dingo_native::i18n::Locale;
+use dingo_native::operator::{
+    OperatorManager, OperatorRequest, OperatorResponse, RequestContext, resolve_effective_operator,
+};
 use dingo_native::service::{Clock, DingoService};
 use dingo_native::storage::{
     FileOperatorOverrideStore, MemoryOperatorOverrideStore, MemorySecretStore, MemoryStateStore,
-    OperatorOverrideStore, PersistedOperatorOverride, SecretStore, StorageScope,
+    OperatorOverrideStore, PersistedOperatorOverride, PinSource, SecretStore, StorageScope,
 };
 use dingo_native::types::{
-    ConfigApiResponse, DiagnosticConnection, HostRequest, HostResponse, LoginApiResponse,
-    TrafficReport, TunnelState,
+    ClientRequest, ConfigApiResponse, DiagnosticConnection, HostRequest, HostResponse,
+    LoginApiResponse, TrafficReport, TunnelState,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
@@ -245,6 +248,7 @@ impl HostBridge for MockHost {
                 }
                 let st = *self.state.lock().unwrap();
                 HostResponse {
+                    request_id: 999, // The host id belongs to a different request sequence.
                     state: st,
                     connected_at: (st == TunnelState::Connected).then_some(1_700_000_000_000),
                     revision: if st == TunnelState::Connected { 1 } else { 0 },
@@ -827,6 +831,56 @@ fn same_server_set_and_reset_are_idempotent() {
 }
 
 #[test]
+fn typed_requests_and_json_share_the_active_service_and_pin() {
+    let signer = TestSigner::from_seed(8);
+    let key = signer.public_key_b64();
+    let url = "https://a.example.com";
+    let h = Harness::new(
+        None,
+        OperatorConfigState::Unconfigured("none".to_owned()),
+        vec![(url, signer)],
+    );
+    let request = |action, request_id| {
+        let ctx = RequestContext {
+            request_id,
+            locale: Locale::En,
+        };
+        let OperatorResponse::Snapshot { snapshot, server } = h.manager.handle_request(action, ctx)
+        else {
+            panic!("expected a control snapshot");
+        };
+        assert_eq!(snapshot.request_id, request_id);
+        (snapshot, server)
+    };
+    let (_, server) = request(
+        OperatorRequest::SetServer {
+            url: url.into(),
+            public_key: key.clone(),
+            source: PinSource::Link,
+        },
+        1,
+    );
+    assert_eq!(server.server_key, key);
+    assert_eq!(h.override_store.snapshot().unwrap().pinned_by, PinSource::Link);
+    let (login, _) = request(
+        OperatorRequest::Service(ClientRequest::Login {
+            email: "alice@a.test".into(),
+            password: "pw".into(),
+        }),
+        2,
+    );
+    assert_eq!(login.account.as_deref(), Some("alice@a.test"));
+    let status = h.req(json!({"action": "status", "requestId": 3}));
+    assert_eq!(status["requestId"], 3);
+    assert_eq!(status["account"], "alice@a.test");
+    assert_meta(&status, url, &key, false, true);
+    let (reset, server) = request(OperatorRequest::ResetServer, 4);
+    assert!(!reset.configured);
+    assert!(server.server_url.is_empty());
+    assert!(h.override_store.snapshot().is_none());
+}
+
+#[test]
 fn stale_requests_suppressed_and_concurrent_login_never_leaks_across_switch() {
     let signer_a = TestSigner::from_seed(4);
     let signer_b = TestSigner::from_seed(5);
@@ -841,7 +895,8 @@ fn stale_requests_suppressed_and_concurrent_login_never_leaks_across_switch() {
         OperatorConfigState::Unconfigured("none".to_owned()),
         vec![(url_a, signer_a), (url_b, signer_b)],
     ));
-    let _ = h.req(json!({"action": "status"}));
+    let initial = h.req(json!({"action": "status", "requestId": 40}));
+    assert_eq!(initial["requestId"], 40);
     let weak_a = h.built_services.lock().unwrap()[0].clone();
 
     let gate = Arc::new(LoginGate::default());
@@ -852,6 +907,7 @@ fn stale_requests_suppressed_and_concurrent_login_never_leaks_across_switch() {
     let t1 = thread::spawn(move || {
         h1.req(json!({
             "action": "login",
+            "requestId": 41,
             "email": "alice@a.test",
             "password": "pw",
             "locale": "zh"
@@ -865,6 +921,7 @@ fn stale_requests_suppressed_and_concurrent_login_never_leaks_across_switch() {
     let t2 = thread::spawn(move || {
         h2.req(json!({
             "action": "setServer",
+            "requestId": 42,
             "url": url_b,
             "publicKey": key_b_c
         }))
@@ -883,18 +940,34 @@ fn stale_requests_suppressed_and_concurrent_login_never_leaks_across_switch() {
     // T3: login arriving mid-switch MUST be rejected immediately and never hit api.login
     let t3_resp = h.req(json!({
         "action": "login",
+        "requestId": 43,
         "email": "leaked@example.com",
         "password": "secret",
         "locale": "en"
     }));
+    assert_eq!(t3_resp["requestId"], 43);
+    assert_eq!(t3_resp["errorKind"], "staleSession");
     assert_eq!(
         t3_resp["error"],
         "Server configuration switch is currently in progress; please retry."
     );
 
     // T4: status arriving mid-switch returns immediately without error
-    let t4_resp = h.req(json!({"action": "status"}));
-    assert_eq!(t4_resp["error"], Value::Null);
+    let t4_resp = h.manager.handle_request(
+        OperatorRequest::Service(ClientRequest::Status),
+        RequestContext {
+            request_id: 44,
+            locale: Locale::Zh,
+        },
+    );
+    let OperatorResponse::Snapshot { snapshot, server } = t4_resp else {
+        panic!("expected a cached snapshot");
+    };
+    assert_eq!(server.server_url, url_a);
+    assert_eq!(snapshot.request_id, 44);
+    assert_eq!(snapshot.error, None);
+    assert_eq!(snapshot.error_kind, None);
+    assert_eq!(h.req(json!({"action": "status"}))["requestId"], 0);
 
     // Release T1 so switch completes
     gate.release();
@@ -904,6 +977,7 @@ fn stale_requests_suppressed_and_concurrent_login_never_leaks_across_switch() {
     let t1_resp = t1.join().unwrap();
 
     // Switch succeeded cleanly and dropped A
+    assert_eq!(t2_resp["requestId"], 42);
     assert_meta(&t2_resp, url_b, &key_b, false, true);
     assert_eq!(t2_resp["account"], Value::Null);
     assert!(weak_a.upgrade().is_none(), "retired service A must be dropped");
@@ -920,6 +994,8 @@ fn stale_requests_suppressed_and_concurrent_login_never_leaks_across_switch() {
     assert_eq!(logins, vec![(url_a.to_owned(), "alice@a.test".to_owned())]);
 
     // T1's late response reflects B (no stale A account) + localized stale error
+    assert_eq!(t1_resp["requestId"], 41);
+    assert_eq!(t1_resp["errorKind"], "staleSession");
     assert_meta(&t1_resp, url_b, &key_b, false, true);
     assert_eq!(t1_resp["account"], Value::Null);
     assert_eq!(
@@ -931,16 +1007,17 @@ fn stale_requests_suppressed_and_concurrent_login_never_leaks_across_switch() {
     let status_gate = Arc::new(LoginGate::default());
     *h.host.status_gate.lock().unwrap() = Some(Arc::clone(&status_gate));
     let h5 = Arc::clone(&h);
-    let t5 = thread::spawn(move || h5.req(json!({"action": "status"})));
+    let t5 = thread::spawn(move || h5.req(json!({"action": "status", "requestId": 45})));
     status_gate.wait_entered();
 
     let h6 = Arc::clone(&h);
-    let t6 = thread::spawn(move || h6.req(json!({"action": "resetServer"})));
+    let t6 = thread::spawn(move || h6.req(json!({"action": "resetServer", "requestId": 46})));
     thread::sleep(Duration::from_millis(25));
     status_gate.release();
 
-    let _ = t6.join().unwrap();
+    assert_eq!(t6.join().unwrap()["requestId"], 46);
     let t5_resp = t5.join().unwrap();
+    assert_eq!(t5_resp["requestId"], 45);
     assert_meta(&t5_resp, "", "", false, false);
     assert_eq!(t5_resp["error"], Value::Null);
 }
