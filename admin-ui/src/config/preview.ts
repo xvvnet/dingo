@@ -1,6 +1,6 @@
 import { createSignal, onCleanup } from "solid-js";
 import { copyText } from "../clipboard";
-import { MASK_PASSWORD } from "./constants";
+import { MASK_PASSWORD, SS_KEY_BYTES } from "./constants";
 import type { Editor } from "./editor";
 import { errorMessage } from "./editor";
 import type { Translate } from "./i18n";
@@ -14,7 +14,15 @@ export type Slot = { st: "loading" } | { st: "ready"; yaml: string } | { st: "er
 /* 隐藏态预览:把密码换成占位值后交给同一个服务端渲染,真实密码根本不会进入隐藏态内容;
  * 只有勾选「显示密码」才会用真实配置再请求一次,取消勾选立即丢弃。 */
 export function maskedPayload(cfg: WireConfig): WireConfig {
-  return { ...cfg, nodes: cfg.nodes.map((n) => (str(n.password) ? { ...n, password: MASK_PASSWORD } : n)) };
+  const nodes = cfg.nodes.map((node) => {
+    if (!str(node.password)) return node;
+    // SS 2022 requires a correctly sized key even during validation. The server
+    // replaces this dummy value with the usual mask before rendering YAML.
+    const bytes = node.type === "ss" ? SS_KEY_BYTES[node.cipher ?? ""] : undefined;
+    const password = bytes ? btoa("\0".repeat(bytes)) : MASK_PASSWORD;
+    return { ...node, password };
+  });
+  return { ...cfg, nodes };
 }
 
 export interface PreviewDeps {
@@ -46,7 +54,7 @@ export function createPreview({ props, t, ed }: PreviewDeps) {
     else setMasked(slot);
     let next: Slot;
     try {
-      const r = await props.api.request<PreviewResponse>("POST", "/config/preview", { config: body });
+      const r = await props.api.request<PreviewResponse>("POST", "/config/preview", { config: body, maskSecrets: !isRaw });
       next = { st: "ready", yaml: typeof r.yaml === "string" ? r.yaml : "" };
     } catch (e) {
       next = { st: "error", msg: errorMessage(e, t("req.failed")) };

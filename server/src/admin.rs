@@ -16,7 +16,8 @@ use tokio::task;
 
 use crate::api::{parse_bearer_token, validate_public_url, ApiError, AppState};
 use crate::config_compiler::{
-    sanitize_draft_structure, validate_and_compile, ConfigError, ManagedConfig,
+    sanitize_draft_structure, validate_and_compile, validate_and_compile_redacted, ConfigError,
+    ManagedConfig,
 };
 use crate::crypto::hash_password;
 use crate::i18n::ApiMessage;
@@ -609,6 +610,8 @@ struct PutConfigRequest {
 #[serde(rename_all = "camelCase")]
 struct PreviewConfigRequest {
     config: ManagedConfig,
+    #[serde(default)]
+    mask_secrets: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1080,8 +1083,12 @@ async fn preview_config(
     _auth: AdminAuth,
     AdminJson(req): AdminJson<PreviewConfigRequest>,
 ) -> Result<Response, ApiError> {
-    let yaml = validate_and_compile(&req.config)
-        .map_err(|e| ApiError::bad_request(ApiMessage::Config(e)))?;
+    let compiled = if req.mask_secrets {
+        validate_and_compile_redacted(&req.config)
+    } else {
+        validate_and_compile(&req.config)
+    };
+    let yaml = compiled.map_err(|e| ApiError::bad_request(ApiMessage::Config(e)))?;
     Ok(json_no_store(
         StatusCode::OK,
         &PreviewConfigResponse { yaml },

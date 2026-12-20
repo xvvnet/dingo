@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::i18n::Locale;
@@ -32,7 +34,18 @@ const RESERVED_NAMES: &[&str] = &[
 
 const BUILTIN_TARGETS: &[&str] = &["DIRECT", "REJECT"];
 
-const NO_RESOLVE_RULE_TYPES: &[&str] = &["IP-CIDR", "IP-CIDR6", "GEOIP", "RULE-SET"];
+const NO_RESOLVE_RULE_TYPES: &[&str] = &["IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN", "RULE-SET"];
+
+pub const MASKED_PASSWORD_PLACEHOLDER: &str = "********";
+
+const SS_CIPHERS: &[&str] = &[
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorCtx {
@@ -125,11 +138,22 @@ pub enum ConfigErrorKind {
     RuleSetMrsUnsupportedBehavior { ctx: String, behavior: String },
     RuleSetMrsOnlyHttp { idx: usize, name: String },
     UnsupportedRuleType { ctx: String, rule_type: String },
-    DialerProxyOnlySocks5 { idx: usize, name: String },
+    DialerProxyUnsupported { idx: usize, name: String, node_type: String },
     DuplicateAdapterName(String),
     NodePortOutOfRange { name: String },
     NodePasswordRequired { name: String, node_type: String },
-    Socks5AuthPairRequired { name: String },
+    SsCipherRequired { name: String },
+    UnsupportedSsCipher { ctx: ErrorCtx, cipher: String },
+    Ss2022KeySingleOnly { name: String, cipher: String },
+    Ss2022KeyInvalid { name: String, cipher: String, expected_bytes: usize },
+    Ss2022KeySegmentInvalid {
+        name: String,
+        cipher: String,
+        segment: usize,
+        expected_bytes: usize,
+    },
+    AuthPairRequired { name: String, node_type: String },
+    HttpUsernameContainsColon { name: String, node_type: String },
     DialerProxySelfReference { name: String },
     DialerProxyNotDeclared { name: String, dialer_proxy: String },
     GroupProxiesEmpty { name: String },
@@ -176,6 +200,7 @@ pub enum ConfigErrorKind {
     CidrInvalid { ctx: ErrorCtx, value: String },
     StrictDomainInvalid { ctx: ErrorCtx, value: String },
     GeoipInvalid { ctx: ErrorCtx, value: String },
+    IpAsnInvalid { ctx: ErrorCtx, value: String },
     DomainPatternInvalid { ctx: ErrorCtx, value: String },
     DomainPatternDisallowedChars { ctx: ErrorCtx, value: String },
     DomainPatternEmpty { ctx: ErrorCtx, value: String },
@@ -209,7 +234,7 @@ impl ConfigErrorKind {
             Self::TooManyRuleSets(n) => format!("ruleSets exceed maximum of {n}"),
             Self::TooManyRules(n) => format!("rules exceed maximum of {n}"),
             Self::UnsupportedNodeType { ctx, node_type } => format!(
-                "{ctx}.type '{node_type}' is unsupported (expected anytls, hysteria2, or socks5)"
+                "{ctx}.type '{node_type}' is unsupported (expected anytls, hysteria2, socks5, ss, http, or https)"
             ),
             Self::DraftPortOutOfRange { ctx } => format!("{ctx}.port must be in 0..=65535"),
             Self::UnsupportedGroupType { ctx, group_type } => format!(
@@ -248,8 +273,10 @@ impl ConfigErrorKind {
             Self::UnsupportedRuleType { ctx, rule_type } => {
                 format!("{ctx}.type '{rule_type}' is unsupported")
             }
-            Self::DialerProxyOnlySocks5 { idx, name } => {
-                format!("nodes[{idx}] '{name}': dialerProxy is only supported on socks5 nodes")
+            Self::DialerProxyUnsupported { idx, name, node_type } => {
+                format!(
+                    "nodes[{idx}] '{name}': dialerProxy is not supported on {node_type} nodes (only supported on socks5, ss, http, and https nodes)"
+                )
             }
             Self::DuplicateAdapterName(name) => format!("duplicate node/group name '{name}'"),
             Self::NodePortOutOfRange { name } => {
@@ -258,8 +285,37 @@ impl ConfigErrorKind {
             Self::NodePasswordRequired { name, node_type } => {
                 format!("node '{name}': {node_type} requires a non-empty password")
             }
-            Self::Socks5AuthPairRequired { name } => {
-                format!("node '{name}': socks5 requires both username and password, or neither")
+            Self::SsCipherRequired { name } => {
+                format!("node '{name}': ss requires a cipher")
+            }
+            Self::UnsupportedSsCipher { ctx, cipher } => format!(
+                "{}: cipher '{cipher}' is unsupported (expected {})",
+                ctx.render(Locale::En),
+                SS_CIPHERS.join(", ")
+            ),
+            Self::Ss2022KeySingleOnly { name, cipher } => format!(
+                "node '{name}': {cipher} accepts a single standard base64 key without ':'"
+            ),
+            Self::Ss2022KeyInvalid {
+                name,
+                cipher,
+                expected_bytes,
+            } => format!(
+                "node '{name}': {cipher} password must be standard base64 decoding to {expected_bytes} bytes"
+            ),
+            Self::Ss2022KeySegmentInvalid {
+                name,
+                cipher,
+                segment,
+                expected_bytes,
+            } => format!(
+                "node '{name}': {cipher} password segment {segment} must be standard base64 decoding to {expected_bytes} bytes"
+            ),
+            Self::AuthPairRequired { name, node_type } => {
+                format!("node '{name}': {node_type} requires both username and password, or neither")
+            }
+            Self::HttpUsernameContainsColon { name, node_type } => {
+                format!("node '{name}': {node_type} username cannot contain ':'")
             }
             Self::DialerProxySelfReference { name } => {
                 format!("node '{name}': dialerProxy cannot reference itself")
@@ -397,6 +453,10 @@ impl ConfigErrorKind {
                 "{}: invalid GEOIP code '{value}' (expected 2-letter ISO code or LAN/PRIVATE)",
                 ctx.render(Locale::En)
             ),
+            Self::IpAsnInvalid { ctx, value } => format!(
+                "{}: invalid IP-ASN '{value}' (expected decimal ASN in 1..=4294967295)",
+                ctx.render(Locale::En)
+            ),
             Self::DomainPatternInvalid { ctx, value } => {
                 format!("{}: invalid domain pattern '{value}'", ctx.render(Locale::En))
             }
@@ -460,7 +520,7 @@ impl ConfigErrorKind {
             Self::TooManyRuleSets(n) => format!("规则集数量超过上限（最多 {n} 个）"),
             Self::TooManyRules(n) => format!("规则数量超过上限（最多 {n} 条）"),
             Self::UnsupportedNodeType { ctx, node_type } => format!(
-                "{ctx}.type 不支持类型 '{node_type}'（仅支持 anytls、hysteria2 或 socks5）"
+                "{ctx}.type 不支持类型 '{node_type}'（仅支持 anytls、hysteria2、socks5、ss、http 或 https）"
             ),
             Self::DraftPortOutOfRange { ctx } => format!("{ctx}.port 必须在 0..=65535 之间"),
             Self::UnsupportedGroupType { ctx, group_type } => format!(
@@ -499,16 +559,47 @@ impl ConfigErrorKind {
             Self::UnsupportedRuleType { ctx, rule_type } => {
                 format!("{ctx}.type 不支持规则类型 '{rule_type}'")
             }
-            Self::DialerProxyOnlySocks5 { idx, name } => {
-                format!("节点 nodes[{idx}] '{name}'：dialerProxy 仅支持 socks5 节点")
+            Self::DialerProxyUnsupported { idx, name, node_type } => {
+                format!(
+                    "节点 nodes[{idx}] '{name}'：{node_type} 节点不支持 dialerProxy（仅支持 socks5、ss、http 和 https 节点）"
+                )
             }
             Self::DuplicateAdapterName(name) => format!("节点或策略组名称 '{name}' 重复"),
             Self::NodePortOutOfRange { name } => format!("节点 '{name}'：端口必须在 1..=65535 之间"),
             Self::NodePasswordRequired { name, node_type } => {
                 format!("节点 '{name}'：{node_type} 需要填写非空密码")
             }
-            Self::Socks5AuthPairRequired { name } => {
-                format!("节点 '{name}'：socks5 的用户名和密码必须同时填写或同时留空")
+            Self::SsCipherRequired { name } => {
+                format!("节点 '{name}'：ss 需要填写加密方式 cipher")
+            }
+            Self::UnsupportedSsCipher { ctx, cipher } => format!(
+                "{}：不支持的加密方式 '{cipher}'（仅支持 {}）",
+                ctx.render(Locale::Zh),
+                SS_CIPHERS.join("、")
+            ),
+            Self::Ss2022KeySingleOnly { name, cipher } => format!(
+                "节点 '{name}'：{cipher} 仅支持单个标准 Base64 密钥，不能包含 ':'"
+            ),
+            Self::Ss2022KeyInvalid {
+                name,
+                cipher,
+                expected_bytes,
+            } => format!(
+                "节点 '{name}'：{cipher} 的密码必须是标准 Base64 编码，且解码后恰好为 {expected_bytes} 字节"
+            ),
+            Self::Ss2022KeySegmentInvalid {
+                name,
+                cipher,
+                segment,
+                expected_bytes,
+            } => format!(
+                "节点 '{name}'：{cipher} 的第 {segment} 段密钥必须是标准 Base64 编码，且解码后恰好为 {expected_bytes} 字节"
+            ),
+            Self::AuthPairRequired { name, node_type } => {
+                format!("节点 '{name}'：{node_type} 的用户名和密码必须同时填写或同时留空")
+            }
+            Self::HttpUsernameContainsColon { name, node_type } => {
+                format!("节点 '{name}'：{node_type} 的用户名不能包含 ':'")
             }
             Self::DialerProxySelfReference { name } => {
                 format!("节点 '{name}'：dialerProxy 不能引用自身")
@@ -641,6 +732,10 @@ impl ConfigErrorKind {
                 "{}：无效的 GEOIP 代码 '{value}'（应为 2 位 ISO 国家/地区代码或 LAN/PRIVATE）",
                 ctx.render(Locale::Zh)
             ),
+            Self::IpAsnInvalid { ctx, value } => format!(
+                "{}：无效的 IP-ASN '{value}'（应为 1..=4294967295 之间的十进制 ASN）",
+                ctx.render(Locale::Zh)
+            ),
             Self::DomainPatternInvalid { ctx, value } => {
                 format!("{}：无效的域名模式 '{value}'", ctx.render(Locale::Zh))
             }
@@ -771,6 +866,8 @@ pub struct ConfigNode {
     #[serde(default)]
     pub port: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
@@ -867,13 +964,31 @@ pub fn sanitize_draft_structure(input: &ManagedConfig) -> Result<ManagedConfig, 
         check_draft_str(&n.server, &format!("{ctx}.server"), MAX_FIELD_BYTES)?;
 
         let node_type = n.node_type.trim().to_string();
-        if !matches!(node_type.as_str(), "anytls" | "hysteria2" | "socks5") {
+        if !matches!(
+            node_type.as_str(),
+            "anytls" | "hysteria2" | "socks5" | "ss" | "http" | "https"
+        ) {
             return Err(err(ConfigErrorKind::UnsupportedNodeType { ctx, node_type }));
         }
         if !(0..=65535).contains(&n.port) {
             return Err(err(ConfigErrorKind::DraftPortOutOfRange { ctx }));
         }
 
+        let raw_cipher = check_opt_trimmed(&n.cipher, &format!("{ctx}.cipher"), 64)?;
+        let cipher = if node_type == "ss" {
+            match raw_cipher {
+                None => None,
+                Some(c) if SS_CIPHERS.contains(&c.as_str()) => Some(c),
+                Some(other) => {
+                    return Err(err(ConfigErrorKind::UnsupportedSsCipher {
+                        ctx: ErrorCtx::path(ctx),
+                        cipher: other,
+                    }));
+                }
+            }
+        } else {
+            None
+        };
         let password = check_opt_secret(&n.password, &format!("{ctx}.password"), MAX_FIELD_BYTES)?;
         let username = check_opt_trimmed(&n.username, &format!("{ctx}.username"), MAX_FIELD_BYTES)?;
         let sni = check_opt_trimmed(&n.sni, &format!("{ctx}.sni"), MAX_FIELD_BYTES)?;
@@ -884,17 +999,23 @@ pub fn sanitize_draft_structure(input: &ManagedConfig) -> Result<ManagedConfig, 
         )?;
 
         let is_tls_entry = matches!(node_type.as_str(), "anytls" | "hysteria2");
+        let has_username = matches!(node_type.as_str(), "socks5" | "http" | "https");
+        let has_udp = matches!(node_type.as_str(), "anytls" | "hysteria2" | "socks5" | "ss");
+        let has_dialer = matches!(node_type.as_str(), "socks5" | "ss" | "http" | "https");
+        let has_skip_cert_verify = matches!(node_type.as_str(), "anytls" | "hysteria2" | "https");
+
         nodes.push(ConfigNode {
             name: n.name.trim().to_string(),
             node_type,
             server: n.server.trim().to_string(),
             port: n.port,
+            cipher,
             password,
-            username: if is_tls_entry { None } else { username },
+            username: if has_username { username } else { None },
             sni: if is_tls_entry { sni } else { None },
-            udp: n.udp,
-            dialer_proxy: if is_tls_entry { None } else { dialer_proxy },
-            skip_cert_verify: if is_tls_entry {
+            udp: if has_udp { n.udp } else { None },
+            dialer_proxy: if has_dialer { dialer_proxy } else { None },
+            skip_cert_verify: if has_skip_cert_verify {
                 n.skip_cert_verify
             } else {
                 None
@@ -1058,6 +1179,7 @@ pub fn sanitize_draft_structure(input: &ManagedConfig) -> Result<ManagedConfig, 
                 | "IP-CIDR"
                 | "IP-CIDR6"
                 | "GEOIP"
+                | "IP-ASN"
                 | "RULE-SET"
         ) {
             return Err(err(ConfigErrorKind::UnsupportedRuleType { ctx, rule_type }));
@@ -1096,6 +1218,19 @@ pub fn validate_and_compile(input: &ManagedConfig) -> Result<String, ConfigError
     Ok(emit_yaml(&normalized))
 }
 
+/// Fully validate a `ManagedConfig` on its real values (including secret formats such as SS2022
+/// base64 keys), then render deterministic `meow-rs` YAML with all non-empty node passwords
+/// replaced by `MASKED_PASSWORD_PLACEHOLDER` for safe preview display.
+pub fn validate_and_compile_redacted(input: &ManagedConfig) -> Result<String, ConfigError> {
+    let mut normalized = validate_strict(input)?;
+    for node in &mut normalized.nodes {
+        if node.password.as_deref().is_some_and(|p| !p.is_empty()) {
+            node.password = Some(MASKED_PASSWORD_PLACEHOLDER.to_string());
+        }
+    }
+    Ok(emit_yaml(&normalized))
+}
+
 fn validate_strict(input: &ManagedConfig) -> Result<ManagedConfig, ConfigError> {
     // Reject irrelevant dialerProxy on anytls/hysteria2 explicitly before sanitization strips it.
     for (idx, n) in input.nodes.iter().enumerate() {
@@ -1105,9 +1240,10 @@ fn validate_strict(input: &ManagedConfig) -> Result<ManagedConfig, ConfigError> 
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
         {
-            return Err(err(ConfigErrorKind::DialerProxyOnlySocks5 {
+            return Err(err(ConfigErrorKind::DialerProxyUnsupported {
                 idx,
                 name: n.name.trim().to_string(),
+                node_type: ty.to_string(),
             }));
         }
     }
@@ -1159,6 +1295,7 @@ fn validate_strict(input: &ManagedConfig) -> Result<ManagedConfig, ConfigError> 
                     node_type: n.node_type,
                     server,
                     port: n.port,
+                    cipher: None,
                     password: n.password,
                     username: None,
                     sni: n.sni,
@@ -1171,31 +1308,95 @@ fn validate_strict(input: &ManagedConfig) -> Result<ManagedConfig, ConfigError> 
                 match (&n.username, &n.password) {
                     (Some(_), Some(_)) | (None, None) => {}
                     _ => {
-                        return Err(err(ConfigErrorKind::Socks5AuthPairRequired { name }));
-                    }
-                }
-                if let Some(ref dp) = n.dialer_proxy {
-                    if dp == &name {
-                        return Err(err(ConfigErrorKind::DialerProxySelfReference { name }));
-                    }
-                    if is_reserved_name(dp) {
-                        return Err(err(ConfigErrorKind::DialerProxyNotDeclared {
+                        return Err(err(ConfigErrorKind::AuthPairRequired {
                             name,
-                            dialer_proxy: dp.clone(),
+                            node_type: n.node_type,
                         }));
                     }
                 }
+                validate_dialer_proxy(&name, n.dialer_proxy.as_deref())?;
                 nodes.push(ConfigNode {
                     name,
                     node_type: n.node_type,
                     server,
                     port: n.port,
+                    cipher: None,
                     password: n.password,
                     username: n.username,
                     sni: None,
                     udp: n.udp,
                     dialer_proxy: n.dialer_proxy,
                     skip_cert_verify: None,
+                });
+            }
+            "ss" => {
+                let Some(cipher) = n.cipher else {
+                    return Err(err(ConfigErrorKind::SsCipherRequired { name }));
+                };
+                let Some(ref pw) = n.password else {
+                    return Err(err(ConfigErrorKind::NodePasswordRequired {
+                        name,
+                        node_type: n.node_type,
+                    }));
+                };
+                if pw.is_empty() {
+                    return Err(err(ConfigErrorKind::NodePasswordRequired {
+                        name,
+                        node_type: n.node_type,
+                    }));
+                }
+                validate_ss_password(&name, &cipher, pw)?;
+                validate_dialer_proxy(&name, n.dialer_proxy.as_deref())?;
+                nodes.push(ConfigNode {
+                    name,
+                    node_type: n.node_type,
+                    server,
+                    port: n.port,
+                    cipher: Some(cipher),
+                    password: n.password,
+                    username: None,
+                    sni: None,
+                    udp: n.udp,
+                    dialer_proxy: n.dialer_proxy,
+                    skip_cert_verify: None,
+                });
+            }
+            "http" | "https" => {
+                match (&n.username, &n.password) {
+                    (Some(u), Some(_)) => {
+                        if u.contains(':') {
+                            return Err(err(ConfigErrorKind::HttpUsernameContainsColon {
+                                name,
+                                node_type: n.node_type,
+                            }));
+                        }
+                    }
+                    (None, None) => {}
+                    _ => {
+                        return Err(err(ConfigErrorKind::AuthPairRequired {
+                            name,
+                            node_type: n.node_type,
+                        }));
+                    }
+                }
+                validate_dialer_proxy(&name, n.dialer_proxy.as_deref())?;
+                let skip_cert_verify = if n.node_type == "https" {
+                    n.skip_cert_verify.filter(|&v| v)
+                } else {
+                    None
+                };
+                nodes.push(ConfigNode {
+                    name,
+                    node_type: n.node_type,
+                    server,
+                    port: n.port,
+                    cipher: None,
+                    password: n.password,
+                    username: n.username,
+                    sni: None,
+                    udp: None,
+                    dialer_proxy: n.dialer_proxy,
+                    skip_cert_verify,
                 });
             }
             _ => unreachable!(),
@@ -1378,6 +1579,10 @@ fn validate_strict(input: &ManagedConfig) -> Result<ManagedConfig, ConfigError> 
                 let v = validate_geoip(val, &ctx)?;
                 (v, r.no_resolve.filter(|&b| b))
             }
+            "IP-ASN" => {
+                let v = validate_ip_asn(val, &ctx)?;
+                (v, r.no_resolve.filter(|&b| b))
+            }
             "RULE-SET" => {
                 if val.is_empty() || !rule_set_names.contains(val) {
                     return Err(err(ConfigErrorKind::RuleSetNotFound {
@@ -1416,6 +1621,72 @@ fn validate_strict(input: &ManagedConfig) -> Result<ManagedConfig, ConfigError> 
 
 fn is_valid_target(target: &str, adapter_names: &HashSet<String>) -> bool {
     BUILTIN_TARGETS.contains(&target) || adapter_names.contains(target)
+}
+
+fn validate_dialer_proxy(name: &str, dialer_proxy: Option<&str>) -> Result<(), ConfigError> {
+    if let Some(dp) = dialer_proxy {
+        if dp == name {
+            return Err(err(ConfigErrorKind::DialerProxySelfReference {
+                name: name.to_string(),
+            }));
+        }
+        if is_reserved_name(dp) {
+            return Err(err(ConfigErrorKind::DialerProxyNotDeclared {
+                name: name.to_string(),
+                dialer_proxy: dp.to_string(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn ss2022_key_spec(cipher: &str) -> Option<(usize, bool)> {
+    match cipher {
+        "2022-blake3-aes-128-gcm" => Some((16, true)),
+        "2022-blake3-aes-256-gcm" => Some((32, true)),
+        "2022-blake3-chacha20-poly1305" => Some((32, false)),
+        _ => None,
+    }
+}
+
+fn is_valid_ss2022_base64_key(segment: &str, expected_bytes: usize) -> bool {
+    !segment.is_empty()
+        && BASE64_STANDARD
+            .decode(segment)
+            .is_ok_and(|decoded| decoded.len() == expected_bytes)
+}
+
+fn validate_ss_password(name: &str, cipher: &str, password: &str) -> Result<(), ConfigError> {
+    let Some((expected_bytes, allow_multi_key)) = ss2022_key_spec(cipher) else {
+        return Ok(());
+    };
+    if !password.contains(':') {
+        if !is_valid_ss2022_base64_key(password, expected_bytes) {
+            return Err(err(ConfigErrorKind::Ss2022KeyInvalid {
+                name: name.to_string(),
+                cipher: cipher.to_string(),
+                expected_bytes,
+            }));
+        }
+        return Ok(());
+    }
+    if !allow_multi_key {
+        return Err(err(ConfigErrorKind::Ss2022KeySingleOnly {
+            name: name.to_string(),
+            cipher: cipher.to_string(),
+        }));
+    }
+    for (idx, segment) in password.split(':').enumerate() {
+        if !is_valid_ss2022_base64_key(segment, expected_bytes) {
+            return Err(err(ConfigErrorKind::Ss2022KeySegmentInvalid {
+                name: name.to_string(),
+                cipher: cipher.to_string(),
+                segment: idx + 1,
+                expected_bytes,
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn is_reserved_name(name: &str) -> bool {
@@ -1719,6 +1990,19 @@ fn validate_geoip(raw: &str, ctx: &ErrorCtx) -> Result<String, ConfigError> {
     Ok(upper)
 }
 
+fn validate_ip_asn(raw: &str, ctx: &ErrorCtx) -> Result<String, ConfigError> {
+    let value = raw.trim();
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(asn) = value.parse::<std::num::NonZeroU32>() {
+            return Ok(asn.to_string());
+        }
+    }
+    Err(err(ConfigErrorKind::IpAsnInvalid {
+        ctx: ctx.clone(),
+        value: value.into(),
+    }))
+}
+
 fn validate_domain_pattern(raw: &str, ctx: &ErrorCtx) -> Result<String, ConfigError> {
     let s = raw.trim();
     if s.is_empty()
@@ -1829,6 +2113,7 @@ fn validate_classical_entry(raw: &str, ctx: &ErrorCtx) -> Result<String, ConfigE
         "IP-CIDR" => validate_cidr(val, Some(false), ctx)?,
         "IP-CIDR6" => validate_cidr(val, Some(true), ctx)?,
         "GEOIP" => validate_geoip(val, ctx)?,
+        "IP-ASN" => validate_ip_asn(val, ctx)?,
         "DST-PORT" | "SRC-PORT" => {
             if flag.is_some() {
                 return Err(err(ConfigErrorKind::NoResolveInvalid {
@@ -1995,10 +2280,20 @@ fn emit_yaml(cfg: &ManagedConfig) -> String {
     if !cfg.nodes.is_empty() {
         out.push_str("proxies:\n");
         for n in &cfg.nodes {
+            let (yaml_type, emit_tls) = match n.node_type.as_str() {
+                "https" => ("http", true),
+                other => (other, false),
+            };
             out.push_str(&format!("  - name: {}\n", yaml_safe_scalar(&n.name)));
-            out.push_str(&format!("    type: {}\n", n.node_type));
+            out.push_str(&format!("    type: {yaml_type}\n"));
             out.push_str(&format!("    server: {}\n", yaml_safe_scalar(&n.server)));
             out.push_str(&format!("    port: {}\n", n.port));
+            if emit_tls {
+                out.push_str("    tls: true\n");
+            }
+            if let Some(ref cipher) = n.cipher {
+                out.push_str(&format!("    cipher: {}\n", yaml_safe_scalar(cipher)));
+            }
             if let Some(ref u) = n.username {
                 out.push_str(&format!("    username: {}\n", yaml_double_quote(u)));
             }
@@ -2224,6 +2519,7 @@ mod tests {
                     node_type: "anytls".into(),
                     server: "entry-a.example.com".into(),
                     port: 443,
+                    cipher: None,
                     password: Some("000123456".into()),
                     username: None,
                     sni: Some("entry-a.example.com".into()),
@@ -2236,6 +2532,7 @@ mod tests {
                     node_type: "hysteria2".into(),
                     server: "entry-b.example.com".into(),
                     port: 8443,
+                    cipher: None,
                     password: Some("hy2:pass#1".into()),
                     username: None,
                     sni: Some("entry-b.example.com".into()),
@@ -2248,6 +2545,7 @@ mod tests {
                     node_type: "socks5".into(),
                     server: "exit.example.com".into(),
                     port: 1080,
+                    cipher: None,
                     password: Some("s5-pass".into()),
                     username: Some("s5-user".into()),
                     sni: None,
@@ -2403,6 +2701,7 @@ mod tests {
                 node_type: "anytls".into(),
                 server: String::new(),
                 port: 0,
+                cipher: None,
                 password: None,
                 username: Some("ignored".into()),
                 sni: None,
@@ -2467,6 +2766,7 @@ mod tests {
             node_type: "socks5".into(),
             server: "127.0.0.1".into(),
             port: 1080,
+            cipher: None,
             password: None,
             username: None,
             sni: None,
@@ -2658,5 +2958,472 @@ mod tests {
         assert_eq!(legacy.rule_sets[0].format, None);
         let legacy_yaml = validate_and_compile(&legacy).expect("legacy json compiles");
         assert!(!legacy_yaml.contains("format:"));
+    }
+
+    fn base64_key(byte: u8, len: usize) -> String {
+        BASE64_STANDARD.encode(vec![byte; len])
+    }
+
+    fn ss_node(name: &str, cipher: Option<&str>, password: Option<&str>) -> ConfigNode {
+        ConfigNode {
+            name: name.into(),
+            node_type: "ss".into(),
+            server: "ss.example.com".into(),
+            port: 8388,
+            cipher: cipher.map(str::to_string),
+            password: password.map(str::to_string),
+            username: None,
+            sni: None,
+            udp: None,
+            dialer_proxy: None,
+            skip_cert_verify: None,
+        }
+    }
+
+    fn http_node(name: &str, node_type: &str) -> ConfigNode {
+        ConfigNode {
+            name: name.into(),
+            node_type: node_type.into(),
+            server: "proxy.example.com".into(),
+            port: if node_type == "https" { 443 } else { 8080 },
+            cipher: None,
+            password: None,
+            username: None,
+            sni: None,
+            udp: None,
+            dialer_proxy: None,
+            skip_cert_verify: None,
+        }
+    }
+
+    #[test]
+    fn ss_ciphers_and_2022_base64_keys_validate_and_compile() {
+        let key16_a = base64_key(0x11, 16);
+        let key16_b = base64_key(0x22, 16);
+        let key32_a = base64_key(0x33, 32);
+        let key32_b = base64_key(0x44, 32);
+
+        let mut ss_legacy_a = ss_node("ss-aes128", Some(" aes-128-gcm "), Some("plain:pass 1"));
+        ss_legacy_a.udp = Some(true);
+        ss_legacy_a.username = Some("ignored-user".into());
+        ss_legacy_a.sni = Some("ignored.example.com".into());
+        ss_legacy_a.skip_cert_verify = Some(true);
+
+        let mut ss_legacy_b = ss_node("ss-aes256", Some("aes-256-gcm"), Some("legacy-pw"));
+        ss_legacy_b.udp = Some(false);
+
+        let ss_legacy_c = ss_node("ss-chacha", Some("chacha20-ietf-poly1305"), Some("cc:pw"));
+
+        let mut ss_2022_128 = ss_node(
+            "ss-2022-128",
+            Some("2022-blake3-aes-128-gcm"),
+            Some(&format!("{key16_a}:{key16_b}")),
+        );
+        ss_2022_128.dialer_proxy = Some("ss-aes128".into());
+
+        let ss_2022_256 = ss_node(
+            "ss-2022-256",
+            Some("2022-blake3-aes-256-gcm"),
+            Some(&format!("{key32_a}:{key32_b}")),
+        );
+        let ss_2022_cc = ss_node(
+            "ss-2022-cc",
+            Some("2022-blake3-chacha20-poly1305"),
+            Some(&key32_a),
+        );
+
+        let cfg = ManagedConfig {
+            nodes: vec![
+                ss_legacy_a,
+                ss_legacy_b,
+                ss_legacy_c,
+                ss_2022_128,
+                ss_2022_256,
+                ss_2022_cc,
+            ],
+            ..Default::default()
+        };
+
+        let sanitized = sanitize_draft_structure(&cfg).expect("valid ss draft");
+        assert_eq!(sanitized.nodes[0].cipher.as_deref(), Some("aes-128-gcm"));
+        assert!(sanitized.nodes[0].username.is_none());
+        assert!(sanitized.nodes[0].sni.is_none());
+        assert!(sanitized.nodes[0].skip_cert_verify.is_none());
+        assert_eq!(sanitized.nodes[0].udp, Some(true));
+        assert_eq!(sanitized.nodes[1].udp, Some(false));
+        assert_eq!(sanitized.nodes[2].udp, None);
+
+        let yaml = validate_and_compile(&cfg).expect("all supported ss ciphers compile");
+        assert!(yaml.contains(
+            "  - name: ss-aes128\n    type: ss\n    server: ss.example.com\n    port: 8388\n    cipher: aes-128-gcm\n    password: \"plain:pass 1\"\n    udp: true\n"
+        ));
+        assert!(yaml.contains(
+            "  - name: ss-aes256\n    type: ss\n    server: ss.example.com\n    port: 8388\n    cipher: aes-256-gcm\n    password: \"legacy-pw\"\n    udp: false\n"
+        ));
+        assert!(yaml.contains(
+            "  - name: ss-chacha\n    type: ss\n    server: ss.example.com\n    port: 8388\n    cipher: chacha20-ietf-poly1305\n    password: \"cc:pw\"\n"
+        ));
+        assert!(yaml.contains(&format!(
+            "  - name: ss-2022-128\n    type: ss\n    server: ss.example.com\n    port: 8388\n    cipher: 2022-blake3-aes-128-gcm\n    password: \"{key16_a}:{key16_b}\"\n    dialer-proxy: ss-aes128\n"
+        )));
+        assert!(yaml.contains(&format!(
+            "  - name: ss-2022-256\n    type: ss\n    server: ss.example.com\n    port: 8388\n    cipher: 2022-blake3-aes-256-gcm\n    password: \"{key32_a}:{key32_b}\"\n"
+        )));
+        assert!(yaml.contains(&format!(
+            "  - name: ss-2022-cc\n    type: ss\n    server: ss.example.com\n    port: 8388\n    cipher: 2022-blake3-chacha20-poly1305\n    password: \"{key32_a}\"\n"
+        )));
+        assert!(!yaml.contains("ignored-user"));
+        assert!(!yaml.contains("ignored.example.com"));
+        assert!(!yaml.contains("skip-cert-verify"));
+
+        // Unsupported cipher rejected in both draft sanitization and strict compile.
+        for bad_cipher in ["rc4-md5", "AES-256-GCM", "none"] {
+            let bad = ManagedConfig {
+                nodes: vec![ss_node("bad", Some(bad_cipher), Some("pw"))],
+                ..Default::default()
+            };
+            let e_draft = sanitize_draft_structure(&bad).unwrap_err();
+            let e_strict = validate_and_compile(&bad).unwrap_err();
+            assert_eq!(e_draft, e_strict);
+            assert!(e_draft.localize(Locale::En).contains(bad_cipher));
+            assert!(e_draft.localize(Locale::Zh).contains(bad_cipher));
+        }
+
+        // Missing cipher / missing password allowed in WIP draft, rejected in strict compile.
+        let wip_no_cipher = ManagedConfig {
+            nodes: vec![ss_node("wip-c", None, Some("pw"))],
+            ..Default::default()
+        };
+        assert!(sanitize_draft_structure(&wip_no_cipher).is_ok());
+        assert_eq!(
+            validate_and_compile(&wip_no_cipher).unwrap_err().kind,
+            ConfigErrorKind::SsCipherRequired {
+                name: "wip-c".into()
+            }
+        );
+
+        let wip_no_pw = ManagedConfig {
+            nodes: vec![ss_node("wip-p", Some("aes-256-gcm"), None)],
+            ..Default::default()
+        };
+        assert!(sanitize_draft_structure(&wip_no_pw).is_ok());
+        assert_eq!(
+            validate_and_compile(&wip_no_pw).unwrap_err().kind,
+            ConfigErrorKind::NodePasswordRequired {
+                name: "wip-p".into(),
+                node_type: "ss".into()
+            }
+        );
+
+        // Invalid 2022 keys: wrong lengths, unpadded, URL-safe, non-canonical bits, whitespace,
+        // empty/mismatched multi-segments, and colons in chacha20.
+        let unpadded_16 = key16_a.trim_end_matches('=').to_string();
+        let url_safe_16 = "-_-_-_-_-_-_-_-_-_-_-_==".to_string();
+        let bad_cases = vec![
+            ("2022-blake3-aes-128-gcm", key32_a.clone()),
+            ("2022-blake3-aes-128-gcm", base64_key(0x11, 15)),
+            ("2022-blake3-aes-128-gcm", unpadded_16),
+            ("2022-blake3-aes-128-gcm", url_safe_16),
+            ("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAB==".into()),
+            ("2022-blake3-aes-128-gcm", format!(" {key16_a}")),
+            ("2022-blake3-aes-128-gcm", format!("{key16_a}:")),
+            ("2022-blake3-aes-128-gcm", format!(":{key16_a}")),
+            ("2022-blake3-aes-128-gcm", format!("{key16_a}:{key32_a}")),
+            ("2022-blake3-aes-128-gcm", MASKED_PASSWORD_PLACEHOLDER.into()),
+            ("2022-blake3-aes-256-gcm", key16_a.clone()),
+            ("2022-blake3-aes-256-gcm", format!("{key32_a}:{key16_a}")),
+            ("2022-blake3-chacha20-poly1305", key16_a.clone()),
+            ("2022-blake3-chacha20-poly1305", format!("{key32_a}:{key32_b}")),
+        ];
+        for (cipher, bad_pw) in bad_cases {
+            let cfg = ManagedConfig {
+                nodes: vec![ss_node("bad-2022", Some(cipher), Some(&bad_pw))],
+                ..Default::default()
+            };
+            // WIP draft save remains possible while editing.
+            assert!(sanitize_draft_structure(&cfg).is_ok());
+            let err = validate_and_compile(&cfg).expect_err(&format!(
+                "cipher={cipher} password={bad_pw:?} must fail strict validation"
+            ));
+            assert!(!err.localize(Locale::En).is_empty());
+            assert!(!err.localize(Locale::Zh).is_empty());
+        }
+
+        // Verify distinct error for chacha20 multi-key colon.
+        let cc_colon = ManagedConfig {
+            nodes: vec![ss_node(
+                "cc-colon",
+                Some("2022-blake3-chacha20-poly1305"),
+                Some(&format!("{key32_a}:{key32_b}")),
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_and_compile(&cc_colon).unwrap_err().kind,
+            ConfigErrorKind::Ss2022KeySingleOnly {
+                name: "cc-colon".into(),
+                cipher: "2022-blake3-chacha20-poly1305".into()
+            }
+        );
+    }
+
+    #[test]
+    fn http_and_https_nodes_validate_and_emit_expected_yaml() {
+        let mut h_unauth = http_node("http-open", "http");
+        h_unauth.udp = Some(true);
+        h_unauth.sni = Some("ignored.example.com".into());
+        h_unauth.skip_cert_verify = Some(true);
+        h_unauth.cipher = Some("aes-128-gcm".into());
+
+        let mut h_auth = http_node("http-auth", "http");
+        h_auth.username = Some("alice".into());
+        h_auth.password = Some("pw:with:colons".into());
+        h_auth.dialer_proxy = Some("http-open".into());
+
+        let mut hs_default = http_node("https-default", "https");
+        hs_default.udp = Some(true);
+        hs_default.sni = Some("ignored-sni.example.com".into());
+        hs_default.skip_cert_verify = Some(false);
+
+        let mut hs_skip = http_node("https-skip", "https");
+        hs_skip.username = Some("bob".into());
+        hs_skip.password = Some("bob-secret".into());
+        hs_skip.skip_cert_verify = Some(true);
+        hs_skip.dialer_proxy = Some("https-default".into());
+
+        let cfg = ManagedConfig {
+            nodes: vec![h_unauth, h_auth, hs_default, hs_skip],
+            ..Default::default()
+        };
+
+        let sanitized = sanitize_draft_structure(&cfg).expect("draft sanitization succeeds");
+        assert!(sanitized.nodes[0].udp.is_none());
+        assert!(sanitized.nodes[0].sni.is_none());
+        assert!(sanitized.nodes[0].skip_cert_verify.is_none());
+        assert!(sanitized.nodes[0].cipher.is_none());
+        assert!(sanitized.nodes[2].udp.is_none());
+        assert!(sanitized.nodes[2].sni.is_none());
+        assert_eq!(sanitized.nodes[2].skip_cert_verify, Some(false));
+        assert_eq!(sanitized.nodes[3].skip_cert_verify, Some(true));
+
+        let yaml = validate_and_compile(&cfg).expect("http/https compile");
+        assert!(yaml.contains(
+            "  - name: http-open\n    type: http\n    server: proxy.example.com\n    port: 8080\n"
+        ));
+        assert!(yaml.contains(
+            "  - name: http-auth\n    type: http\n    server: proxy.example.com\n    port: 8080\n    username: \"alice\"\n    password: \"pw:with:colons\"\n    dialer-proxy: http-open\n"
+        ));
+        assert!(yaml.contains(
+            "  - name: https-default\n    type: http\n    server: proxy.example.com\n    port: 443\n    tls: true\n"
+        ));
+        assert!(yaml.contains(
+            "  - name: https-skip\n    type: http\n    server: proxy.example.com\n    port: 443\n    tls: true\n    username: \"bob\"\n    password: \"bob-secret\"\n    skip-cert-verify: true\n    dialer-proxy: https-default\n"
+        ));
+        assert!(!yaml.contains("type: https"));
+        assert!(!yaml.contains("udp:"));
+        assert!(!yaml.contains("sni:"));
+        assert!(!yaml.contains("cipher:"));
+
+        // Reject half-filled auth and colon in username for both http and https.
+        for ty in ["http", "https"] {
+            let mut user_only = http_node("u-only", ty);
+            user_only.username = Some("alice".into());
+            let err_u = validate_and_compile(&ManagedConfig {
+                nodes: vec![user_only],
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(
+                err_u.kind,
+                ConfigErrorKind::AuthPairRequired {
+                    name: "u-only".into(),
+                    node_type: ty.into()
+                }
+            );
+
+            let mut pass_only = http_node("p-only", ty);
+            pass_only.password = Some("secret".into());
+            let err_p = validate_and_compile(&ManagedConfig {
+                nodes: vec![pass_only],
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(
+                err_p.kind,
+                ConfigErrorKind::AuthPairRequired {
+                    name: "p-only".into(),
+                    node_type: ty.into()
+                }
+            );
+
+            let mut colon_user = http_node("u-colon", ty);
+            colon_user.username = Some("a:b".into());
+            colon_user.password = Some("secret".into());
+            let err_c = validate_and_compile(&ManagedConfig {
+                nodes: vec![colon_user],
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(
+                err_c.kind,
+                ConfigErrorKind::HttpUsernameContainsColon {
+                    name: "u-colon".into(),
+                    node_type: ty.into()
+                }
+            );
+            assert!(err_c.localize(Locale::En).contains("cannot contain ':'"));
+            assert!(err_c.localize(Locale::Zh).contains("不能包含 ':'"));
+        }
+    }
+
+    #[test]
+    fn dialer_proxy_cycles_and_redacted_preview_cover_all_protocols() {
+        // 3-node cycle across ss -> http -> https -> ss
+        let mut a = ss_node("a", Some("aes-128-gcm"), Some("pw"));
+        a.dialer_proxy = Some("b".into());
+        let mut b = http_node("b", "http");
+        b.dialer_proxy = Some("c".into());
+        let mut c = http_node("c", "https");
+        c.dialer_proxy = Some("a".into());
+        let err_cyc = validate_and_compile(&ManagedConfig {
+            nodes: vec![a, b, c],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(matches!(err_cyc.kind, ConfigErrorKind::DependencyCycle(_)));
+
+        // Cross-graph cycle: https -> group -> ss -> https
+        let mut g_ss = ss_node("ss-hop", Some("aes-256-gcm"), Some("pw"));
+        g_ss.dialer_proxy = Some("https-hop".into());
+        let mut g_https = http_node("https-hop", "https");
+        g_https.dialer_proxy = Some("grp".into());
+        let err_cross = validate_and_compile(&ManagedConfig {
+            nodes: vec![g_ss, g_https],
+            groups: vec![ConfigGroup {
+                name: "grp".into(),
+                group_type: "fallback".into(),
+                proxies: vec!["ss-hop".into()],
+                url: "https://probe.example.com/204".into(),
+                interval: 60,
+            }],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(matches!(err_cross.kind, ConfigErrorKind::DependencyCycle(_)));
+
+        // Redacted compilation validates real SS2022 keys and masks all passwords.
+        let key16 = base64_key(0x5a, 16);
+        let key32 = base64_key(0x7c, 32);
+        let mut cfg = sample_full_config();
+        let mut ss_2022 = ss_node(
+            "ss-2022",
+            Some("2022-blake3-aes-128-gcm"),
+            Some(&format!("{key16}:{key16}")),
+        );
+        ss_2022.dialer_proxy = Some("entry".into());
+        let mut https_auth = http_node("https-auth", "https");
+        https_auth.username = Some("proxy-user".into());
+        https_auth.password = Some("https-super-secret".into());
+        https_auth.skip_cert_verify = Some(true);
+        https_auth.dialer_proxy = Some("ss-2022".into());
+        let http_open = http_node("http-open", "http");
+        let ss_cc = ss_node(
+            "ss-cc-2022",
+            Some("2022-blake3-chacha20-poly1305"),
+            Some(&key32),
+        );
+        cfg.nodes.extend([ss_2022, https_auth, http_open, ss_cc]);
+
+        let raw = validate_and_compile(&cfg).expect("raw compile");
+        let redacted = validate_and_compile_redacted(&cfg).expect("redacted compile");
+        for secret in [
+            "000123456",
+            "hy2:pass#1",
+            "s5-pass",
+            key16.as_str(),
+            key32.as_str(),
+            "https-super-secret",
+        ] {
+            assert!(raw.contains(secret), "raw yaml must contain real secret");
+            assert!(
+                !redacted.contains(secret),
+                "redacted yaml must not leak secret {secret}"
+            );
+        }
+        assert_eq!(
+            redacted.matches("password: \"********\"").count(),
+            6,
+            "every node with a password must be masked, and unauthenticated http-open must have none"
+        );
+        assert!(redacted.contains("username: \"proxy-user\""));
+        assert!(redacted.contains("tls: true"));
+        assert!(redacted.contains("skip-cert-verify: true"));
+
+        // Redacted compilation still rejects invalid SS2022 keys.
+        let bad_2022 = ManagedConfig {
+            nodes: vec![ss_node(
+                "bad-2022",
+                Some("2022-blake3-aes-256-gcm"),
+                Some("not-valid-b64"),
+            )],
+            ..Default::default()
+        };
+        assert!(validate_and_compile_redacted(&bad_2022).is_err());
+    }
+
+    #[test]
+    fn destination_asn_rules_and_inline_sets() {
+        let mut cfg: ManagedConfig = serde_json::from_value(serde_json::json!({
+            "ruleSets": [{
+                "name": "Behind CF", "type": "inline", "behavior": "classical",
+                "payload": ["IP-ASN,13335", "ip-asn, 0013335 , NO-RESOLVE"]
+            }],
+            "rules": [
+                {"type": "RULE-SET", "value": "Behind CF", "target": "DIRECT"},
+                {"type": "IP-ASN", "value": "0015169", "target": "REJECT", "noResolve": true}
+            ],
+            "fallback": "DIRECT"
+        }))
+        .unwrap();
+        let draft = sanitize_draft_structure(&cfg).unwrap();
+        let yaml = validate_and_compile(&draft).unwrap();
+        assert!(yaml.contains("RULE-SET,Behind CF,DIRECT"));
+        assert!(yaml.contains(r#"- "IP-ASN,13335""#));
+        assert!(yaml.contains(r#"- "IP-ASN,13335,no-resolve""#));
+        assert!(yaml.contains("IP-ASN,15169,REJECT,no-resolve"));
+
+        cfg.rules[1].value.clear();
+        assert!(sanitize_draft_structure(&cfg).is_ok());
+        assert!(validate_and_compile(&cfg).is_err());
+        cfg.rules[1].rule_type = "SRC-IP-ASN".into();
+        assert!(sanitize_draft_structure(&cfg).is_err());
+    }
+
+    #[test]
+    fn asn_requires_a_positive_decimal_u32() {
+        let ctx = ErrorCtx::path("rules[0]".to_owned());
+        for valid in ["1", "4294967295"] {
+            assert_eq!(validate_ip_asn(valid, &ctx).unwrap(), valid);
+        }
+        for raw in [
+            "",
+            "0",
+            "000",
+            "4294967296",
+            "-1",
+            "+1",
+            "AS13335",
+            "0x10",
+            "13_335",
+            "1.5",
+            "1 2",
+            "１２３",
+        ] {
+            let error = validate_ip_asn(raw, &ctx).unwrap_err();
+            assert!(error.localize(Locale::En).contains("invalid IP-ASN"));
+            assert!(error.localize(Locale::Zh).contains("无效的 IP-ASN"));
+            assert!(validate_classical_entry(&format!("IP-ASN,{raw}"), &ctx).is_err());
+        }
+        assert!(validate_classical_entry("IP-ASN,13335,resolve", &ctx).is_err());
     }
 }

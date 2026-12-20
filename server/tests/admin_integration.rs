@@ -2080,3 +2080,510 @@ async fn admin_config_mrs_rule_sets_lifecycle_i18n_and_legacy_data() {
     assert_eq!(updated.revision, 2);
     assert!(updated.yaml.contains("behavior: ipcidr\n    format: mrs\n"));
 }
+
+#[tokio::test]
+async fn admin_config_ss_http_https_save_readback_preview_redaction_publish_and_regressions() {
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine;
+
+    let (_dir, store, signer, app) = test_app_with_admin(Some(TEST_ADMIN_TOKEN));
+
+    let pw = hash_password("proto-user-pw").unwrap();
+    store.create_user("alice@example.com", &pw).unwrap();
+
+    let key16_a = BASE64_STANDARD.encode([0x11u8; 16]);
+    let key16_b = BASE64_STANDARD.encode([0x22u8; 16]);
+    let key32_a = BASE64_STANDARD.encode([0x33u8; 32]);
+    let key32_b = BASE64_STANDARD.encode([0x44u8; 32]);
+    let multi_16 = format!("{key16_a}:{key16_b}");
+    let multi_32 = format!("{key32_a}:{key32_b}");
+
+    // 1. Mixed config with legacy (anytls/hysteria2/socks5) + new (ss/http/https) nodes,
+    //    including extraneous protocol fields that PUT sanitization must strip.
+    let mixed_cfg = json!({
+        "nodes": [
+            {
+                "name": "legacy-anytls",
+                "type": "anytls",
+                "server": "anytls.example.com",
+                "port": 443,
+                "password": "anytls-secret-value",
+                "sni": "anytls.example.com",
+                "udp": true
+            },
+            {
+                "name": "legacy-hy2",
+                "type": "hysteria2",
+                "server": "hy2.example.com",
+                "port": 8443,
+                "password": "hy2-secret-value",
+                "skipCertVerify": true
+            },
+            {
+                "name": "legacy-socks",
+                "type": "socks5",
+                "server": "socks.example.com",
+                "port": 1080,
+                "username": "s5:user",
+                "password": "socks5-secret-value",
+                "udp": false,
+                "dialerProxy": "legacy-anytls"
+            },
+            {
+                "name": "ss-legacy",
+                "type": "ss",
+                "server": "ss1.example.com",
+                "port": 8388,
+                "cipher": "aes-256-gcm",
+                "password": "ss-legacy-secret:pw",
+                "username": "stripped-user",
+                "sni": "stripped.example.com",
+                "skipCertVerify": true,
+                "udp": true,
+                "dialerProxy": "legacy-anytls"
+            },
+            {
+                "name": "ss-2022-aes128",
+                "type": "ss",
+                "server": "ss2.example.com",
+                "port": 8389,
+                "cipher": "2022-blake3-aes-128-gcm",
+                "password": multi_16,
+                "udp": false
+            },
+            {
+                "name": "ss-2022-aes256",
+                "type": "ss",
+                "server": "ss3.example.com",
+                "port": 8390,
+                "cipher": "2022-blake3-aes-256-gcm",
+                "password": multi_32
+            },
+            {
+                "name": "ss-2022-chacha",
+                "type": "ss",
+                "server": "ss4.example.com",
+                "port": 8391,
+                "cipher": "2022-blake3-chacha20-poly1305",
+                "password": key32_a,
+                "dialerProxy": "entry-grp"
+            },
+            {
+                "name": "http-open",
+                "type": "http",
+                "server": "http1.example.com",
+                "port": 8080,
+                "udp": true,
+                "sni": "stripped.example.com",
+                "skipCertVerify": true,
+                "cipher": "aes-128-gcm"
+            },
+            {
+                "name": "http-auth",
+                "type": "http",
+                "server": "http2.example.com",
+                "port": 8081,
+                "username": "httpuser",
+                "password": "http-secret:with:colon",
+                "dialerProxy": "ss-legacy"
+            },
+            {
+                "name": "https-strict",
+                "type": "https",
+                "server": "https1.example.com",
+                "port": 443,
+                "udp": true,
+                "sni": "stripped.example.com"
+            },
+            {
+                "name": "https-skip",
+                "type": "https",
+                "server": "https2.example.com",
+                "port": 8443,
+                "username": "httpsuser",
+                "password": "https-secret-value",
+                "skipCertVerify": true,
+                "dialerProxy": "http-auth"
+            }
+        ],
+        "groups": [
+            {
+                "name": "entry-grp",
+                "type": "fallback",
+                "proxies": ["legacy-anytls", "legacy-hy2", "ss-2022-aes128"],
+                "url": "https://probe.example.com/generate_204",
+                "interval": 60
+            }
+        ],
+        "ruleSets": [],
+        "rules": [
+            {"type": "DOMAIN-SUFFIX", "value": "example.org", "target": "https-skip"}
+        ],
+        "fallback": "DIRECT",
+        "ipv6": false
+    });
+
+    // Save via PUT /admin/api/config -> version 1
+    let (st_put, saved) = send_json(
+        &app,
+        Method::PUT,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 0, "config": mixed_cfg})),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK);
+    assert_eq!(saved["version"], 1);
+
+    // Readback via GET /admin/api/config verifies preservation of valid fields and stripping of irrelevant fields.
+    let (st_get, fetched) = send_json(
+        &app,
+        Method::GET,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(fetched["version"], 1);
+    let nodes = fetched["config"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 11);
+
+    let ss_leg = &nodes[3];
+    assert_eq!(ss_leg["type"], "ss");
+    assert_eq!(ss_leg["cipher"], "aes-256-gcm");
+    assert_eq!(ss_leg["password"], "ss-legacy-secret:pw");
+    assert_eq!(ss_leg["udp"], true);
+    assert_eq!(ss_leg["dialerProxy"], "legacy-anytls");
+    assert!(ss_leg.get("username").is_none());
+    assert!(ss_leg.get("sni").is_none());
+    assert!(ss_leg.get("skipCertVerify").is_none());
+
+    let http_open = &nodes[7];
+    assert_eq!(http_open["type"], "http");
+    assert!(http_open.get("udp").is_none());
+    assert!(http_open.get("sni").is_none());
+    assert!(http_open.get("skipCertVerify").is_none());
+    assert!(http_open.get("cipher").is_none());
+
+    let https_strict = &nodes[9];
+    assert_eq!(https_strict["type"], "https");
+    assert!(https_strict.get("udp").is_none());
+    assert!(https_strict.get("sni").is_none());
+    assert!(https_strict.get("skipCertVerify").is_none());
+
+    let https_skip = &nodes[10];
+    assert_eq!(https_skip["type"], "https");
+    assert_eq!(https_skip["username"], "httpsuser");
+    assert_eq!(https_skip["password"], "https-secret-value");
+    assert_eq!(https_skip["skipCertVerify"], true);
+    assert_eq!(https_skip["dialerProxy"], "http-auth");
+
+    // 2. Preview unmasked (default and explicit maskSecrets=false) emits real secrets and exact kernel YAML.
+    let (st_prev, prev) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/preview",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"config": fetched["config"]})),
+    )
+    .await;
+    assert_eq!(st_prev, StatusCode::OK);
+    let raw_yaml = prev["yaml"].as_str().unwrap().to_string();
+
+    let (st_prev_false, prev_false) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/preview",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"config": fetched["config"], "maskSecrets": false})),
+    )
+    .await;
+    assert_eq!(st_prev_false, StatusCode::OK);
+    assert_eq!(prev_false["yaml"].as_str().unwrap(), raw_yaml);
+
+    assert!(raw_yaml.contains(
+        "  - name: ss-legacy\n    type: ss\n    server: ss1.example.com\n    port: 8388\n    cipher: aes-256-gcm\n    password: \"ss-legacy-secret:pw\"\n    udp: true\n    dialer-proxy: legacy-anytls\n"
+    ));
+    assert!(raw_yaml.contains(&format!(
+        "  - name: ss-2022-aes128\n    type: ss\n    server: ss2.example.com\n    port: 8389\n    cipher: 2022-blake3-aes-128-gcm\n    password: \"{multi_16}\"\n    udp: false\n"
+    )));
+    assert!(raw_yaml.contains(&format!(
+        "  - name: ss-2022-chacha\n    type: ss\n    server: ss4.example.com\n    port: 8391\n    cipher: 2022-blake3-chacha20-poly1305\n    password: \"{key32_a}\"\n    dialer-proxy: entry-grp\n"
+    )));
+    assert!(raw_yaml.contains(
+        "  - name: http-open\n    type: http\n    server: http1.example.com\n    port: 8080\n"
+    ));
+    assert!(raw_yaml.contains(
+        "  - name: http-auth\n    type: http\n    server: http2.example.com\n    port: 8081\n    username: \"httpuser\"\n    password: \"http-secret:with:colon\"\n    dialer-proxy: ss-legacy\n"
+    ));
+    assert!(raw_yaml.contains(
+        "  - name: https-strict\n    type: http\n    server: https1.example.com\n    port: 443\n    tls: true\n"
+    ));
+    assert!(raw_yaml.contains(
+        "  - name: https-skip\n    type: http\n    server: https2.example.com\n    port: 8443\n    tls: true\n    username: \"httpsuser\"\n    password: \"https-secret-value\"\n    skip-cert-verify: true\n    dialer-proxy: http-auth\n"
+    ));
+    assert!(!raw_yaml.contains("type: https"));
+
+    let (st_mask, masked) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/preview",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"config": fetched["config"], "maskSecrets": true})),
+    )
+    .await;
+    assert_eq!(st_mask, StatusCode::OK, "redacted preview with maskSecrets=true");
+    let masked_yaml = masked["yaml"].as_str().unwrap().to_string();
+    for secret in [
+        "anytls-secret-value",
+        "hy2-secret-value",
+        "socks5-secret-value",
+        "ss-legacy-secret:pw",
+        key16_a.as_str(),
+        key16_b.as_str(),
+        key32_a.as_str(),
+        key32_b.as_str(),
+        "http-secret:with:colon",
+        "https-secret-value",
+    ] {
+        assert!(
+            !masked_yaml.contains(secret),
+            "redacted preview must not leak secret {secret}"
+        );
+    }
+    // 9 of 11 nodes have passwords (http-open and https-strict do not).
+    assert_eq!(masked_yaml.matches("password: \"********\"").count(), 9);
+    assert!(masked_yaml.contains("username: \"httpuser\""));
+    assert!(masked_yaml.contains("username: \"httpsuser\""));
+    assert!(masked_yaml.contains("cipher: 2022-blake3-aes-128-gcm"));
+    assert!(masked_yaml.contains("tls: true"));
+
+    // Redacted preview still rejects invalid SS2022 passwords (including literal "********").
+    let bad_ss2022_preview = json!({
+        "nodes": [{
+            "name": "bad-ss",
+            "type": "ss",
+            "server": "ss.example.com",
+            "port": 8388,
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": "********"
+        }],
+        "groups": [],
+        "ruleSets": [],
+        "rules": [],
+        "fallback": "DIRECT"
+    });
+    for (lang, expected_sub) in [("en", "16 bytes"), ("zh", "16 字节")] {
+        let (st_bad, bad_body) = send_json_lang(
+            &app,
+            Method::POST,
+            "/admin/api/config/preview",
+            Some(TEST_ADMIN_TOKEN),
+            Some(lang),
+            Some(json!({"config": bad_ss2022_preview, "maskSecrets": true})),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        assert!(
+            bad_body["error"].as_str().unwrap().contains(expected_sub),
+            "expected {expected_sub} in {}",
+            bad_body["error"]
+        );
+    }
+
+    // 4. Publish saved version 1 -> signed client /v1/config matches unmasked preview byte-for-byte.
+    let (st_pub, pub_resp) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/publish",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 1, "emails": ["alice@example.com"]})),
+    )
+    .await;
+    assert_eq!(st_pub, StatusCode::OK);
+    assert_eq!(pub_resp["published"], 1);
+
+    let (_, login_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/login",
+        None,
+        Some(json!({"email": "alice@example.com", "password": "proto-user-pw", "deviceId": "alice-proto"})),
+    )
+    .await;
+    let alice_tok = serde_json::from_value::<LoginResponse>(login_body).unwrap().token;
+    let (st_cfg, cfg_body) = send_json(&app, Method::GET, "/v1/config", Some(&alice_tok), None).await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    let cfg: ConfigResponse = serde_json::from_value(cfg_body).unwrap();
+    assert_eq!(cfg.revision, 1);
+    assert_eq!(cfg.yaml, raw_yaml);
+    verify_config_signature(
+        &signer.public_key_base64(),
+        &cfg.device_id,
+        cfg.revision,
+        cfg.expires_at,
+        &cfg.yaml,
+        &cfg.signature,
+    )
+    .expect("published config signature must verify");
+
+    // 5. Reject unsupported cipher on PUT, and reject invalid HTTP/HTTPS auth, username colon,
+    //    and dialerProxy cycles on preview (in both EN and ZH).
+    let bad_cipher_cfg = json!({
+        "nodes": [{
+            "name": "bad-c",
+            "type": "ss",
+            "server": "ss.example.com",
+            "port": 8388,
+            "cipher": "rc4-md5",
+            "password": "secret"
+        }],
+        "groups": [], "ruleSets": [], "rules": [], "fallback": "DIRECT"
+    });
+    let (st_bc_en, bc_en) = send_json_lang(
+        &app,
+        Method::PUT,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        Some("en"),
+        Some(json!({"version": 1, "config": bad_cipher_cfg})),
+    )
+    .await;
+    assert_eq!(st_bc_en, StatusCode::BAD_REQUEST);
+    assert!(bc_en["error"].as_str().unwrap().contains("rc4-md5"));
+
+    let (st_bc_zh, bc_zh) = send_json_lang(
+        &app,
+        Method::PUT,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        Some("zh"),
+        Some(json!({"version": 1, "config": bad_cipher_cfg})),
+    )
+    .await;
+    assert_eq!(st_bc_zh, StatusCode::BAD_REQUEST);
+    assert!(bc_zh["error"].as_str().unwrap().contains("不支持的加密方式"));
+
+    let bad_previews = vec![
+        // HTTP username with colon
+        json!({
+            "nodes": [{
+                "name": "h-colon",
+                "type": "http",
+                "server": "h.example.com",
+                "port": 8080,
+                "username": "a:b",
+                "password": "pw"
+            }],
+            "groups": [], "ruleSets": [], "rules": [], "fallback": "DIRECT"
+        }),
+        // HTTPS half-filled auth (password without username)
+        json!({
+            "nodes": [{
+                "name": "hs-half",
+                "type": "https",
+                "server": "h.example.com",
+                "port": 443,
+                "password": "pw"
+            }],
+            "groups": [], "ruleSets": [], "rules": [], "fallback": "DIRECT"
+        }),
+        // SS 2022 chacha20 multi-key rejected
+        json!({
+            "nodes": [{
+                "name": "cc-multi",
+                "type": "ss",
+                "server": "ss.example.com",
+                "port": 8388,
+                "cipher": "2022-blake3-chacha20-poly1305",
+                "password": multi_32
+            }],
+            "groups": [], "ruleSets": [], "rules": [], "fallback": "DIRECT"
+        }),
+        // Cycle across ss -> http -> https -> ss
+        json!({
+            "nodes": [
+                {"name": "n-ss", "type": "ss", "server": "a.example.com", "port": 8388, "cipher": "aes-128-gcm", "password": "pw", "dialerProxy": "n-http"},
+                {"name": "n-http", "type": "http", "server": "b.example.com", "port": 8080, "dialerProxy": "n-https"},
+                {"name": "n-https", "type": "https", "server": "c.example.com", "port": 443, "dialerProxy": "n-ss"}
+            ],
+            "groups": [], "ruleSets": [], "rules": [], "fallback": "DIRECT"
+        }),
+    ];
+    for (idx, bad) in bad_previews.into_iter().enumerate() {
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/admin/api/config/preview",
+            Some(TEST_ADMIN_TOKEN),
+            Some(json!({"config": bad})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad preview #{idx} must fail");
+        assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    // 6. WIP incomplete ss/https draft saves on PUT, reads back on GET, and fails atomically on publish.
+    let wip_cfg = json!({
+        "nodes": [
+            {"name": "wip-ss", "type": "ss", "server": "ss.example.com", "port": 8388, "cipher": "2022-blake3-aes-256-gcm", "password": "wip"},
+            {"name": "wip-https", "type": "https", "server": "h.example.com", "port": 443, "username": "u:bad", "password": "pw"}
+        ],
+        "groups": [], "ruleSets": [], "rules": [], "fallback": "DIRECT"
+    });
+    let (st_wip, wip_saved) = send_json(
+        &app,
+        Method::PUT,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 1, "config": wip_cfg})),
+    )
+    .await;
+    assert_eq!(st_wip, StatusCode::OK);
+    assert_eq!(wip_saved["version"], 2);
+
+    let (st_wip_pub, _) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/publish",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 2, "emails": ["alice@example.com"]})),
+    )
+    .await;
+    assert_eq!(st_wip_pub, StatusCode::BAD_REQUEST);
+    let unchanged = store.get_profile_by_email("alice@example.com").unwrap().unwrap();
+    assert_eq!(unchanged.revision, 1);
+    assert_eq!(unchanged.yaml, raw_yaml);
+
+    // 7. Regression: pre-existing legacy draft in SQLite (without `cipher`) reads back via GET and publishes cleanly.
+    store
+        .save_config_draft(2, &valid_full_config_json().to_string())
+        .expect("seed legacy draft");
+    let (st_leg_get, leg_get) = send_json(
+        &app,
+        Method::GET,
+        "/admin/api/config",
+        Some(TEST_ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_leg_get, StatusCode::OK);
+    assert_eq!(leg_get["version"], 3);
+    assert!(leg_get["config"]["nodes"][0].get("cipher").is_none());
+
+    let (st_leg_pub, _) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/config/publish",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({"version": 3, "emails": ["alice@example.com"]})),
+    )
+    .await;
+    assert_eq!(st_leg_pub, StatusCode::OK);
+    let rep = store.get_profile_by_email("alice@example.com").unwrap().unwrap();
+    assert_eq!(rep.revision, 2);
+    assert!(rep.yaml.contains("type: anytls"));
+    assert!(rep.yaml.contains("type: hysteria2"));
+    assert!(rep.yaml.contains("type: socks5"));
+}
