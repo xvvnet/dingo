@@ -18,7 +18,7 @@ regexes = ['''let secret_pw = "ultra-secret-operator-pw-99";''']
 [[allowlists]]
 description = "Test public key made from sequential bytes 0 through 31"
 condition = "AND"
-paths = ['''(^|/)((Setup|Mobile|MobileLayout|MobileNavigation|Wave)\.test\.tsx|admin/qr\.test\.mjs)$''']
+paths = ['''(^|/)((Setup|Mobile|MobileLayout|MobileNavigation|MobileTheme|Wave)\.test\.tsx|admin/qr\.test\.mjs)$''']
 regexTarget = "line"
 regexes = ['''(const KEY(_A)? = |serverKey: )"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="[;,]''']
 
