@@ -138,6 +138,9 @@ NSString *DingoHostStateStringForVPNStatus(NEVPNStatus status) {
 + (BOOL)configureAndSaveManager:(NETunnelProviderManager *)manager
                     extensionID:(NSString *)extBundleID
                           error:(NSError *_Nullable *_Nullable)errorOut {
+    // Distinguish separately installed builds in Settings using the name on the Home Screen.
+    id displayName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+    NSString *vpnName = [displayName isKindOfClass:[NSString class]] ? displayName : nil;
     for (int attempt = 0; attempt < 2; attempt++) {
         NETunnelProviderProtocol *proto = nil;
         if ([manager.protocolConfiguration isKindOfClass:[NETunnelProviderProtocol class]]) {
@@ -155,7 +158,7 @@ NSString *DingoHostStateStringForVPNStatus(NEVPNStatus status) {
         };
 
         manager.protocolConfiguration = proto;
-        manager.localizedDescription = DingoVPNLocalizedDescription;
+        manager.localizedDescription = vpnName.length > 0 ? vpnName : DingoVPNLocalizedDescription;
         manager.enabled = YES;
 
         DingoHostAsyncBox *saveBox = [[DingoHostAsyncBox alloc] init];
