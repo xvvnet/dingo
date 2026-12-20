@@ -1,7 +1,9 @@
 // Host bridge checks for the iOS ObjC host split. Built and run on macOS by
-// verify-ios-host.sh; covers request validation, HostResponse wire contract
-// (requestId / sessionEpoch / errorKind), shared-epoch vs local opGen separation,
-// stale-session guards, IPC command/reply correlation, and redacted tracing.
+// verify-ios-host.sh, which passes crates/dingo-core/tests/fixtures/host_protocol_contract.json
+// as argv[1]. That fixture is shared with the Rust test (host_protocol_contract.rs), so the
+// real DingoHostRequest / DingoHostCodec parse exactly the vectors Rust serializes.
+// Also covers shared-epoch vs local opGen separation, stale-session guards, IPC
+// command/reply correlation, and redacted tracing.
 
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
@@ -9,6 +11,8 @@
 #import <stdlib.h>
 #import <time.h>
 #import <unistd.h>
+
+#import "dingo_tunnel_control.h"
 
 #import "DingoHostCodec.h"
 #import "DingoHostController.h"
@@ -56,115 +60,159 @@ static NSString *RunControllerOnWorker(DingoHostController *controller, NSString
     return result;
 }
 
-static void TestRequestValidation(void) {
-    NSDictionary *err = RejectedSnapshot(@"not json", NULL);
-    CHECK([err[@"state"] isEqualToString:@"error"]);
-    CHECK([err[@"requestId"] isEqual:@0] && [err[@"sessionEpoch"] isEqual:@0]);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    CHECK(err[@"flows"] == nil);
+static NSDictionary *gFixture;
 
-    err = RejectedSnapshot(@"[1]", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Request must be a JSON object"] ||
-          [err[@"error"] length] > 0);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-
-    err = RejectedSnapshot(@"{}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Missing or invalid 'action' field"]);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-
-    err = RejectedSnapshot(@"{\"action\":\"nope\",\"requestId\":19,\"sessionEpoch\":4}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Unsupported host action: nope"]);
-    CHECK([err[@"requestId"] isEqual:@19] && [err[@"sessionEpoch"] isEqual:@4]);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-
-    // Invalid requestId / sessionEpoch shapes are rejected with invalidRequest.
-    err = RejectedSnapshot(@"{\"action\":\"status\",\"requestId\":0,\"sessionEpoch\":3}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Invalid 'requestId' field"]);
-    CHECK([err[@"requestId"] isEqual:@0] && [err[@"sessionEpoch"] isEqual:@3]);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    CHECK([err[@"flows"] isEqual:@[]]);
-
-    err = RejectedSnapshot(@"{\"action\":\"connect\",\"requestId\":true}", NULL);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    err = RejectedSnapshot(@"{\"action\":\"connect\",\"requestId\":-2}", NULL);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    err = RejectedSnapshot(@"{\"action\":\"connect\",\"requestId\":1.5}", NULL);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    err = RejectedSnapshot(@"{\"action\":\"status\",\"requestId\":5,\"sessionEpoch\":-1}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Invalid 'sessionEpoch' field"]);
-    CHECK([err[@"requestId"] isEqual:@5] && [err[@"sessionEpoch"] isEqual:@0]);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    err = RejectedSnapshot(@"{\"action\":\"status\",\"requestId\":5,\"sessionEpoch\":false}", NULL);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    err = RejectedSnapshot(@"{\"action\":\"status\",\"requestId\":5,\"sessionEpoch\":2.5}", NULL);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-
-    // status errors carry the status-field shape; others do not.
-    err = RejectedSnapshot(@"{\"action\":\"status\",\"diagnostics\":1,\"requestId\":43,\"sessionEpoch\":8}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Invalid 'diagnostics' for status"]);
-    CHECK([err[@"requestId"] isEqual:@43] && [err[@"sessionEpoch"] isEqual:@8]);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    CHECK([err[@"flows"] isEqual:@[]] && [err[@"connections"] isEqual:@[]]);
-    err = RejectedSnapshot(@"{\"action\":\"status\",\"revision\":-1}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Invalid 'revision' for status"]);
-    err = RejectedSnapshot(@"{\"action\":\"status\",\"expiresAt\":0}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Invalid 'expiresAt' for status"]);
-
-    err = RejectedSnapshot(@"{\"action\":\"connect\"}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Missing or empty 'yaml' for connect"]);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
-    CHECK(err[@"flows"] == nil);
-    err = RejectedSnapshot(@"{\"action\":\"reload\",\"yaml\":\"a: 1\"}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Missing or invalid positive 'revision' for reload"]);
-    err = RejectedSnapshot(@"{\"action\":\"connect\",\"yaml\":\"a\",\"revision\":0}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Missing or invalid positive 'revision' for connect"]);
-    err = RejectedSnapshot(@"{\"action\":\"connect\",\"yaml\":\"a\",\"revision\":true}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Missing or invalid positive 'revision' for connect"]);
-    err = RejectedSnapshot(@"{\"action\":\"connect\",\"yaml\":\"a\",\"revision\":1,\"diagnostics\":\"x\"}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Invalid 'diagnostics' for connect"]);
-    err = RejectedSnapshot(@"{\"action\":\"connect\",\"yaml\":\"a\",\"revision\":1,\"expiresAt\":-5}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"Invalid 'expiresAt' for connect"]);
-    err = RejectedSnapshot(@"{\"action\":\"connect\",\"yaml\":\"a\",\"revision\":1,\"expiresAt\":1,\"requestId\":42,\"sessionEpoch\":7}", NULL);
-    CHECK([err[@"error"] isEqualToString:@"VPN configuration has expired. Please sync to renew."]);
-    CHECK([err[@"requestId"] isEqual:@42] && [err[@"sessionEpoch"] isEqual:@7]);
-    CHECK([err[@"errorKind"] isEqualToString:@"expired"]);
-
-    NSMutableString *huge = [NSMutableString stringWithCapacity:kMaxYAMLBytes + 8];
-    [huge appendString:@"{\"action\":\"connect\",\"revision\":1,\"yaml\":\""];
-    for (NSUInteger i = 0; i < kMaxYAMLBytes + 1; i++) {
-        [huge appendString:@"a"];
-    }
-    [huge appendString:@"\"}"];
-    err = RejectedSnapshot(huge, NULL);
-    CHECK([err[@"error"] isEqualToString:@"Configuration YAML exceeds size limit"]);
-    CHECK([err[@"errorKind"] isEqualToString:@"invalidRequest"]);
+static NSString *JSONString(id obj) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
-static void TestRequestAcceptance(void) {
-    DingoHostRequest *req = nil;
-    // Legacy message omitting requestId & sessionEpoch remains compatible.
-    CHECK(RejectedSnapshot(@"{\"action\":\"status\"}", &req) == nil);
-    CHECK(req.action == DingoHostActionStatus && req.revision == 0 && req.expiresAt == 0);
-    CHECK(req.requestId == 0 && req.sessionEpoch == 0);
+#define CHECK_CASE(cond, name)                                                       \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            fprintf(stderr, "FAIL %s:%d: [%s] %s\n", __FILE__, __LINE__,             \
+                    [(name) UTF8String], #cond);                                     \
+            gFailures++;                                                             \
+        }                                                                            \
+    } while (0)
 
-    // Explicit requestId and sessionEpoch (including 0 = unknown).
-    CHECK(RejectedSnapshot(@"{\"action\":\"status\",\"requestId\":101,\"sessionEpoch\":0,\"revision\":7,\"expiresAt\":4102444800,\"diagnostics\":false}", &req) == nil);
-    CHECK(req.action == DingoHostActionStatus && req.requestId == 101 && req.sessionEpoch == 0);
-    CHECK(req.revision == 7 && req.expiresAt == 4102444800LL);
+/// Absent / null fixture numbers read as 0.
+static long long LL(id v) {
+    return [v isKindOfClass:[NSNumber class]] ? [v longLongValue] : 0;
+}
 
-    NSString *connect = [NSString stringWithFormat:
-        @"{\"action\":\"connect\",\"requestId\":202,\"sessionEpoch\":9,\"yaml\":\"port: 1\",\"revision\":3,\"expiresAt\":%lld}",
-        (long long)time(NULL) + 3600];
-    CHECK(RejectedSnapshot(connect, &req) == nil);
-    CHECK(req.action == DingoHostActionConnect && req.requestId == 202 && req.sessionEpoch == 9);
-    CHECK(req.revision == 3 && [req.yaml isEqualToString:@"port: 1"] && req.expiresAt > 0);
+static BOOL IsZeroValue(id v) {
+    return v == [NSNull null] || [v isEqual:@0];
+}
 
-    CHECK(RejectedSnapshot(@"{\"action\":\"reload\",\"requestId\":303,\"sessionEpoch\":10,\"yaml\":\"x\",\"revision\":9}", &req) == nil);
-    CHECK(req.action == DingoHostActionReload && req.requestId == 303 && req.sessionEpoch == 10);
-    CHECK(req.revision == 9 && req.expiresAt == 0);
+/// Every key of `expected` must match `actual`; keys only `actual` has must be zero/null
+/// defaults (older fixtures predate requestId / sessionEpoch / errorKind).
+static void CheckSnapshot(NSString *name, NSDictionary *actual, NSDictionary *expected, BOOL exactKeys) {
+    for (NSString *key in expected) {
+        if ([key isEqualToString:@"error"] && expected[key] == [NSNull null] && exactKeys) {
+            CHECK_CASE([actual[key] isKindOfClass:[NSString class]] && [actual[key] length] > 0, name);
+        } else {
+            CHECK_CASE([actual[key] isEqual:expected[key]], ([NSString stringWithFormat:@"%@.%@", name, key]));
+        }
+    }
+    for (NSString *key in actual) {
+        if (expected[key] == nil) {
+            CHECK_CASE(!exactKeys && IsZeroValue(actual[key]), ([NSString stringWithFormat:@"%@ extra %@", name, key]));
+        }
+    }
+}
 
-    CHECK(RejectedSnapshot(@"{\"action\":\"disconnect\",\"requestId\":404,\"sessionEpoch\":11}", &req) == nil);
-    CHECK(req.action == DingoHostActionDisconnect && req.requestId == 404 && req.sessionEpoch == 11 && req.yaml == nil);
+static void TestFixtureRequests(void) {
+    NSDictionary *byWire = @{@"status": @(DingoHostActionStatus),
+                             @"connect": @(DingoHostActionConnect),
+                             @"reload": @(DingoHostActionReload),
+                             @"disconnect": @(DingoHostActionDisconnect)};
+    // Enum values are persisted nowhere but mirrored by the ObjC dispatcher; keep them stable.
+    CHECK(DingoHostActionStatus == 0 && DingoHostActionConnect == 1 &&
+          DingoHostActionReload == 2 && DingoHostActionDisconnect == 3);
+    CHECK([[NSSet setWithArray:gFixture[@"actions"]] isEqualToSet:[NSSet setWithArray:byWire.allKeys]]);
+
+    // Valid requests (legacy without ids, and correlated): fields round-trip exactly.
+    NSMutableSet *covered = [NSMutableSet set];
+    NSDictionary *requests = gFixture[@"requests"];
+    for (NSString *name in requests) {
+        NSDictionary *want = requests[name];
+        DingoHostRequest *req = nil;
+        NSDictionary *err = RejectedSnapshot(JSONString(want), &req);
+        CHECK_CASE(err == nil && req != nil, name);
+        if (!req) {
+            continue;
+        }
+        [covered addObject:want[@"action"]];
+        CHECK_CASE(req.action == (DingoHostAction)[byWire[want[@"action"]] unsignedIntegerValue], name);
+        CHECK_CASE(req.requestId == [want[@"requestId"] unsignedLongLongValue], name);
+        CHECK_CASE(req.sessionEpoch == [want[@"sessionEpoch"] unsignedLongLongValue], name);
+        CHECK_CASE(req.revision == [want[@"revision"] longLongValue], name);
+        CHECK_CASE(req.expiresAt == [want[@"expiresAt"] longLongValue], name);
+        CHECK_CASE((req.yaml == nil && want[@"yaml"] == nil) || [req.yaml isEqualToString:want[@"yaml"]], name);
+    }
+    CHECK([covered isEqualToSet:[NSSet setWithArray:gFixture[@"actions"]]]);
+
+    // Unknown actions / non-string action values.
+    for (NSString *bad in gFixture[@"invalidActions"]) {
+        NSDictionary *err = RejectedSnapshot(JSONString(@{@"action": bad}), NULL);
+        CHECK_CASE([err[@"error"] isEqualToString:[@"Unsupported host action: " stringByAppendingString:bad]], bad);
+        CHECK_CASE([err[@"errorKind"] isEqualToString:DingoIOSErrorKindInvalidRequest], bad);
+    }
+    for (NSDictionary *payload in gFixture[@"invalidActionPayloads"]) {
+        NSDictionary *err = RejectedSnapshot(JSONString(payload), NULL);
+        CHECK_CASE([err[@"error"] isEqualToString:@"Missing or invalid 'action' field"], JSONString(payload));
+        CHECK_CASE([err[@"errorKind"] isEqualToString:DingoIOSErrorKindInvalidRequest], JSONString(payload));
+    }
+
+    // Invalid requests: the error snapshot must equal the vector Rust decodes as HostResponse.
+    for (NSDictionary *c in gFixture[@"invalidRequests"]) {
+        NSString *name = c[@"name"];
+        NSDictionary *err = RejectedSnapshot(c[@"raw"] ?: JSONString(c[@"request"]), NULL);
+        CHECK_CASE(err.count > 0, name);
+        CheckSnapshot(name, err, c[@"response"], YES);
+    }
+
+    // Oversized YAML (generated: too large for the fixture).
+    NSMutableString *huge = [NSMutableString stringWithCapacity:kMaxYAMLBytes + 64];
+    [huge appendString:@"{\"action\":\"connect\",\"revision\":1,\"yaml\":\""];
+    [huge appendString:[@"" stringByPaddingToLength:kMaxYAMLBytes + 1 withString:@"a" startingAtIndex:0]];
+    [huge appendString:@"\"}"];
+    NSDictionary *err = RejectedSnapshot(huge, NULL);
+    CHECK([err[@"error"] isEqualToString:@"Configuration YAML exceeds size limit"]);
+    CHECK([err[@"errorKind"] isEqualToString:DingoIOSErrorKindInvalidRequest]);
+}
+
+static void TestFixtureResponsesAndErrorKinds(void) {
+    // Current Apple serialization must be a zero-default superset of every fixture response
+    // that Rust decodes, including legacy replies from builds without requestId/errorKind.
+    for (NSString *name in @[@"legacyMinimalDisconnected", @"legacyAppleNonStatusConnected",
+                             @"legacyAppleErrorWithoutMetadata", @"correlatedStaleSessionError",
+                             @"correlatedRevokedError"]) {
+        NSDictionary *want = gFixture[@"responses"][name];
+        NSString *error = [want[@"error"] isKindOfClass:[NSString class]] ? want[@"error"] : nil;
+        NSString *kind = [want[@"errorKind"] isKindOfClass:[NSString class]] ? want[@"errorKind"] : nil;
+        NSString *json = DingoHostSerializeSimpleSnapshotWithContext(
+            (uint64_t)LL(want[@"requestId"]), (uint64_t)LL(want[@"sessionEpoch"]), want[@"state"],
+            LL(want[@"uploaded"]), LL(want[@"downloaded"]), LL(want[@"connectedAt"]), error, kind,
+            LL(want[@"revision"]), NO);
+        CheckSnapshot(name, Decode(json), want, NO);
+    }
+
+    NSArray *states = @[DingoStateDisconnected, DingoStateConnecting, DingoStateConnected,
+                        DingoStateDisconnecting, DingoStateError];
+    CHECK([gFixture[@"states"] isEqualToArray:states]);
+
+    // errorKind wire strings and DingoTunnelErrorKind C codes line up with the fixture.
+    NSArray *abi = @[
+        @[@(DINGO_TUNNEL_ERROR_INVALID_REQUEST), DingoIOSErrorKindInvalidRequest],
+        @[@(DINGO_TUNNEL_ERROR_UNCONFIGURED), DingoIOSErrorKindUnconfigured],
+        @[@(DINGO_TUNNEL_ERROR_UNAUTHORIZED), DingoIOSErrorKindUnauthorized],
+        @[@(DINGO_TUNNEL_ERROR_REVOKED), DingoIOSErrorKindRevoked],
+        @[@(DINGO_TUNNEL_ERROR_EXPIRED), DingoIOSErrorKindExpired],
+        @[@(DINGO_TUNNEL_ERROR_STALE_SESSION), DingoIOSErrorKindStaleSession],
+        @[@(DINGO_TUNNEL_ERROR_CANCELLED), DingoIOSErrorKindCancelled],
+        @[@(DINGO_TUNNEL_ERROR_NETWORK), DingoIOSErrorKindNetwork],
+        @[@(DINGO_TUNNEL_ERROR_SERVER), DingoIOSErrorKindServer],
+        @[@(DINGO_TUNNEL_ERROR_ENGINE), DingoIOSErrorKindEngine],
+        @[@(DINGO_TUNNEL_ERROR_INTERNAL), DingoIOSErrorKindInternal],
+    ];
+    NSArray *kinds = gFixture[@"errorKinds"];
+    CHECK(kinds.count == abi.count);
+    for (NSUInteger i = 0; i < MIN(kinds.count, abi.count); i++) {
+        NSString *wire = kinds[i][@"wire"];
+        CHECK_CASE([kinds[i][@"cCode"] isEqual:abi[i][0]] && [wire isEqualToString:abi[i][1]], wire);
+        CHECK_CASE([DingoIOSNormalizeErrorKind(wire) isEqualToString:wire], wire);
+        NSDictionary *snap = Decode(DingoHostSerializeErrorSnapshotWithContext(
+            500 + i, 10, kinds[i][@"sampleMessage"], wire, NO));
+        CHECK_CASE([snap[@"errorKind"] isEqualToString:wire] && [snap[@"requestId"] isEqual:@(500 + i)] &&
+                   [snap[@"sessionEpoch"] isEqual:@10] && [snap[@"state"] isEqualToString:@"error"], wire);
+    }
+
+    // Wire keys shared with serde camelCase.
+    CHECK([DingoIOSIPCFieldRequestID isEqualToString:@"requestId"]);
+    CHECK([DingoIOSIPCFieldSessionEpoch isEqualToString:@"sessionEpoch"]);
+    CHECK([DingoIOSIPCFieldErrorKind isEqualToString:@"errorKind"]);
 }
 
 static void TestCodecAndSharedEpochFile(void) {
@@ -567,10 +615,17 @@ static void TestSharedStructuralErrorKindAndTraceFormat(void) {
     CHECK(![line containsString:@"secret"] && ![line containsString:@"alice"] && ![line containsString:@"https"]);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
-        TestRequestValidation();
-        TestRequestAcceptance();
+        NSData *fixtureData = argc > 1 ? [NSData dataWithContentsOfFile:@(argv[1])] : nil;
+        id fixture = fixtureData ? [NSJSONSerialization JSONObjectWithData:fixtureData options:0 error:nil] : nil;
+        if (![fixture isKindOfClass:[NSDictionary class]]) {
+            fprintf(stderr, "usage: %s <host_protocol_contract.json>\n", argv[0]);
+            return 2;
+        }
+        gFixture = fixture;
+        TestFixtureRequests();
+        TestFixtureResponsesAndErrorKinds();
         TestCodecAndSharedEpochFile();
         TestProviderIPCAndStartOptions();
         TestProviderReplyAndCorrelation();

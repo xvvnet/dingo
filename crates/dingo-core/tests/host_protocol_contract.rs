@@ -1,14 +1,11 @@
-//! Cross-layer contract regression tests for the host bridge wire protocol.
+//! Rust half of the host bridge wire contract.
 //!
-//! Validates the strongly typed Rust DTOs (`HostAction`, `HostRequest`, `HostResponse`,
-//! `ControlPlaneStatus`, `ControlErrorKind`, `TunnelState`, `Snapshot`) against:
-//! 1. A shared JSON fixture covering camelCase wire values, `requestId`, `sessionEpoch`,
-//!    error classification, and legacy responses omitting newer metadata/telemetry fields.
-//! 2. On macOS, a live Objective-C (`Foundation` / `NSJSONSerialization`) + C ABI probe
-//!    compiled against the public Apple headers (`platform/apple/DingoIPC.h`,
-//!    `platform/macos/DingoHost.h`, `platform/ios/App/DingoHostBridge.h`,
-//!    `platform/ios/Shared/DingoSharedKeychain.h`, and
-//!    `crates/dingo-tunnel-control/include/dingo_tunnel_control.h`).
+//! `fixtures/host_protocol_contract.json` is the single source of truth. This test
+//! checks the Rust DTOs (`HostAction`, `HostRequest`, `HostResponse`, `ControlPlaneStatus`,
+//! `ControlErrorKind`, `TunnelState`) against it on every platform; the Apple half is
+//! `platform/ios/Tests/DingoHostBridgeTests.m`, which feeds the same fixture to the real
+//! `DingoHostRequest` / `DingoHostCodec` via `platform/ios/Tests/verify-ios-host.sh`
+//! (the iOS CI job), so `cargo test` never needs `xcrun`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +23,8 @@ const FIXTURE_JSON: &str = include_str!("fixtures/host_protocol_contract.json");
 struct ContractFixture {
     actions: Vec<String>,
     invalid_actions: Vec<String>,
+    invalid_action_payloads: Vec<Value>,
+    invalid_requests: Vec<InvalidRequestCase>,
     states: Vec<String>,
     error_kinds: Vec<ErrorKindCase>,
     requests: BTreeMap<String, Value>,
@@ -39,6 +38,13 @@ struct ErrorKindCase {
     c_code: u32,
     wire: String,
     sample_message: String,
+}
+
+/// An invalid request and the exact error snapshot the Apple bridge must answer with.
+#[derive(Debug, Deserialize)]
+struct InvalidRequestCase {
+    name: String,
+    response: Value,
 }
 
 fn load_fixture() -> ContractFixture {
@@ -78,13 +84,7 @@ fn host_action_wire_values_and_string_compatibility() {
             "expected invalid HostRequest action {bad:?} to be rejected"
         );
     }
-    for bad_payload in [
-        json!({}),
-        json!({ "action": null }),
-        json!({ "action": 1 }),
-        json!({ "action": true }),
-        json!({ "action": ["status"] }),
-    ] {
+    for bad_payload in &fixture.invalid_action_payloads {
         assert!(
             serde_json::from_value::<HostRequest>(bad_payload.clone()).is_err(),
             "expected malformed action payload {bad_payload} to be rejected"
@@ -320,505 +320,18 @@ fn host_response_and_control_status_contract_with_legacy_missing_fields() {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod apple_cross_layer {
-    use std::fs;
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
-
-    use super::*;
-
-    struct TempDirGuard(PathBuf);
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn repo_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("resolve repository root from CARGO_MANIFEST_DIR")
-            .to_path_buf()
-    }
-
-    #[test]
-    fn apple_public_headers_and_foundation_json_round_trip() {
-        let root = repo_root();
-        let fixture = load_fixture();
-
-        let tmp = TempDirGuard(
-            std::env::temp_dir().join(format!("dingo-host-contract-{}", uuid::Uuid::new_v4())),
-        );
-        fs::create_dir_all(&tmp.0).expect("create isolated temp dir");
-
-        // Separate translation units verify C ABI compatibility of both macOS (`DingoHost.h`)
-        // and iOS (`DingoHostBridge.h` + `DingoSharedKeychain.h`) public headers without
-        // importing any private/internal iOS implementation files.
-        let macos_abi_m = tmp.0.join("macos_abi_check.m");
-        fs::write(
-            &macos_abi_m,
-            r#"#import "DingoHost.h"
-
-typedef char *(*DingoHostRequestFn)(const char *);
-DingoHostRequestFn dingo_contract_macos_abi_ref(void);
-DingoHostRequestFn dingo_contract_macos_abi_ref(void) {
-    return (DingoHostRequestFn)0;
-}
-char *dingo_contract_verify_macos_decl(const char *json);
-char *dingo_contract_verify_macos_decl(const char *json) {
-    DingoHostRequestFn fn = &dingo_host_request;
-    (void)fn;
-    (void)json;
-    return (char *)0;
-}
-"#,
-        )
-        .expect("write macos_abi_check.m");
-
-        let ios_abi_m = tmp.0.join("ios_abi_check.m");
-        fs::write(
-            &ios_abi_m,
-            r#"#import "DingoHostBridge.h"
-#import "DingoSharedKeychain.h"
-
-typedef char *(*DingoHostRequestFn)(const char *);
-typedef void (*DingoHostFreeFn)(char *);
-void dingo_contract_verify_ios_decl(void);
-void dingo_contract_verify_ios_decl(void) {
-    DingoHostRequestFn req_fn = &dingo_host_request;
-    DingoHostFreeFn free_fn = &dingo_host_free;
-    (void)req_fn;
-    (void)free_fn;
-}
-"#,
-        )
-        .expect("write ios_abi_check.m");
-
-        // Compile-check both public C ABI headers with -Wall -Wextra -Werror (no linking).
-        for (src, obj, includes) in [
-            (
-                &macos_abi_m,
-                tmp.0.join("macos_abi_check.o"),
-                vec![root.join("platform/macos"), root.join("platform/apple")],
-            ),
-            (
-                &ios_abi_m,
-                tmp.0.join("ios_abi_check.o"),
-                vec![
-                    root.join("platform/ios/App"),
-                    root.join("platform/ios/Shared"),
-                    root.join("platform/apple"),
-                ],
-            ),
-        ] {
-            let mut cmd = Command::new("xcrun");
-            cmd.args([
-                "--sdk",
-                "macosx",
-                "clang",
-                "-fobjc-arc",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-c",
-            ]);
-            for inc in &includes {
-                cmd.arg("-I").arg(inc);
-            }
-            cmd.arg(src).arg("-o").arg(&obj);
-            let out = cmd.output().expect("run clang ABI header compile check");
-            assert!(
-                out.status.success(),
-                "Apple public header ABI check failed for {}:\n{}",
-                src.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        // Main Foundation JSON round-trip probe:
-        // - Imports ONLY public Apple IPC constants (`platform/apple/DingoIPC.h`) and the
-        //   public tunnel control C ABI header (`crates/dingo-tunnel-control/include/dingo_tunnel_control.h`).
-        // - Decodes REAL Rust-serialized `HostRequest` JSON from stdin via `NSJSONSerialization`
-        //   using `DingoIPCField*` keys and verifies actions + optional `requestId`/`sessionEpoch`.
-        // - Encodes REAL Apple response `NSDictionary` payloads (legacy & modern correlated,
-        //   all `DingoState*`, and every `DingoTunnelErrorKind`) to stdout via `NSJSONSerialization`.
-        let probe_m = tmp.0.join("apple_contract_probe.m");
-        fs::write(
-            &probe_m,
-            r#"#import <Foundation/Foundation.h>
-#import <CoreFoundation/CoreFoundation.h>
-#import <stddef.h>
-#import <stdio.h>
-
-#import "DingoIPC.h"
-#import "dingo_tunnel_control.h"
-
-static BOOL IsJSONBool(id obj) {
-    return [obj isKindOfClass:[NSNumber class]] &&
-           CFGetTypeID((__bridge CFTypeRef)obj) == CFBooleanGetTypeID();
-}
-
-static BOOL IsNonBoolNumber(id obj) {
-    return [obj isKindOfClass:[NSNumber class]] && !IsJSONBool(obj);
-}
-
-static NSString *WireForTunnelErrorKind(DingoTunnelErrorKind kind) {
-    switch (kind) {
-        case DINGO_TUNNEL_ERROR_NONE: return nil;
-        case DINGO_TUNNEL_ERROR_INVALID_REQUEST: return @"invalidRequest";
-        case DINGO_TUNNEL_ERROR_UNCONFIGURED: return @"unconfigured";
-        case DINGO_TUNNEL_ERROR_UNAUTHORIZED: return @"unauthorized";
-        case DINGO_TUNNEL_ERROR_REVOKED: return @"revoked";
-        case DINGO_TUNNEL_ERROR_EXPIRED: return @"expired";
-        case DINGO_TUNNEL_ERROR_STALE_SESSION: return @"staleSession";
-        case DINGO_TUNNEL_ERROR_CANCELLED: return @"cancelled";
-        case DINGO_TUNNEL_ERROR_NETWORK: return @"network";
-        case DINGO_TUNNEL_ERROR_SERVER: return @"server";
-        case DINGO_TUNNEL_ERROR_ENGINE: return @"engine";
-        case DINGO_TUNNEL_ERROR_INTERNAL: return @"internal";
-    }
-    return nil;
-}
-
-int main(void) {
-    @autoreleasepool {
-        // Compile-time check that public C ABI stats struct exposes `session_epoch`.
-        DingoTunnelEngineStats sampleStats;
-        sampleStats.session_epoch = 42;
-        if (sampleStats.session_epoch != 42) {
-            fprintf(stderr, "session_epoch check failed\n");
-            return 2;
-        }
-
-        NSData *stdinData = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
-        NSError *err = nil;
-        id parsed = [NSJSONSerialization JSONObjectWithData:stdinData options:0 error:&err];
-        if (![parsed isKindOfClass:[NSArray class]] || err) {
-            fprintf(stderr, "failed to parse Rust request array: %s\n",
-                    err.localizedDescription.UTF8String ?: "not an array");
-            return 3;
-        }
-
-        NSArray *requests = (NSArray *)parsed;
-        NSMutableArray *seenActions = [NSMutableArray array];
-        NSSet *allowedActions = [NSSet setWithArray:@[@"status", @"connect", @"disconnect", @"reload"]];
-
-        for (id item in requests) {
-            if (![item isKindOfClass:[NSDictionary class]]) {
-                fprintf(stderr, "request element is not a JSON object\n");
-                return 4;
-            }
-            NSDictionary *req = (NSDictionary *)item;
-            id actionObj = req[DingoIPCFieldAction];
-            if (![actionObj isKindOfClass:[NSString class]] || ![allowedActions containsObject:actionObj]) {
-                fprintf(stderr, "unexpected or missing action via DingoIPCFieldAction\n");
-                return 5;
-            }
-            NSString *action = (NSString *)actionObj;
-            [seenActions addObject:action];
-
-            id reqId = req[@"requestId"];
-            if (reqId && !IsNonBoolNumber(reqId)) {
-                fprintf(stderr, "invalid requestId type\n");
-                return 6;
-            }
-            id epoch = req[@"sessionEpoch"];
-            if (epoch && !IsNonBoolNumber(epoch)) {
-                fprintf(stderr, "invalid sessionEpoch type\n");
-                return 7;
-            }
-            if ([action isEqualToString:@"connect"] || [action isEqualToString:@"reload"]) {
-                if (![req[DingoIPCFieldYAML] isKindOfClass:[NSString class]] ||
-                    [(NSString *)req[DingoIPCFieldYAML] length] == 0) {
-                    fprintf(stderr, "missing yaml for %s\n", action.UTF8String);
-                    return 8;
-                }
-                if (!IsNonBoolNumber(req[DingoIPCFieldRevision]) ||
-                    [req[DingoIPCFieldRevision] unsignedLongLongValue] == 0) {
-                    fprintf(stderr, "invalid revision for %s\n", action.UTF8String);
-                    return 9;
-                }
-            }
-            if (req[DingoIPCFieldDiagnostics] && !IsJSONBool(req[DingoIPCFieldDiagnostics])) {
-                fprintf(stderr, "invalid diagnostics bool\n");
-                return 10;
-            }
-            if (req[DingoIPCFieldExpiresAt] && !IsNonBoolNumber(req[DingoIPCFieldExpiresAt])) {
-                fprintf(stderr, "invalid expiresAt number\n");
-                return 11;
-            }
-        }
-
-        // Build legacy responses for every canonical DingoState* constant (omitting requestId,
-        // sessionEpoch, errorKind, and status telemetry fields).
-        NSArray *stateConstants = @[
-            DingoStateDisconnected,
-            DingoStateConnecting,
-            DingoStateConnected,
-            DingoStateDisconnecting,
-            DingoStateError,
-        ];
-        NSMutableArray *legacyStateResponses = [NSMutableArray array];
-        for (NSString *st in stateConstants) {
-            [legacyStateResponses addObject:@{
-                DingoIPCFieldState: st,
-                DingoIPCFieldUploaded: @12,
-                DingoIPCFieldDownloaded: @34,
-                DingoIPCFieldConnectedAt: [st isEqualToString:DingoStateConnected] ? @1700000000000LL : [NSNull null],
-                DingoIPCFieldError: [st isEqualToString:DingoStateError] ? @"Legacy Apple error" : [NSNull null],
-                DingoIPCFieldRevision: [st isEqualToString:DingoStateConnected] ? @3 : @0,
-            }];
-        }
-
-        // Build a modern correlated status response using DingoIPCField* keys + requestId/sessionEpoch.
-        NSDictionary *correlatedStatus = @{
-            @"requestId": @701ULL,
-            @"sessionEpoch": @19ULL,
-            DingoIPCFieldState: DingoStateConnected,
-            DingoIPCFieldUploaded: @5120ULL,
-            DingoIPCFieldDownloaded: @10240ULL,
-            DingoIPCFieldConnectedAt: @1700000999000LL,
-            DingoIPCFieldError: [NSNull null],
-            DingoIPCFieldRevision: @11ULL,
-            DingoIPCFieldConnections: @[
-                @{
-                    @"id": @"550e8400-e29b-41d4-a716-446655440000",
-                    @"startedAt": @1700000900000LL,
-                    @"endedAt": @1700000905000LL,
-                    @"domain": @"apple-contract.example.com",
-                    @"uploaded": @64ULL,
-                    @"downloaded": @128ULL,
-                    @"route": @[@"PROXY"],
-                    @"network": @"tcp",
-                    @"status": @"closed",
-                }
-            ],
-            DingoIPCFieldActiveTcp: @4ULL,
-            DingoIPCFieldFlows: @[
-                @{
-                    @"id": @"apple-flow-1",
-                    @"startedAt": @1700000900000LL,
-                    @"endedAt": @0LL,
-                    @"domain": @"apple-contract.example.com",
-                    @"rule": @"MATCH",
-                    @"policy": @"PROXY",
-                    @"outbound": @"edge-1",
-                    @"uploaded": @64ULL,
-                    @"downloaded": @128ULL,
-                    @"count": @1ULL,
-                    @"network": @"tcp",
-                    @"status": @"active",
-                }
-            ],
-            DingoIPCFieldPartial: @NO,
-        };
-
-        // Build correlated error responses for every non-zero DingoTunnelErrorKind C ABI enum value.
-        DingoTunnelErrorKind kinds[] = {
-            DINGO_TUNNEL_ERROR_INVALID_REQUEST,
-            DINGO_TUNNEL_ERROR_UNCONFIGURED,
-            DINGO_TUNNEL_ERROR_UNAUTHORIZED,
-            DINGO_TUNNEL_ERROR_REVOKED,
-            DINGO_TUNNEL_ERROR_EXPIRED,
-            DINGO_TUNNEL_ERROR_STALE_SESSION,
-            DINGO_TUNNEL_ERROR_CANCELLED,
-            DINGO_TUNNEL_ERROR_NETWORK,
-            DINGO_TUNNEL_ERROR_SERVER,
-            DINGO_TUNNEL_ERROR_ENGINE,
-            DINGO_TUNNEL_ERROR_INTERNAL,
-        };
-        NSMutableArray *errorResponses = [NSMutableArray array];
-        for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
-            DingoTunnelErrorKind kind = kinds[i];
-            NSString *wire = WireForTunnelErrorKind(kind);
-            if (!wire) {
-                fprintf(stderr, "missing wire mapping for DingoTunnelErrorKind %d\n", (int)kind);
-                return 12;
-            }
-            [errorResponses addObject:@{
-                @"cCode": @((uint32_t)kind),
-                @"response": @{
-                    @"requestId": @(800ULL + (uint64_t)kind),
-                    @"sessionEpoch": @23ULL,
-                    DingoIPCFieldState: DingoStateError,
-                    DingoIPCFieldUploaded: @0ULL,
-                    DingoIPCFieldDownloaded: @0ULL,
-                    DingoIPCFieldConnectedAt: [NSNull null],
-                    DingoIPCFieldError: [NSString stringWithFormat:@"Apple error (%@)", wire],
-                    @"errorKind": wire,
-                    DingoIPCFieldRevision: @0ULL,
-                },
-            }];
-        }
-
-        NSDictionary *output = @{
-            @"seenActions": seenActions,
-            @"legacyStateResponses": legacyStateResponses,
-            @"correlatedStatus": correlatedStatus,
-            @"errorResponses": errorResponses,
-        };
-        NSData *outData = [NSJSONSerialization dataWithJSONObject:output options:0 error:&err];
-        if (!outData || err) {
-            fprintf(stderr, "failed to serialize probe output\n");
-            return 13;
-        }
-        fwrite(outData.bytes, 1, outData.length, stdout);
-        return 0;
-    }
-}
-"#,
-        )
-        .expect("write apple_contract_probe.m");
-
-        let probe_bin = tmp.0.join("apple_contract_probe");
-        let compile = Command::new("xcrun")
-            .args([
-                "--sdk",
-                "macosx",
-                "clang",
-                "-fobjc-arc",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-framework",
-                "Foundation",
-                "-framework",
-                "CoreFoundation",
-            ])
-            .arg("-I")
-            .arg(root.join("platform/apple"))
-            .arg("-I")
-            .arg(root.join("crates/dingo-tunnel-control/include"))
-            .arg(&probe_m)
-            .arg("-o")
-            .arg(&probe_bin)
-            .output()
-            .expect("compile apple_contract_probe");
+#[test]
+fn apple_error_snapshots_for_invalid_requests_decode_as_host_responses() {
+    let fixture = load_fixture();
+    assert!(!fixture.invalid_requests.is_empty());
+    for case in &fixture.invalid_requests {
+        let response: HostResponse = serde_json::from_value(case.response.clone())
+            .unwrap_or_else(|e| panic!("decode {} response: {e}", case.name));
+        assert_eq!(response.state, TunnelState::Error, "{}", case.name);
         assert!(
-            compile.status.success(),
-            "failed to compile Apple contract probe:\n{}",
-            String::from_utf8_lossy(&compile.stderr)
+            response.error_kind.is_some(),
+            "{} must carry errorKind",
+            case.name
         );
-
-        // Serialize real Rust HostRequest DTOs (legacy + correlated) and send them to Apple Foundation.
-        let mut correlated_connect =
-            HostRequest::connect("mixed-port: 7890".to_owned(), 9, false, 4_102_444_800);
-        correlated_connect.request_id = Some(501);
-        correlated_connect.session_epoch = Some(19);
-
-        let mut correlated_status = HostRequest::status(false);
-        correlated_status.request_id = Some(502);
-        correlated_status.session_epoch = Some(19);
-
-        let rust_requests = vec![
-            HostRequest::status(false),
-            HostRequest::status_with_renewal(true, Some(7), Some(4_102_444_800)),
-            HostRequest::connect("mixed-port: 7890".to_owned(), 3, false, 4_102_444_800),
-            HostRequest::reload("mixed-port: 7891".to_owned(), 4, true, 4_102_444_800),
-            HostRequest::disconnect(),
-            correlated_connect,
-            correlated_status,
-        ];
-        let stdin_bytes = serde_json::to_vec(&rust_requests).expect("serialize Rust requests");
-
-        let mut child = Command::new(&probe_bin)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn apple_contract_probe");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&stdin_bytes)
-            .expect("write stdin to probe");
-        let output = child.wait_with_output().expect("wait for probe");
-        assert!(
-            output.status.success(),
-            "apple_contract_probe failed (status={}):\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let probe_out: Value =
-            serde_json::from_slice(&output.stdout).expect("parse probe JSON stdout");
-
-        // 1. Apple Foundation decoded every Rust-serialized action accurately via DingoIPCFieldAction.
-        let seen_actions: Vec<String> = probe_out["seenActions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_owned())
-            .collect();
-        let expected_actions: Vec<String> = rust_requests
-            .iter()
-            .map(|r| r.action.as_str().to_owned())
-            .collect();
-        assert_eq!(seen_actions, expected_actions);
-
-        // 2. Every legacy Apple DingoState* reply decodes cleanly into HostResponse with default
-        //    request_id=0, session_epoch=0, error_kind=None, empty telemetry.
-        let expected_states = [
-            TunnelState::Disconnected,
-            TunnelState::Connecting,
-            TunnelState::Connected,
-            TunnelState::Disconnecting,
-            TunnelState::Error,
-        ];
-        let legacy_replies = probe_out["legacyStateResponses"].as_array().unwrap();
-        assert_eq!(legacy_replies.len(), expected_states.len());
-        for (raw, expected_state) in legacy_replies.iter().zip(expected_states) {
-            let resp: HostResponse =
-                serde_json::from_value(raw.clone()).expect("decode Apple legacy HostResponse");
-            assert_eq!(resp.state, expected_state);
-            assert_eq!(resp.request_id, 0);
-            assert_eq!(resp.session_epoch, 0);
-            assert_eq!(resp.error_kind, None);
-            assert_eq!(resp.uploaded, 12);
-            assert_eq!(resp.downloaded, 34);
-            assert!(resp.connections.is_empty());
-            assert!(resp.flows.is_empty());
-            assert!(!resp.partial);
-        }
-
-        // 3. Correlated Apple status response decodes cleanly into HostResponse.
-        let status: HostResponse =
-            serde_json::from_value(probe_out["correlatedStatus"].clone())
-                .expect("decode Apple correlated status HostResponse");
-        assert_eq!(status.request_id, 701);
-        assert_eq!(status.session_epoch, 19);
-        assert_eq!(status.state, TunnelState::Connected);
-        assert_eq!(status.uploaded, 5120);
-        assert_eq!(status.downloaded, 10240);
-        assert_eq!(status.connected_at, Some(1_700_000_999_000));
-        assert_eq!(status.revision, 11);
-        assert_eq!(status.active_tcp, 4);
-        assert_eq!(status.connections.len(), 1);
-        assert_eq!(status.connections[0].domain, "apple-contract.example.com");
-        assert_eq!(status.flows.len(), 1);
-        assert_eq!(status.flows[0].id, "apple-flow-1");
-        assert!(!status.partial);
-
-        // 4. Every DingoTunnelErrorKind C ABI discriminant maps 1:1 with the shared fixture and
-        //    decodes cleanly into HostResponse.error_kind with requestId/sessionEpoch intact.
-        let error_replies = probe_out["errorResponses"].as_array().unwrap();
-        assert_eq!(error_replies.len(), fixture.error_kinds.len());
-        for (entry, expected_case) in error_replies.iter().zip(&fixture.error_kinds) {
-            let c_code = entry["cCode"].as_u64().unwrap() as u32;
-            assert_eq!(c_code, expected_case.c_code);
-            let resp: HostResponse = serde_json::from_value(entry["response"].clone())
-                .expect("decode Apple error HostResponse");
-            assert_eq!(resp.request_id, 800 + u64::from(c_code));
-            assert_eq!(resp.session_epoch, 23);
-            assert_eq!(resp.state, TunnelState::Error);
-            let expected_kind: ControlErrorKind =
-                serde_json::from_value(json!(expected_case.wire)).unwrap();
-            assert_eq!(resp.error_kind, Some(expected_kind));
-        }
     }
 }

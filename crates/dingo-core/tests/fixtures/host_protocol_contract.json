@@ -13,6 +13,115 @@
     "set_server",
     "sync"
   ],
+  "invalidActionPayloads": [
+    {},
+    { "action": null },
+    { "action": 1 },
+    { "action": true },
+    { "action": ["status"] }
+  ],
+  "invalidRequests": [
+    {
+      "name": "notJson",
+      "raw": "not json",
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": null, "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "notObject",
+      "raw": "[1]",
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Request must be a JSON object", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "unsupportedActionKeepsIds",
+      "request": { "action": "nope", "requestId": 19, "sessionEpoch": 4 },
+      "response": { "requestId": 19, "sessionEpoch": 4, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Unsupported host action: nope", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "zeroRequestId",
+      "request": { "action": "status", "requestId": 0, "sessionEpoch": 3 },
+      "response": { "requestId": 0, "sessionEpoch": 3, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'requestId' field", "errorKind": "invalidRequest", "revision": 0, "connections": [], "activeTcp": 0, "flows": [], "partial": false }
+    },
+    {
+      "name": "boolRequestId",
+      "request": { "action": "connect", "requestId": true },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'requestId' field", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "negativeRequestId",
+      "request": { "action": "connect", "requestId": -2 },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'requestId' field", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "fractionalRequestId",
+      "request": { "action": "connect", "requestId": 1.5 },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'requestId' field", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "negativeSessionEpoch",
+      "request": { "action": "status", "requestId": 5, "sessionEpoch": -1 },
+      "response": { "requestId": 5, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'sessionEpoch' field", "errorKind": "invalidRequest", "revision": 0, "connections": [], "activeTcp": 0, "flows": [], "partial": false }
+    },
+    {
+      "name": "boolSessionEpoch",
+      "request": { "action": "status", "requestId": 5, "sessionEpoch": false },
+      "response": { "requestId": 5, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'sessionEpoch' field", "errorKind": "invalidRequest", "revision": 0, "connections": [], "activeTcp": 0, "flows": [], "partial": false }
+    },
+    {
+      "name": "fractionalSessionEpoch",
+      "request": { "action": "status", "requestId": 5, "sessionEpoch": 2.5 },
+      "response": { "requestId": 5, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'sessionEpoch' field", "errorKind": "invalidRequest", "revision": 0, "connections": [], "activeTcp": 0, "flows": [], "partial": false }
+    },
+    {
+      "name": "statusBadDiagnostics",
+      "request": { "action": "status", "diagnostics": 1, "requestId": 43, "sessionEpoch": 8 },
+      "response": { "requestId": 43, "sessionEpoch": 8, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'diagnostics' for status", "errorKind": "invalidRequest", "revision": 0, "connections": [], "activeTcp": 0, "flows": [], "partial": false }
+    },
+    {
+      "name": "statusNegativeRevision",
+      "request": { "action": "status", "revision": -1 },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'revision' for status", "errorKind": "invalidRequest", "revision": 0, "connections": [], "activeTcp": 0, "flows": [], "partial": false }
+    },
+    {
+      "name": "statusZeroExpiresAt",
+      "request": { "action": "status", "expiresAt": 0 },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'expiresAt' for status", "errorKind": "invalidRequest", "revision": 0, "connections": [], "activeTcp": 0, "flows": [], "partial": false }
+    },
+    {
+      "name": "connectMissingYaml",
+      "request": { "action": "connect" },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Missing or empty 'yaml' for connect", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "reloadMissingRevision",
+      "request": { "action": "reload", "yaml": "a: 1" },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Missing or invalid positive 'revision' for reload", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "connectZeroRevision",
+      "request": { "action": "connect", "yaml": "a", "revision": 0 },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Missing or invalid positive 'revision' for connect", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "connectBoolRevision",
+      "request": { "action": "connect", "yaml": "a", "revision": true },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Missing or invalid positive 'revision' for connect", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "connectBadDiagnostics",
+      "request": { "action": "connect", "yaml": "a", "revision": 1, "diagnostics": "x" },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'diagnostics' for connect", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "connectNegativeExpiresAt",
+      "request": { "action": "connect", "yaml": "a", "revision": 1, "expiresAt": -5 },
+      "response": { "requestId": 0, "sessionEpoch": 0, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "Invalid 'expiresAt' for connect", "errorKind": "invalidRequest", "revision": 0 }
+    },
+    {
+      "name": "connectExpiredKeepsIds",
+      "request": { "action": "connect", "yaml": "a", "revision": 1, "expiresAt": 1, "requestId": 42, "sessionEpoch": 7 },
+      "response": { "requestId": 42, "sessionEpoch": 7, "state": "error", "uploaded": 0, "downloaded": 0, "connectedAt": null, "error": "VPN configuration has expired. Please sync to renew.", "errorKind": "expired", "revision": 0 }
+    }
+  ],
   "states": [
     "disconnected",
     "connecting",

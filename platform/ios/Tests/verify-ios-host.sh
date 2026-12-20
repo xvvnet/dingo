@@ -9,7 +9,9 @@ set -euo pipefail
 # 3. Verifies ObjC & Swift compilation with -Werror for both iphonesimulator and iphoneos
 # 4. Verifies scripts/build-ios.sh CLI/env validation guards without signing or devices
 # 5. Runs macOS-hosted checks for the Foundation-only host bridge pieces and the
-#    deep-link router (NetworkExtension paths still need a signed device)
+#    deep-link router (NetworkExtension paths still need a signed device). The host
+#    bridge test reads the same crates/dingo-core/tests/fixtures/host_protocol_contract.json
+#    as the Rust contract test, so Rust serialization and Apple parsing share vectors.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -123,6 +125,18 @@ for sdk_spec in "iphonesimulator:arm64-apple-ios17.0-simulator" "iphoneos:arm64-
         -c "$REPO_ROOT/platform/ios/Shared/DingoSharedKeychain.m" \
         -o "$TMP_DIR/DingoSharedKeychain.$SDK_NAME.o"
 
+    # Public Apple C ABI (enum values, struct layout, exported signatures), compile-time only.
+    /usr/bin/clang \
+        -isysroot "$SDK_PATH" \
+        -target "$TARGET_TRIPLE" \
+        -fobjc-arc -fblocks -Wall -Wextra -Werror \
+        -I "$REPO_ROOT/platform/ios/Shared" \
+        -I "$REPO_ROOT/platform/ios/App" \
+        -I "$REPO_ROOT/platform/apple" \
+        -I "$REPO_ROOT/crates/dingo-tunnel-control/include" \
+        -c "$REPO_ROOT/platform/ios/Tests/DingoHostABIChecks.m" \
+        -o "$TMP_DIR/DingoHostABIChecks.$SDK_NAME.o"
+
     # The host bridge is split across several Objective-C files; compile every one.
     HOST_OBJS=()
     for src in "$REPO_ROOT"/platform/ios/App/*.m; do
@@ -214,13 +228,14 @@ SWIFT
 env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
     xcrun --sdk macosx swift "$TMP_DIR/router.swift"
 
-echo "==> 6. Run Foundation/macOS host bridge checks (request validation, snapshot contract, epoch guard, IPC reply correlation, redacted trace)"
+echo "==> 6. Run Foundation/macOS host bridge checks (shared fixture request/response contract, snapshot contract, epoch guard, IPC reply correlation, redacted trace)"
 env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
     xcrun --sdk macosx clang \
     -fobjc-arc -fblocks -Wall -Wextra -Werror \
     -I "$REPO_ROOT/platform/ios/Shared" \
     -I "$REPO_ROOT/platform/ios/App" \
     -I "$REPO_ROOT/platform/apple" \
+    -I "$REPO_ROOT/crates/dingo-tunnel-control/include" \
     -framework Foundation \
     -framework NetworkExtension \
     -framework Security \
@@ -235,6 +250,6 @@ env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
     "$REPO_ROOT/platform/ios/App/DingoHostTunnelCoordinator.m" \
     "$REPO_ROOT/platform/ios/Tests/DingoHostBridgeTests.m" \
     -o "$TMP_DIR/DingoHostBridgeTests"
-"$TMP_DIR/DingoHostBridgeTests"
+"$TMP_DIR/DingoHostBridgeTests" "$REPO_ROOT/crates/dingo-core/tests/fixtures/host_protocol_contract.json"
 
 echo "ALL ISOLATED iOS HOST VERIFICATION CHECKS PASSED!"
