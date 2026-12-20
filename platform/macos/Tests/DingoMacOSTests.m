@@ -979,6 +979,7 @@ static void TestHostCABIValidationAndLifecycle(void) {
 }
 
 @interface MockProviderSession : NSObject
+@property (nonatomic, assign) NEVPNStatus status;
 @property (nonatomic, strong, nullable) NSDate *connectedDate;
 @property (nonatomic, strong, nullable) NSDictionary *replyPayload;
 @property (nonatomic, assign) BOOL failSend;
@@ -1016,6 +1017,11 @@ static void TestHostCABIValidationAndLifecycle(void) {
                                   revision:(int64_t)reqRevision
                                  expiresAt:(int64_t)expiresAt
                         includeConnections:(BOOL)includeConnections;
+- (NSString *)sendReloadToSession:(id)session
+                             yaml:(NSString *)yaml
+                         revision:(int64_t)revision
+                      diagnostics:(BOOL)diagnostics
+                        expiresAt:(int64_t)expiresAt;
 @end
 
 static void TestHostConnectedSessionForwardsFlowsAndPartial(void) {
@@ -1143,6 +1149,129 @@ static void TestHostConnectedSessionForwardsFlowsAndPartial(void) {
     CHECK([dErr[DingoIPCFieldPartial] boolValue] == YES, "signals partial=true on connected IPC failure");
 }
 
+static void TestSharedProviderIPCCommandsAndLegacyReplies(void) {
+    // 1. Shared builders match canonical wire contract vectors (macOS & iOS semantics).
+    NSDictionary *macStatusDefault = DingoIPCStatusCommand(NO, nil, 7, 0);
+    NSDictionary *expStatusDefault = @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIPCFieldDiagnostics: @NO,
+    };
+    CHECK([macStatusDefault isEqualToDictionary:expStatusDefault],
+          "status omits collect/revision/expiresAt when collect=nil and expiresAt=0");
+
+    NSDictionary *macStatusNoCollect = DingoIPCStatusCommand(YES, @NO, 7, 4102444800);
+    NSDictionary *expStatusNoCollect = @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIPCFieldDiagnostics: @YES,
+        DingoIPCFieldCollect: @NO,
+        DingoIPCFieldRevision: @7,
+        DingoIPCFieldExpiresAt: @4102444800,
+    };
+    CHECK([macStatusNoCollect isEqualToDictionary:expStatusNoCollect],
+          "status includes collect=false and revision+expiresAt when expiresAt>0");
+
+    NSDictionary *macStatusZeroRev = DingoIPCStatusCommand(YES, nil, 0, 4102444800);
+    NSDictionary *expStatusZeroRev = @{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIPCFieldDiagnostics: @YES,
+        DingoIPCFieldExpiresAt: @4102444800,
+    };
+    CHECK([macStatusZeroRev isEqualToDictionary:expStatusZeroRev],
+          "status omits revision when revision<=0");
+
+    NSDictionary *reloadWithExp = DingoIPCReloadCommand(@"proxies: []", 8, YES, 4102444800);
+    NSDictionary *expReloadWithExp = @{
+        DingoIPCCommandKey: DingoIPCCommandReload,
+        DingoIPCFieldYAML: @"proxies: []",
+        DingoIPCFieldRevision: @8,
+        DingoIPCFieldDiagnostics: @YES,
+        DingoIPCFieldExpiresAt: @4102444800,
+    };
+    CHECK([reloadWithExp isEqualToDictionary:expReloadWithExp],
+          "reload includes yaml/revision/diagnostics/expiresAt");
+
+    NSDictionary *reloadNoExp = DingoIPCReloadCommand(@"proxies: []", 8, NO, 0);
+    NSDictionary *expReloadNoExp = @{
+        DingoIPCCommandKey: DingoIPCCommandReload,
+        DingoIPCFieldYAML: @"proxies: []",
+        DingoIPCFieldRevision: @8,
+        DingoIPCFieldDiagnostics: @NO,
+    };
+    CHECK([reloadNoExp isEqualToDictionary:expReloadNoExp],
+          "reload omits expiresAt when expiresAt<=0");
+
+    // 2. DingoHostController sends shared wire format and stays compatible with legacy replies.
+    Class ctrlCls = NSClassFromString(@"DingoHostController");
+    CHECK(ctrlCls != Nil, "DingoHostController class linked");
+    id ctrl = [ctrlCls sharedController];
+
+    MockProviderSession *session = [[MockProviderSession alloc] init];
+    session.status = NEVPNStatusConnected;
+    session.connectedDate = [NSDate dateWithTimeIntervalSince1970:1700000000.0];
+    // Legacy status reply without state/connections/activeTcp/flows/partial.
+    session.replyPayload = @{
+        DingoIPCFieldUploaded: @123,
+        DingoIPCFieldDownloaded: @456,
+        DingoIPCFieldRevision: @7,
+    };
+
+    NSString *legacyStatusJSON = [ctrl snapshotFromConnectedSession:session
+                                                        diagnostics:NO
+                                                           revision:7
+                                                          expiresAt:0
+                                                 includeConnections:YES];
+    CHECK([session.lastSentMessage isEqualToDictionary:macStatusDefault],
+          "host status (includeConnections=YES) sends exact macOS default payload");
+    NSDictionary *legacyStatus = [NSJSONSerialization JSONObjectWithData:[legacyStatusJSON dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    CHECK([legacyStatus[DingoIPCFieldState] isEqualToString:DingoStateConnected] &&
+          [legacyStatus[DingoIPCFieldUploaded] longLongValue] == 123 &&
+          [legacyStatus[DingoIPCFieldDownloaded] longLongValue] == 456 &&
+          [legacyStatus[DingoIPCFieldConnectedAt] longLongValue] == 1700000000000 &&
+          [legacyStatus[DingoIPCFieldRevision] longLongValue] == 7 &&
+          [legacyStatus[DingoIPCFieldConnections] isEqualToArray:@[]] &&
+          [legacyStatus[DingoIPCFieldActiveTcp] longLongValue] == 0 &&
+          [legacyStatus[DingoIPCFieldFlows] isEqualToArray:@[]] &&
+          [legacyStatus[DingoIPCFieldPartial] boolValue] == NO &&
+          legacyStatus[DingoIPCFieldError] == [NSNull null],
+          "legacy status reply defaults missing fields cleanly");
+
+    (void)[ctrl snapshotFromConnectedSession:session
+                                 diagnostics:YES
+                                    revision:7
+                                   expiresAt:4102444800
+                          includeConnections:NO];
+    CHECK([session.lastSentMessage isEqualToDictionary:macStatusNoCollect],
+          "host status (includeConnections=NO) sends collect=false and renewal fields");
+
+    // Reload: success + legacy minimal failure reply fallback.
+    session.replyPayload = @{DingoIPCFieldOK: @YES, DingoIPCFieldRevision: @8};
+    NSString *reloadOKJSON = [ctrl sendReloadToSession:session
+                                                  yaml:@"proxies: []"
+                                              revision:8
+                                           diagnostics:YES
+                                             expiresAt:4102444800];
+    CHECK([session.lastSentMessage isEqualToDictionary:reloadWithExp],
+          "host reload sends exact macOS reload payload with expiresAt");
+    NSDictionary *reloadOK = [NSJSONSerialization JSONObjectWithData:[reloadOKJSON dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    CHECK([reloadOK[DingoIPCFieldState] isEqualToString:DingoStateConnected] &&
+          [reloadOK[DingoIPCFieldRevision] longLongValue] == 8 &&
+          reloadOK[DingoIPCFieldError] == [NSNull null],
+          "minimal ok=true reload reply succeeds with fallback connectedAt/state");
+
+    session.replyPayload = @{DingoIPCFieldOK: @NO};
+    NSString *reloadFailJSON = [ctrl sendReloadToSession:session
+                                                    yaml:@"proxies: []"
+                                                revision:8
+                                             diagnostics:NO
+                                               expiresAt:0];
+    CHECK([session.lastSentMessage isEqualToDictionary:reloadNoExp],
+          "host reload omits expiresAt when 0");
+    NSDictionary *reloadFail = [NSJSONSerialization JSONObjectWithData:[reloadFailJSON dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    CHECK([reloadFail[DingoIPCFieldState] isEqualToString:DingoStateConnected] &&
+          [reloadFail[DingoIPCFieldError] isEqualToString:@"Configuration reload failed"],
+          "minimal ok=false reload reply synthesizes default failure message");
+}
+
 int main(void) {
     @autoreleasepool {
         RUN_TEST(TestTunnelSettingsIPv4AndIPv6AndDNS);
@@ -1152,6 +1281,7 @@ int main(void) {
         RUN_TEST(TestEngineExpirySchedulingRenewalAndAutoStop);
         RUN_TEST(TestHostCABIValidationAndLifecycle);
         RUN_TEST(TestHostConnectedSessionForwardsFlowsAndPartial);
+        RUN_TEST(TestSharedProviderIPCCommandsAndLegacyReplies);
 
         printf("\nSummary: %d tests run, %d failures\n", gTestsRun, gTestsFailed);
         return gTestsFailed == 0 ? 0 : 1;

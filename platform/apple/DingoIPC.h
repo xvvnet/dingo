@@ -2,6 +2,7 @@
 #define DINGO_IPC_H
 
 #import <Foundation/Foundation.h>
+#import <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -76,6 +77,58 @@ static const NSInteger DingoTunnelMTU = 1400;
 // Error domains.
 static NSString *const DingoHostErrorDomain = @"net.xvv.dingo.host";
 static NSString *const DingoTunnelErrorDomain = @"net.xvv.dingo.tunnel";
+
+// MARK: Shared Provider App-Message Builders (Host -> Packet Tunnel Provider)
+//
+// Header-only on purpose: both macOS (`ext/dingo-native/build.rs`) and iOS
+// (`platform/ios/project.yml` & test harnesses) already track `DingoIPC.h`
+// directly without introducing extra translation units or exported symbols.
+
+/// Builds the shared `status` provider IPC request payload.
+/// - `diagnostics`: enables diagnostic connection sampling on macOS (iOS passes `NO`).
+/// - `collect`: optional boolean (`nil` omits `collect` to preserve macOS default-true
+///   behavior; `@NO` skips draining; `@YES` explicitly requests collection).
+/// - `revision` & `expiresAt`: renewal metadata; `expiresAt` is emitted only when `> 0`,
+///   and `revision` is emitted only alongside a positive `expiresAt` when `revision > 0`.
+static inline NSMutableDictionary<NSString *, id> *DingoIPCStatusCommand(
+    BOOL diagnostics,
+    NSNumber *_Nullable collect,
+    int64_t revision,
+    int64_t expiresAt) {
+    NSMutableDictionary<NSString *, id> *cmd = [@{
+        DingoIPCCommandKey: DingoIPCCommandStatus,
+        DingoIPCFieldDiagnostics: @(diagnostics),
+    } mutableCopy];
+    if (collect != nil) {
+        cmd[DingoIPCFieldCollect] = @([collect boolValue]);
+    }
+    if (expiresAt > 0) {
+        cmd[DingoIPCFieldExpiresAt] = @(expiresAt);
+        if (revision > 0) {
+            cmd[DingoIPCFieldRevision] = @(revision);
+        }
+    }
+    return cmd;
+}
+
+/// Builds the shared `reload` provider IPC request payload.
+/// - `expiresAt` is omitted when `<= 0`; `diagnostics` is `NO` on iOS.
+static inline NSMutableDictionary<NSString *, id> *DingoIPCReloadCommand(
+    NSString *yaml,
+    int64_t revision,
+    BOOL diagnostics,
+    int64_t expiresAt) {
+    NSMutableDictionary<NSString *, id> *cmd = [@{
+        DingoIPCCommandKey: DingoIPCCommandReload,
+        DingoIPCFieldYAML: yaml,
+        DingoIPCFieldRevision: @(revision),
+        DingoIPCFieldDiagnostics: @(diagnostics),
+    } mutableCopy];
+    if (expiresAt > 0) {
+        cmd[DingoIPCFieldExpiresAt] = @(expiresAt);
+    }
+    return cmd;
+}
 
 NS_ASSUME_NONNULL_END
 

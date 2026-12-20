@@ -2,6 +2,15 @@
 
 #import "DingoHostAsyncBox.h"
 
+static void DingoAttachIOSProviderContext(NSMutableDictionary<NSString *, id> *cmd,
+                                          uint64_t requestId,
+                                          uint64_t sessionEpoch) {
+    cmd[DingoIOSIPCFieldSessionEpoch] = @(sessionEpoch);
+    if (requestId > 0) {
+        cmd[DingoIOSIPCFieldRequestID] = @(requestId);
+    }
+}
+
 @implementation DingoHostProviderIPC
 
 + (NSDictionary *)statusCommandWithRevision:(int64_t)revision
@@ -9,21 +18,11 @@
                         includeStatusFields:(BOOL)includeStatusFields
                                   requestId:(uint64_t)requestId
                                sessionEpoch:(uint64_t)sessionEpoch {
-    NSMutableDictionary *cmd = [@{
-        DingoIPCCommandKey: DingoIPCCommandStatus,
-        DingoIPCFieldDiagnostics: @NO,
-        DingoIPCFieldCollect: @(includeStatusFields),
-        DingoIOSIPCFieldSessionEpoch: @(sessionEpoch),
-    } mutableCopy];
-    if (requestId > 0) {
-        cmd[DingoIOSIPCFieldRequestID] = @(requestId);
-    }
-    if (expiresAt > 0) {
-        cmd[DingoIPCFieldExpiresAt] = @(expiresAt);
-        if (revision > 0) {
-            cmd[DingoIPCFieldRevision] = @(revision);
-        }
-    }
+    NSMutableDictionary<NSString *, id> *cmd = DingoIPCStatusCommand(NO,
+                                                                     @(includeStatusFields),
+                                                                     revision,
+                                                                     expiresAt);
+    DingoAttachIOSProviderContext(cmd, requestId, sessionEpoch);
     return cmd;
 }
 
@@ -32,19 +31,11 @@
                               expiresAt:(int64_t)expiresAt
                               requestId:(uint64_t)requestId
                            sessionEpoch:(uint64_t)sessionEpoch {
-    NSMutableDictionary *cmd = [@{
-        DingoIPCCommandKey: DingoIPCCommandReload,
-        DingoIPCFieldYAML: yaml,
-        DingoIPCFieldRevision: @(revision),
-        DingoIPCFieldDiagnostics: @NO,
-        DingoIOSIPCFieldSessionEpoch: @(sessionEpoch),
-    } mutableCopy];
-    if (requestId > 0) {
-        cmd[DingoIOSIPCFieldRequestID] = @(requestId);
-    }
-    if (expiresAt > 0) {
-        cmd[DingoIPCFieldExpiresAt] = @(expiresAt);
-    }
+    NSMutableDictionary<NSString *, id> *cmd = DingoIPCReloadCommand(yaml,
+                                                                     revision,
+                                                                     NO,
+                                                                     expiresAt);
+    DingoAttachIOSProviderContext(cmd, requestId, sessionEpoch);
     return cmd;
 }
 

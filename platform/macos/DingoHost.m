@@ -991,19 +991,10 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                   revision:(int64_t)reqRevision
                                  expiresAt:(int64_t)expiresAt
                         includeConnections:(BOOL)includeConnections {
-    NSMutableDictionary *cmd = [@{
-        DingoIPCCommandKey: DingoIPCCommandStatus,
-        DingoIPCFieldDiagnostics: @(diagnostics),
-    } mutableCopy];
-    if (!includeConnections) {
-        cmd[DingoIPCFieldCollect] = @NO;
-    }
-    if (expiresAt > 0) {
-        cmd[DingoIPCFieldExpiresAt] = @(expiresAt);
-        if (reqRevision > 0) {
-            cmd[DingoIPCFieldRevision] = @(reqRevision);
-        }
-    }
+    NSDictionary *cmd = DingoIPCStatusCommand(diagnostics,
+                                              includeConnections ? nil : @NO,
+                                              reqRevision,
+                                              expiresAt);
 
     NSError *ipcErr = nil;
     NSDictionary *reply = [self sendProviderJSON:cmd
@@ -1474,15 +1465,7 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                          revision:(int64_t)revision
                       diagnostics:(BOOL)diagnostics
                         expiresAt:(int64_t)expiresAt {
-    NSMutableDictionary *cmd = [@{
-        DingoIPCCommandKey: DingoIPCCommandReload,
-        DingoIPCFieldYAML: yaml,
-        DingoIPCFieldRevision: @(revision),
-        DingoIPCFieldDiagnostics: @(diagnostics),
-    } mutableCopy];
-    if (expiresAt > 0) {
-        cmd[DingoIPCFieldExpiresAt] = @(expiresAt);
-    }
+    NSDictionary *cmd = DingoIPCReloadCommand(yaml, revision, diagnostics, expiresAt);
 
     NSError *ipcErr = nil;
     NSDictionary *reply = [self sendProviderJSON:cmd

@@ -281,10 +281,7 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
     NSString *yamlFail = @"# FAIL_START\nproxies:\n  - name: p2\n    type: direct\nrules:\n  - MATCH,p2\n";
 
     // 0. Status before start (nil engine) returns disconnected with empty flows/connections
-    NSDictionary *pre = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandStatus,
-        DingoIPCFieldDiagnostics: @NO,
-    });
+    NSDictionary *pre = SendAppMessageSync(provider, DingoIPCStatusCommand(NO, nil, 0, 0));
     CHECK([pre[DingoIPCFieldOK] boolValue] && [pre[DingoIPCFieldActiveTcp] longLongValue] == 0 &&
           [pre[DingoIPCFieldFlows] isEqualToArray:@[]] && [pre[DingoIPCFieldPartial] boolValue] == NO,
           "nil-engine status includes zeroed flow fields");
@@ -326,10 +323,7 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
              "{\"connections\":[{\"id\":\"u1\",\"startedAt\":10,\"endedAt\":20,\"domain\":\"dingo.test\",\"uploaded\":5,\"downloaded\":9,\"route\":[\"DIRECT\"],\"rule\":\"默认\",\"policy\":\"默认\",\"outbound\":\"直连\",\"network\":\"tcp\",\"status\":\"closed\",\"latencyMs\":7}]}");
     snprintf(gFlowsJSON, sizeof(gFlowsJSON),
              "{\"activeTcp\":2,\"flows\":[{\"id\":\"f1\",\"startedAt\":10,\"endedAt\":0,\"domain\":\"dingo.test\",\"rule\":\"默认\",\"policy\":\"默认\",\"outbound\":\"直连\",\"uploaded\":5,\"downloaded\":9,\"count\":1,\"network\":\"tcp\",\"status\":\"active\",\"latencyMs\":7}],\"partial\":false}");
-    NSDictionary *r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandStatus,
-        DingoIPCFieldDiagnostics: @NO,
-    });
+    NSDictionary *r = SendAppMessageSync(provider, DingoIPCStatusCommand(NO, nil, 0, 0));
     CHECK([r[DingoIPCFieldOK] boolValue] && gDiagEnabled == 0 && gDiagRecentCalls == 0,
           "diagnostics stayed OFF and unpolled");
     CHECK([(NSArray *)r[DingoIPCFieldConnections] count] == 0, "empty diagnostics connections when OFF");
@@ -341,11 +335,7 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
           [r[DingoIPCFieldPartial] boolValue] == NO && gFlowsRecentCalls == 1 && gStringFrees == 1,
           "status delivered extended local flows independently of diagnostics=NO");
 
-    r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandStatus,
-        DingoIPCFieldDiagnostics: @YES,
-        DingoIPCFieldCollect: @NO,
-    });
+    r = SendAppMessageSync(provider, DingoIPCStatusCommand(YES, @NO, 0, 0));
     CHECK([r[DingoIPCFieldOK] boolValue] && gDiagEnabled == 1, "status toggled diagnostics ON");
     CHECK([(NSArray *)r[DingoIPCFieldConnections] count] == 0 && gDiagRecentCalls == 0 &&
           [(NSArray *)r[DingoIPCFieldFlows] count] == 0 && gFlowsRecentCalls == 1,
@@ -353,10 +343,7 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
 
     snprintf(gFlowsJSON, sizeof(gFlowsJSON),
              "{\"activeTcp\":3,\"flows\":[{\"id\":\"f2\",\"startedAt\":15,\"endedAt\":25,\"domain\":\"dingo.test\",\"rule\":\"AI 服务\",\"policy\":\"PROXY\",\"outbound\":\"hk-01\",\"uploaded\":15,\"downloaded\":29,\"count\":1,\"network\":\"udp\",\"status\":\"blocked\",\"latencyMs\":null}],\"partial\":true}");
-    r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandStatus,
-        DingoIPCFieldDiagnostics: @YES,
-    });
+    r = SendAppMessageSync(provider, DingoIPCStatusCommand(YES, @YES, 0, 0));
     CHECK([r[DingoIPCFieldOK] boolValue] && gDiagEnabled == 1, "status stayed ON");
     NSArray *conns2 = r[DingoIPCFieldConnections];
     NSArray *flows2 = r[DingoIPCFieldFlows];
@@ -376,46 +363,26 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
 
     // 4. Reload enabling IPv6 when setTunnelNetworkSettings FAILS keeps tun ipv6=0 (no black-hole)
     provider.failNextNetworkSettings = YES;
-    r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandReload,
-        DingoIPCFieldYAML: yamlV2IPv6,
-        DingoIPCFieldRevision: @2,
-        DingoIPCFieldDiagnostics: @YES,
-    });
+    r = SendAppMessageSync(provider, DingoIPCReloadCommand(yamlV2IPv6, 2, YES, 0));
     CHECK([r[DingoIPCFieldOK] boolValue] && [r[DingoIPCFieldRestarted] boolValue], "changed YAML restarted");
     CHECK(gIpv6Flag == 0, "tun ipv6 stayed 0 when OS v6 route update failed");
     CHECK(gDiagEnabled == 1, "diagnostics stayed ON after reload");
 
     // 5. Next reload with IPv6 succeeds: OS routes applied BEFORE enabling tun ipv6=1
-    r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandReload,
-        DingoIPCFieldYAML: yamlV2IPv6,
-        DingoIPCFieldRevision: @3,
-        DingoIPCFieldDiagnostics: @YES,
-    });
+    r = SendAppMessageSync(provider, DingoIPCReloadCommand(yamlV2IPv6, 3, YES, 0));
     CHECK([r[DingoIPCFieldOK] boolValue], "second reload succeeded");
     CHECK(provider.ipv6FlagWhenSettingsApplied == 0, "tun ipv6 was still 0 while installing OS v6 routes");
     CHECK(gIpv6Flag == 1 && provider.lastAppliedSettings.IPv6Settings != nil,
           "tun ipv6 enabled only AFTER OS v6 routes succeeded");
 
     // 5b. Reload turning IPv6 OFF disables tun ipv6 BEFORE removing OS v6 routes
-    r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandReload,
-        DingoIPCFieldYAML: yamlV1,
-        DingoIPCFieldRevision: @4,
-        DingoIPCFieldDiagnostics: @YES,
-    });
+    r = SendAppMessageSync(provider, DingoIPCReloadCommand(yamlV1, 4, YES, 0));
     CHECK([r[DingoIPCFieldOK] boolValue] && [r[DingoIPCFieldRestarted] boolValue], "ipv6-off reload restarted");
     CHECK(provider.ipv6FlagWhenSettingsApplied == 0, "tun ipv6 disabled BEFORE removing OS v6 routes");
     CHECK(gIpv6Flag == 0 && provider.lastAppliedSettings.IPv6Settings == nil, "OS v6 routes removed");
 
     // 6. Reload with failing runtime start rolls back safely without cancelling tunnel
-    r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandReload,
-        DingoIPCFieldYAML: yamlFail,
-        DingoIPCFieldRevision: @5,
-        DingoIPCFieldDiagnostics: @NO,
-    });
+    r = SendAppMessageSync(provider, DingoIPCReloadCommand(yamlFail, 5, NO, 0));
     CHECK(![r[DingoIPCFieldOK] boolValue], "failing reload returned ok=false");
     CHECK([r[DingoIPCFieldState] isEqualToString:DingoStateConnected], "stayed connected after rollback");
     CHECK([r[DingoIPCFieldRevision] longLongValue] == 4, "revision remained 4 after rollback");
@@ -423,23 +390,13 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
     CHECK(gDiagEnabled == 1, "diagnostics state preserved across rollback");
 
     // 7. Status expiry renewal: mismatched revision ignored; matching past expiry cancels tunnel automatically
-    r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandStatus,
-        DingoIPCFieldDiagnostics: @YES,
-        DingoIPCFieldRevision: @999,
-        DingoIPCFieldExpiresAt: @1000,
-    });
+    r = SendAppMessageSync(provider, DingoIPCStatusCommand(YES, nil, 999, 1000));
     usleep(100000);
     CHECK(provider.cancelCount == 0 && gEngineRunning == 1, "mismatched revision expiry ignored");
 
     // Renew with matching revision=4 to expiresAt = now + 1 (fires automatically without further IPC)
     int64_t soonExp = (int64_t)time(NULL) + 1;
-    r = SendAppMessageSync(provider, @{
-        DingoIPCCommandKey: DingoIPCCommandStatus,
-        DingoIPCFieldDiagnostics: @YES,
-        DingoIPCFieldRevision: @4,
-        DingoIPCFieldExpiresAt: @(soonExp),
-    });
+    r = SendAppMessageSync(provider, DingoIPCStatusCommand(YES, nil, 4, soonExp));
     CHECK([r[DingoIPCFieldOK] boolValue], "status renewal ok");
 
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
