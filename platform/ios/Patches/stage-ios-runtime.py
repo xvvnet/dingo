@@ -9,9 +9,11 @@ that removes `NSUserDefaults.standardUserDefaults().dictionaryForKey("AppleICUDa
 while preserving `NSDateFormatter`, and emits a staged `Cargo.toml` + `Cargo.lock`
 that builds cleanly with `cargo build --release --locked`.
 
-NSH 0.10.0 reads a system preference outside the app's defaults domain. Retire
-this overlay when the locked runtime uses only public formatter APIs and the
-linked app and tunnel both pass verify-bundle.py without the patch.
+NSH 0.10.0 and 0.10.1 read a system preference outside the app's defaults
+domain. The upstream implementation is in crates/nsh-platform-apple/src/locale.rs
+at https://github.com/longbridge/nsh/commit/ec37beb46d8571a2024846fdf6a5d96b9d3b92de.
+Retire this overlay when the locked runtime uses only public formatter APIs
+and the linked app and tunnel both pass verify-bundle.py without the patch.
 """
 
 import argparse
