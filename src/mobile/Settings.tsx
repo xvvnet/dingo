@@ -11,11 +11,11 @@ import { languageName, languagePreference } from "../language";
 import { productInfo } from "../discovery";
 import { displayUrl, fingerprint } from "../setupLink";
 import { openNotice } from "./Consent";
-import { Banner, Page, PrimaryButton, Row, Section } from "./parts";
+import { Avatar, Banner, Caption, Page, PrimaryButton, Row, Section } from "./parts";
 import { confirmTrust, resolveService, useService, verdict } from "./service";
 import { ServiceFields, serviceForm } from "./ServiceFields";
 import { stacks, tab } from "./state";
-import { palette, RADIUS, SPACE } from "./theme";
+import { SPACE, TYPE } from "./theme";
 
 /** The product's version and build, read once; `null` while unknown or where native cannot say. */
 const product = signal<{ version: string; build: string } | null>(null);
@@ -80,10 +80,8 @@ export function SettingsHome() {
           class="flex-row items-center min-h-[64px]"
           style={{ gap: SPACE.control, paddingLeft: SPACE.card, paddingRight: SPACE.card }}
         >
-          <View class="w-10 h-10 items-center justify-center bg-[#FF5A36]" style={{ borderRadius: RADIUS.pill }}>
-            <Text class="text-[17px] font-semibold text-white">{initial()}</Text>
-          </View>
-          <Text class="flex-1 min-w-0 text-[17px] line-clamp-1" style={{ color: palette().ink }}>
+          <Avatar initial={initial()} />
+          <Text class={`flex-1 min-w-0 ${TYPE.headline} line-clamp-1 text-foreground`}>
             {snapshot().account ?? t("mobile.settings.signedOut")}
           </Text>
         </View>
@@ -127,10 +125,10 @@ export function SettingsHome() {
           onPress={() => void openNotice().then((opened) => noticeFailed.set(!opened))}
         />
         <If when={noticeFailed()}>
-          <View selectable style={{ paddingLeft: SPACE.card, paddingRight: SPACE.card, paddingBottom: SPACE.control }}>
-            <Text testID="settings-privacy-url" class="text-[12px] leading-4" style={{ color: palette().muted }}>
+          <View style={{ paddingBottom: SPACE.control }}>
+            <Caption size="footnote" selectable testID="settings-privacy-url">
               {t("mobile.privacy.url")}
-            </Text>
+            </Caption>
           </View>
         </If>
         <Row first={false} label={t("mobile.settings.version")} value={version()} testID="settings-version" />
@@ -177,9 +175,7 @@ export function ServicePage() {
         <Row first label={displayUrl(snapshot().serverUrl) || "—"} value={fingerprint(snapshot().serverKey)} mono testID="service-current" />
       </Section>
       <View style={{ gap: SPACE.compact }}>
-        <Text class="text-[13px] leading-[18px]" style={{ color: palette().muted, paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
-          {t("mobile.service.help")}
-        </Text>
+        <Caption size="help">{t("mobile.service.help")}</Caption>
         <ServiceFields form={form} disabled={working()} testPrefix="service" />
       </View>
       <If when={form.problem()?.() ?? snapshot().error}>{(m) => <Banner testID="service-error" message={m()} />}</If>

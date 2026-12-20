@@ -9,8 +9,8 @@ import { fontScale, Text, View, windowSize } from "nsh";
 import { Radio, RadioGroup } from "nsh/base";
 import { t } from "nsh/i18n";
 import { LANGUAGE_PREFERENCES, languageName, languagePreference, setLanguagePreference, type LanguagePreference } from "../language";
-import { Page } from "./parts";
-import { palette, RADIUS, SPACE } from "./theme";
+import { Card, Page, topLine } from "./parts";
+import { palette, RADIUS, SPACE, TYPE } from "./theme";
 
 const name = languageName;
 
@@ -23,7 +23,7 @@ function Dot(props: { on: boolean }) {
       style={{ borderRadius: RADIUS.pill, borderWidth: 1.5, borderColor: props.on ? palette().accent : palette().faint, backgroundColor: props.on ? palette().accent : "transparent" }}
     >
       <If when={props.on}>
-        <Text class="text-[13px] font-bold text-white" style={{ lineHeight: 16 }}>
+        <Text class={`${TYPE.caption} font-bold text-primary-foreground`} style={{ lineHeight: 16 }}>
           ✓
         </Text>
       </If>
@@ -63,11 +63,11 @@ export function LanguageChoice(props: { inCard?: boolean }) {
                 borderRadius: RADIUS.control,
                 borderWidth: 1.5,
                 borderColor: on() ? palette().accent : "transparent",
-                backgroundColor: on() ? "rgba(255,90,54,0.10)" : palette().fill,
+                backgroundColor: on() ? palette().accentSoft : palette().fill,
               }}
             >
               <Dot on={on()} />
-              <Text class={`text-[15px] line-clamp-1 ${on() ? "font-semibold" : ""}`} style={{ color: palette().ink }}>
+              <Text class={`${TYPE.value} line-clamp-1 text-foreground ${on() ? "font-semibold" : ""}`}>
                 {name(id())}
               </Text>
             </Radio>
@@ -81,11 +81,8 @@ export function LanguageChoice(props: { inCard?: boolean }) {
               style={{ gap: SPACE.control, paddingLeft: SPACE.card }}
             >
               <Dot on={on()} />
-              <View
-                class="flex-1 min-w-0 min-h-[48px] justify-center"
-                style={{ paddingRight: SPACE.card, borderTopWidth: id() === LANGUAGE_PREFERENCES[0] ? 0 : 0.5, borderColor: palette().line }}
-              >
-                <Text class={`text-[16px] ${on() ? "font-semibold" : ""}`} style={{ color: palette().ink }}>
+              <View class="flex-1 min-w-0 min-h-[48px] justify-center border-border" style={{ paddingRight: SPACE.card, ...topLine(id() !== LANGUAGE_PREFERENCES[0]) }}>
+                <Text class={`${TYPE.body} text-foreground ${on() ? "font-semibold" : ""}`}>
                   {name(id())}
                 </Text>
               </View>
@@ -98,7 +95,7 @@ export function LanguageChoice(props: { inCard?: boolean }) {
 
   return (
     <View class="w-full">
-      <If when={props.inCard || cells()} else={<View class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>{group()}</View>}>
+      <If when={props.inCard || cells()} else={<Card>{group()}</Card>}>
         {group()}
       </If>
     </View>
@@ -112,7 +109,7 @@ export function LanguagePage() {
   };
   return (
     <Page testID="mobile-language">
-      <View class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
+      <Card>
         <RadioGroup testID="language-picker" axis="vertical" accessibilityLabel={t("lang.label")}>
           <Each of={LANGUAGE_PREFERENCES}>
             {(id) => {
@@ -126,15 +123,12 @@ export function LanguagePage() {
                   class="min-h-[48px] active:opacity-70"
                   style={{ paddingLeft: SPACE.card }}
                 >
-                  <View
-                    class="flex-row items-center min-h-[48px]"
-                    style={{ gap: SPACE.control, paddingRight: SPACE.card, borderTopWidth: id() === LANGUAGE_PREFERENCES[0] ? 0 : 0.5, borderColor: palette().line }}
-                  >
-                    <Text class="flex-1 min-w-0 text-[16px]" style={{ color: palette().ink }}>
+                  <View class="flex-row items-center min-h-[48px] border-border" style={{ gap: SPACE.control, paddingRight: SPACE.card, ...topLine(id() !== LANGUAGE_PREFERENCES[0]) }}>
+                    <Text class={`flex-1 min-w-0 ${TYPE.body} text-foreground`}>
                       {name(id())}
                     </Text>
                     <If when={on()}>
-                      <Text accessibilityElementsHidden class="text-[17px] font-semibold" style={{ color: palette().accent }}>
+                      <Text accessibilityElementsHidden class={`${TYPE.headline} font-semibold text-primary`}>
                         ✓
                       </Text>
                     </If>
@@ -144,7 +138,7 @@ export function LanguagePage() {
             }}
           </Each>
         </RadioGroup>
-      </View>
+      </Card>
     </Page>
   );
 }

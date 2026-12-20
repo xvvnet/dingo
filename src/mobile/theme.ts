@@ -1,8 +1,14 @@
 // The phone and tablet palette: the system's grouped surfaces in light and dark, carrying Dingo's ember.
 // The live card follows the appearance as every other card does: the desktop's dark glass in the dark, a light card
 // with the same ember waveform in the light (`live`, and the waveform's own light ink in `ui/Wave`).
+//
+// One table of roles (`LIGHT`, `DARK`) is the only place a color is written. NSH's own tokens (`bg-card`,
+// `text-foreground`, `text-muted-foreground`, `border-border`, `text-destructive`, `text-primary`, ...) are
+// published from it by `applyMobileTheme`, so the pages' classes and NSH's controls follow the same values; the
+// roles with no NSH token (the faint ink, the live card, a segmented control's thumb) are read from `palette()`.
 
-import { colorScheme, computed, horizontalSizeClass, windowSize } from "nsh";
+import { colorScheme, computed, horizontalSizeClass, setTheme, windowSize } from "nsh";
+import type { Theme } from "nsh";
 import { COLD, EMBER, GLASS } from "../ui/theme";
 
 export { COLD, EMBER, GLASS } from "../ui/theme";
@@ -20,6 +26,19 @@ const LIGHT = {
   good: "#248A3D",
   /** The live card: a light card, as the grouped cards below it. */
   live: "#FFFFFF",
+  /** The ember of the main button and the account's initial, the same in both appearances. */
+  brand: EMBER.deep,
+  /** What is written on the accent and the ember: white. */
+  onAccent: "#FFFFFF",
+  /** A chosen cell's wash, behind its accent edge. */
+  accentSoft: "rgba(255,90,54,0.10)",
+  /** A segmented control's track, its selected segment and that segment's edge and ink. */
+  track: "rgba(118,118,128,0.12)",
+  thumb: "#FFFFFF",
+  thumbEdge: "transparent",
+  thumbInk: "#000000",
+  /** The soft shadow under a notice. */
+  shadow: "#0000002e",
 } as const;
 
 const DARK = {
@@ -34,6 +53,15 @@ const DARK = {
   danger: "#FF6961",
   good: "#30D158",
   live: "#1E1B1F",
+  brand: EMBER.deep,
+  onAccent: "#FFFFFF",
+  accentSoft: "rgba(255,90,54,0.10)",
+  // A fill as dark as the card would not show which segment is selected: the track is stronger, the thumb lifted.
+  track: "rgba(118,118,128,0.30)",
+  thumb: "#636366",
+  thumbEdge: "rgba(255,255,255,0.16)",
+  thumbInk: "#FFFFFF",
+  shadow: "#0000002e",
 } as const;
 
 export type Palette = { readonly [K in keyof typeof LIGHT]: string };
@@ -43,6 +71,69 @@ export const palette = computed<Palette>(() => (colorScheme() === "dark" ? DARK 
 
 /** Whether the dark appearance is shown (reactive). */
 export const isDark = computed(() => colorScheme() === "dark");
+
+/** The roles NSH's tokens name, in one appearance's values (what `bg-card`, `text-muted-foreground`, ... read). */
+function tokens(p: Palette): Record<string, string> {
+  return {
+    background: p.page,
+    foreground: p.ink,
+    card: p.card,
+    "card-foreground": p.ink,
+    popover: p.card,
+    "popover-foreground": p.ink,
+    "muted-foreground": p.muted,
+    border: p.line,
+    primary: p.accent,
+    "primary-foreground": p.onAccent,
+    ring: p.brand,
+    destructive: p.danger,
+  };
+}
+
+/** The mobile theme: Dingo's ember over the system's grouped surfaces, as NSH reads a theme (`setTheme`). */
+export const mobileTheme: Theme = { cssVars: { light: tokens(LIGHT), dark: tokens(DARK) } };
+
+let applied = false;
+
+/**
+ * Makes the mobile theme the app's, once; called as the first mobile page mounts. It follows the desktop's
+ * `applyTheme` (a theme replaces the one before it), so it carries that one's ember, and it is applied before the
+ * first frame is drawn, so no page shows NSH's default colors first. A host that cannot set a theme keeps its own.
+ */
+export function applyMobileTheme(): void {
+  if (applied) return;
+  applied = true;
+  try {
+    setTheme(mobileTheme);
+  } catch (error) {
+    console.warn("Dingo mobile theme was not applied", error);
+  }
+}
+
+/**
+ * The type of the mobile pages, by role, as NSH classes. The sizes are the system's (13 for a caption, 17 for a
+ * headline), so a page names a role rather than a number. Colors come from the tokens beside them.
+ */
+export const TYPE = {
+  /** A section's title and a caption beside a figure. */
+  caption: "text-[13px]",
+  /** A footnote under a section. */
+  footnote: "text-[12px] leading-4",
+  /** A line of help above a form. */
+  help: "text-[13px] leading-[18px]",
+  /** A row's value, on its right. */
+  value: "text-[15px]",
+  /** A row's label. */
+  body: "text-[16px]",
+  /** A title, a chevron or a check, an initial. */
+  headline: "text-[17px]",
+  /** The message of a notice, and the action beside it. */
+  notice: "text-[14px] leading-5",
+  action: "text-[14px] font-medium",
+} as const;
+
+/** The hairline between two rows of a card, inset to where their text starts: a width, its color is `border-border`. */
+export const HAIRLINE = 0.5;
 
 /** What is written and drawn on the live card, in the appearance shown. */
 export interface LiveInk {

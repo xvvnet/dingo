@@ -11,7 +11,7 @@ import { Button } from "nsh/base";
 import { Haptics } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import { tab, type TabId } from "./state";
-import { palette, RADIUS, SPACE } from "./theme";
+import { applyMobileTheme, HAIRLINE, palette, RADIUS, SPACE, TYPE } from "./theme";
 
 /** The tab whose pane a page is in (`null`: not in a tab, the login page), so a hidden tab's notice waits. */
 export const PaneContext = context<TabId | null>(null);
@@ -95,6 +95,7 @@ export function clearNotices(): void {
 
 /** The notices, over everything at the top of the surface. Mounted once, at the app's root. */
 export function NoticeHost() {
+  applyMobileTheme();
   const insets = safeAreaInsets();
   // Each message is read out once when it first shows, and felt as an error; one closed and said again is new.
   let said = new Set<string>();
@@ -148,7 +149,7 @@ function NoticeCard(props: { notice: Notice }) {
       testID={props.notice.testID}
       role="alert"
       accessibilityLiveRegion="assertive"
-      class="w-full max-w-[520px] flex-row items-center"
+      class="w-full max-w-[520px] flex-row items-center bg-card border-border"
       style={{
         ...motion.style,
         gap: SPACE.control,
@@ -157,19 +158,17 @@ function NoticeCard(props: { notice: Notice }) {
         paddingRight: SPACE.compact,
         paddingTop: SPACE.compact,
         paddingBottom: SPACE.compact,
-        backgroundColor: palette().card,
         backdropFilter: "blur(20px)",
-        borderWidth: 0.5,
-        borderColor: palette().line,
-        boxShadow: [{ x: 0, y: 6, blur: 18, color: "#0000002e" }],
+        borderWidth: HAIRLINE,
+        boxShadow: [{ x: 0, y: 6, blur: 18, color: palette().shadow }],
       }}
       ios={{ backdropMaterial: "thick" }}
     >
-      <Text accessibilityElementsHidden class="text-[15px] font-bold" style={{ color: palette().danger }}>
+      <Text accessibilityElementsHidden class={`${TYPE.value} font-bold text-destructive`}>
         !
       </Text>
       <View selectable class="flex-1 min-w-0 py-1">
-        <Text class="text-[14px] leading-5" style={{ color: palette().ink }}>
+        <Text class={`${TYPE.notice} text-foreground`}>
           {props.notice.message}
         </Text>
       </View>
@@ -181,7 +180,7 @@ function NoticeCard(props: { notice: Notice }) {
         class="min-h-[44px] min-w-[44px] items-center justify-center active:opacity-60"
         style={{ paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}
       >
-        <Text class="text-[14px] font-medium" style={{ color: palette().accent }}>
+        <Text class={`${TYPE.action} text-primary`}>
           {label()}
         </Text>
       </Button>

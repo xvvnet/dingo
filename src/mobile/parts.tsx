@@ -1,12 +1,14 @@
 // Building blocks of the mobile pages: a scrolling page of grouped sections, rows, a segmented control
 // and an error banner (shown as a notice over the page), in the system's grouped style with the ember accent.
+// Colors are the theme's: NSH's tokens as classes (`bg-card`, `text-muted-foreground`, `border-border`, ...) where
+// it has one, `palette()` for the few roles it has not (`./theme`). Pages compose these and write neither.
 
 import { keyboardFrame, safeAreaInsets, Scroll, signal, Text, View } from "nsh";
-import type { JSX } from "nsh";
+import type { JSX, ViewStyle } from "nsh";
 import { Button, Tab, Tabs } from "nsh/base";
 import { useNotice, usePaneShown } from "./notices";
 import { tabBarInset } from "./state";
-import { isDark, MAX_COLUMN, palette, RADIUS, SPACE, TRACK_PADDING } from "./theme";
+import { applyMobileTheme, HAIRLINE, MAX_COLUMN, palette, RADIUS, SPACE, TRACK_PADDING, TYPE } from "./theme";
 
 /** The share of a balanced page's spare height that goes above it (0.5 would be the exact middle). */
 const BALANCE_ABOVE = 0.4;
@@ -33,6 +35,7 @@ export function Page(props: {
   /** Sit a fitting page a little above the middle of the room it has (the login page); off by default. */
   balanced?: boolean;
 }) {
+  applyMobileTheme();
   const insets = safeAreaInsets();
   const shown = usePaneShown();
   const viewport = signal(0);
@@ -54,8 +57,7 @@ export function Page(props: {
   return (
     <Scroll
       testID={props.testID}
-      class="flex-1"
-      style={{ backgroundColor: palette().page }}
+      class="flex-1 bg-background"
       keyboardDismissMode="interactive"
       keyboardShouldPersistTaps="handled"
       // Only the page in front answers a tap on the status bar: UIKit scrolls none when several could.
@@ -80,22 +82,64 @@ export function Page(props: {
   );
 }
 
+/**
+ * A card: the grouped surface of the system, its large corner clipping what is on it. `surface` is another fill
+ * than the card's own (the live card's); `style` is what the card adds, such as its padding.
+ */
+export function Card(props: { children: JSX.Element; testID?: string; surface?: () => string; style?: ViewStyle }) {
+  return (
+    <View
+      testID={props.testID}
+      class={`overflow-hidden ${props.surface ? "" : "bg-card"}`}
+      style={{ backgroundColor: props.surface?.(), borderRadius: RADIUS.card, ...props.style }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+/**
+ * A line of small text in the muted ink, inset to where a card's text starts: a section's title (`header`), the
+ * footnote under one, or a line of help (`size`). `selectable`: it can be copied.
+ */
+export function Caption(props: { children: JSX.Element; header?: boolean; size?: "caption" | "footnote" | "help"; testID?: string; selectable?: boolean }) {
+  const text = (
+    <Text
+      testID={props.testID}
+      role={props.header ? "header" : undefined}
+      class={`${TYPE[props.size ?? "caption"]} text-muted-foreground`}
+      style={{ paddingLeft: SPACE.card, paddingRight: SPACE.card }}
+    >
+      {props.children}
+    </Text>
+  );
+  return <If when={props.selectable} else={text}><View selectable>{text}</View></If>;
+}
+
+/** The round mark of an account: its initial on the ember. */
+export function Avatar(props: { initial: string }) {
+  return (
+    <View class="w-10 h-10 items-center justify-center" style={{ backgroundColor: palette().brand, borderRadius: RADIUS.pill }}>
+      <Text class={`${TYPE.headline} font-semibold text-primary-foreground`}>{props.initial}</Text>
+    </View>
+  );
+}
+
+/** The hairline above a row that follows another, in a card: the divider is the row's own top edge. */
+export function topLine(on: boolean): ViewStyle {
+  return { borderTopWidth: on ? HAIRLINE : 0 };
+}
+
 /** A titled group of rows on a card, with an optional footnote. */
 export function Section(props: { title?: string; footer?: string | null; children: JSX.Element; testID?: string }) {
   return (
     <View testID={props.testID} style={{ gap: SPACE.compact }}>
       <If when={props.title}>
-        <Text role="header" class="text-[13px]" style={{ color: palette().muted, paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
-          {props.title}
-        </Text>
+        <Caption header>{props.title}</Caption>
       </If>
-      <View testID={props.testID ? `${props.testID}-card` : undefined} class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
-        {props.children}
-      </View>
+      <Card testID={props.testID ? `${props.testID}-card` : undefined}>{props.children}</Card>
       <If when={props.footer}>
-        <Text class="text-[12px] leading-4" style={{ color: palette().muted, paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
-          {props.footer}
-        </Text>
+        <Caption size="footnote">{props.footer}</Caption>
       </If>
     </View>
   );
@@ -115,21 +159,20 @@ export function Row(props: {
   children?: JSX.Element;
   mono?: boolean;
 }) {
-  const color = () => (props.tone === "danger" ? palette().danger : props.tone === "accent" ? palette().accent : palette().ink);
+  const color = () => (props.tone === "danger" ? "text-destructive" : props.tone === "accent" ? "text-primary" : "text-foreground");
   const body = (
     <View
-      class={`flex-row items-center min-h-[44px] ${props.first === false ? "border-t" : ""}`}
+      class="flex-row items-center min-h-[44px] border-border"
       style={{
         gap: SPACE.control,
         marginLeft: SPACE.card,
         paddingRight: SPACE.card,
         paddingTop: SPACE.control,
         paddingBottom: SPACE.control,
-        borderColor: palette().line,
-        borderTopWidth: props.first === false ? 0.5 : 0,
+        ...topLine(props.first === false),
       }}
     >
-      <Text class={`text-[16px] ${props.tone && props.tone !== "plain" ? "" : "flex-1"} min-w-0`} style={{ color: color() }}>
+      <Text class={`${TYPE.body} ${color()} ${props.tone && props.tone !== "plain" ? "" : "flex-1"} min-w-0`}>
         {props.label}
       </Text>
       <If when={props.tone && props.tone !== "plain"}>
@@ -137,14 +180,14 @@ export function Row(props: {
       </If>
       <If when={props.value}>
         <View selectable class="shrink">
-          <Text class={`text-[15px] text-right line-clamp-2 ${props.mono ? "font-mono" : ""}`} style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+          <Text class={`${TYPE.value} text-right line-clamp-2 text-muted-foreground ${props.mono ? "font-mono" : ""}`} style={{ fontVariant: ["tabular-nums"] }}>
             {props.value}
           </Text>
         </View>
       </If>
       {props.children}
       <If when={props.chevron}>
-        <Text accessibilityElementsHidden class="text-[17px]" style={{ color: palette().faint }}>
+        <Text accessibilityElementsHidden class={TYPE.headline} style={{ color: palette().faint }}>
           ›
         </Text>
       </If>
@@ -177,23 +220,21 @@ export function Segmented<T extends string>(props: {
   value: T;
   onChange: (next: T) => void;
 }) {
-  const track = () => (isDark() ? "rgba(118,118,128,0.30)" : palette().fill);
-  const thumb = () => (isDark() ? "#636366" : "#FFFFFF");
   return (
     <Tabs
       testID={props.testID}
       accessibilityLabel={props.label}
       orientation="horizontal"
       class="flex-row"
-      style={{ backgroundColor: track(), padding: TRACK_PADDING, borderRadius: RADIUS.control }}
+      style={{ backgroundColor: palette().track, padding: TRACK_PADDING, borderRadius: RADIUS.control }}
       indicatorClass="shadow-sm"
       indicatorStyle={{
         top: TRACK_PADDING,
         bottom: TRACK_PADDING,
         borderRadius: RADIUS.thumb,
-        backgroundColor: thumb(),
-        borderWidth: isDark() ? 0.5 : 0,
-        borderColor: "rgba(255,255,255,0.16)",
+        backgroundColor: palette().thumb,
+        borderWidth: HAIRLINE,
+        borderColor: palette().thumbEdge,
       }}
     >
       <Each of={props.options}>
@@ -206,8 +247,8 @@ export function Segmented<T extends string>(props: {
             style={{ borderRadius: RADIUS.thumb, paddingLeft: SPACE.control, paddingRight: SPACE.control }}
           >
             <Text
-              class={`text-[13px] line-clamp-1 ${props.value === o().id ? "font-semibold" : ""}`}
-              style={{ color: props.value === o().id ? (isDark() ? "#FFFFFF" : "#000000") : palette().ink }}
+              class={`${TYPE.caption} line-clamp-1 ${props.value === o().id ? "font-semibold" : "text-foreground"}`}
+              style={props.value === o().id ? { color: palette().thumbInk } : undefined}
             >
               {o().label}
             </Text>
@@ -238,10 +279,10 @@ export function PrimaryButton(props: { testID: string; label: string; onPress: (
       busy={props.busy}
       disabled={props.disabled}
       onPress={props.onPress}
-      class="min-h-[50px] bg-[#FF5A36] items-center justify-center active:opacity-80 disabled:opacity-50"
-      style={{ borderRadius: RADIUS.pill, paddingLeft: SPACE.card, paddingRight: SPACE.card }}
+      class="min-h-[50px] items-center justify-center active:opacity-80 disabled:opacity-50"
+      style={{ backgroundColor: palette().brand, borderRadius: RADIUS.pill, paddingLeft: SPACE.card, paddingRight: SPACE.card }}
     >
-      <Text class="text-[17px] font-semibold text-white">{props.label}</Text>
+      <Text class={`${TYPE.headline} font-semibold text-primary-foreground`}>{props.label}</Text>
     </Button>
   );
 }
@@ -250,7 +291,7 @@ export function PrimaryButton(props: { testID: string; label: string; onPress: (
 export function TextButton(props: { testID: string; label: string; onPress: () => void; disabled?: boolean }) {
   return (
     <Button testID={props.testID} accessibilityLabel={props.label} disabled={props.disabled} onPress={props.onPress} hitSlop={SPACE.compact} class="min-h-[44px] items-center justify-center active:opacity-60 disabled:opacity-40" style={{ paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}>
-      <Text class="text-[16px]" style={{ color: palette().accent }}>
+      <Text class={`${TYPE.body} text-primary`}>
         {props.label}
       </Text>
     </Button>

@@ -11,8 +11,8 @@ import { ConnectSwitch, elapsed, elapsedText, StatusLight, tunnel, useClock } fr
 import { formatRate, rateParts, speakElapsed } from "../ui/format";
 import { DingoMark } from "../ui/glyphs";
 import { RANGES, Wave, type Range } from "../ui/Wave";
-import { Banner, Page, Row, Section, Segmented } from "./parts";
-import { isDark, liveInk, palette, RADIUS, SPACE } from "./theme";
+import { Banner, Card, Page, Row, Section, Segmented } from "./parts";
+import { isDark, liveInk, palette, SPACE, TYPE } from "./theme";
 
 /** The page column's widest; from `SPLIT_AT` of it (the column as laid out, not the window) the figures sit beside the live card. */
 const PAGE_MAX = 980;
@@ -89,24 +89,20 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
   const waveHeight = () => Math.round(Math.min(184, Math.max(128, props.width * 0.34)));
   const ink = liveInk;
   return (
-    <View
-      testID="live-card"
-      class="overflow-hidden"
-      style={{ backgroundColor: palette().live, borderRadius: RADIUS.card, paddingTop: SPACE.card, paddingBottom: SPACE.card }}
-    >
+    <Card testID="live-card" surface={() => palette().live} style={{ paddingTop: SPACE.card, paddingBottom: SPACE.card }}>
       <View class="flex-row items-center" style={{ ...INSET, gap: SPACE.control }}>
         <DingoMark size={34} />
         <View class="flex-1 min-w-0" accessibilityLiveRegion="polite">
           <View class="flex-row items-center" style={{ gap: SPACE.compact }}>
             <StatusLight size={8} />
-            <Text testID="status-title" role="header" class="text-[17px] font-semibold" style={{ color: tunnel.failed() ? ink().failed : ink().ink }}>
+            <Text testID="status-title" role="header" class={`${TYPE.headline} font-semibold`} style={{ color: tunnel.failed() ? ink().failed : ink().ink }}>
               {tunnel.label()}
             </Text>
           </View>
           <Text
             testID="status-detail"
             accessibilityLabel={elapsed(props.now) !== null ? t("overview.connectedFor", { time: speakElapsed(elapsed(props.now)!) }) : undefined}
-            class="text-[13px] font-mono mt-0.5 min-h-[17px]"
+            class={`${TYPE.caption} font-mono mt-0.5 min-h-[17px]`}
             style={{ color: ink().muted, fontVariant: ["tabular-nums"] }}
           >
             {sub()}
@@ -121,7 +117,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
         style={{ ...INSET, paddingTop: SPACE.card, gap: stacked() ? SPACE.compact : SPACE.control }}
       >
         <View class={stacked() ? "gap-0.5" : "flex-1 min-w-0 gap-0.5"}>
-          <Text class="text-[13px]" style={{ color: ink().muted }}>{`↓ ${t("mobile.overview.download")}`}</Text>
+          <Text class={TYPE.caption} style={{ color: ink().muted }}>{`↓ ${t("mobile.overview.download")}`}</Text>
           <View
             testID="rate-down"
             class="flex-row items-baseline gap-1.5"
@@ -136,7 +132,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
               {big().n}
             </Text>
             <If when={big().u}>
-              <Text class="text-[17px] font-medium" style={{ color: ink().unit }}>
+              <Text class={`${TYPE.headline} font-medium`} style={{ color: ink().unit }}>
                 {big().u}
               </Text>
             </If>
@@ -161,7 +157,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
           onChange={(next) => props.range.set(next)}
         />
       </View>
-    </View>
+    </Card>
   );
 }
 
@@ -169,10 +165,10 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
 function Cap(props: { testID: string; label: string; value: string; color: string; fixed: boolean }) {
   return (
     <View class="flex-row items-center" style={{ gap: SPACE.compact }} accessible accessibilityLabel={`${props.label} ${props.value}`}>
-      <Text class="text-[13px]" style={{ color: liveInk().muted }}>
+      <Text class={TYPE.caption} style={{ color: liveInk().muted }}>
         {props.label}
       </Text>
-      <Text testID={props.testID} class="text-[13px] font-semibold text-right" style={{ color: props.color, fontVariant: ["tabular-nums"], minWidth: props.fixed ? 78 : undefined }}>
+      <Text testID={props.testID} class={`${TYPE.caption} font-semibold text-right`} style={{ color: props.color, fontVariant: ["tabular-nums"], minWidth: props.fixed ? 78 : undefined }}>
         {props.value}
       </Text>
     </View>
