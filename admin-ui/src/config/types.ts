@@ -3,7 +3,7 @@
 
 export type Lang = "zh" | "en";
 
-export type NodeType = "anytls" | "hysteria2" | "socks5";
+export type NodeType = "anytls" | "hysteria2" | "socks5" | "ss" | "http" | "https";
 export type GroupType = "fallback" | "url-test" | "load-balance";
 export type Behavior = "domain" | "ipcidr" | "classical";
 export type SetType = "inline" | "http";
@@ -15,6 +15,7 @@ export type RuleType =
   | "IP-CIDR"
   | "IP-CIDR6"
   | "GEOIP"
+  | "IP-ASN"
   | "RULE-SET";
 
 export type IssueTab = "nodes" | "groups" | "sets" | "rules";
@@ -26,6 +27,7 @@ export interface WireNode {
   type: string;
   server: string;
   port: number;
+  cipher?: string;
   username?: string;
   password?: string;
   sni?: string;

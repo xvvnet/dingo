@@ -1,10 +1,10 @@
 import { Plus } from "lucide-solid";
 import { For, Show, type JSX } from "solid-js";
-import { NODE_TYPES, isTlsType } from "./constants";
+import { DEFAULT_PORT, NODE_TYPES, SS_CIPHERS, SS_KEY_BYTES, hasDialer, hasSkipCert, hasUdp, hasUsername, isTlsType } from "./constants";
 import { useEnv } from "./env";
 import { ItemCard, NameField } from "./ItemCard";
 import { optLabel, optPairs } from "./i18n";
-import { toInt, trim } from "./model";
+import { retypeNode, toInt, trim } from "./model";
 import type { EditNode } from "./types";
 import { Chip, Empty, Field, NumberField, RefSelect, SecretField, SelectField, TextField, Toggle, proxyChoices } from "./ui";
 
@@ -14,48 +14,56 @@ function NodeForm(props: { n: EditNode }): JSX.Element {
   const id = n.id;
   const choices = () =>
     proxyChoices(ed.draft, { nodes: t("tg.nodes"), groups: t("tg.groups"), builtin: t("tg.builtin") }, { except: trim(n.name) });
-
-  const changeType = (v: string): void => {
-    ed.editNode(id, (x) => {
-      x.type = v;
-      if (!isTlsType(v)) {
-        delete x.sni;
-        delete x.skipCertVerify;
-        if (x.port === 443) x.port = 1080;
-      } else {
-        delete x.username;
-        delete x.dialerProxy;
-        if (x.port === 1080) x.port = 443;
-        if (x.udp === undefined) x.udp = true;
-      }
-    });
+  const cipherOptions = (): Array<readonly [string, string]> => {
+    const list = SS_CIPHERS.map((c) => [c, c] as const);
+    return n.cipher ? list : [["", t("f.cipher.choose")] as const, ...list];
   };
+
+  const changeType = (v: string): void => ed.editNode(id, (x) => retypeNode(x, v));
+  const setPassword = (v: string): void => ed.editNode(id, (x) => void (x.password = v));
+  const setUsername = (v: string): void => ed.editNode(id, (x) => void (x.username = v));
 
   return (
     <div class="cfg-grid">
       <NameField id={id} list="nodes" kind="proxy" value={n.name} />
       <SelectField owner={id} field="type" label={t("f.type")} options={optPairs(t, NODE_TYPES, "nt")} value={n.type} onChange={changeType} />
       <TextField owner={id} field="server" label={t("f.server")} value={n.server} placeholder="example.com" mono onInput={(v) => ed.editNode(id, (x) => void (x.server = v))} />
-      <NumberField owner={id} field="port" label={t("f.port")} value={toInt(n.port)} min={1} max={65535} placeholder="443" onInput={(v) => ed.editNode(id, (x) => void (x.port = v))} />
-      <Show
-        when={n.type === "socks5"}
-        fallback={
-          <>
-            <SecretField owner={id} field="password" label={t("f.password")} value={n.password ?? ""} onInput={(v) => ed.editNode(id, (x) => void (x.password = v))} />
-            <TextField
-              owner={id}
-              field="sni"
-              label={t("f.sni")}
-              value={n.sni ?? ""}
-              placeholder={t("f.sniPh")}
-              mono
-              onInput={(v) => ed.editNode(id, (x) => void (x.sni = v))}
-            />
-          </>
-        }
-      >
-        <TextField owner={id} field="username" label={t("f.username.opt")} value={n.username ?? ""} mono onInput={(v) => ed.editNode(id, (x) => void (x.username = v))} />
-        <SecretField owner={id} field="password" label={t("f.password.opt")} value={n.password ?? ""} onInput={(v) => ed.editNode(id, (x) => void (x.password = v))} />
+      <NumberField owner={id} field="port" label={t("f.port")} value={toInt(n.port)} min={1} max={65535} placeholder={String(DEFAULT_PORT[n.type] ?? 443)} onInput={(v) => ed.editNode(id, (x) => void (x.port = v))} />
+      <Show when={n.type === "ss"}>
+        <SelectField
+          owner={id}
+          field="cipher"
+          label={t("f.cipher")}
+          options={cipherOptions()}
+          value={n.cipher ?? ""}
+          onChange={(v) => ed.editNode(id, (x) => void (x.cipher = v))}
+        />
+        <SecretField
+          owner={id}
+          field="password"
+          label={t("f.ss.password")}
+          hint={SS_KEY_BYTES[n.cipher ?? ""] !== undefined ? t("f.ss.hint") : undefined}
+          value={n.password ?? ""}
+          onInput={setPassword}
+        />
+      </Show>
+      <Show when={hasUsername(n.type)}>
+        <TextField owner={id} field="username" label={t("f.username.opt")} value={n.username ?? ""} mono onInput={setUsername} />
+        <SecretField owner={id} field="password" label={t("f.password.opt")} value={n.password ?? ""} onInput={setPassword} />
+      </Show>
+      <Show when={isTlsType(n.type)}>
+        <SecretField owner={id} field="password" label={t("f.password")} value={n.password ?? ""} onInput={setPassword} />
+        <TextField
+          owner={id}
+          field="sni"
+          label={t("f.sni")}
+          value={n.sni ?? ""}
+          placeholder={t("f.sniPh")}
+          mono
+          onInput={(v) => ed.editNode(id, (x) => void (x.sni = v))}
+        />
+      </Show>
+      <Show when={hasDialer(n.type)}>
         <Field label={t("f.dialer")}>
           <RefSelect
             owner={id}
@@ -67,25 +75,29 @@ function NodeForm(props: { n: EditNode }): JSX.Element {
           />
         </Field>
       </Show>
-      <div class="wide cfg-flags">
-        <Toggle owner={id} field="udp" label={t("f.udp")} checked={n.udp === true} onChange={(v) => ed.editNode(id, (x) => void (x.udp = v))} />
-        <Show when={isTlsType(n.type)}>
-          <Toggle
-            owner={id}
-            field="skipCertVerify"
-            label={t("f.skipCert")}
-            checked={n.skipCertVerify === true}
-            onChange={(v) => ed.editNode(id, (x) => void (x.skipCertVerify = v))}
-          />
-        </Show>
-      </div>
+      <Show when={hasUdp(n.type) || hasSkipCert(n.type)}>
+        <div class="wide cfg-flags">
+          <Show when={hasUdp(n.type)}>
+            <Toggle owner={id} field="udp" label={t("f.udp")} checked={n.udp === true} onChange={(v) => ed.editNode(id, (x) => void (x.udp = v))} />
+          </Show>
+          <Show when={hasSkipCert(n.type)}>
+            <Toggle
+              owner={id}
+              field="skipCertVerify"
+              label={t("f.skipCert")}
+              checked={n.skipCertVerify === true}
+              onChange={(v) => ed.editNode(id, (x) => void (x.skipCertVerify = v))}
+            />
+          </Show>
+        </div>
+      </Show>
     </div>
   );
 }
 
 function nodeSub(n: EditNode, via: (name: string) => string): string {
   let s = trim(n.server) ? trim(n.server) + (toInt(n.port) ? `:${toInt(n.port)}` : "") : "";
-  if (n.type === "socks5" && trim(n.dialerProxy)) s += (s ? "  ·  " : "") + via(trim(n.dialerProxy));
+  if (hasDialer(n.type) && trim(n.dialerProxy)) s += (s ? "  ·  " : "") + via(trim(n.dialerProxy));
   return s;
 }
 

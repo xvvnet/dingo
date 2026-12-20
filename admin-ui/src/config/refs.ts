@@ -1,3 +1,4 @@
+import { hasDialer } from "./constants";
 import { trim } from "./model";
 import type { EditConfig } from "./types";
 
@@ -17,7 +18,7 @@ export function proxyRefs(d: EditConfig, name: string): ProxyRefs {
     if (g.proxies.some((p) => trim(p) === name)) out.groups += 1;
   });
   d.nodes.forEach((n) => {
-    if (n.type === "socks5" && trim(n.dialerProxy) === name) out.nodes += 1;
+    if (hasDialer(n.type) && trim(n.dialerProxy) === name) out.nodes += 1;
   });
   d.rules.forEach((r) => {
     if (trim(r.target) === name) out.rules += 1;

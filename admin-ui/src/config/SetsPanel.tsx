@@ -12,7 +12,7 @@ import { Chip, Empty, Field, NumberField, SelectField, TextField } from "./ui";
 const urlHint = (format: string | undefined): string => (format === "mrs" ? "https://example.com/rules.mrs" : "https://example.com/rules.yaml");
 
 const payloadHint = (behavior: string): string =>
-  behavior === "domain" ? "+.example.com\nwww.example.org" : behavior === "ipcidr" ? "10.0.0.0/8\nfd00::/8" : "DOMAIN-SUFFIX,example.com\nIP-CIDR,10.0.0.0/8,no-resolve";
+  behavior === "domain" ? "+.example.com\nwww.example.org" : behavior === "ipcidr" ? "10.0.0.0/8\nfd00::/8" : "DOMAIN-SUFFIX,example.com\nIP-CIDR,10.0.0.0/8,no-resolve\nIP-ASN,13335,no-resolve";
 
 /* 内联内容:一行一条。文本框只在创建时取一次初值(之后以用户输入为准),
  * 输入时才整理成数组,所以输入过程中的空行、行尾空格不会被吞掉。 */

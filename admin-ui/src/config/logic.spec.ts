@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { dropDraft, readDraft, writeDraft } from "./draft";
-import { DRAFT_KEY } from "./constants";
+import { DRAFT_KEY, RULE_TYPES } from "./constants";
 import { buildTargets, cleanDevices, deployModel, deviceStatus, pollDelay } from "./deploy";
 import { makeTranslate } from "./i18n";
 import { editCopy, normalize, serialize } from "./model";
 import { clearProxyRefs, clearSetRefs, proxyRefs, refTotal, renameProxy, renameSet, setRefs } from "./refs";
 import type { EditConfig, WireConfig } from "./types";
 import { ROOT_ID } from "./types";
-import { isDomainPattern, isHttpUrl, isHostname, isIPv6, nameError, payloadLineError, validate } from "./validate";
+import { isAsn, isDomainPattern, isHttpUrl, isHostname, isIPv6, nameError, payloadLineError, validate } from "./validate";
 
 const en = makeTranslate(() => "en");
 const zh = makeTranslate(() => "zh");
@@ -51,6 +51,16 @@ describe("model", () => {
     expect(edit.groups[0]).toMatchObject({ type: "fallback", proxies: [], interval: 0 });
     expect(edit.fallback).toBe("DIRECT");
     expect(edit.ipv6).toBe(false);
+  });
+
+  it("offers standalone destination ASN rules and preserves no-resolve", () => {
+    expect(RULE_TYPES).toContain("IP-ASN");
+    const rule = { type: "IP-ASN", value: "13335", target: "DIRECT", noResolve: true };
+    const draft = normalize({ rules: [rule] });
+    expect(validate(draft, en).list).toEqual([]);
+    expect(serialize(draft).rules).toEqual([rule]);
+    const invalid = normalize({ rules: [{ ...rule, value: "AS13335" }] });
+    expect(validate(invalid, en).list.map((issue) => issue.field)).toEqual(["value"]);
   });
 
   it("only sends noResolve for rule types that support it", () => {
@@ -149,6 +159,35 @@ describe("validate", () => {
     expect(isDomainPattern("a..b")).toBe(false);
     expect(payloadLineError("classical", "DST-PORT,80-90/443", en)).toBe("");
     expect(payloadLineError("classical", "NETWORK,icmp", en)).not.toBe("");
+  });
+
+  it("validates IP-ASN classical entries: one line, decimal 1..4294967295, optional no-resolve", () => {
+    const ok = ["IP-ASN,13335", "IP-ASN,13335,no-resolve", "ip-asn, 1 , NO-RESOLVE", "IP-ASN,4294967295"];
+    for (const line of ok) expect(payloadLineError("classical", line, en), line).toBe("");
+    const bad = ["IP-ASN", "IP-ASN,", "IP-ASN,0", "IP-ASN,4294967296", "IP-ASN,AS13335", "IP-ASN,-1", "IP-ASN,+1", "IP-ASN,1.5", "IP-ASN,0x10", "IP-ASN,013335", "IP-ASN,1e3", "IP-ASN,１２３", "IP-ASN,13335,resolve", "IP-ASN,13335,no-resolve,x", "IP-ASN,1 2"];
+    for (const line of bad) expect(payloadLineError("classical", line, en), line).not.toBe("");
+    expect(payloadLineError("classical", "IP-ASN,4294967296", en)).toContain("4294967295");
+    expect(payloadLineError("classical", "IP-ASN,0", zh)).toContain("AS 号");
+    expect(payloadLineError("classical", "IP-ASN,x", en)).not.toBe(payloadLineError("classical", "IP-ASN,x", zh));
+    expect(isAsn("13335")).toBe(true);
+    expect(isAsn("04")).toBe(false);
+    /* 域名 / IP 段行为里它仍然不是合法内容 */
+    expect(payloadLineError("domain", "IP-ASN,13335", en)).not.toBe("");
+    expect(payloadLineError("ipcidr", "IP-ASN,13335", en)).not.toBe("");
+  });
+
+  it("accepts IP-ASN inside an inline classical rule set but rejects it in mrs/domain sets", () => {
+    const cfg = normalize({
+      ruleSets: [
+        { name: "asn", behavior: "classical", type: "inline", payload: ["IP-ASN,13335,no-resolve", "DOMAIN,a.com"] },
+        { name: "bad", behavior: "classical", type: "inline", payload: ["IP-ASN,0"] },
+        { name: "dom", behavior: "domain", type: "inline", payload: ["IP-ASN,13335"] },
+      ],
+    });
+    const v = validate(cfg, en);
+    expect(v.by.get(cfg.ruleSets[0]!.id)).toBeUndefined();
+    expect(v.by.get(cfg.ruleSets[1]!.id)?.[0]?.msg).toContain("Line 1");
+    expect(v.by.get(cfg.ruleSets[2]!.id)?.map((i) => i.field)).toEqual(["payload"]);
   });
 
   it("translates every message into the active language", () => {

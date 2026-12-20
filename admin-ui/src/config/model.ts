@@ -1,4 +1,14 @@
-import { NO_RESOLVE_TYPES, isTlsType } from "./constants";
+import {
+  DEFAULT_PORT,
+  NO_RESOLVE_TYPES,
+  SS_DEFAULT_CIPHER,
+  hasDialer,
+  hasSkipCert,
+  hasUdp,
+  hasUsername,
+  isTlsType,
+  secretFamily,
+} from "./constants";
 import type {
   EditConfig,
   EditGroup,
@@ -49,6 +59,7 @@ export function normalize(raw: unknown): EditConfig {
       server: str(n.server),
       port: toInt(n.port),
     };
+    if (n.cipher !== undefined && n.cipher !== null) out.cipher = str(n.cipher);
     if (n.password !== undefined && n.password !== null) out.password = str(n.password);
     if (n.username !== undefined && n.username !== null) out.username = str(n.username);
     if (n.sni !== undefined && n.sni !== null) out.sni = str(n.sni);
@@ -107,13 +118,13 @@ export interface ConfigLike {
 export function serialize(c: ConfigLike): WireConfig {
   const nodes = c.nodes.map((n): WireNode => {
     const o: WireNode = { name: trim(n.name), type: n.type, server: trim(n.server), port: toInt(n.port) };
-    const tls = isTlsType(n.type);
-    if (n.type === "socks5" && trim(n.username)) o.username = trim(n.username);
+    if (n.type === "ss" && trim(n.cipher)) o.cipher = trim(n.cipher);
+    if (hasUsername(n.type) && trim(n.username)) o.username = trim(n.username);
     if (str(n.password)) o.password = n.password;
-    if (tls && trim(n.sni)) o.sni = trim(n.sni);
-    if (typeof n.udp === "boolean") o.udp = n.udp;
-    if (n.type === "socks5" && trim(n.dialerProxy)) o.dialerProxy = trim(n.dialerProxy);
-    if (tls && typeof n.skipCertVerify === "boolean") o.skipCertVerify = n.skipCertVerify;
+    if (isTlsType(n.type) && trim(n.sni)) o.sni = trim(n.sni);
+    if (hasUdp(n.type) && typeof n.udp === "boolean") o.udp = n.udp;
+    if (hasDialer(n.type) && trim(n.dialerProxy)) o.dialerProxy = trim(n.dialerProxy);
+    if (hasSkipCert(n.type) && typeof n.skipCertVerify === "boolean") o.skipCertVerify = n.skipCertVerify;
     return o;
   });
   const groups = c.groups.map(
@@ -167,15 +178,31 @@ export const takenProxyNames = (c: Pick<EditConfig, "nodes" | "groups">): Set<st
   new Set([...c.nodes, ...c.groups].map((x) => trim(x.name)));
 export const takenSetNames = (c: Pick<EditConfig, "ruleSets">): Set<string> => new Set(c.ruleSets.map((x) => trim(x.name)));
 
+/* 把节点切换成另一种协议:丢弃新协议不认的字段,补上新协议需要的默认值,避免跨协议残留。
+ * 直接修改传入对象(可用于 store 的 produce 草稿)。端口仍是旧协议默认值时跟着换成新协议默认值。 */
+export function retypeNode(x: WireNode, type: string): void {
+  const old = x.type;
+  if (old === type) return;
+  if (secretFamily(old) !== secretFamily(type)) delete x.password;
+  const next = DEFAULT_PORT[type];
+  if (next !== undefined && x.port === DEFAULT_PORT[old]) x.port = next;
+  x.type = type;
+  if (type === "ss") x.cipher = SS_DEFAULT_CIPHER;
+  else delete x.cipher;
+  if (!hasUsername(type)) delete x.username;
+  if (!isTlsType(type)) delete x.sni;
+  if (!hasDialer(type)) delete x.dialerProxy;
+  if (!hasSkipCert(type)) delete x.skipCertVerify;
+  if (!hasUdp(type)) delete x.udp;
+  else if (x.udp === undefined) x.udp = type !== "socks5";
+  if ((isTlsType(type) || type === "ss") && x.password === undefined) x.password = "";
+}
+
 export function newNode(type: string, name: string): EditNode {
-  const tls = isTlsType(type);
-  const n: EditNode = { id: newId(), name, type, server: "", port: tls ? 443 : 1080 };
-  if (tls) {
-    n.password = "";
-    n.udp = true;
-  } else {
-    n.udp = false;
-  }
+  const n: EditNode = { id: newId(), name, type, server: "", port: DEFAULT_PORT[type] ?? 1080 };
+  if (isTlsType(type) || type === "ss") n.password = "";
+  if (type === "ss") n.cipher = SS_DEFAULT_CIPHER;
+  if (hasUdp(type)) n.udp = type !== "socks5";
   return n;
 }
 

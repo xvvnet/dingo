@@ -1,4 +1,4 @@
-import { LIMITS, MRS_BEHAVIORS, RESERVED, isTlsType } from "./constants";
+import { ASN_MAX, CLASSICAL_NO_RESOLVE, CLASSICAL_TYPES, LIMITS, MRS_BEHAVIORS, RESERVED, SS_CIPHERS, SS_KEY_BYTES, SS_MULTI_KEY, hasDialer, hasUsername, isHttpProxy, isTlsType } from "./constants";
 import { arr, str, toInt, trim } from "./model";
 import type { EditConfig, Issue, IssueTab, Validation } from "./types";
 import { ROOT_ID } from "./types";
@@ -122,6 +122,11 @@ const GEOIP_RE = /^([A-Za-z]{2}|lan|private)$/i;
 /* eslint-disable-next-line no-control-regex */
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
+/* AS 号:纯十进制数字(不带 AS 前缀、符号、前导零),1..4294967295 */
+export function isAsn(s: string): boolean {
+  return /^[1-9]\d{0,9}$/.test(s) && Number(s) <= ASN_MAX;
+}
+
 /* 返回错误文案(按 t 的语言),合法则返回 "" */
 export function ruleValueError(type: string, v: string, t: Translate): string {
   if (!v) return t("v.rule.required");
@@ -141,6 +146,8 @@ export function ruleValueError(type: string, v: string, t: Translate): string {
       return isCidr6(v) ? "" : t("v.cidr6");
     case "GEOIP":
       return GEOIP_RE.test(v) ? "" : t("v.geoip");
+    case "IP-ASN":
+      return isAsn(v) ? "" : t("v.asn");
     default:
       return "";
   }
@@ -166,13 +173,13 @@ export function payloadLineError(behavior: string, line: string, t: Translate): 
   const ty = (p[0] ?? "").toUpperCase();
   const val = p[1] ?? "";
   const flag = p[2];
-  if (!["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6", "GEOIP", "DST-PORT", "SRC-PORT", "NETWORK"].includes(ty)) {
+  if (!CLASSICAL_TYPES.includes(ty)) {
     return t("v.payload.type");
   }
   if (p.length < 2 || p.length > 3 || !p[0] || !val || (flag !== undefined && flag.toLowerCase() !== "no-resolve")) {
     return t("v.payload.format");
   }
-  if (flag !== undefined && !["IP-CIDR", "IP-CIDR6", "GEOIP"].includes(ty)) return t("v.payload.noResolve");
+  if (flag !== undefined && !CLASSICAL_NO_RESOLVE.includes(ty)) return t("v.payload.noResolve");
   switch (ty) {
     case "DST-PORT":
     case "SRC-PORT":
@@ -184,6 +191,31 @@ export function payloadLineError(behavior: string, line: string, t: Translate): 
     default:
       return ruleValueError(ty, val, t);
   }
+}
+
+const B64_STD = /^[A-Za-z0-9+/]+={0,2}$/;
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/* 标准 Base64(带 = 补位、末尾无多余比特)解码后的字节数;不合法返回 -1。不接受 URL 安全字母表与空白。 */
+export function base64Bytes(s: string): number {
+  if (!s || s.length % 4 !== 0 || !B64_STD.test(s)) return -1;
+  const pad = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+  if (pad) {
+    const last = B64_ALPHABET.indexOf(s.charAt(s.length - pad - 1));
+    if (last & (pad === 2 ? 0x0f : 0x03)) return -1;
+  }
+  return (s.length / 4) * 3 - pad;
+}
+
+/* Shadowsocks 密钥:SS2022 须是标准 Base64 且解码后长度固定(AES 允许冒号分隔的多段同长度密钥);旧加密方式不限格式 */
+export function ssKeyError(cipher: string, password: string, t: Translate): string {
+  const want = SS_KEY_BYTES[cipher];
+  if (want === undefined) return "";
+  const parts = SS_MULTI_KEY.has(cipher) ? password.split(":") : [password];
+  if (!SS_MULTI_KEY.has(cipher) && password.includes(":")) return t("v.ss.keySingle");
+  const bad = parts.findIndex((p) => base64Bytes(p) !== want);
+  if (bad < 0) return "";
+  return parts.length > 1 ? t("v.ss.keyPart", { i: bad + 1, n: want }) : t("v.ss.key", { n: want });
 }
 
 export function nameError(name: string, t: Translate): string {
@@ -238,17 +270,28 @@ export function validate(cfg: EditConfig, t: Translate): Validation {
     else if (!isHost(server)) bad("nodes", n.id, "server", t("v.server.bad"));
     const port = toInt(n.port);
     if (!(port >= 1 && port <= 65_535 && Math.floor(port) === port)) bad("nodes", n.id, "port", t("v.port"));
-    if (n.type === "socks5") {
+    if (n.type === "ss") {
+      const cipher = trim(n.cipher);
+      const pw = str(n.password);
+      if (!cipher) bad("nodes", n.id, "cipher", t("v.cipher.required"));
+      else if (!(SS_CIPHERS as readonly string[]).includes(cipher)) bad("nodes", n.id, "cipher", t("v.cipher.bad", { n: cipher }));
+      if (!pw) bad("nodes", n.id, "password", t("v.password.required"));
+      else {
+        const e = ssKeyError(cipher, pw, t);
+        if (e) bad("nodes", n.id, "password", e);
+      }
+    } else if (hasUsername(n.type)) {
       const u = trim(n.username);
       const p = str(n.password);
       if (!!u !== !!p) bad("nodes", n.id, u ? "password" : "username", t("v.socksAuth"));
+      if (isHttpProxy(n.type) && u.includes(":")) bad("nodes", n.id, "username", t("v.httpUserColon"));
       tooLong("nodes", n.id, "username", u);
     } else if (!str(n.password)) {
       bad("nodes", n.id, "password", t("v.password.required"));
     }
     tooLong("nodes", n.id, "password", str(n.password));
     if (isTlsType(n.type) && trim(n.sni) && !isHostname(trim(n.sni))) bad("nodes", n.id, "sni", t("v.sni"));
-    const d = n.type === "socks5" ? trim(n.dialerProxy) : "";
+    const d = hasDialer(n.type) ? trim(n.dialerProxy) : "";
     if (d) {
       if (d === name) bad("nodes", n.id, "dialerProxy", t("v.dialer.self"));
       else if (!hasProxy(d)) bad("nodes", n.id, "dialerProxy", t("v.dialer.missing", { n: d }));
@@ -278,7 +321,7 @@ export function validate(cfg: EditConfig, t: Translate): Validation {
   /* 循环引用:节点前置代理 / 组成员构成的有向图 */
   const adj = new Map<string, string[]>();
   cfg.nodes.forEach((n) => {
-    const d = n.type === "socks5" ? trim(n.dialerProxy) : "";
+    const d = hasDialer(n.type) ? trim(n.dialerProxy) : "";
     if (d && hasProxy(d)) adj.set(trim(n.name), [d]);
   });
   cfg.groups.forEach((g) => {
@@ -304,7 +347,7 @@ export function validate(cfg: EditConfig, t: Translate): Validation {
   for (const k of adj.keys()) if (!state.has(k)) dfs(k, []);
   cfg.nodes.forEach((n) => {
     const name = trim(n.name);
-    if (cyc.has(name) && trim(n.dialerProxy) !== name) bad("nodes", n.id, "dialerProxy", t("v.dialer.cycle"));
+    if (cyc.has(name) && hasDialer(n.type) && trim(n.dialerProxy) !== name) bad("nodes", n.id, "dialerProxy", t("v.dialer.cycle"));
   });
   cfg.groups.forEach((g) => {
     const name = trim(g.name);
