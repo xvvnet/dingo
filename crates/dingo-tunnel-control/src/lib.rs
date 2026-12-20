@@ -382,6 +382,12 @@ pub unsafe extern "C" fn dingo_tunnel_control_sync_now(
 }
 
 /// Perform an explicit synchronous sync with request correlation and session-epoch validation.
+///
+/// # Safety
+///
+/// `handle` must be a pointer returned by `dingo_tunnel_control_create` and must remain
+/// valid for the duration of this call. A null handle is accepted and produces an error
+/// response. The returned string must be released with `dingo_tunnel_control_free_string`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dingo_tunnel_control_sync_now_with_context(
     handle: *mut DingoTunnelControl,
@@ -423,6 +429,12 @@ pub unsafe extern "C" fn dingo_tunnel_control_sync_now_with_context(
 }
 
 /// Return the current shared control-plane status without causing a network sync.
+///
+/// # Safety
+///
+/// `handle` must be a pointer returned by `dingo_tunnel_control_create` and must remain
+/// valid for the duration of this call. A null handle is accepted and produces an error
+/// response. The returned string must be released with `dingo_tunnel_control_free_string`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dingo_tunnel_control_status(
     handle: *mut DingoTunnelControl,
