@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "dingo-server"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "anyhow",
  "argon2",
