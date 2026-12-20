@@ -34,7 +34,7 @@ use dingo_native::host::HostBridge;
 use dingo_native::service::{DingoService, SystemClock};
 use dingo_native::storage::{FileSecretStore, FileStateStore, SecretStore};
 use dingo_native::types::{
-    ClientRequest, DiagnosticConnection, HostRequest, HostResponse, TunnelState,
+    ClientRequest, DiagnosticConnection, HostAction, HostRequest, HostResponse, TunnelState,
 };
 
 struct RecordingHostBridge {
@@ -70,8 +70,8 @@ impl HostBridge for RecordingHostBridge {
     fn request(&self, req: &HostRequest) -> HostResponse {
         self.actions.lock().unwrap().push(req.clone());
         let mut st = self.state.lock().unwrap();
-        match req.action.as_str() {
-            "connect" => {
+        match req.action {
+            HostAction::Connect => {
                 st.state = TunnelState::Connected;
                 st.connected_at = Some(
                     std::time::SystemTime::now()
@@ -84,13 +84,13 @@ impl HostBridge for RecordingHostBridge {
                 st.downloaded = 0;
                 st.error = None;
             }
-            "reload" => {
+            HostAction::Reload => {
                 if st.state == TunnelState::Connected {
                     st.revision = req.revision.unwrap_or(st.revision);
                     st.error = None;
                 }
             }
-            "disconnect" => {
+            HostAction::Disconnect => {
                 st.state = TunnelState::Disconnected;
                 st.connected_at = None;
                 st.uploaded = 0;
@@ -98,7 +98,7 @@ impl HostBridge for RecordingHostBridge {
                 st.revision = 0;
                 st.error = None;
             }
-            "status" => {
+            HostAction::Status => {
                 let mut out = st.clone();
                 if req.diagnostics == Some(true) {
                     out.connections = std::mem::take(&mut st.connections);
@@ -107,10 +107,6 @@ impl HostBridge for RecordingHostBridge {
                     out.connections.clear();
                 }
                 return out;
-            }
-            _ => {
-                st.state = TunnelState::Error;
-                st.error = Some("unsupported action".to_owned());
             }
         }
         st.clone()
@@ -303,7 +299,7 @@ fn automated_local_dingo_server_e2e() {
     assert_eq!(conn.revision, 1);
     assert!(conn.error.is_none());
     assert!(
-        host.actions().iter().any(|a| a.action == "connect"
+        host.actions().iter().any(|a| a.action == HostAction::Connect
             && a.revision == Some(1)
             && a.expires_at.is_some_and(|e| e > 0)
             && a.yaml.as_deref() == Some(yaml_v1)),
@@ -322,7 +318,7 @@ fn automated_local_dingo_server_e2e() {
     assert_eq!(synced.state, TunnelState::Connected);
     assert_eq!(synced.revision, 2);
     assert!(
-        host.actions().iter().any(|a| a.action == "reload"
+        host.actions().iter().any(|a| a.action == HostAction::Reload
             && a.revision == Some(2)
             && a.expires_at.is_some_and(|e| e > 0)
             && a.yaml.as_deref() == Some(yaml_v2)),
@@ -550,7 +546,7 @@ fn automated_local_dingo_server_realtime_ws_e2e() {
     assert!(
         host.actions()
             .iter()
-            .any(|a| a.action == "reload" && a.revision == Some(2) && a.yaml.as_deref() == Some(yaml_v2))
+            .any(|a| a.action == HostAction::Reload && a.revision == Some(2) && a.yaml.as_deref() == Some(yaml_v2))
     );
 
     // 3. Revoke device via CLI -> server pushes `session.revoked`, client disconnects & wipes token autonomously.
@@ -624,7 +620,7 @@ fn live_server_end_to_end_without_touching_keychain_or_vpn() {
     assert!(
         host.actions()
             .iter()
-            .any(|a| a.action == "connect" && a.yaml.as_deref().is_some_and(|y| !y.is_empty())),
+            .any(|a| a.action == HostAction::Connect && a.yaml.as_deref().is_some_and(|y| !y.is_empty())),
         "expected verified YAML passed to host connect"
     );
 

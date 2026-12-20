@@ -633,36 +633,6 @@ impl std::fmt::Display for HostAction {
     }
 }
 
-impl AsRef<str> for HostAction {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl PartialEq<str> for HostAction {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl PartialEq<&str> for HostAction {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl PartialEq<HostAction> for str {
-    fn eq(&self, other: &HostAction) -> bool {
-        self == other.as_str()
-    }
-}
-
-impl PartialEq<HostAction> for &str {
-    fn eq(&self, other: &HostAction) -> bool {
-        *self == other.as_str()
-    }
-}
-
 /// Request sent to `dingo_host_request` (ObjC/Swift host bridge or Windows named pipe).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

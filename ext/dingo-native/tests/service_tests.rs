@@ -25,8 +25,8 @@ use dingo_native::storage::{
 use dingo_native::telemetry::{HOUR_MS, HOURS_RETENTION_DAYS, MAX_SNAPSHOT_FLOWS, hour_start};
 use dingo_native::types::{
     ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, DiagnosticsApiRequest,
-    FlowRow, HostRequest, HostResponse, Hour, LoginApiResponse, Snapshot, TrafficReport,
-    TunnelState, VerifiedConfig,
+    FlowRow, HostAction, HostRequest, HostResponse, Hour, LoginApiResponse, Snapshot,
+    TrafficReport, TunnelState, VerifiedConfig,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -153,8 +153,8 @@ impl HostBridge for FakeHostBridge {
     fn request(&self, req: &HostRequest) -> HostResponse {
         self.calls.lock().unwrap().push(req.clone());
         let mut st = self.state.lock().unwrap();
-        match req.action.as_str() {
-            "connect" => {
+        match req.action {
+            HostAction::Connect => {
                 st.state = TunnelState::Connected;
                 st.connected_at = Some(1_700_000_000_000);
                 st.revision = req.revision.unwrap_or(0);
@@ -162,7 +162,7 @@ impl HostBridge for FakeHostBridge {
                 st.downloaded = 0;
                 st.error = None;
             }
-            "reload" => {
+            HostAction::Reload => {
                 if let Some(err) = self.fail_next_reload.lock().unwrap().take() {
                     let mut failed = st.clone();
                     failed.error = Some(err);
@@ -173,7 +173,7 @@ impl HostBridge for FakeHostBridge {
                     st.error = None;
                 }
             }
-            "disconnect" => {
+            HostAction::Disconnect => {
                 st.state = TunnelState::Disconnected;
                 st.connected_at = None;
                 st.uploaded = 0;
@@ -184,7 +184,7 @@ impl HostBridge for FakeHostBridge {
                 st.flows.clear();
                 st.partial = false;
             }
-            "status" => {
+            HostAction::Status => {
                 let mut out = st.clone();
                 if req.diagnostics == Some(true) {
                     out.connections = std::mem::take(&mut st.connections);
@@ -193,10 +193,6 @@ impl HostBridge for FakeHostBridge {
                     out.connections.clear();
                 }
                 return out;
-            }
-            _ => {
-                st.state = TunnelState::Error;
-                st.error = Some("unknown host action".to_owned());
             }
         }
         st.clone()
@@ -504,7 +500,7 @@ fn unconfigured_mode_is_graceful_and_never_fakes_connection() {
     assert_eq!(connect.state, TunnelState::Disconnected);
     assert!(connect.error.is_some());
     assert!(
-        !host.calls().iter().any(|c| c.action == "connect"),
+        !host.calls().iter().any(|c| c.action == HostAction::Connect),
         "must not invoke host connect when unconfigured"
     );
 }
@@ -553,7 +549,7 @@ fn login_connect_live_reload_logout_and_no_secret_leakage() {
     assert!(
         host.calls()
             .iter()
-            .any(|c| c.action == "reload" && c.revision == Some(2)),
+            .any(|c| c.action == HostAction::Reload && c.revision == Some(2)),
         "sync while connected must send reload with revision 2"
     );
 
@@ -594,7 +590,7 @@ fn revocation_on_sync_disconnects_and_purges_credentials() {
     assert!(secret_store.get_token().unwrap().is_none());
     assert!(secret_store.get_config().unwrap().is_none());
     assert!(
-        host.calls().iter().any(|c| c.action == "disconnect"),
+        host.calls().iter().any(|c| c.action == HostAction::Disconnect),
         "revocation must disconnect active tunnel immediately"
     );
 }
@@ -627,7 +623,7 @@ fn rejected_signature_does_not_connect_or_overwrite_good_config() {
             .unwrap_or("")
             .contains("signature verification failed")
     );
-    assert!(!host.calls().iter().any(|c| c.action == "connect"));
+    assert!(!host.calls().iter().any(|c| c.action == HostAction::Connect));
 
     // Cached rev 1 remains intact.
     assert_eq!(connect.revision, 1);
@@ -657,7 +653,7 @@ fn offline_connect_falls_back_to_reverified_cached_config_until_expiry() {
     assert_eq!(refused.state, TunnelState::Disconnected);
     assert!(refused.error.is_some());
     assert_eq!(
-        host.calls().iter().filter(|c| c.action == "connect").count(),
+        host.calls().iter().filter(|c| c.action == HostAction::Connect).count(),
         1,
         "must not connect using expired cached config"
     );
@@ -1084,7 +1080,7 @@ fn opt_in_session_diagnostics_upload_opt_out_reset_and_revocation() {
     assert!(
         host.calls()
             .last()
-            .is_some_and(|c| c.action == "status" && c.diagnostics == Some(true))
+            .is_some_and(|c| c.action == HostAction::Status && c.diagnostics == Some(true))
     );
 
     // Status monitoring uploads non-empty diagnostic batch and never leaks raw diagnostics into Snapshot JSON.
@@ -1521,7 +1517,7 @@ fn expires_at_and_revision_sent_on_connect_reload_and_status_renewal() {
     // Before login, status must NOT send expiresAt or revision.
     let _ = service.handle_request(ClientRequest::Status);
     let pre_login_status = host.calls().pop().unwrap();
-    assert_eq!(pre_login_status.action, "status");
+    assert_eq!(pre_login_status.action, HostAction::Status);
     assert_eq!(pre_login_status.revision, None);
     assert_eq!(pre_login_status.expires_at, None);
 
@@ -1535,7 +1531,7 @@ fn expires_at_and_revision_sent_on_connect_reload_and_status_renewal() {
     let connect_call = host
         .calls()
         .into_iter()
-        .find(|c| c.action == "connect")
+        .find(|c| c.action == HostAction::Connect)
         .expect("connect call");
     assert_eq!(connect_call.revision, Some(1));
     assert_eq!(connect_call.expires_at, Some(expected_exp_1));
@@ -1543,7 +1539,7 @@ fn expires_at_and_revision_sent_on_connect_reload_and_status_renewal() {
     // Normal status poll while signed & valid sends matching revision + expiresAt.
     let _ = service.handle_request(ClientRequest::Status);
     let status_call = host.calls().pop().unwrap();
-    assert_eq!(status_call.action, "status");
+    assert_eq!(status_call.action, HostAction::Status);
     assert_eq!(status_call.revision, Some(1));
     assert_eq!(status_call.expires_at, Some(expected_exp_1));
 
@@ -1553,7 +1549,7 @@ fn expires_at_and_revision_sent_on_connect_reload_and_status_renewal() {
     let expected_renewed_exp = clock.now_secs() + 3600;
     let _ = service.handle_request(ClientRequest::Status);
     let last_status = host.calls().pop().unwrap();
-    assert_eq!(last_status.action, "status");
+    assert_eq!(last_status.action, HostAction::Status);
     assert_eq!(last_status.revision, Some(1));
     assert_eq!(last_status.expires_at, Some(expected_renewed_exp));
 
@@ -1567,7 +1563,7 @@ fn expires_at_and_revision_sent_on_connect_reload_and_status_renewal() {
         .calls()
         .into_iter()
         .rev()
-        .find(|c| c.action == "reload")
+        .find(|c| c.action == HostAction::Reload)
         .expect("reload call");
     assert_eq!(reload_call.revision, Some(2));
     assert_eq!(reload_call.expires_at, Some(expected_exp_2));
@@ -1669,7 +1665,7 @@ fn active_config_expiry_disconnects_and_rollback_is_rejected() {
     );
     assert!(secret_store.get_config().unwrap().is_none());
     assert!(
-        host.calls().iter().any(|c| c.action == "disconnect"),
+        host.calls().iter().any(|c| c.action == HostAction::Disconnect),
         "expired active tunnel must be disconnected"
     );
     // And status call after expiry must NOT have sent expired expiresAt to host.
@@ -1677,7 +1673,7 @@ fn active_config_expiry_disconnects_and_rollback_is_rejected() {
         .calls()
         .into_iter()
         .rev()
-        .find(|c| c.action == "status")
+        .find(|c| c.action == HostAction::Status)
         .unwrap();
     assert_eq!(status_before_disconnect.expires_at, None);
 
@@ -1869,7 +1865,7 @@ struct GatedHostBridge {
 
 impl HostBridge for GatedHostBridge {
     fn request(&self, req: &HostRequest) -> HostResponse {
-        if req.action == "connect" {
+        if req.action == HostAction::Connect {
             let (lock, cvar) = &*self.gate;
             let mut st = lock.lock().unwrap();
             st.0 = true;
@@ -2253,7 +2249,7 @@ fn managed_login_auto_reporting_and_diagnostics_across_subsequent_sessions_and_r
         host.calls()
             .iter()
             .rev()
-            .find(|c| c.action == "connect")
+            .find(|c| c.action == HostAction::Connect)
             .is_some_and(|c| c.diagnostics == Some(true))
     );
 
@@ -2307,7 +2303,7 @@ fn managed_login_auto_reporting_and_diagnostics_across_subsequent_sessions_and_r
         host.calls()
             .iter()
             .rev()
-            .find(|c| c.action == "connect")
+            .find(|c| c.action == HostAction::Connect)
             .is_some_and(|c| c.diagnostics == Some(true))
     );
     host.enqueue_diagnostic_samples(vec![DiagnosticConnection {

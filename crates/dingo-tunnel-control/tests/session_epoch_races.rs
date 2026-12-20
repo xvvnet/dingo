@@ -30,8 +30,8 @@ use dingo_core::storage::{
     StorageScope,
 };
 use dingo_core::types::{
-    ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, HostRequest, HostResponse,
-    LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
+    ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, HostAction, HostRequest,
+    HostResponse, LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
 };
 use dingo_core::ProductInfo;
 use dingo_tunnel_control::engine::{
@@ -174,7 +174,7 @@ impl FakeHost {
 impl HostBridge for FakeHost {
     fn request(&self, req: &HostRequest) -> HostResponse {
         self.requests.lock().unwrap().push(req.clone());
-        if req.action == "disconnect" {
+        if req.action == HostAction::Disconnect {
             let mut resp = self.resp.lock().unwrap();
             resp.state = TunnelState::Disconnected;
             resp.connected_at = None;
@@ -659,7 +659,7 @@ fn same_account_relogin_blocks_old_extension_late_401_and_config_writeback_durin
         assert_eq!(login_snap.session_epoch, 2);
         assert_eq!(login_snap.revision, 2);
         assert!(
-            host.take_requests().iter().any(|r| r.action == "disconnect"),
+            host.take_requests().iter().any(|r| r.action == HostAction::Disconnect),
             "same-account iOS re-login must disconnect the superseded tunnel"
         );
 

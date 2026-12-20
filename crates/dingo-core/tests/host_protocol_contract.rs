@@ -62,11 +62,6 @@ fn host_action_wire_values_and_string_compatibility() {
             let wire_str = wire.as_str().expect("HostAction serializes as JSON string");
             assert_eq!(wire_str, action.as_str());
             assert_eq!(action.to_string(), wire_str);
-            assert_eq!(action.as_ref(), wire_str);
-            assert_eq!(*action, wire_str);
-            assert_eq!(wire_str, *action);
-            assert_eq!(*action, *wire_str);
-            assert_eq!(*wire_str, *action);
             let round_tripped: HostAction =
                 serde_json::from_value(wire.clone()).expect("deserialize HostAction");
             assert_eq!(round_tripped, *action);

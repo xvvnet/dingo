@@ -32,8 +32,8 @@ use dingo_core::storage::{
     SharedKeychainSecretStore, StateStore, StorageScope,
 };
 use dingo_core::types::{
-    ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostRequest, HostResponse,
-    Hour, LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
+    ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostAction, HostRequest,
+    HostResponse, Hour, LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
 };
 use dingo_core::ProductInfo;
 
@@ -219,7 +219,7 @@ impl FakeHost {
 impl HostBridge for FakeHost {
     fn request(&self, req: &HostRequest) -> HostResponse {
         self.requests.lock().unwrap().push(req.clone());
-        if req.action == "status"
+        if req.action == HostAction::Status
             && let Some(reply) = self.next_status.lock().unwrap().take()
         {
             return reply;
@@ -847,7 +847,7 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     assert_eq!(stopped.error_kind, None);
     assert_eq!(stopped.hours, ext_snap.hours);
     assert!(host.take_requests().iter().any(|req| {
-        req.action == "disconnect"
+        req.action == HostAction::Disconnect
             && req.request_id == Some(106)
             && req.session_epoch == Some(shared_epoch)
     }));

@@ -19,8 +19,8 @@ use crate::service::realtime::{
 use crate::storage::{PersistedState, SecretStore, StateStore};
 use crate::telemetry::{FlowTracker, HourlyTracker, TrafficDeltaTracker};
 use crate::types::{
-    ClientRequest, ControlErrorKind, DeviceInfo, DiagnosticConnection, FlowRow, HostRequest,
-    HostResponse, Snapshot, TrafficReport, TunnelState, VerifiedConfig,
+    ClientRequest, ControlErrorKind, DeviceInfo, DiagnosticConnection, FlowRow, HostAction,
+    HostRequest, HostResponse, Snapshot, TrafficReport, TunnelState, VerifiedConfig,
 };
 
 /// Background sync interval while signed in (5 minutes).
@@ -766,7 +766,7 @@ impl DingoService {
         if self.coordination.is_none() {
             return Some(self.host.request(&request));
         }
-        if request.action != "status" && self.session_superseded() {
+        if request.action != HostAction::Status && self.session_superseded() {
             return None;
         }
         // Reserve a separate range of exact JS integers for background IPC without a UI parent.

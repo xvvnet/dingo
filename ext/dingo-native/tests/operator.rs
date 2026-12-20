@@ -25,7 +25,7 @@ use dingo_native::storage::{
     OperatorOverrideStore, PersistedOperatorOverride, PinSource, SecretStore, StorageScope,
 };
 use dingo_native::types::{
-    ClientRequest, ConfigApiResponse, DiagnosticConnection, HostRequest, HostResponse,
+    ClientRequest, ConfigApiResponse, DiagnosticConnection, HostAction, HostRequest, HostResponse,
     LoginApiResponse, TrafficReport, TunnelState,
 };
 use ed25519_dalek::{Signer, SigningKey};
@@ -240,8 +240,8 @@ impl MockHost {
 
 impl HostBridge for MockHost {
     fn request(&self, req: &HostRequest) -> HostResponse {
-        match req.action.as_str() {
-            "status" => {
+        match req.action {
+            HostAction::Status => {
                 let gate = self.status_gate.lock().unwrap().take();
                 if let Some(gate) = gate {
                     gate.enter_and_block();
@@ -255,7 +255,7 @@ impl HostBridge for MockHost {
                     ..HostResponse::default()
                 }
             }
-            "connect" => {
+            HostAction::Connect => {
                 *self.state.lock().unwrap() = TunnelState::Connected;
                 HostResponse {
                     state: TunnelState::Connected,
@@ -264,7 +264,7 @@ impl HostBridge for MockHost {
                     ..HostResponse::default()
                 }
             }
-            "disconnect" => {
+            HostAction::Disconnect => {
                 self.disconnects.fetch_add(1, Ordering::SeqCst);
                 *self.state.lock().unwrap() = TunnelState::Disconnected;
                 HostResponse {
@@ -272,7 +272,7 @@ impl HostBridge for MockHost {
                     ..HostResponse::default()
                 }
             }
-            _ => HostResponse::default(),
+            HostAction::Reload => HostResponse::default(),
         }
     }
 }

@@ -22,8 +22,8 @@ use dingo_native::service::realtime::{
 use dingo_native::service::{Clock, DingoService, REPORT_INTERVAL_MS};
 use dingo_native::storage::{MemorySecretStore, MemoryStateStore, PersistedState, SecretStore};
 use dingo_native::types::{
-    ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, FlowRow, HostRequest,
-    HostResponse, LoginApiResponse, TunnelState,
+    ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, FlowRow, HostAction,
+    HostRequest, HostResponse, LoginApiResponse, TunnelState,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
@@ -148,8 +148,8 @@ impl FakeHostBridge {
 impl HostBridge for FakeHostBridge {
     fn request(&self, req: &HostRequest) -> HostResponse {
         let mut st = self.state.lock().unwrap();
-        match req.action.as_str() {
-            "connect" => {
+        match req.action {
+            HostAction::Connect => {
                 st.state = TunnelState::Connected;
                 st.connected_at = Some(1_700_000_000_000);
                 st.revision = req.revision.unwrap_or(0);
@@ -157,7 +157,7 @@ impl HostBridge for FakeHostBridge {
                 st.downloaded = 0;
                 st.error = None;
             }
-            "reload" => {
+            HostAction::Reload => {
                 self.reload_calls.fetch_add(1, Ordering::SeqCst);
                 if let Some(reason) = self.fail_next_reload.lock().unwrap().take() {
                     let mut failed = st.clone();
@@ -169,7 +169,7 @@ impl HostBridge for FakeHostBridge {
                     st.error = None;
                 }
             }
-            "disconnect" => {
+            HostAction::Disconnect => {
                 self.disconnect_calls.fetch_add(1, Ordering::SeqCst);
                 st.state = TunnelState::Disconnected;
                 st.connected_at = None;
@@ -181,7 +181,7 @@ impl HostBridge for FakeHostBridge {
                 st.flows.clear();
                 st.partial = false;
             }
-            "status" => {
+            HostAction::Status => {
                 let mut out = st.clone();
                 if req.diagnostics == Some(true) {
                     out.connections = std::mem::take(&mut st.connections);
@@ -190,10 +190,6 @@ impl HostBridge for FakeHostBridge {
                     out.connections.clear();
                 }
                 return out;
-            }
-            _ => {
-                st.state = TunnelState::Error;
-                st.error = Some("unknown host action".to_owned());
             }
         }
         st.clone()
