@@ -1171,10 +1171,16 @@ fn native_module_registry_exports_dingo_without_badge_demo() {
         assert!(
             set.declarations.contains("Dingo")
                 && set.declarations.contains("request(payload: Request): Promise<Response>")
+                && set
+                    .declarations
+                    .contains("windowsUpdate(action: WindowsUpdateAction): Promise<WindowsUpdateResponse>")
+                && set.declarations.contains("type WindowsUpdateAction = \"download\" | \"install\" | \"cleanup\"")
+                && set.declarations.contains("interface WindowsUpdateResponse")
                 && set.declarations.contains("action: \"status\"")
                 && set.declarations.contains("kind: \"snapshot\"")
                 && set.declarations.contains("NativeSnapshot"),
-            "expected generated typed TypeScript declarations for Dingo.request"
+            "expected generated typed TypeScript declarations for Dingo.request and Dingo.windowsUpdate: {}",
+            set.declarations
         );
     }
 
@@ -1193,6 +1199,20 @@ fn native_module_registry_exports_dingo_without_badge_demo() {
         req_fn.params.len(),
         1,
         "Dingo.request takes one typed request parameter"
+    );
+    let win_fn = dingo
+        .functions
+        .iter()
+        .find(|f| f.name == "windowsUpdate")
+        .expect("expected Dingo.windowsUpdate function to be exported");
+    assert!(
+        win_fn.promises(),
+        "Dingo.windowsUpdate must return a Promise"
+    );
+    assert_eq!(
+        win_fn.params.len(),
+        1,
+        "Dingo.windowsUpdate takes one typed action parameter"
     );
 
     assert!(

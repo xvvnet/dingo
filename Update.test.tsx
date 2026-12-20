@@ -18,7 +18,9 @@ function has(texts: string[], part: string): boolean {
   return texts.some((t) => t.includes(part));
 }
 
-async function windowsApp(windowsUpdate: (action: string) => string, offered: Record<string, unknown> = found) {
+type WindowsUpdateReply = { ok: boolean; error?: string | null };
+
+async function windowsApp(windowsUpdate: (action: string) => WindowsUpdateReply, offered: Record<string, unknown> = found) {
   const calls: string[] = [];
   const wire = { configured: true, account: "me@example.com", state: "disconnected", uploaded: 0, downloaded: 0, connectedAt: null, revision: 3, reporting: false, error: null };
   const app = await open("./App.tsx", {
@@ -51,7 +53,7 @@ async function windowsApp(windowsUpdate: (action: string) => string, offered: Re
 
 describe("Windows updates", () => {
   test("a signed .zip is offered as installable, downloaded and installed by native", async () => {
-    const { app, calls } = await windowsApp(() => JSON.stringify({ ok: true }));
+    const { app, calls } = await windowsApp(() => ({ ok: true }));
     await app.press(SEL.update);
     await app.waitUntil(() => has(app.texts(), "1.1.0"));
     expect(app.openedUrls()).toEqual([]);
@@ -68,7 +70,7 @@ describe("Windows updates", () => {
 
   test("a failed native download is shown with its reason and can be retried", async () => {
     let n = 0;
-    const { app, calls } = await windowsApp(() => JSON.stringify({ ok: false, error: `disk full ${++n}` }));
+    const { app, calls } = await windowsApp(() => ({ ok: false, error: `disk full ${++n}` }));
     await app.press(SEL.update);
     await app.waitUntil(() => has(app.texts(), "1.1.0"));
     await app.press(SEL.update);
@@ -76,8 +78,16 @@ describe("Windows updates", () => {
     expect(calls).toEqual(["download"]);
   });
 
-  test("an answer that is not JSON is a failure too", async () => {
-    const { app } = await windowsApp(() => "oops");
+  test("a malformed native reply is a failure too", async () => {
+    const { app } = await windowsApp(() => "oops" as unknown as WindowsUpdateReply);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "1.1.0"));
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "ownload") && !has(app.texts(), "downloaded"));
+  });
+
+  test("a failed native reply without detail still reports a failure", async () => {
+    const { app } = await windowsApp(() => ({ ok: false }));
     await app.press(SEL.update);
     await app.waitUntil(() => has(app.texts(), "1.1.0"));
     await app.press(SEL.update);
@@ -85,7 +95,7 @@ describe("Windows updates", () => {
   });
 
   test("anything but a Windows .zip still goes to its page", async () => {
-    const { app, calls } = await windowsApp(() => JSON.stringify({ ok: true }), { ...found, url: "https://example.com/Dingo.dmg" });
+    const { app, calls } = await windowsApp(() => ({ ok: true }), { ...found, url: "https://example.com/Dingo.dmg" });
     await app.press(SEL.update);
     await app.waitUntil(() => has(app.texts(), "1.1.0"));
     await app.press(SEL.update);
@@ -113,7 +123,7 @@ describe("update source", () => {
           "Dingo.request": () => ({ kind: "snapshot", snapshot: wire }),
           "Dingo.windowsUpdate": (action: string) => {
             steps.push(action);
-            return JSON.stringify({ ok: true });
+            return { ok: true };
           },
         },
         "nsh/updater": {

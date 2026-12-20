@@ -295,6 +295,46 @@ pub struct NativeSnapshot {
     is_custom_server: bool,
 }
 
+/// Action accepted by `Dingo.windowsUpdate(action)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowsUpdateAction {
+    Download,
+    Install,
+    Cleanup,
+}
+
+impl From<WindowsUpdateAction> for windows_update::UpdateAction {
+    fn from(action: WindowsUpdateAction) -> Self {
+        match action {
+            WindowsUpdateAction::Download => Self::Download,
+            WindowsUpdateAction::Install => Self::Install,
+            WindowsUpdateAction::Cleanup => Self::Cleanup,
+        }
+    }
+}
+
+/// Typed result returned by `Dingo.windowsUpdate(action)`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject, Serialize, Deserialize)]
+#[prop(exact)]
+pub struct WindowsUpdateResponse {
+    /// Whether the Windows update step succeeded.
+    pub ok: bool,
+    /// Native error detail when `ok` is `false`.
+    #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl From<windows_update::UpdateResponse> for WindowsUpdateResponse {
+    fn from(response: windows_update::UpdateResponse) -> Self {
+        Self {
+            ok: response.ok,
+            error: response.error,
+        }
+    }
+}
+
 /// Typed response props exposed to TSX. The `kind` tag makes utility responses and control-plane
 /// snapshots safely distinguishable without asking the caller to parse JSON.
 #[derive(Debug, Clone, JsObject)]
@@ -602,6 +642,47 @@ mod contract_tests {
             if Some(&error) == snapshot.error.as_ref() && error_kind == snapshot.error_kind)
         );
     }
+
+    #[test]
+    fn typed_windows_update_contract_matches_wire_shape() {
+        assert_eq!(
+            serde_json::to_value(WindowsUpdateAction::Download).unwrap(),
+            serde_json::json!("download")
+        );
+        assert_eq!(
+            serde_json::to_value(WindowsUpdateAction::Install).unwrap(),
+            serde_json::json!("install")
+        );
+        assert_eq!(
+            serde_json::to_value(WindowsUpdateAction::Cleanup).unwrap(),
+            serde_json::json!("cleanup")
+        );
+        assert_eq!(
+            windows_update::UpdateAction::from(WindowsUpdateAction::Download),
+            windows_update::UpdateAction::Download
+        );
+        assert_eq!(
+            windows_update::UpdateAction::from(WindowsUpdateAction::Install),
+            windows_update::UpdateAction::Install
+        );
+        assert_eq!(
+            windows_update::UpdateAction::from(WindowsUpdateAction::Cleanup),
+            windows_update::UpdateAction::Cleanup
+        );
+
+        let ok: WindowsUpdateResponse = windows_update::UpdateResponse::ok().into();
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap(),
+            serde_json::json!({ "ok": true })
+        );
+
+        let err: WindowsUpdateResponse =
+            windows_update::UpdateResponse::err("Update worker stopped.").into();
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            serde_json::json!({ "ok": false, "error": "Update worker stopped." })
+        );
+    }
 }
 
 #[module]
@@ -610,7 +691,7 @@ impl Dingo {
     /// was staged (Windows desktop only). Everything is fetched through the configured Dingo
     /// server, or the official release when none is configured, never both
     /// (`dingo_core::update_proxy`); installing fetches nothing.
-    pub async fn windows_update(action: String) -> String {
+    pub async fn windows_update(action: WindowsUpdateAction) -> WindowsUpdateResponse {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let nsh_data_dir = nsh_core::data_dir();
@@ -634,16 +715,20 @@ impl Dingo {
                     feed,
                     fetch: &fetch,
                 };
-                crate::windows_update::request(&action, &source)
+                crate::windows_update::handle(action.into(), &source).into()
             })
             .await
-            .unwrap_or_else(|_| r#"{"ok":false,"error":"Update worker stopped."}"#.to_owned())
+            .unwrap_or_else(|_| {
+                windows_update::UpdateResponse::err("Update worker stopped.").into()
+            })
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             let _ = action;
-            r#"{"ok":false,"error":"Desktop updates are not supported on this platform."}"#
-                .to_owned()
+            windows_update::UpdateResponse::err(
+                "Desktop updates are not supported on this platform.",
+            )
+            .into()
         }
     }
 

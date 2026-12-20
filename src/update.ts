@@ -22,7 +22,7 @@
 // files; the manifest signature, the package SHA-256 and the package checks are the same either way.
 
 import { appInfo, openUrl, platform, signal, untracked } from "nsh";
-import { Dingo } from "dingo-native";
+import { Dingo, type WindowsUpdateAction } from "dingo-native";
 import { t } from "nsh/i18n";
 import { checkForUpdate, downloadUpdate, installAndRestart, shellInfo, type AppUpdate } from "nsh/updater";
 import { ready, snapshot } from "./client";
@@ -131,15 +131,11 @@ function offered(update: AppUpdate): AppUpdate {
 }
 
 /** Runs one step of the Windows update in native; rejects with its words when it says it failed. */
-async function windowsStep(action: "download" | "install" | "cleanup"): Promise<void> {
+async function windowsStep(action: WindowsUpdateAction): Promise<void> {
   const reply = await Dingo.windowsUpdate(action);
-  let result: { ok?: boolean; error?: string } | null = null;
-  try {
-    result = JSON.parse(reply) as { ok?: boolean; error?: string } | null;
-  } catch {
-    // An answer that is not JSON is a failure all the same.
+  if (!reply || typeof reply !== "object" || reply.ok !== true) {
+    throw new Error(reply && typeof reply === "object" && typeof reply.error === "string" ? reply.error : "");
   }
-  if (!result || result.ok !== true) throw new Error(typeof result?.error === "string" ? result.error : "");
 }
 
 function busyNow(): boolean {

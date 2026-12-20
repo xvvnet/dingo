@@ -30,28 +30,78 @@
 //!   Inno Setup can replace both binaries without a reboot. Anything missing or wrong stops it
 //!   with an error; it never fetches anything to make up for it.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Serialize)]
-struct UpdateResponse {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+/// Action accepted by the Windows update entrypoint (`"download"`, `"install"`, or `"cleanup"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateAction {
+    Download,
+    Install,
+    Cleanup,
 }
 
-fn format_result(result: Result<(), String>) -> String {
-    let response = match result {
-        Ok(()) => UpdateResponse {
+impl UpdateAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Download => "download",
+            Self::Install => "install",
+            Self::Cleanup => "cleanup",
+        }
+    }
+
+    pub fn parse(action: &str) -> Result<Self, String> {
+        match action {
+            "download" => Ok(Self::Download),
+            "install" => Ok(Self::Install),
+            "cleanup" => Ok(Self::Cleanup),
+            _ => Err(
+                "Unsupported Windows update action; expected \"download\", \"install\" or \"cleanup\"."
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+/// Result returned by a Windows update operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl UpdateResponse {
+    pub fn ok() -> Self {
+        Self {
             ok: true,
             error: None,
-        },
-        Err(message) => UpdateResponse {
+        }
+    }
+
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
             ok: false,
-            error: Some(message),
-        },
-    };
-    serde_json::to_string(&response)
+            error: Some(message.into()),
+        }
+    }
+
+    pub fn from_result(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::ok(),
+            Err(message) => Self::err(message),
+        }
+    }
+}
+
+fn format_response(response: &UpdateResponse) -> String {
+    serde_json::to_string(response)
         .unwrap_or_else(|_| r#"{"ok":false,"error":"Failed to serialize update response."}"#.into())
+}
+
+#[cfg(test)]
+fn format_result(result: Result<(), String>) -> String {
+    format_response(&UpdateResponse::from_result(result))
 }
 
 /// Takes a piece of a body: its byte offset in the resource, the bytes, and the resource's total
@@ -73,20 +123,39 @@ pub struct Source<'a> {
     pub fetch: &'a Fetch,
 }
 
-/// Handle a synchronous Windows update request (`"download"`, `"install"` or `"cleanup"`).
+/// Handle a typed synchronous Windows update request (`Download`, `Install`, or `Cleanup`).
 ///
 /// Intended to be invoked on a blocking worker thread from `Dingo.windowsUpdate(action)`.
-/// Returns a JSON object string `{"ok":true}` or `{"ok":false,"error":"..."}`.
-pub fn request(action: &str, source: &Source<'_>) -> String {
+pub fn handle(action: UpdateAction, source: &Source<'_>) -> UpdateResponse {
     #[cfg(target_os = "windows")]
     {
-        format_result(imp::handle_request(action, source))
+        UpdateResponse::from_result(imp::handle_action(action, source))
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (action, source);
-        format_result(Err(
-            "Windows updates are only supported on Windows.".to_owned()
+        UpdateResponse::err("Windows updates are only supported on Windows.")
+    }
+}
+
+/// Handle a synchronous Windows update request (`"download"`, `"install"` or `"cleanup"`).
+///
+/// Compatibility JSON wrapper retained for string-based callers. Returns a JSON object string
+/// `{"ok":true}` or `{"ok":false,"error":"..."}`.
+pub fn request(action: &str, source: &Source<'_>) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let response = match UpdateAction::parse(action) {
+            Ok(action) => handle(action, source),
+            Err(message) => UpdateResponse::err(message),
+        };
+        format_response(&response)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (action, source);
+        format_response(&UpdateResponse::err(
+            "Windows updates are only supported on Windows.",
         ))
     }
 }
@@ -129,7 +198,7 @@ mod imp {
     use zip::{CompressionMethod, ZipArchive};
 
     #[allow(unused_imports)]
-    use super::{Fetch, Source};
+    use super::{Fetch, Source, UpdateAction};
 
     pub const TARGET_PLATFORM: &str = "windows-x86_64";
     const HELPER_EXE_NAME: &str = "DingoUpdate.exe";
@@ -300,7 +369,7 @@ mod imp {
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn handle_request(action: &str, source: &Source<'_>) -> Result<(), String> {
+    pub(super) fn handle_action(action: UpdateAction, source: &Source<'_>) -> Result<(), String> {
         let _guard = match UPDATE_LOCK.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -311,7 +380,7 @@ mod imp {
 
         let staging_dir = win::staging_dir()?;
         match action {
-            "download" => {
+            UpdateAction::Download => {
                 let install_dir = win::current_install_dir()?;
                 let config = load_config(&install_dir, false)?;
                 // A failure to name the configured server's feed stops here: never the official one.
@@ -322,7 +391,7 @@ mod imp {
                 let _staging = StagingLock::acquire(&staging_dir)?;
                 download_update_with(&config, &staging_dir, &fetcher, feed.is_some()).map(|_| ())
             }
-            "install" => {
+            UpdateAction::Install => {
                 let install_dir = win::resolve_protected_install_dir()?;
                 let helper_exe = win::verify_protected_helper_exe(&install_dir)?;
                 let config = load_config(&install_dir, false)?;
@@ -331,15 +400,11 @@ mod imp {
                 let launcher = win::ShellExecuteLauncher;
                 install_update_with(&config, &staging_dir, &helper_exe, &install_dir, &launcher)
             }
-            "cleanup" => {
+            UpdateAction::Cleanup => {
                 prepare_staging_dir(&staging_dir)?;
                 let _staging = StagingLock::acquire(&staging_dir)?;
                 clear_staging(&staging_dir)
             }
-            _ => Err(
-                "Unsupported Windows update action; expected \"download\", \"install\" or \"cleanup\"."
-                    .to_owned(),
-            ),
         }
     }
 
@@ -1903,6 +1968,17 @@ mod imp {
                 serde_json::from_str(&super::super::format_result(Err("boom".into()))).unwrap();
             assert_eq!(parsed, json!({ "ok": false, "error": "boom" }));
 
+            assert_eq!(UpdateAction::parse("download"), Ok(UpdateAction::Download));
+            assert_eq!(UpdateAction::parse("install"), Ok(UpdateAction::Install));
+            assert_eq!(UpdateAction::parse("cleanup"), Ok(UpdateAction::Cleanup));
+            assert_eq!(UpdateAction::Download.as_str(), "download");
+            assert_eq!(UpdateAction::Install.as_str(), "install");
+            assert_eq!(UpdateAction::Cleanup.as_str(), "cleanup");
+            assert_eq!(
+                UpdateAction::parse("bogus").unwrap_err(),
+                "Unsupported Windows update action; expected \"download\", \"install\" or \"cleanup\"."
+            );
+
             #[cfg(not(target_os = "windows"))]
             {
                 let fetch: &Fetch = &|_, _, _| Err("no network in this test".to_owned());
@@ -1910,10 +1986,20 @@ mod imp {
                     feed: Ok(None),
                     fetch,
                 };
+                let typed = super::super::handle(UpdateAction::Download, &source);
+                assert_eq!(
+                    typed,
+                    super::super::UpdateResponse::err(
+                        "Windows updates are only supported on Windows."
+                    )
+                );
                 let parsed: serde_json::Value =
                     serde_json::from_str(&super::super::request("download", &source)).unwrap();
                 assert_eq!(parsed["ok"], false);
-                assert!(parsed["error"].as_str().unwrap().contains("Windows"));
+                assert_eq!(
+                    parsed["error"].as_str(),
+                    Some("Windows updates are only supported on Windows.")
+                );
             }
         }
 
