@@ -109,9 +109,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
-        with:
-          version: "0.10.0"
+      - uses: ./.github/actions/setup-nsh
       - run: rustup update stable --no-self-update
       - uses: ./.github/actions/rust-cache
         with:
@@ -228,9 +226,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
+      - uses: ./.github/actions/setup-nsh
         with:
-          version: "0.10.0"
           cache: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:

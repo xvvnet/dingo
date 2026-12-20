@@ -1,6 +1,6 @@
 {
   "name": "Dingo",
-  "nsh": "^0.10.0",
+  "nsh": "=0.10.0",
   "icon": "assets/dingo.svg",
   "id": "net.xvv.dingo",
   "version": "1.6.3",

@@ -1,0 +1,26 @@
+name: Set up Dingo's NSH toolchain
+description: Install the exact CLI version required by nsh.json
+inputs:
+  cache:
+    description: Cache the installed CLI
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        interpreter=python3
+        if [[ "$RUNNER_OS" == Windows ]]; then interpreter=python; fi
+        "$interpreter" - <<'PY' >> "$GITHUB_OUTPUT"
+        import json, re
+        from pathlib import Path
+        pin = json.loads(Path("nsh.json").read_text(encoding="utf-8"))["nsh"]
+        if not re.fullmatch(r"=[0-9]+\.[0-9]+\.[0-9]+", pin):
+            raise SystemExit("Pin nsh.json to an exact CLI version (=X.Y.Z)")
+        print(f"version={pin[1:]}")
+        PY
+    - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
+      with:
+        version: ${{ steps.pin.outputs.version }}
+        cache: ${{ inputs.cache }}

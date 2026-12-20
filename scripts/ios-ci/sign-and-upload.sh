@@ -54,7 +54,7 @@ decode_b64() {
     echo "error: IOS_BUILD must be a positive integer" >&2
     exit 1
 }
-expected_apple_version="${EXPECTED_APPLE_VERSION:-0.1.0}"
+expected_apple_version="${EXPECTED_APPLE_VERSION:-$(python3 "$SCRIPT_DIR/ios_config.py")}"
 expected_product_version="${EXPECTED_PRODUCT_VERSION:-}"
 embed_server="${DINGO_IOS_EMBED_SERVER:-false}"
 

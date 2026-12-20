@@ -8,6 +8,10 @@ manifests/lockfiles), verifies its SHA-256 against
 that removes `NSUserDefaults.standardUserDefaults().dictionaryForKey("AppleICUDateFormatStrings")`
 while preserving `NSDateFormatter`, and emits a staged `Cargo.toml` + `Cargo.lock`
 that builds cleanly with `cargo build --release --locked`.
+
+NSH 0.10.0 reads a system preference outside the app's defaults domain. Retire
+this overlay when the locked runtime uses only public formatter APIs and the
+linked app and tunnel both pass verify-bundle.py without the patch.
 """
 
 import argparse

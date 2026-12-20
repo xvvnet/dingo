@@ -15,6 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from asc_client import AscClient, distribution_group
+from ios_config import marketing_version
 
 
 VALID_DISTRIBUTIONS = ("upload-only", "internal-only", "external-group")
@@ -274,7 +275,7 @@ def main():
     result = process_and_distribute(
         asc,
         app_id=(env.get("ASC_APP_ID") or "").strip(),
-        apple_version=(env.get("APPLE_VERSION") or "0.1.0").strip(),
+        apple_version=(env.get("APPLE_VERSION") or marketing_version()).strip(),
         product_version=(env.get("PRODUCT_VERSION") or "").strip(),
         build_number=(env.get("IOS_BUILD") or "").strip(),
         distribution=(env.get("INPUT_DISTRIBUTION") or "upload-only").strip(),

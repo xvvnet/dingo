@@ -45,9 +45,7 @@ jobs:
           check: ${{ inputs.gui }}
           path: .nsh/out/Dingo/
       - if: steps.tools.outputs.build == 'true'
-        uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
-        with:
-          version: "0.10.0"
+        uses: ./.github/actions/setup-nsh
       - name: Configure the Windows client
         if: steps.tools.outputs.build == 'true'
         id: client

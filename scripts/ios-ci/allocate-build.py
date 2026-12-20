@@ -25,6 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from asc_client import AscClient, distribution_group
+from ios_config import marketing_version
 
 
 BUNDLE_ID = "net.xvv.dingo.ios"
@@ -268,7 +269,7 @@ def reserve_build(
     ledger_client,
     *,
     bundle_id=BUNDLE_ID,
-    apple_version="0.1.0",
+    apple_version=None,
     product_version="0.0.0",
     sha="",
     run_id="",
@@ -281,6 +282,8 @@ def reserve_build(
     now_fn=None,
 ):
     """Validate ASC app/group and atomically reserve the next monotonic integer build."""
+    if apple_version is None:
+        apple_version = marketing_version()
     app = asc_client.find_app_by_bundle_id(bundle_id)
     app_id = app["id"]
 
@@ -363,7 +366,7 @@ def main():
         asc,
         ledger,
         bundle_id=BUNDLE_ID,
-        apple_version=(env.get("APPLE_VERSION") or "0.1.0").strip(),
+        apple_version=(env.get("APPLE_VERSION") or marketing_version()).strip(),
         product_version=(env.get("PRODUCT_VERSION") or "").strip(),
         sha=(env.get("GITHUB_SHA") or "").strip(),
         run_id=(env.get("GITHUB_RUN_ID") or "").strip(),

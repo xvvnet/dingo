@@ -115,7 +115,8 @@ def affected(path):
             return {"client"}
         return {"client", "apple", "unsigned", "win_gui", "ios"}
     if path in (
-        "nsh.lock", "ext/dingo-native/Cargo.toml", "ext/dingo-native/Cargo.lock",
+        ".github/actions/setup-nsh/action.yml", "nsh.lock",
+        "ext/dingo-native/Cargo.toml", "ext/dingo-native/Cargo.lock",
         "crates/Cargo.toml", "crates/Cargo.lock",
         "crates/dingo-core/Cargo.toml", "crates/dingo-core/Cargo.lock",
     ):

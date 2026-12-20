@@ -126,14 +126,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - uses: native-shell/setup-nsh@5ce16dbf260bdee02389660fe5a33ada1b82eac6 # v1
-        with:
-          version: "0.10.0"
+      - uses: ./.github/actions/setup-nsh
       - name: Prepare Rust iOS device toolchain
         run: |
           rustup update stable --no-self-update
           rustup target add aarch64-apple-ios
           echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder" >> "$GITHUB_ENV"
+      - name: Verify iOS host on device and simulator SDKs
+        run: ./platform/ios/Tests/verify-ios-host.sh
       - id: cache
         uses: ./.github/actions/ios-cache
         with:

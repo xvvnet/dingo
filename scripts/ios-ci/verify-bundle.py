@@ -11,6 +11,9 @@ import subprocess
 import sys
 import xml.parsers.expat
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ios_config import marketing_version
+
 
 EXPECTED_APP_ID = "net.xvv.dingo.ios"
 EXPECTED_EXT_ID = "net.xvv.dingo.ios.tunnel"
@@ -380,7 +383,7 @@ def verify_no_user_defaults_binary(bundle_path, plist_data, label):
 def verify_bundle(
     app_path,
     *,
-    expected_apple_version="0.1.0",
+    expected_apple_version=None,
     expected_build="1",
     expected_product_version=None,
     min_ios=(17, 0),
@@ -391,6 +394,8 @@ def verify_bundle(
     repo_root=".",
 ):
     app_path = Path(app_path)
+    if expected_apple_version is None:
+        expected_apple_version = marketing_version(repo_root)
     if expected_product_version is None:
         expected_product_version = json.loads(
             (Path(repo_root) / "nsh.json").read_text(encoding="utf-8")
@@ -440,6 +445,17 @@ def verify_bundle(
         target = app_path / rel
         if not target.is_file() or target.stat().st_size == 0:
             errors.append(f"App missing non-empty NSH bundle file: {rel}")
+
+    manifest_path = app_path / "nsh/app.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("Expected an object in nsh/app.json")
+        expect_eq("NSH app ID", manifest.get("id"), app_info.get("CFBundleIdentifier"))
+        expect_eq("NSH schemes", manifest.get("schemes"), [EXPECTED_URL_SCHEME])
+        expect_eq("NSH display name", manifest.get("name"), app_info.get("CFBundleDisplayName"))
+        if "updater" in manifest:
+            errors.append("iOS nsh/app.json contains desktop updater configuration")
 
     # Verify required license and third-party notices in the main app bundle.
     for notice_file in REQUIRED_MAIN_BUNDLE_NOTICES:
@@ -559,7 +575,7 @@ def main(argv=None):
     parser.add_argument("--app", help="Path to Dingo.app")
     parser.add_argument("--search-root", help="Directory to search for built Dingo.app")
     parser.add_argument("--sdk", default="iphoneos", help="SDK filter when using --search-root")
-    parser.add_argument("--expected-apple-version", default="0.1.0")
+    parser.add_argument("--expected-apple-version")
     parser.add_argument("--expected-build", required=True)
     parser.add_argument("--expected-product-version", default=None)
     parser.add_argument("--embed-server", choices=("true", "false"), default="false")

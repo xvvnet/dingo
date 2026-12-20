@@ -90,8 +90,9 @@ class ChangesTests(unittest.TestCase):
         self.assertEqual(self.changes.affected("scripts/build-engine.sh"), {"engine"})
 
     def test_shared_rust_edge_cases(self):
-        # Shared lockfiles & manifests cover desktop + iOS.
+        # Shared toolchain, lockfiles and manifests cover desktop and iOS.
         for path in (
+            ".github/actions/setup-nsh/action.yml",
             "nsh.lock",
             "ext/dingo-native/Cargo.toml",
             "ext/dingo-native/Cargo.lock",

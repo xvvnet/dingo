@@ -4,7 +4,7 @@ set -euo pipefail
 # Isolated offline verification of Dingo iOS host artifacts:
 # 1. Validates Info.plist & entitlements files (both App and Tunnel Extension)
 # 2. Verifies exact bundle IDs, App Group, Keychain access group, URL scheme,
-#    Apple version 0.1.0, no duplicate DingoProductVersion literal, and no default
+#    Apple marketing version, no duplicate DingoProductVersion literal, and no default
 #    embedded server URL/Key in tracked config files
 # 3. Verifies ObjC & Swift compilation with -Werror for both iphonesimulator and iphoneos
 # 4. Verifies scripts/build-ios.sh CLI/env validation guards without signing or devices
@@ -27,11 +27,19 @@ for plist in \
 done
 
 python3 - "$REPO_ROOT" <<'PY'
-import json, os, plistlib, sys
+import json, os, plistlib, re, sys
 
 root = sys.argv[1]
 with open(os.path.join(root, "nsh.json"), "r", encoding="utf-8") as f:
-    nsh_version = json.load(f)["version"]
+    app = json.load(f)
+
+# The CLI compiles bytecode for the embedded runtime. Check the actual lockfile,
+# including transitive crates, without downloading any dependencies.
+with open(os.path.join(root, "platform/ios/DingoIOSRuntime/Cargo.lock"), encoding="utf-8") as f:
+    lock = f.read()
+for crate in ("nsh-core", "nsh-engine", "nsh-base", "nsh-platform-ios", "nsh-platform-apple"):
+    versions = re.findall(rf'^name = "{crate}"\nversion = "([^"]+)"', lock, re.MULTILINE)
+    assert len(versions) == 1 and "=" + versions[0] == app["nsh"], f"{crate} {versions} differs from nsh.json"
 
 with open(os.path.join(root, "platform/ios/Config/App-Info.plist"), "rb") as f:
     app_info = plistlib.load(f)
@@ -71,13 +79,19 @@ for name, ent in [("App", app_ent), ("Tunnel", ext_ent)]:
     assert ent["keychain-access-groups"] == ["$(AppIdentifierPrefix)net.xvv.dingo.ios.shared"], name
     assert "com.apple.developer.system-extension.install" not in ent, name
 
-# Shared.xcconfig must pin Apple version 0.1.0, iOS 17.0+, and must NOT duplicate nsh.json version literal.
+# Shared.xcconfig must pin Apple marketing version, iOS 17.0+, and must NOT duplicate nsh.json version literal.
 with open(os.path.join(root, "platform/ios/Config/Shared.xcconfig"), "r", encoding="utf-8") as f:
     shared_xcconfig = f.read()
-assert "MARKETING_VERSION = 0.1.0" in shared_xcconfig
+sys.path.insert(0, os.path.join(root, "scripts/ios-ci"))
+from ios_config import marketing_version
+marketing_version(root)
+for info in (app_info, ext_info):
+    assert info["CFBundleShortVersionString"] == "$(MARKETING_VERSION)"
+    assert info["CFBundleVersion"] == "$(CURRENT_PROJECT_VERSION)"
+    assert info["DingoProductVersion"] == "$(DINGO_PRODUCT_VERSION)"
 assert "IPHONEOS_DEPLOYMENT_TARGET = 17.0" in shared_xcconfig
 assert "TARGETED_DEVICE_FAMILY = 1,2" in shared_xcconfig
-assert f"DINGO_PRODUCT_VERSION = {nsh_version}" not in shared_xcconfig, "nsh.json version must not be duplicated in Shared.xcconfig"
+assert re.search(r"(?m)^DINGO_PRODUCT_VERSION[ \t]*=[ \t]*$", shared_xcconfig), "Inject the product version from nsh.json"
 
 # DingoIOSRuntime Cargo.toml must NOT enable desktop updater feature.
 with open(os.path.join(root, "platform/ios/DingoIOSRuntime/Cargo.toml"), "r", encoding="utf-8") as f:

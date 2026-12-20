@@ -45,6 +45,17 @@ class ValidateDispatchTests(unittest.TestCase):
         env.update(overrides)
         return env
 
+    def test_marketing_version_comes_from_shared_xcconfig(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "platform/ios/Config/Shared.xcconfig"
+            config.parent.mkdir(parents=True)
+            config.write_text("MARKETING_VERSION = 2.3.4 // App and tunnel\n")
+            self.assertEqual(self.mod.marketing_version(tmp), "2.3.4")
+            for value in ("", "MARKETING_VERSION = invalid", "MARKETING_VERSION = 1.0.0\n" * 2):
+                config.write_text(value)
+                with self.assertRaisesRegex(ValueError, "MARKETING_VERSION"):
+                    self.mod.marketing_version(tmp)
+
     def test_valid_default_dispatch_on_main(self):
         res = self.mod.validate_dispatch(self._base_env(DINGO_CI_MACOS="avrea"), repo_root=REPO_ROOT)
         self.assertEqual(res["apple_version"], "0.1.0")
@@ -112,7 +123,7 @@ class VerifyBundleTests(unittest.TestCase):
         (app / "nsh").mkdir(parents=True, exist_ok=True)
         ext.mkdir(parents=True, exist_ok=True)
         (app / "nsh" / "bundle.nshc").write_bytes(b"NSHC")
-        (app / "nsh" / "app.json").write_text('{"id":"net.xvv.dingo.ios"}', encoding="utf-8")
+        (app / "nsh" / "app.json").write_text('{"id":"net.xvv.dingo.ios","name":"Dingo","schemes":["dingo"]}', encoding="utf-8")
 
         for notice in notices:
             (app / notice).write_text(f"Notice placeholder for {notice}\n", encoding="utf-8")
@@ -129,6 +140,7 @@ class VerifyBundleTests(unittest.TestCase):
             )
 
         app_info = {
+            "CFBundleDisplayName": "Dingo",
             "CFBundleIdentifier": "net.xvv.dingo.ios",
             "CFBundleShortVersionString": "0.1.0",
             "CFBundleVersion": "42",
@@ -157,6 +169,16 @@ class VerifyBundleTests(unittest.TestCase):
         with open(ext / "Info.plist", "wb") as handle:
             plistlib.dump(ext_info, handle)
         return app
+
+    def test_rejects_desktop_manifest_in_mobile_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            (app / "nsh/app.json").write_text(
+                '{"id":"net.xvv.dingo","name":"Dingo","schemes":["dingo"],"updater":{}}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "NSH app ID"):
+                self.mod.verify_bundle(app, expected_build="42", expected_product_version="1.6.1")
 
     def test_verifies_clean_bundle_and_rejects_leaked_embedded_server(self):
         with tempfile.TemporaryDirectory() as tmp:

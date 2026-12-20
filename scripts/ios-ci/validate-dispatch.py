@@ -11,7 +11,10 @@ import sys
 from urllib.parse import urlsplit
 
 
-APPLE_VERSION = "0.1.0"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ios_config import marketing_version
+
+
 VALID_DISTRIBUTIONS = ("upload-only", "internal-only", "external-group")
 
 
@@ -63,19 +66,6 @@ def load_changes_module(repo_root):
     return module
 
 
-def check_xcconfig_marketing_version(repo_root):
-    xcconfig = Path(repo_root) / "platform" / "ios" / "Config" / "Shared.xcconfig"
-    if not xcconfig.is_file():
-        return
-    match = re.search(r"(?m)^\s*MARKETING_VERSION\s*=\s*([^\s/]+)", xcconfig.read_text(encoding="utf-8"))
-    if not match:
-        raise ValueError(f"MARKETING_VERSION missing from {xcconfig}")
-    if match.group(1) != APPLE_VERSION:
-        raise ValueError(
-            f"Shared.xcconfig MARKETING_VERSION is '{match.group(1)}', expected '{APPLE_VERSION}'"
-        )
-
-
 def validate_dispatch(env, repo_root="."):
     event = (env.get("GITHUB_EVENT_NAME") or "").strip()
     ref = (env.get("GITHUB_REF") or "").strip()
@@ -92,7 +82,7 @@ def validate_dispatch(env, repo_root="."):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", product_version):
         raise ValueError(f"Invalid product version in nsh.json: '{product_version}'")
 
-    check_xcconfig_marketing_version(repo_root)
+    apple_version = marketing_version(repo_root)
 
     distribution = (env.get("INPUT_DISTRIBUTION") or "upload-only").strip()
     if distribution not in VALID_DISTRIBUTIONS:
@@ -137,7 +127,7 @@ def validate_dispatch(env, repo_root="."):
         raise ValueError(f"Invalid GITHUB_RUN_ATTEMPT: '{run_attempt}'")
 
     return {
-        "apple_version": APPLE_VERSION,
+        "apple_version": apple_version,
         "product_version": product_version,
         "ios_runner": ios_runner,
         "run_attempt": run_attempt,
