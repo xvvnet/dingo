@@ -38,8 +38,14 @@ const SYMBOLS: Record<TabId, { icon: string; selected: string }> = {
   settings: { icon: "gearshape", selected: "gearshape.fill" },
 };
 
-/** Whether native is read now: the language is known and the app is in front. A memo, so that going from inactive to background (neither polls) wakes nothing. */
-const polling = computed(() => languageReady() && lifecycle() === "active");
+// UIKit can present the first window while its scene is still inactive. Read the
+// initial session once there, but only keep a timer while the scene is active.
+const polling = computed(() => {
+  if (!languageReady()) return "off";
+  const state = lifecycle();
+  if (state === "active") return "active";
+  return state === "inactive" && !ready() ? "initial" : "off";
+});
 
 /**
  * Reads native now and then every two seconds while the app is active; stops in the background, with no timer left.
@@ -47,8 +53,13 @@ const polling = computed(() => languageReady() && lifecycle() === "active");
  */
 function usePolling(): void {
   effect(() => {
-    if (!polling()) return;
+    const mode = polling();
+    if (mode === "off") return;
     return untracked(() => {
+      if (mode === "initial") {
+        void refresh();
+        return;
+      }
       void refresh({ fresh: true });
       const timer = setInterval(() => void refresh(), POLL_MS);
       return () => clearInterval(timer);

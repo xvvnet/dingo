@@ -256,8 +256,12 @@ final class DingoSmokeTests: XCTestCase {
                 return value
             }
             if Date() >= deadline {
-                let message = "Timed out after \(timeout)s waiting for \(description)"
-                XCTFail(message)
+                let markers = ["loading", "mobile-login", "login-server", "login-error", "tab-bar-layer"]
+                    .filter { findViewInAllWindows(withIdentifier: $0) != nil }
+                let hostError = allWindows().contains { window in
+                    window.rootViewController?.view.subviews.contains { $0 is UILabel } == true
+                }
+                let message = "Timed out after \(timeout)s waiting for \(description). Views: \(markers), host error: \(hostError)"
                 throw SmokeTimeoutError(message: message)
             }
             pumpMainRunLoop(for: Self.pollInterval)
