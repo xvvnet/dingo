@@ -29,6 +29,7 @@ pub struct DingoTunnelEngineStats {
     pub connected_at_ms: u64,
     pub revision: u64,
     pub active_tcp: u64,
+    pub session_epoch: u64,
 }
 
 /// C ABI struct matching `DingoTunnelControlCallbacks` in `include/dingo_tunnel_control.h`.
@@ -104,6 +105,7 @@ impl TunnelProviderAdapter for CCallbackAdapter {
             connected_at_ms: raw.connected_at_ms,
             revision: raw.revision,
             active_tcp: raw.active_tcp,
+            session_epoch: raw.session_epoch,
         })
     }
 
@@ -336,22 +338,121 @@ pub unsafe extern "C" fn dingo_tunnel_control_sync_now(
     handle: *mut DingoTunnelControl,
 ) -> *mut c_char {
     let payload = if handle.is_null() {
-        json!({"ok": false, "error": "Invalid tunnel control handle."}).to_string()
+        json!({
+            "ok": false,
+            "requestId": 0,
+            "sessionEpoch": 0,
+            "error": "Invalid tunnel control handle.",
+            "errorKind": "internal"
+        })
+        .to_string()
     } else {
         let ctrl = unsafe { &*handle };
         match ctrl.engine.sync_now() {
             Ok((revision, expires_at)) => json!({
                 "ok": true,
+                "requestId": 0,
+                "sessionEpoch": ctrl
+                    .engine
+                    .coordination()
+                    .read_session_epoch()
+                    .map_or(0, |epoch| epoch.epoch),
                 "revision": revision,
                 "expiresAt": expires_at,
             })
             .to_string(),
-            Err(error) => json!({
-                "ok": false,
-                "error": error,
-            })
-            .to_string(),
+            Err(error) => {
+                let kind = dingo_core::types::classify_control_error(&error);
+                json!({
+                    "ok": false,
+                    "requestId": 0,
+                    "sessionEpoch": ctrl
+                        .engine
+                        .coordination()
+                        .read_session_epoch()
+                        .map_or(0, |epoch| epoch.epoch),
+                    "error": error,
+                    "errorKind": kind,
+                })
+                .to_string()
+            }
         }
+    };
+    alloc_c_string(&payload)
+}
+
+/// Perform an explicit synchronous sync with request correlation and session-epoch validation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dingo_tunnel_control_sync_now_with_context(
+    handle: *mut DingoTunnelControl,
+    request_id: u64,
+    session_epoch: u64,
+) -> *mut c_char {
+    let payload = if handle.is_null() {
+        json!({
+            "ok": false,
+            "requestId": request_id,
+            "sessionEpoch": session_epoch,
+            "error": "Invalid tunnel control handle.",
+            "errorKind": "internal"
+        })
+        .to_string()
+    } else {
+        let ctrl = unsafe { &*handle };
+        let status = ctrl
+            .engine
+            .sync_now_with_context(request_id, session_epoch);
+        let mut payload = json!({
+            "ok": status.error.is_none(),
+            "requestId": status.request_id,
+            "sessionEpoch": status.session_epoch,
+            "state": status.state,
+            "uploaded": status.uploaded,
+            "downloaded": status.downloaded,
+            "connectedAt": status.connected_at,
+            "revision": status.revision,
+            "error": status.error,
+            "errorKind": status.error_kind,
+        });
+        if let Some(exp) = ctrl.engine.coordination().read_session_epoch() {
+            payload["sessionEpoch"] = json!(exp.epoch);
+        }
+        payload.to_string()
+    };
+    alloc_c_string(&payload)
+}
+
+/// Return the current shared control-plane status without causing a network sync.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dingo_tunnel_control_status(
+    handle: *mut DingoTunnelControl,
+    request_id: u64,
+) -> *mut c_char {
+    let payload = if handle.is_null() {
+        json!({
+            "ok": false,
+            "requestId": request_id,
+            "sessionEpoch": 0,
+            "error": "Invalid tunnel control handle.",
+            "errorKind": "internal"
+        })
+        .to_string()
+    } else {
+        let ctrl = unsafe { &*handle };
+        let status = ctrl.engine.status(request_id);
+        json!({
+            "ok": true,
+            "requestId": status.request_id,
+            "sessionEpoch": status.session_epoch,
+            "state": status.state,
+            "uploaded": status.uploaded,
+            "downloaded": status.downloaded,
+            "connectedAt": status.connected_at,
+            "revision": status.revision,
+            "error": status.error,
+            "errorKind": status.error_kind,
+        })
+        .to_string()
     };
     alloc_c_string(&payload)
 }

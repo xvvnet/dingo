@@ -8,12 +8,17 @@
 #import <malloc/malloc.h>
 #import <os/log.h>
 #import <string.h>
+#import <stdatomic.h>
 #import <time.h>
 
 static const NSTimeInterval kIOSSettingsUpdateTimeoutSec = 5.0;
 static const int kIOSHealthProbeTimeoutMs = 1500;
 static void *const kDingoIOSControlQueueKey = (void *)&kDingoIOSControlQueueKey;
 static void *const kDingoIOSDefaultPathKVOContext = (void *)&kDingoIOSDefaultPathKVOContext;
+static _Atomic uint64_t gDingoIOSNextRequestID = 1;
+static NSString *const kDingoIOSIPCRequestID = @"requestId";
+static NSString *const kDingoIOSIPCEpoch = @"sessionEpoch";
+static NSString *const kDingoIOSIPCErrorKind = @"errorKind";
 
 static os_log_t DingoIOSProviderLog(void) {
     static os_log_t log = nil;
@@ -32,6 +37,12 @@ static NSData *DingoIOSEncodeJSONResponse(NSDictionary *dict) {
     }
     return [@"{\"ok\":false,\"state\":\"error\",\"error\":\"JSON encode failed\"}"
             dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+static NSData *DingoIOSEncodeJSONResponseWithRequest(NSDictionary *dict, uint64_t requestID) {
+    NSMutableDictionary *copy = [dict mutableCopy];
+    copy[kDingoIOSIPCRequestID] = @(requestID);
+    return DingoIOSEncodeJSONResponse(copy);
 }
 
 static BOOL DingoIOSExtractPositiveInt64(id _Nullable obj, int64_t *outValue) {
@@ -59,6 +70,37 @@ static BOOL DingoIOSExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
         return defaultVal;
     }
     return [(NSNumber *)obj boolValue];
+}
+
+static uint64_t DingoIOSRequestIDFromMessage(NSDictionary *_Nullable message) {
+    int64_t value = 0;
+    if (message && DingoIOSExtractPositiveInt64(message[kDingoIOSIPCRequestID], &value)) {
+        return (uint64_t)value;
+    }
+    return atomic_fetch_add_explicit(&gDingoIOSNextRequestID, 1, memory_order_relaxed);
+}
+
+static void DingoIOSMergeControlMetadata(NSMutableDictionary *snapshot,
+                                         const char *raw,
+                                         uint64_t fallbackRequestID) {
+    if (fallbackRequestID > 0) {
+        snapshot[kDingoIOSIPCRequestID] = @(fallbackRequestID);
+    }
+    if (!raw || raw[0] == '\0') {
+        return;
+    }
+    NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSDictionary *status = (NSDictionary *)parsed;
+    for (NSString *key in @[kDingoIOSIPCRequestID, kDingoIOSIPCEpoch, kDingoIOSIPCErrorKind]) {
+        id value = status[key];
+        if (value && value != [NSNull null]) {
+            snapshot[key] = value;
+        }
+    }
 }
 
 static void DingoIOSCopyCError(NSString *_Nullable message, char *_Nullable errBuf, size_t errBufLen) {
@@ -1328,6 +1370,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
         // Local IPC supports real bounded local flows when collect=true; remote
         // diagnostics are permanently disabled on iOS regardless of caller input.
         BOOL collect = DingoIOSExtractOptionalJSONBool(msg[DingoIPCFieldCollect], YES);
+        uint64_t requestID = DingoIOSRequestIDFromMessage(msg);
         int64_t reqRevision = 0;
         DingoIOSExtractPositiveInt64(msg[DingoIPCFieldRevision], &reqRevision);
         int64_t reqExpiresAt = 0;
@@ -1371,6 +1414,17 @@ static void DingoIOSControlTerminateCB(void *ctx,
 
         snap[DingoIPCFieldConnections] = @[];
         snap[DingoIPCFieldOK] = @YES;
+        DingoIOSControlHandle *statusHandle = nil;
+        @synchronized (self) {
+            statusHandle = self->_controlHandle;
+        }
+        char *statusRaw = statusHandle.rawHandle
+            ? dingo_tunnel_control_status(statusHandle.rawHandle, requestID)
+            : NULL;
+        DingoIOSMergeControlMetadata(snap, statusRaw, requestID);
+        if (statusRaw) {
+            dingo_tunnel_control_free_string(statusRaw);
+        }
         completionHandler(DingoIOSEncodeJSONResponse(snap));
         return;
     }
@@ -1396,14 +1450,17 @@ static void DingoIOSControlTerminateCB(void *ctx,
     }
 
     if ([cmd isEqualToString:DingoIPCCommandSync]) {
+        uint64_t requestID = DingoIOSRequestIDFromMessage(msg);
+        int64_t requestedEpoch = 0;
+        DingoIOSExtractPositiveInt64(msg[kDingoIOSIPCEpoch], &requestedEpoch);
         __weak __typeof__(self) weak = self;
         dispatch_async(_syncQueue, ^{
             __strong __typeof__(weak) self = weak;
             if (!self) {
-                completionHandler(DingoIOSEncodeJSONResponse(@{
+                completionHandler(DingoIOSEncodeJSONResponseWithRequest(@{
                     DingoIPCFieldOK: @NO,
                     DingoIPCFieldError: @"Provider deallocated",
-                }));
+                }, requestID));
                 return;
             }
             DingoIOSControlHandle *ctrlHandle = nil;
@@ -1413,18 +1470,21 @@ static void DingoIOSControlTerminateCB(void *ctx,
                 ctrlHandle = self->_controlHandle;
             }
             if (!active || !ctrlHandle || !ctrlHandle.rawHandle) {
-                completionHandler(DingoIOSEncodeJSONResponse(@{
+                completionHandler(DingoIOSEncodeJSONResponseWithRequest(@{
                     DingoIPCFieldOK: @NO,
                     DingoIPCFieldError: @"Tunnel control plane is not active",
-                }));
+                }, requestID));
                 return;
             }
-            char *raw = dingo_tunnel_control_sync_now(ctrlHandle.rawHandle);
+            char *raw = dingo_tunnel_control_sync_now_with_context(
+                ctrlHandle.rawHandle,
+                requestID,
+                requestedEpoch > 0 ? (uint64_t)requestedEpoch : 0);
             if (!raw) {
-                completionHandler(DingoIOSEncodeJSONResponse(@{
+                completionHandler(DingoIOSEncodeJSONResponseWithRequest(@{
                     DingoIPCFieldOK: @NO,
                     DingoIPCFieldError: @"Control sync returned empty response",
-                }));
+                }, requestID));
                 return;
             }
             NSData *respData = [NSData dataWithBytes:raw length:strlen(raw)];

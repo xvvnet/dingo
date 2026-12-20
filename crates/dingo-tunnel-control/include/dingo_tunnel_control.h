@@ -24,7 +24,24 @@ typedef struct DingoTunnelEngineStats {
     uint64_t connected_at_ms;
     uint64_t revision;
     uint64_t active_tcp;
+    uint64_t session_epoch;
 } DingoTunnelEngineStats;
+
+/** Stable control-plane termination/error classifications shared by Rust and Objective-C. */
+typedef enum DingoTunnelErrorKind {
+    DINGO_TUNNEL_ERROR_NONE = 0,
+    DINGO_TUNNEL_ERROR_INVALID_REQUEST = 1,
+    DINGO_TUNNEL_ERROR_UNCONFIGURED = 2,
+    DINGO_TUNNEL_ERROR_UNAUTHORIZED = 3,
+    DINGO_TUNNEL_ERROR_REVOKED = 4,
+    DINGO_TUNNEL_ERROR_EXPIRED = 5,
+    DINGO_TUNNEL_ERROR_STALE_SESSION = 6,
+    DINGO_TUNNEL_ERROR_CANCELLED = 7,
+    DINGO_TUNNEL_ERROR_NETWORK = 8,
+    DINGO_TUNNEL_ERROR_SERVER = 9,
+    DINGO_TUNNEL_ERROR_ENGINE = 10,
+    DINGO_TUNNEL_ERROR_INTERNAL = 11,
+} DingoTunnelErrorKind;
 
 /**
  * Callbacks invoked by `DingoTunnelControl` on background worker threads.
@@ -160,6 +177,19 @@ void dingo_tunnel_control_notify_wake(DingoTunnelControl *handle);
  * `{"ok":false,"error":"..."}`. Caller frees with `dingo_tunnel_control_free_string`.
  */
 char *dingo_tunnel_control_sync_now(DingoTunnelControl *handle);
+
+/** Perform sync with request correlation and last-observed session epoch validation. */
+char *dingo_tunnel_control_sync_now_with_context(
+    DingoTunnelControl *handle,
+    uint64_t request_id,
+    uint64_t session_epoch
+);
+
+/** Return the current structured control-plane status without triggering a sync. */
+char *dingo_tunnel_control_status(
+    DingoTunnelControl *handle,
+    uint64_t request_id
+);
 
 /**
  * Stop background workers cleanly, finalize and best-effort flush aggregate traffic reports,

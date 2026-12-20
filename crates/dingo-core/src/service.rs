@@ -583,7 +583,12 @@ impl DingoService {
     /// Dispatch a raw JSON request string from JS (`Dingo.request`) and always return a JSON `Snapshot`.
     pub fn handle_request_json(&self, raw: &str) -> String {
         let locale = Locale::from_request_json(raw);
+        let request_id = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|value| value.get("requestId").and_then(serde_json::Value::as_u64))
+            .unwrap_or(0);
         let mut snap = self.handle_payload(raw);
+        snap.request_id = request_id;
         snap.localize_error(locale);
         snap.to_json_string()
     }
@@ -845,6 +850,11 @@ impl DingoService {
             .last_error
             .clone()
             .or_else(|| st.last_host.error.clone());
+        let error_kind = st
+            .last_error
+            .as_deref()
+            .map(crate::types::classify_control_error)
+            .or(st.last_host.error_kind);
 
         let authenticated =
             st.persisted.account.is_some() && st.token.is_some() && !st.state_load_failed;
@@ -877,6 +887,8 @@ impl DingoService {
         };
 
         Snapshot {
+            request_id: st.last_host.request_id,
+            session_epoch: st.last_seen_epoch,
             configured: self.operator.is_configured(),
             account: st.persisted.account.clone(),
             state: st.last_host.state,
@@ -887,6 +899,7 @@ impl DingoService {
             reporting: st.persisted.reporting,
             diagnostics: st.diagnostics,
             error,
+            error_kind,
             active_tcp,
             hours,
             flows,
@@ -2484,6 +2497,7 @@ impl DingoService {
 
     fn build_snapshot_with_error(&self, st: &ServiceState, msg: String) -> Snapshot {
         let mut snap = self.build_snapshot(st);
+        snap.error_kind = Some(crate::types::classify_control_error(&msg));
         snap.error = Some(msg);
         snap
     }

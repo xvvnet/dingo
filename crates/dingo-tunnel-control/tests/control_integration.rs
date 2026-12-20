@@ -40,7 +40,8 @@ use dingo_tunnel_control::{
     dingo_tunnel_control_create, dingo_tunnel_control_destroy,
     dingo_tunnel_control_free_start_config, dingo_tunnel_control_free_string,
     dingo_tunnel_control_notify_wake, dingo_tunnel_control_prepare_start_config,
-    dingo_tunnel_control_start, dingo_tunnel_control_stop, dingo_tunnel_control_sync_now,
+    dingo_tunnel_control_start, dingo_tunnel_control_status, dingo_tunnel_control_stop,
+    dingo_tunnel_control_sync_now,
 };
 
 struct TempDir(PathBuf);
@@ -177,6 +178,7 @@ impl Default for FakeProvider {
                 connected_at_ms: 1_700_000_000_000,
                 revision: 1,
                 active_tcp: 1,
+                session_epoch: 0,
             }),
             reloads: Mutex::new(Vec::new()),
             fail_reload_for_rev: Mutex::new(None),
@@ -1051,6 +1053,7 @@ fn aggregate_hourly_persistence_report_flushing_and_bounded_idempotent_stop() {
         connected_at_ms: now_ms,
         revision: 1,
         active_tcp: 2,
+        session_epoch: 0,
     });
 
     let eng = TunnelControlEngine::new_with_deps(
@@ -1083,6 +1086,7 @@ fn aggregate_hourly_persistence_report_flushing_and_bounded_idempotent_stop() {
         connected_at_ms: now_ms,
         revision: 1,
         active_tcp: 3,
+        session_epoch: 0,
     });
     clock.advance_ms(100);
     assert!(wait_until(Duration::from_secs(2), || !api.reports().is_empty()));
@@ -1095,6 +1099,7 @@ fn aggregate_hourly_persistence_report_flushing_and_bounded_idempotent_stop() {
         connected_at_ms: now_ms,
         revision: 1,
         active_tcp: 1,
+        session_epoch: 0,
     });
     let stop_started = Instant::now();
     eng.stop();
@@ -1325,6 +1330,14 @@ fn c_abi_symbols_handle_nulls_prepare_start_sync_wake_stop_and_destroy_safely() 
             serde_json::from_str(CStr::from_ptr(sync_res).to_str().unwrap()).unwrap();
         assert_eq!(sync_json["ok"], false);
         dingo_tunnel_control_free_string(sync_res);
+
+        let status_res = dingo_tunnel_control_status(handle, 42);
+        assert!(!status_res.is_null());
+        let status_json: Value =
+            serde_json::from_str(CStr::from_ptr(status_res).to_str().unwrap()).unwrap();
+        assert_eq!(status_json["requestId"], 42);
+        assert!(status_json["sessionEpoch"].is_number());
+        dingo_tunnel_control_free_string(status_res);
 
         dingo_tunnel_control_notify_wake(handle);
         dingo_tunnel_control_stop(handle);

@@ -409,6 +409,39 @@ char *dingo_tunnel_control_sync_now(DingoTunnelControl *handle) {
     return strdup("{\"ok\":true,\"revision\":5,\"expiresAt\":9999999999}");
 }
 
+char *dingo_tunnel_control_sync_now_with_context(DingoTunnelControl *handle,
+                                                 uint64_t request_id,
+                                                 uint64_t session_epoch) {
+    (void)handle;
+    gCtrlSyncCalls++;
+    atomic_fetch_add(&gSyncActiveCount, 1);
+    if (gSyncEnteredSem) {
+        dispatch_semaphore_signal(gSyncEnteredSem);
+    }
+    if (gSyncReleaseSem) {
+        dispatch_semaphore_wait(gSyncReleaseSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+    }
+    char response[256];
+    snprintf(response,
+             sizeof(response),
+             "{\"ok\":true,\"requestId\":%llu,\"sessionEpoch\":%llu,"
+             "\"revision\":5,\"expiresAt\":9999999999}",
+             (unsigned long long)request_id,
+             (unsigned long long)session_epoch);
+    atomic_fetch_sub(&gSyncActiveCount, 1);
+    return strdup(response);
+}
+
+char *dingo_tunnel_control_status(DingoTunnelControl *handle, uint64_t request_id) {
+    (void)handle;
+    char response[256];
+    snprintf(response,
+             sizeof(response),
+             "{\"ok\":true,\"requestId\":%llu,\"sessionEpoch\":7}",
+             (unsigned long long)request_id);
+    return strdup(response);
+}
+
 void dingo_tunnel_control_stop(DingoTunnelControl *handle) {
     gCtrlStopCalls++;
     if (gEngineRunning) {
@@ -800,10 +833,14 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
         DingoIPCCommandKey: DingoIPCCommandStatus,
         DingoIPCFieldDiagnostics: @YES,
         DingoIPCFieldCollect: @YES,
+        @"requestId": @77,
     });
     CHECK([statusOn[DingoIPCFieldOK] boolValue], "status ok=true");
     CHECK([statusOn[DingoIPCFieldState] isEqualToString:DingoStateConnected], "status state=connected");
     CHECK([statusOn[DingoIPCFieldRevision] longLongValue] == 5, "status revision=5");
+    CHECK([statusOn[@"requestId"] unsignedLongLongValue] == 77 &&
+          [statusOn[@"sessionEpoch"] unsignedLongLongValue] == 7,
+          "status request id and session epoch");
     CHECK([statusOn[DingoIPCFieldUploaded] longLongValue] == 1234 &&
           [statusOn[DingoIPCFieldDownloaded] longLongValue] == 5678, "status traffic counters");
     CHECK([statusOn[DingoIPCFieldActiveTcp] longLongValue] == 3, "status activeTcp=3");
@@ -843,8 +880,8 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
     // IPC sync forwards to Rust control and frees returned string.
     NSDictionary *syncResp = SendAppMessageSync(provider, @{DingoIPCCommandKey: DingoIPCCommandSync});
     CHECK([syncResp[DingoIPCFieldOK] boolValue] && [syncResp[DingoIPCFieldRevision] longLongValue] == 5 &&
-          gCtrlSyncCalls == 1 && gCtrlStringFrees == 1,
-          "sync IPC calls dingo_tunnel_control_sync_now and frees result");
+          gCtrlSyncCalls == 1 && gCtrlStringFrees == 3,
+          "sync IPC calls the structured control API and frees status results");
 
     // Stop MUST stop Rust control BEFORE stopping engine so final get_stats sees running engine.
     StopProviderSync(provider);

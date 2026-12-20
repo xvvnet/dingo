@@ -12,6 +12,106 @@ pub enum TunnelState {
     Error,
 }
 
+/// Correlation id echoed by every control-plane response. Zero means that the caller did not
+/// provide a request id.
+pub type ControlRequestId = u64;
+
+/// Stable machine-readable classification for a control-plane failure. The human-readable
+/// `error` field remains available for existing callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControlErrorKind {
+    InvalidRequest,
+    Unconfigured,
+    Unauthorized,
+    Revoked,
+    Expired,
+    StaleSession,
+    Cancelled,
+    Network,
+    Server,
+    Engine,
+    Internal,
+}
+
+impl ControlErrorKind {
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::Network | Self::Server | Self::Engine)
+    }
+}
+
+/// Classify a user-facing control-plane error without requiring each platform bridge to maintain
+/// its own string matching table.
+pub fn classify_control_error(message: &str) -> ControlErrorKind {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("invalid request") || lower.contains("missing ipc") {
+        ControlErrorKind::InvalidRequest
+    } else if lower.contains("not configured") || lower.contains("server url") {
+        ControlErrorKind::Unconfigured
+    } else if lower.contains("unauthorized") || lower.contains("invalid email") {
+        ControlErrorKind::Unauthorized
+    } else if lower.contains("revoked") || lower.contains("session expired") {
+        ControlErrorKind::Revoked
+    } else if lower.contains("expired") {
+        ControlErrorKind::Expired
+    } else if lower.contains("stale session") || lower.contains("session changed") {
+        ControlErrorKind::StaleSession
+    } else if lower.contains("cancel") || lower.contains("stopping") {
+        ControlErrorKind::Cancelled
+    } else if lower.contains("network")
+        || lower.contains("timed out")
+        || lower.contains("dns")
+        || lower.contains("tls")
+        || lower.contains("connection")
+    {
+        ControlErrorKind::Network
+    } else if lower.contains("http ") || lower.contains("server rejected") {
+        ControlErrorKind::Server
+    } else if lower.contains("engine") || lower.contains("tunnel reload") {
+        ControlErrorKind::Engine
+    } else {
+        ControlErrorKind::Internal
+    }
+}
+
+/// Shared status shape used by the native bridge and the Packet Tunnel C ABI. Its fields are
+/// deliberately compatible with `Snapshot` and the existing Apple IPC status object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlPlaneStatus {
+    pub request_id: ControlRequestId,
+    pub session_epoch: u64,
+    pub state: TunnelState,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub connected_at: Option<u64>,
+    pub revision: u64,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ControlErrorKind>,
+}
+
+impl ControlPlaneStatus {
+    pub fn error(
+        request_id: ControlRequestId,
+        session_epoch: u64,
+        message: impl Into<String>,
+    ) -> Self {
+        let message = message.into();
+        Self {
+            request_id,
+            session_epoch,
+            state: TunnelState::Error,
+            uploaded: 0,
+            downloaded: 0,
+            connected_at: None,
+            revision: 0,
+            error_kind: Some(classify_control_error(&message)),
+            error: Some(message),
+        }
+    }
+}
+
 /// Aggregated traffic bytes for one UTC hour starting at `at` (UTC epoch milliseconds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -239,6 +339,10 @@ fn sanitize_diagnostic_label(raw: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(default)]
+    pub request_id: ControlRequestId,
+    #[serde(default)]
+    pub session_epoch: u64,
     pub configured: bool,
     pub account: Option<String>,
     pub state: TunnelState,
@@ -249,6 +353,8 @@ pub struct Snapshot {
     pub reporting: bool,
     pub diagnostics: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ControlErrorKind>,
     #[serde(default)]
     pub active_tcp: u64,
     #[serde(default)]
@@ -262,6 +368,8 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn disconnected(configured: bool) -> Self {
         Self {
+            request_id: 0,
+            session_epoch: 0,
             configured,
             account: None,
             state: TunnelState::Disconnected,
@@ -272,6 +380,7 @@ impl Snapshot {
             reporting: false,
             diagnostics: false,
             error: None,
+            error_kind: None,
             active_tcp: 0,
             hours: Vec::new(),
             flows: Vec::new(),
@@ -280,8 +389,10 @@ impl Snapshot {
     }
 
     pub fn error_snapshot(configured: bool, message: impl Into<String>) -> Self {
+        let message = message.into();
         let mut s = Self::disconnected(configured);
-        s.error = Some(message.into());
+        s.error_kind = Some(classify_control_error(&message));
+        s.error = Some(message);
         s
     }
 
@@ -294,7 +405,7 @@ impl Snapshot {
 
     pub fn to_json_string(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| {
-            r#"{"configured":false,"account":null,"state":"error","uploaded":0,"downloaded":0,"connectedAt":null,"revision":0,"reporting":false,"diagnostics":false,"error":"Failed to serialize Dingo snapshot.","activeTcp":0,"hours":[],"flows":[],"partial":false}"#
+            r#"{"requestId":0,"sessionEpoch":0,"configured":false,"account":null,"state":"error","uploaded":0,"downloaded":0,"connectedAt":null,"revision":0,"reporting":false,"diagnostics":false,"error":"Failed to serialize Dingo snapshot.","errorKind":"internal","activeTcp":0,"hours":[],"flows":[],"partial":false}"#
                 .to_owned()
         })
     }
@@ -604,6 +715,10 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostResponse {
+    #[serde(default)]
+    pub request_id: ControlRequestId,
+    #[serde(default)]
+    pub session_epoch: u64,
     pub state: TunnelState,
     #[serde(default)]
     pub uploaded: u64,
@@ -613,6 +728,8 @@ pub struct HostResponse {
     pub connected_at: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ControlErrorKind>,
     #[serde(default)]
     pub revision: u64,
     #[serde(default, deserialize_with = "deserialize_diagnostic_connections")]
@@ -628,11 +745,14 @@ pub struct HostResponse {
 impl Default for HostResponse {
     fn default() -> Self {
         Self {
+            request_id: 0,
+            session_epoch: 0,
             state: TunnelState::Disconnected,
             uploaded: 0,
             downloaded: 0,
             connected_at: None,
             error: None,
+            error_kind: None,
             revision: 0,
             connections: Vec::new(),
             active_tcp: 0,
@@ -644,12 +764,16 @@ impl Default for HostResponse {
 
 impl HostResponse {
     pub fn error(message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
+            request_id: 0,
+            session_epoch: 0,
             state: TunnelState::Error,
             uploaded: 0,
             downloaded: 0,
             connected_at: None,
-            error: Some(message.into()),
+            error: Some(message.clone()),
+            error_kind: Some(classify_control_error(&message)),
             revision: 0,
             connections: Vec::new(),
             active_tcp: 0,

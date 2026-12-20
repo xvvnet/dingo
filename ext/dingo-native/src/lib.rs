@@ -16,14 +16,36 @@ pub use dingo_core::update_proxy;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::operator::{OperatorManager, attach_server_meta};
-use crate::types::{FlowRow, Hour, Snapshot, TunnelState};
+use crate::types::{ControlErrorKind, FlowRow, Hour, Snapshot, TunnelState};
 
 static MANAGER: OnceLock<OperatorManager> = OnceLock::new();
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn control_error_kind_name(kind: ControlErrorKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "internal".to_owned())
+}
+
+fn attach_request_id(raw: &str, request_id: u64) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_owned();
+    };
+    if let Some(object) = value.as_object_mut() {
+        object
+            .entry("requestId".to_owned())
+            .or_insert_with(|| serde_json::json!(request_id));
+        return value.to_string();
+    }
+    raw.to_owned()
+}
 
 /// Initialize or retrieve the global `OperatorManager` on a background worker thread.
 ///
@@ -221,6 +243,10 @@ pub struct NativeFlowRow {
 #[prop(exact)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSnapshot {
+    #[serde(default)]
+    request_id: u64,
+    #[serde(default)]
+    session_epoch: u64,
     configured: bool,
     account: Option<String>,
     state: NativeTunnelState,
@@ -231,6 +257,8 @@ pub struct NativeSnapshot {
     reporting: bool,
     diagnostics: bool,
     error: Option<String>,
+    #[serde(default)]
+    error_kind: Option<String>,
     active_tcp: u64,
     hours: Vec<NativeHour>,
     flows: Vec<NativeFlowRow>,
@@ -249,12 +277,18 @@ pub enum Response {
     Snapshot { snapshot: NativeSnapshot },
     Discovery { url: String, key: String },
     ProductInfo { version: String, build: String },
-    Error { error: String },
+    Error {
+        error: String,
+        request_id: u64,
+        error_kind: Option<String>,
+    },
 }
 
 impl From<Snapshot> for NativeSnapshot {
     fn from(snapshot: Snapshot) -> Self {
         Self {
+            request_id: snapshot.request_id,
+            session_epoch: snapshot.session_epoch,
             configured: snapshot.configured,
             account: snapshot.account,
             state: match snapshot.state {
@@ -271,6 +305,7 @@ impl From<Snapshot> for NativeSnapshot {
             reporting: snapshot.reporting,
             diagnostics: snapshot.diagnostics,
             error: snapshot.error,
+            error_kind: snapshot.error_kind.map(control_error_kind_name),
             active_tcp: snapshot.active_tcp,
             hours: snapshot.hours.into_iter().map(Into::into).collect(),
             flows: snapshot.flows.into_iter().map(Into::into).collect(),
@@ -356,6 +391,8 @@ mod contract_tests {
             &Request::Status { locale: None },
             r#"{
                 "configured":true,
+                "requestId":7,
+                "sessionEpoch":9,
                 "account":null,
                 "state":"connected",
                 "uploaded":1,
@@ -380,6 +417,8 @@ mod contract_tests {
             Response::Snapshot { snapshot }
                 if snapshot.state == NativeTunnelState::Connected
                     && snapshot.server_url == "https://dingo.example.com"
+                    && snapshot.request_id == 7
+                    && snapshot.session_epoch == 9
         ));
     }
 }
@@ -393,19 +432,29 @@ fn response_from_json(request: &Request, raw: &str) -> Response {
                 url: Option<String>,
                 key: Option<String>,
                 error: Option<String>,
+                #[serde(rename = "requestId")]
+                request_id: Option<u64>,
+                #[serde(rename = "errorKind")]
+                error_kind: Option<String>,
             }
             match serde_json::from_str::<Reply>(raw) {
                 Ok(reply) if reply.ok => match (reply.url, reply.key) {
                     (Some(url), Some(key)) => Response::Discovery { url, key },
                     _ => Response::Error {
                         error: String::new(),
+                        request_id: reply.request_id.unwrap_or(0),
+                        error_kind: reply.error_kind,
                     },
                 },
                 Ok(reply) => Response::Error {
                     error: reply.error.unwrap_or_default(),
+                    request_id: reply.request_id.unwrap_or(0),
+                    error_kind: reply.error_kind,
                 },
                 Err(_) => Response::Error {
                     error: String::new(),
+                    request_id: 0,
+                    error_kind: None,
                 },
             }
         }
@@ -416,19 +465,29 @@ fn response_from_json(request: &Request, raw: &str) -> Response {
                 version: Option<String>,
                 build: Option<String>,
                 error: Option<String>,
+                #[serde(rename = "requestId")]
+                request_id: Option<u64>,
+                #[serde(rename = "errorKind")]
+                error_kind: Option<String>,
             }
             match serde_json::from_str::<Reply>(raw) {
                 Ok(reply) if reply.ok => match (reply.version, reply.build) {
                     (Some(version), Some(build)) => Response::ProductInfo { version, build },
                     _ => Response::Error {
                         error: String::new(),
+                        request_id: reply.request_id.unwrap_or(0),
+                        error_kind: reply.error_kind,
                     },
                 },
                 Ok(reply) => Response::Error {
                     error: reply.error.unwrap_or_default(),
+                    request_id: reply.request_id.unwrap_or(0),
+                    error_kind: reply.error_kind,
                 },
                 Err(_) => Response::Error {
                     error: String::new(),
+                    request_id: 0,
+                    error_kind: None,
                 },
             }
         }
@@ -436,6 +495,8 @@ fn response_from_json(request: &Request, raw: &str) -> Response {
             Ok(snapshot) => Response::Snapshot { snapshot },
             Err(_) => Response::Error {
                 error: String::new(),
+                request_id: 0,
+                error_kind: None,
             },
         },
     }
@@ -492,7 +553,15 @@ impl Dingo {
     /// bridge calls onto a blocking worker thread. Never exposes tokens, passwords, raw YAML
     /// configurations, or raw diagnostic connection records to JavaScript.
     pub async fn request(payload: Request) -> Response {
-        let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        let payload_json = serde_json::to_value(&payload)
+            .ok()
+            .and_then(|mut value| {
+                let object = value.as_object_mut()?;
+                object.insert("requestId".to_owned(), serde_json::json!(request_id));
+                Some(value.to_string())
+            })
+            .unwrap_or_else(|| "{}".to_owned());
         // Only resolve NSH's data_dir handle on the engine thread (no disk or Keychain I/O here).
         let nsh_data_dir = nsh_core::data_dir();
 
@@ -505,7 +574,7 @@ impl Dingo {
             })
             .await
             {
-                Ok(json) => response_from_json(&payload, &json),
+                Ok(json) => response_from_json(&payload, &attach_request_id(&json, request_id)),
                 Err(_) => {
                     let meta = MANAGER
                         .get()
@@ -515,8 +584,10 @@ impl Dingo {
                         !meta.server_url.is_empty(),
                         "Dingo background worker task terminated unexpectedly.",
                     );
+                    let mut snap = snap;
+                    snap.request_id = request_id;
                     let raw = attach_server_meta(&snap.to_json_string(), &meta, locale);
-                    response_from_json(&payload, &raw)
+                    response_from_json(&payload, &attach_request_id(&raw, request_id))
                 }
             }
         }
@@ -524,7 +595,10 @@ impl Dingo {
         #[cfg(target_arch = "wasm32")]
         {
             let manager = global_manager_on_worker(nsh_data_dir);
-            response_from_json(&payload, &manager.handle_request_json(&payload_json))
+            response_from_json(
+                &payload,
+                &attach_request_id(&manager.handle_request_json(&payload_json), request_id),
+            )
         }
     }
 }

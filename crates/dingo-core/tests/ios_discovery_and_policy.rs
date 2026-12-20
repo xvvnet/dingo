@@ -663,6 +663,9 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
             latency_ms: Some(38),
         }],
         partial: true,
+        request_id: 0,
+        session_epoch: 0,
+        error_kind: None,
     });
     let status_snap = svc.handle_request(ClientRequest::Status);
     assert_eq!(status_snap.state, TunnelState::Connected);

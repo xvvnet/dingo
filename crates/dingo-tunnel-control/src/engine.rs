@@ -52,7 +52,10 @@ use dingo_core::storage::{
     StateStore, StorageScope, default_secret_store, normalize_ios_app_bundle_id,
 };
 use dingo_core::telemetry::{HourlyTracker, TrafficDeltaTracker};
-use dingo_core::types::{TrafficReport, TunnelState, VerifiedConfig};
+use dingo_core::types::{
+    ControlErrorKind, ControlPlaneStatus, ControlRequestId, TrafficReport, TunnelState,
+    VerifiedConfig,
+};
 
 /// Termination reason code: session revoked by server (HTTP 401 or WS `session.revoked`).
 pub const REASON_REVOKED: u32 = 1;
@@ -75,6 +78,7 @@ pub struct EngineStats {
     pub connected_at_ms: u64,
     pub revision: u64,
     pub active_tcp: u64,
+    pub session_epoch: u64,
 }
 
 impl EngineStats {
@@ -712,6 +716,67 @@ impl TunnelControlEngine {
             }
             ConfigSyncResult::Shutdown => Err("Tunnel control is stopping.".to_owned()),
         }
+    }
+
+    /// Return the shared status contract for one request.
+    pub fn status(&self, request_id: ControlRequestId) -> ControlPlaneStatus {
+        let epoch = self.current_session_epoch();
+        let stats = self.provider.get_stats().unwrap_or_default();
+        ControlPlaneStatus {
+            request_id,
+            session_epoch: epoch.max(stats.session_epoch),
+            state: stats.state,
+            uploaded: stats.uploaded,
+            downloaded: stats.downloaded,
+            connected_at: (stats.connected_at_ms > 0).then_some(stats.connected_at_ms),
+            revision: stats.revision,
+            error: None,
+            error_kind: None,
+        }
+    }
+
+    /// Perform a synchronous sync while checking the caller's last observed session epoch.
+    pub fn sync_now_with_context(
+        &self,
+        request_id: ControlRequestId,
+        expected_epoch: u64,
+    ) -> ControlPlaneStatus {
+        let current_epoch = self.current_session_epoch();
+        if expected_epoch > 0 && current_epoch > 0 && expected_epoch != current_epoch {
+            let mut status = ControlPlaneStatus::error(
+                request_id,
+                current_epoch,
+                "Stale session epoch. Tunnel control state changed.",
+            );
+            status.error_kind = Some(ControlErrorKind::StaleSession);
+            return status;
+        }
+
+        match self.sync_now() {
+            Ok((revision, _expires_at)) => {
+                let mut status = self.status(request_id);
+                status.revision = revision;
+                status
+            }
+            Err(error) => ControlPlaneStatus::error(request_id, current_epoch, error),
+        }
+    }
+
+    fn current_session_epoch(&self) -> u64 {
+        self.coordination.read_session_epoch().map_or_else(
+            || {
+                self.session
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .as_ref()
+                            .and_then(|rt| rt.initial_epoch.as_ref().map(|epoch| epoch.epoch))
+                    })
+                    .unwrap_or(0)
+            },
+            |epoch| epoch.epoch,
+        )
     }
 
     /// Stop background workers cleanly with bounded teardown (`<= 2.5s`), finalize and best-effort
