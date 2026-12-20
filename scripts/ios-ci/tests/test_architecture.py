@@ -25,6 +25,8 @@ class ArchitectureGuardTests(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_mod("verify_architecture", "verify-architecture.py")
         cls.config = load_mod("ios_config", "ios_config.py")
+        cls.project = json.loads((REPO_ROOT / "nsh.json").read_text(encoding="utf-8"))
+        cls.nsh_version = cls.project["nsh"].removeprefix("=")
 
     def _copy_repo(self, tmp):
         root = Path(tmp) / "repo"
@@ -52,7 +54,7 @@ class ArchitectureGuardTests(unittest.TestCase):
             "platform/ios/DingoIOSRuntime",
         )
         for rel in dirs:
-            shutil.copytree(REPO_ROOT / rel, root / rel)
+            shutil.copytree(REPO_ROOT / rel, root / rel, ignore=shutil.ignore_patterns("target"))
         return root
 
     def _write_app_manifest(self, nsh_dir, root, *, build=42):
@@ -68,9 +70,9 @@ class ArchitectureGuardTests(unittest.TestCase):
         summary = self.mod.verify_repository(REPO_ROOT)
         self.assertEqual(summary["app_id"], "net.xvv.dingo.ios")
         self.assertEqual(summary["ext_id"], "net.xvv.dingo.ios.tunnel")
-        self.assertEqual(summary["product_version"], "1.6.3")
-        self.assertEqual(summary["build"], 15)
-        self.assertEqual(summary["nsh_version"], "0.10.0")
+        self.assertEqual(summary["product_version"], self.project["version"])
+        self.assertEqual(summary["build"], self.project["build"])
+        self.assertEqual(summary["nsh_version"], self.nsh_version)
 
     def test_mobile_boundary_rejects_desktop_and_updater_modules(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -130,7 +132,7 @@ class ArchitectureGuardTests(unittest.TestCase):
 
             nsh_json = root / "nsh.json"
             data = json.loads(nsh_json.read_text(encoding="utf-8"))
-            data["nsh"] = "=0.10.1"
+            data["nsh"] = "=99.99.99"
             nsh_json.write_text(json.dumps(data), encoding="utf-8")
             errors = "\n".join(self.mod.nsh_version_lock_violations(root))
             self.assertIn("nsh-core dependency", errors)
@@ -220,9 +222,9 @@ class ArchitectureGuardTests(unittest.TestCase):
                 "id": "net.xvv.dingo.ios",
                 "name": "Dingo",
                 "schemes": ["dingo"],
-                "version": "1.6.3",
+                "version": self.project["version"],
                 "build": 7,
-                "nsh": "0.10.0",
+                "nsh": self.nsh_version,
             },
         )
 
@@ -231,9 +233,9 @@ class ArchitectureGuardTests(unittest.TestCase):
             nsh_dir = root / "target/ios/nsh"
             self._write_app_manifest(nsh_dir, root, build=42)
             summary = self.mod.verify_nsh_bundle(
-                nsh_dir, root, expected_product_version="1.6.3", expected_build=42
+                nsh_dir, root, expected_product_version=self.project["version"], expected_build=42
             )
-            self.assertEqual(summary["nsh_version"], "0.10.0")
+            self.assertEqual(summary["nsh_version"], self.nsh_version)
 
             for key, bad_value, expected in (
                 ("nsh", "0.9.0", "nsh version"),
@@ -246,7 +248,7 @@ class ArchitectureGuardTests(unittest.TestCase):
                     (nsh_dir / "app.json").write_text(json.dumps(manifest), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, expected):
                         self.mod.verify_nsh_bundle(
-                            nsh_dir, root, expected_product_version="1.6.3", expected_build=42
+                            nsh_dir, root, expected_product_version=self.project["version"], expected_build=42
                         )
                     self._write_app_manifest(nsh_dir, root, build=42)
 
@@ -257,21 +259,21 @@ class ArchitectureGuardTests(unittest.TestCase):
                 with self.subTest(missing=key):
                     with self.assertRaisesRegex(ValueError, key):
                         self.mod.verify_nsh_bundle(
-                            nsh_dir, root, expected_product_version="1.6.3", expected_build=42
+                            nsh_dir, root, expected_product_version=self.project["version"], expected_build=42
                         )
                 self._write_app_manifest(nsh_dir, root, build=42)
 
             (nsh_dir / "bundle.nshc").write_bytes(b"NSHC nsh/desktop nsh/updater")
             with self.assertRaisesRegex(ValueError, "desktop/updater"):
                 self.mod.verify_nsh_bundle(
-                    nsh_dir, root, expected_product_version="1.6.3", expected_build=42
+                    nsh_dir, root, expected_product_version=self.project["version"], expected_build=42
                 )
             (nsh_dir / "bundle.nshc").write_bytes(b"NSHC mobile")
             (nsh_dir / "assets").mkdir()
             (nsh_dir / "assets/nsh-updater.json").write_text("{}", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "updater manifest"):
                 self.mod.verify_nsh_bundle(
-                    nsh_dir, root, expected_product_version="1.6.3", expected_build=42
+                    nsh_dir, root, expected_product_version=self.project["version"], expected_build=42
                 )
 
         with tempfile.TemporaryDirectory() as tmp:
