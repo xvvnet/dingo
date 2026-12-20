@@ -26,6 +26,7 @@ use crate::crypto::{
 };
 use crate::i18n::{ApiMessage, Locale};
 use crate::realtime::{handle_ws_connection, RealtimeHub, MAX_WS_MESSAGE_BYTES};
+use crate::updates::{self, UpdateProxy};
 use crate::store::{
     normalize_email, now_secs, sanitize_device_info, validate_device_id, AuthenticatedSession,
     DiagnosticConnectionInput, ReportInput, ReportInsertOutcome, Store, StoreError,
@@ -231,6 +232,7 @@ pub struct AppState {
     pub public_url: Option<String>,
     pub realtime: Arc<RealtimeHub>,
     pub login_limiter: Arc<LoginLimiter>,
+    pub update_proxy: Arc<UpdateProxy>,
 }
 
 impl AppState {
@@ -248,6 +250,7 @@ impl AppState {
             public_url: None,
             realtime: Arc::new(RealtimeHub::default()),
             login_limiter: Arc::new(LoginLimiter::default()),
+            update_proxy: Arc::new(UpdateProxy::official()),
         }
     }
 
@@ -258,6 +261,11 @@ impl AppState {
 
     pub fn with_realtime(mut self, realtime: Arc<RealtimeHub>) -> Self {
         self.realtime = realtime;
+        self
+    }
+
+    pub fn with_update_proxy(mut self, update_proxy: Arc<UpdateProxy>) -> Self {
+        self.update_proxy = update_proxy;
         self
     }
 
@@ -559,7 +567,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/reports", post(post_report))
         .route("/v1/diagnostics", post(post_diagnostics))
         .route("/v1/logout", post(logout))
-        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES));
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        // Public, read-only reverse proxy of the official update feed (`crate::updates`).
+        .route("/v1/updates/latest.json", get(updates::latest_manifest))
+        .route("/v1/updates/latest.json.sig", get(updates::latest_signature))
+        .route("/v1/updates/{tag}/{asset}", get(updates::versioned_asset));
 
     let router = if state.admin_token.is_some() {
         client_routes.merge(crate::admin::build_admin_router())

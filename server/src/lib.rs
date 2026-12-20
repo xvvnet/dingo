@@ -6,3 +6,4 @@ pub mod crypto;
 pub mod i18n;
 pub mod realtime;
 pub mod store;
+pub mod updates;

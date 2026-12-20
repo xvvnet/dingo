@@ -15,6 +15,7 @@ pub mod service;
 pub mod storage;
 pub mod telemetry;
 pub mod types;
+pub mod update_proxy;
 
 use std::sync::OnceLock;
 

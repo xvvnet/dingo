@@ -329,6 +329,16 @@ impl OperatorManager {
         )
     }
 
+    /// The Dingo server in use (`Ok(Some(url))`) or none (`Ok(None)`), loading the settings first if
+    /// needed. Unlike [`Self::cached_server_meta`], settings that cannot be loaded are an error and
+    /// not "no server": update downloads must never take that for a reason to go to the official
+    /// source. Performs disk I/O and Keychain lookups: call it off the UI thread.
+    pub fn update_server(&self) -> Result<Option<String>, String> {
+        self.ensure_initialized().map_err(str::to_owned)?;
+        let url = self.cached_server_meta().server_url;
+        Ok((!url.trim().is_empty()).then_some(url))
+    }
+
     /// Return the currently cached `ServerMeta` without performing disk I/O or initialization.
     pub fn cached_server_meta(&self) -> ServerMeta {
         self.gate

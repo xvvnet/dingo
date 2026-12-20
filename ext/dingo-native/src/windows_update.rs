@@ -7,22 +7,28 @@
 //! Security model:
 //! - Reads `nsh/assets/nsh-updater.json` adjacent to the running executable and requires a pinned
 //!   Ed25519 `publicKey` (unsigned feeds are rejected).
-//! - Downloads `latest.json` and `latest.json.sig` over HTTPS (following bounded HTTPS-only
-//!   redirects without downgrades or credentials) and verifies them with `nsh-updater` 0.10.0
-//!   against platform `windows-x86_64` and a strictly newer semver version.
-//! - Downloads the `.zip` archive into `%LOCALAPPDATA%\Dingo\updates\update.zip` (never extracted
-//!   in the user-writable directory), verifying its SHA-256 and size via `nsh_updater::Download`
-//!   and verifying it contains only the single file `Dingo-<version>-windows-x64-setup.exe`.
-//! - On explicit `"install"` click, re-checks the signed manifest and staged archive, confirms
-//!   the running executable resides in a non-reparse-point subdirectory of `Program Files` with a
+//! - **The unelevated client does all the networking, through one transport.** `Dingo.exe` gets the
+//!   original `latest.json` and `latest.json.sig` (from the configured Dingo server's proxy of the
+//!   official feed, or, with no server configured, from the official GitHub release) and the
+//!   package they name, via the [`Source`] it is given (`dingo_core::update_proxy`). Nothing falls
+//!   back to the other source, and a request or signature failure is reported as is.
+//! - The manifest is verified with `nsh-updater` 0.10.0 against platform `windows-x86_64` and a
+//!   strictly newer semver version. The package is either the `.zip` archive holding exactly the
+//!   setup program (the auto-update asset) or `Dingo-<version>-windows-x64-setup.exe` itself; its
+//!   SHA-256 and size are verified while it is written.
+//! - The verified triple (`latest.json`, `latest.json.sig`, `update.pkg`) is staged under
+//!   `%LOCALAPPDATA%\Dingo\updates` (nothing is ever extracted or run there).
+//! - On explicit `"install"` click it re-verifies the staged triple offline, confirms the running
+//!   executable resides in a non-reparse-point subdirectory of `Program Files` with a
 //!   non-reparse-point sibling `DingoUpdate.exe`, and invokes `ShellExecuteExW` with verb
-//!   `"runas"` and the fixed literal argument `"--install-update"` (no arbitrary paths, URLs, or
+//!   `"runas"` and the fixed literal argument `"--install-update"` (no paths, URLs or keys, and no
 //!   unattended elevation).
-//! - The elevated `DingoUpdate.exe --install-update` runs as an elevated administrator (not
-//!   `SYSTEM`), performs its own authoritative manifest + signature + SHA-256 verification,
-//!   copies/downloads the archive into an admin-only ACL directory under `%ProgramData%`, extracts
-//!   `Dingo-<version>-windows-x64-setup.exe` there, launches it, and exits immediately so Inno
-//!   Setup can replace both binaries without a reboot.
+//! - The elevated `DingoUpdate.exe --install-update` has **no network code**. It copies the staged
+//!   triple into an admin-only directory under `%ProgramData%`, re-verifies the signature against
+//!   the public key of the protected configuration, the version against the installed one, the
+//!   package's SHA-256 and structure there, and only then launches the setup program and exits so
+//!   Inno Setup can replace both binaries without a reboot. Anything missing or wrong stops it
+//!   with an error; it never fetches anything to make up for it.
 
 use serde::Serialize;
 
@@ -48,18 +54,37 @@ fn format_result(result: Result<(), String>) -> String {
         .unwrap_or_else(|_| r#"{"ok":false,"error":"Failed to serialize update response."}"#.into())
 }
 
-/// Handle a synchronous Windows update request (`"download"` or `"install"`).
+/// Takes a piece of a body: its byte offset in the resource, the bytes, and the resource's total
+/// size if known.
+pub type FetchSink<'a> = &'a mut dyn FnMut(u64, &[u8], Option<u64>) -> Result<(), String>;
+
+/// The one way the client reaches the network: gets `url` from byte `from` on into the sink. It is
+/// `dingo_core::update_proxy::fetch` bound to the configured Dingo server, so it refuses every URL
+/// that source does not allow.
+pub type Fetch = dyn Fn(&str, u64, FetchSink<'_>) -> Result<(), String> + Sync;
+
+/// Where an update comes from, decided by the caller (the configured Dingo server, or none).
+pub struct Source<'a> {
+    /// The manifest URL to ask instead of the packaged official one: the Dingo server's. `Ok(None)`:
+    /// no server is configured and the packaged official URL is used. `Err`: it could not be
+    /// decided (a server that cannot serve updates), which fails a download rather than falling
+    /// back to the official source.
+    pub feed: Result<Option<String>, String>,
+    pub fetch: &'a Fetch,
+}
+
+/// Handle a synchronous Windows update request (`"download"`, `"install"` or `"cleanup"`).
 ///
 /// Intended to be invoked on a blocking worker thread from `Dingo.windowsUpdate(action)`.
 /// Returns a JSON object string `{"ok":true}` or `{"ok":false,"error":"..."}`.
-pub fn request(action: &str) -> String {
+pub fn request(action: &str, source: &Source<'_>) -> String {
     #[cfg(target_os = "windows")]
     {
-        format_result(imp::handle_request(action))
+        format_result(imp::handle_request(action, source))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = action;
+        let _ = (action, source);
         format_result(Err(
             "Windows updates are only supported on Windows.".to_owned()
         ))
@@ -76,8 +101,10 @@ pub fn request(action: &str) -> String {
     )
 ))]
 pub use imp::{
-    VerifiedUpdate, expected_installer_name, verify_and_extract_installer,
-    verify_archive_hash_and_size, verify_zip_archive,
+    MAX_ARCHIVE_BYTES, MAX_CONFIG_BYTES, MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES,
+    MAX_SIGNATURE_BYTES, PackageKind, STAGED_MANIFEST_NAME, STAGED_PACKAGE_NAME,
+    STAGED_SIGNATURE_NAME, VerifiedUpdate, expected_installer_name, install_package, parse_config,
+    read_bounded, verify_package_file, verify_signed_bundle,
 };
 
 #[cfg(any(
@@ -89,21 +116,20 @@ pub use imp::{
         not(target_os = "android")
     )
 ))]
+#[allow(dead_code)]
 mod imp {
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
     #[cfg(target_os = "windows")]
     use std::sync::{Mutex, TryLockError};
-    #[cfg(not(target_os = "windows"))]
-    use std::sync::Mutex;
-    use std::time::Duration;
 
     use nsh_updater::{Config, Download};
-    use ureq::Agent;
-    use ureq::tls::{RootCerts, TlsConfig};
     use url::{Host, Url};
     use zip::{CompressionMethod, ZipArchive};
+
+    #[allow(unused_imports)]
+    use super::{Fetch, Source};
 
     pub const TARGET_PLATFORM: &str = "windows-x86_64";
     const HELPER_EXE_NAME: &str = "DingoUpdate.exe";
@@ -111,25 +137,36 @@ mod imp {
     const INSTALL_UPDATE_ARG: &str = "--install-update";
     #[cfg(target_os = "windows")]
     const STAGING_DIR_COMPONENTS: &[&str] = &["Dingo", "updates"];
-    const STAGED_ARCHIVE_NAME: &str = "update.zip";
-    const STAGED_PART_NAME: &str = "update.zip.part";
+    /// The verified feed and package of one update, as the client stages them for the helper.
+    pub const STAGED_MANIFEST_NAME: &str = "latest.json";
+    pub const STAGED_SIGNATURE_NAME: &str = "latest.json.sig";
+    pub const STAGED_PACKAGE_NAME: &str = "update.pkg";
+    const STAGED_PART_NAME: &str = "update.pkg.part";
+    /// Earlier releases staged the archive as `update.zip`; those leftovers are removed.
+    const LEGACY_STAGED_NAMES: &[&str] = &["update.zip", "update.zip.part"];
+    #[cfg(target_os = "windows")]
+    const STAGING_LOCK_NAME: &str = "download.lock";
     const CONFIG_REL_COMPONENTS: &[&str] = &["nsh", "assets", "nsh-updater.json"];
 
-    const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-    const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
-    const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
-    const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
-    const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+    pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+    pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+    pub const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
+    pub const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+    pub const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
     const MAX_VERSION_LEN: usize = 128;
-
-    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-    const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
-    const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
-    const MAX_REDIRECTS: u32 = 5;
     const COPY_BUF_SIZE: usize = 64 * 1024;
 
     #[cfg(target_os = "windows")]
     static UPDATE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// What the signed manifest says the package is.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PackageKind {
+        /// A `.zip` holding exactly `Dingo-<version>-windows-x64-setup.exe`.
+        Zip,
+        /// `Dingo-<version>-windows-x64-setup.exe` itself.
+        Setup,
+    }
 
     /// Verified release metadata produced from a signed `latest.json` manifest.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +176,7 @@ mod imp {
         pub sha256: String,
         pub size: Option<u64>,
         pub installer_name: String,
+        pub kind: PackageKind,
     }
 
     pub(crate) trait HttpFetcher {
@@ -156,81 +194,44 @@ mod imp {
         -> Result<(), String>;
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    struct UreqFetcher {
-        metadata_agent: Agent,
-        download_agent: Agent,
-        allow_loopback_http: bool,
+    /// [`HttpFetcher`] over the caller's [`Fetch`]: whole bodies from offset `0`, bounded.
+    struct TransportFetcher<'a> {
+        fetch: &'a Fetch,
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    impl UreqFetcher {
-        fn new(user_agent: &str, allow_loopback_http: bool) -> Self {
-            Self {
-                metadata_agent: build_agent(user_agent, METADATA_TIMEOUT),
-                download_agent: build_agent(user_agent, DOWNLOAD_TIMEOUT),
-                allow_loopback_http,
-            }
-        }
-
-        fn open_following_redirects(
+    impl TransportFetcher<'_> {
+        fn run(
             &self,
-            agent: &Agent,
-            initial_url: &str,
-        ) -> Result<ureq::http::Response<ureq::Body>, String> {
-            let mut current = validate_update_url(initial_url, self.allow_loopback_http)?;
-            for _ in 0..=MAX_REDIRECTS {
-                let response = agent
-                    .get(current.as_str())
-                    .call()
-                    .map_err(|e| format!("Network request failed: {e}"))?;
-                let status = response.status().as_u16();
-                if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    let location = response
-                        .headers()
-                        .get("location")
-                        .and_then(|v| v.to_str().ok())
-                        .ok_or_else(|| format!("Redirect (HTTP {status}) missing Location header."))?;
-                    let next = current
-                        .join(location)
-                        .map_err(|e| format!("Invalid redirect URL: {e}"))?;
-                    // Never allow HTTPS -> HTTP downgrade or embedded credentials across redirects.
-                    let next_allow_http = self.allow_loopback_http && current.scheme() == "http";
-                    current = validate_update_url(next.as_str(), next_allow_http)?;
-                    continue;
+            url: &str,
+            max_bytes: u64,
+            sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+        ) -> Result<u64, String> {
+            let mut received: u64 = 0;
+            (self.fetch)(url, 0, &mut |at, chunk, total| {
+                if at != received {
+                    return Err("Update server sent data out of order.".to_owned());
                 }
-                if !(200..300).contains(&status) {
-                    return Err(format!("Update server returned HTTP {status}."));
+                if total.is_some_and(|total| total > max_bytes) {
+                    return Err(format!(
+                        "Update response exceeds maximum allowed size ({max_bytes} bytes)."
+                    ));
                 }
-                return Ok(response);
-            }
-            Err("Update server redirected too many times.".to_owned())
+                received = received.saturating_add(chunk.len() as u64);
+                if received > max_bytes {
+                    return Err(format!(
+                        "Update payload exceeds maximum allowed size ({max_bytes} bytes)."
+                    ));
+                }
+                sink(chunk)
+            })?;
+            Ok(received)
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    fn build_agent(user_agent: &str, global_timeout: Duration) -> Agent {
-        let tls = TlsConfig::builder()
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
-        let config = Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(global_timeout))
-            .user_agent(user_agent)
-            .build();
-        Agent::new_with_config(config)
-    }
-
-    impl HttpFetcher for UreqFetcher {
+    impl HttpFetcher for TransportFetcher<'_> {
         fn get_bytes(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-            let response = self.open_following_redirects(&self.metadata_agent, url)?;
-            check_content_length(&response, max_bytes)?;
-            let mut reader = response.into_body().into_reader();
             let mut out = Vec::new();
-            read_bounded(&mut reader, max_bytes, |chunk| {
+            self.run(url, max_bytes, &mut |chunk| {
                 out.extend_from_slice(chunk);
                 Ok(())
             })?;
@@ -243,33 +244,11 @@ mod imp {
             max_bytes: u64,
             sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
         ) -> Result<u64, String> {
-            let response = self.open_following_redirects(&self.download_agent, url)?;
-            check_content_length(&response, max_bytes)?;
-            let mut reader = response.into_body().into_reader();
-            read_bounded(&mut reader, max_bytes, sink)
+            self.run(url, max_bytes, sink)
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    fn check_content_length(
-        response: &ureq::http::Response<ureq::Body>,
-        max_bytes: u64,
-    ) -> Result<(), String> {
-        if let Some(len) = response
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            && len > max_bytes
-        {
-            return Err(format!(
-                "Update response exceeds maximum allowed size ({max_bytes} bytes)."
-            ));
-        }
-        Ok(())
-    }
-
-    fn read_bounded<R: Read>(
+    pub fn read_bounded<R: Read + ?Sized>(
         reader: &mut R,
         max_bytes: u64,
         mut sink: impl FnMut(&[u8]) -> Result<(), String>,
@@ -293,8 +272,35 @@ mod imp {
         }
     }
 
+    /// Holds the cross-process lock of the client's staging directory (Windows: an exclusive
+    /// share-mode-0 handle on `download.lock`, released with the process or at drop).
     #[cfg(target_os = "windows")]
-    pub(super) fn handle_request(action: &str) -> Result<(), String> {
+    struct StagingLock(#[allow(dead_code)] File);
+
+    #[cfg(target_os = "windows")]
+    impl StagingLock {
+        fn acquire(staging_dir: &Path) -> Result<Self, String> {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(staging_dir.join(STAGING_LOCK_NAME))
+                .map_err(|e| {
+                    if e.raw_os_error() == Some(32) {
+                        "Another update operation is already in progress.".to_owned()
+                    } else {
+                        format!("Failed to lock the update staging directory: {e}")
+                    }
+                })?;
+            Ok(Self(file))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn handle_request(action: &str, source: &Source<'_>) -> Result<(), String> {
         let _guard = match UPDATE_LOCK.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -308,36 +314,32 @@ mod imp {
             "download" => {
                 let install_dir = win::current_install_dir()?;
                 let config = load_config(&install_dir, false)?;
-                let ua = format_user_agent(&config.version);
-                let fetcher = UreqFetcher::new(&ua, false);
-                download_update_with(&config, &staging_dir, &fetcher).map(|_| ())
+                // A failure to name the configured server's feed stops here: never the official one.
+                let feed = source.feed.clone()?;
+                let config = config_with_feed(&config, feed.as_deref())?;
+                let fetcher = TransportFetcher { fetch: source.fetch };
+                prepare_staging_dir(&staging_dir)?;
+                let _staging = StagingLock::acquire(&staging_dir)?;
+                download_update_with(&config, &staging_dir, &fetcher, feed.is_some()).map(|_| ())
             }
             "install" => {
                 let install_dir = win::resolve_protected_install_dir()?;
                 let helper_exe = win::verify_protected_helper_exe(&install_dir)?;
                 let config = load_config(&install_dir, false)?;
-                let ua = format_user_agent(&config.version);
-                let fetcher = UreqFetcher::new(&ua, false);
+                prepare_staging_dir(&staging_dir)?;
+                let _staging = StagingLock::acquire(&staging_dir)?;
                 let launcher = win::ShellExecuteLauncher;
-                install_update_with(&config, &staging_dir, &helper_exe, &install_dir, &fetcher, &launcher)
+                install_update_with(&config, &staging_dir, &helper_exe, &install_dir, &launcher)
+            }
+            "cleanup" => {
+                prepare_staging_dir(&staging_dir)?;
+                let _staging = StagingLock::acquire(&staging_dir)?;
+                clear_staging(&staging_dir)
             }
             _ => Err(
-                "Unsupported Windows update action; expected \"download\" or \"install\"."
+                "Unsupported Windows update action; expected \"download\", \"install\" or \"cleanup\"."
                     .to_owned(),
             ),
-        }
-    }
-
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    fn format_user_agent(version: &str) -> String {
-        let trimmed = version.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_VERSION_LEN
-            || !trimmed.bytes().all(|b| b.is_ascii_graphic())
-        {
-            "Dingo/updater".to_owned()
-        } else {
-            format!("Dingo/{trimmed}")
         }
     }
 
@@ -368,8 +370,8 @@ mod imp {
         value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
-    /// Return the exact expected installer entry name inside the `.zip` archive:
-    /// `Dingo-<version>-windows-x64-setup.exe`.
+    /// Return the exact expected installer name: `Dingo-<version>-windows-x64-setup.exe`. In a
+    /// `.zip` package it is the only entry; as a package it is the file itself.
     pub fn expected_installer_name(version: &str) -> Result<String, String> {
         if version.is_empty()
             || version.len() > MAX_VERSION_LEN
@@ -419,9 +421,16 @@ mod imp {
             bytes.extend_from_slice(chunk);
             Ok(())
         })?;
+        parse_config(&bytes, allow_loopback_http)
+    }
 
+    /// Parse `nsh-updater.json` bytes and require a pinned Ed25519 public key plus a feed.
+    pub fn parse_config(bytes: &[u8], allow_loopback_http: bool) -> Result<Config, String> {
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err("Update configuration exceeds maximum allowed size.".to_owned());
+        }
         let config =
-            Config::parse(&bytes).map_err(|e| format!("Invalid update configuration: {e}"))?;
+            Config::parse(bytes).map_err(|e| format!("Invalid update configuration: {e}"))?;
         if !config.has_source() {
             return Err("Update configuration does not specify a release source.".to_owned());
         }
@@ -431,97 +440,237 @@ mod imp {
                     .to_owned(),
             );
         }
-        let manifest_url = config.manifest_url();
-        validate_update_url(&manifest_url, allow_loopback_http)?;
+        validate_update_url(&config.manifest_url(), allow_loopback_http)?;
         if let Some(sig_url) = config.signature_url() {
             validate_update_url(&sig_url, allow_loopback_http)?;
         }
         Ok(config)
     }
 
-    pub(crate) fn fetch_and_verify_manifest(
+    /// `config` with the manifest at `feed` (the Dingo server's) in place of the packaged one. The
+    /// packaged public key still verifies it. `None`: `config` as it is.
+    pub(crate) fn config_with_feed(config: &Config, feed: Option<&str>) -> Result<Config, String> {
+        let Some(feed) = feed else {
+            return Ok(config.clone());
+        };
+        validate_update_url(feed, true)?;
+        let mut selected = config.clone();
+        selected.github = None;
+        selected.url = Some(feed.to_owned());
+        selected.channels.clear();
+        Ok(selected)
+    }
+
+    /// Verifies a signed manifest for this machine: the signature against `config`'s pinned key, a
+    /// strictly newer version than `config`'s, platform `windows-x86_64`, a SHA-256 and a package
+    /// kind this updater installs. Pure: no file or network access.
+    pub fn verify_signed_bundle(
         config: &Config,
-        fetcher: &dyn HttpFetcher,
+        manifest: &[u8],
+        signature: &[u8],
         allow_loopback_http: bool,
     ) -> Result<VerifiedUpdate, String> {
+        if manifest.len() as u64 > MAX_MANIFEST_BYTES || signature.len() as u64 > MAX_SIGNATURE_BYTES
+        {
+            return Err("Update manifest or signature exceeds the maximum allowed size.".to_owned());
+        }
         if !config.has_source() {
             return Err("Update configuration does not specify a release source.".to_owned());
         }
-        let sig_url = config
-            .signature_url()
-            .filter(|_| config.public_key.is_some())
-            .ok_or_else(|| {
+        if config.public_key.is_none() {
+            return Err(
                 "Update configuration must include a pinned publicKey for signed updates."
-                    .to_owned()
-            })?;
-        let manifest_url = config.manifest_url();
-        validate_update_url(&manifest_url, allow_loopback_http)?;
-        validate_update_url(&sig_url, allow_loopback_http)?;
-
-        let manifest_bytes = fetcher.get_bytes(&manifest_url, MAX_MANIFEST_BYTES)?;
-        let sig_bytes = fetcher.get_bytes(&sig_url, MAX_SIGNATURE_BYTES)?;
-
+                    .to_owned(),
+            );
+        }
         let available = config
-            .check(&manifest_bytes, Some(&sig_bytes), TARGET_PLATFORM)
+            .check(manifest, Some(signature), TARGET_PLATFORM)
             .map_err(|e| format!("Update verification failed: {e}"))?
             .ok_or_else(|| "No newer Windows update is available.".to_owned())?;
 
         let raw_sha = available
             .sha256
             .as_deref()
-            .ok_or_else(|| "Update manifest is missing the archive SHA-256 hash.".to_owned())?;
+            .ok_or_else(|| "Update manifest is missing the package SHA-256 hash.".to_owned())?;
         if !is_valid_sha256_hex(raw_sha) {
             return Err("Update manifest contains an invalid SHA-256 hash.".to_owned());
         }
         if let Some(size) = available.size
             && (size == 0 || size > MAX_ARCHIVE_BYTES)
         {
-            return Err(format!("Update archive size ({size} bytes) is out of bounds."));
-        }
-
-        let parsed_asset_url = validate_update_url(&available.url, allow_loopback_http)?;
-        if !parsed_asset_url
-            .path()
-            .to_ascii_lowercase()
-            .ends_with(".zip")
-        {
-            return Err("Windows update asset must be a .zip archive.".to_owned());
+            return Err(format!("Update package size ({size} bytes) is out of bounds."));
         }
 
         let installer_name = expected_installer_name(&available.version)?;
+        let asset_url = validate_update_url(&available.url, allow_loopback_http)?;
+        let kind = package_kind(&asset_url, &installer_name)?;
         Ok(VerifiedUpdate {
             version: available.version,
             url: available.url,
             sha256: raw_sha.to_ascii_lowercase(),
             size: available.size,
             installer_name,
+            kind,
         })
     }
 
+    /// The package kind its URL names: a `.zip`, or exactly the setup program of this version.
+    fn package_kind(url: &Url, installer_name: &str) -> Result<PackageKind, String> {
+        let file = url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .unwrap_or_default();
+        if file.to_ascii_lowercase().ends_with(".zip") {
+            Ok(PackageKind::Zip)
+        } else if file == installer_name {
+            Ok(PackageKind::Setup)
+        } else {
+            Err(format!(
+                "Windows update asset must be a .zip archive or {installer_name}."
+            ))
+        }
+    }
+
+    /// Makes sure `staging_dir` exists and is a real directory (not a link).
+    pub(crate) fn prepare_staging_dir(staging_dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(staging_dir)
+            .map_err(|e| format!("Failed to create update staging directory: {e}"))?;
+        let meta = fs::symlink_metadata(staging_dir)
+            .map_err(|e| format!("Failed to inspect update staging directory: {e}"))?;
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            return Err("Update staging directory is invalid.".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Removes every file of a staged update, including a half-written one and what earlier
+    /// releases left behind. Links are removed, never followed.
+    pub(crate) fn clear_staging(staging_dir: &Path) -> Result<(), String> {
+        for name in [
+            STAGED_PACKAGE_NAME,
+            STAGED_PART_NAME,
+            STAGED_MANIFEST_NAME,
+            STAGED_SIGNATURE_NAME,
+        ]
+        .iter()
+        .chain(LEGACY_STAGED_NAMES)
+        {
+            remove_if_exists(&staging_dir.join(name))?;
+        }
+        remove_temp_files(staging_dir);
+        Ok(())
+    }
+
+    /// `latest.json.tmp`-style files of an interrupted write.
+    fn remove_temp_files(staging_dir: &Path) {
+        let Ok(entries) = fs::read_dir(staging_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_some_and(|n| n.ends_with(".tmp")) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Reads a staged file whole without following links; `Ok(None)` when it is absent.
+    fn read_staged_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Failed to inspect staged update file: {e}")),
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err("Staged update file is not a regular file.".to_owned());
+        }
+        if meta.len() > max_bytes {
+            return Err("Staged update file exceeds the maximum allowed size.".to_owned());
+        }
+        let mut file =
+            File::open(path).map_err(|e| format!("Failed to open staged update file: {e}"))?;
+        let mut out = Vec::new();
+        read_bounded(&mut file, max_bytes, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(Some(out))
+    }
+
+    /// Writes `bytes` to `path` through a temporary file, so a reader sees all of it or none.
+    fn write_staged_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let tmp = path.with_extension(match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) => format!("{ext}.tmp"),
+            None => "tmp".to_owned(),
+        });
+        remove_if_exists(&tmp)?;
+        let result = (|| -> Result<(), String> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("Failed to stage update file: {e}"))?;
+            file.write_all(bytes)
+                .map_err(|e| format!("Failed writing staged update file: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("Failed syncing staged update file: {e}"))
+        })();
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        replace_file(&tmp, path)
+    }
+
+    /// The staged triple, if it is whole and is exactly this verified update.
+    fn staged_matches(
+        staging_dir: &Path,
+        manifest: &[u8],
+        signature: &[u8],
+        update: &VerifiedUpdate,
+    ) -> bool {
+        let same = |name: &str, expected: &[u8], max: u64| {
+            read_staged_file(&staging_dir.join(name), max)
+                .ok()
+                .flatten()
+                .is_some_and(|staged| staged == expected)
+        };
+        same(STAGED_MANIFEST_NAME, manifest, MAX_MANIFEST_BYTES)
+            && same(STAGED_SIGNATURE_NAME, signature, MAX_SIGNATURE_BYTES)
+            && verify_package_file(&staging_dir.join(STAGED_PACKAGE_NAME), update).is_ok()
+    }
+
+    /// Gets the signed feed and the package it names through `fetcher`, verifies them, and stages
+    /// the triple. `allow_loopback_feed`: the feed is the configured Dingo server's (which may be
+    /// plain HTTP on loopback).
     pub(crate) fn download_update_with(
         config: &Config,
         staging_dir: &Path,
         fetcher: &dyn HttpFetcher,
+        allow_loopback_feed: bool,
     ) -> Result<VerifiedUpdate, String> {
-        let allow_loopback = cfg!(test);
-        let update = fetch_and_verify_manifest(config, fetcher, allow_loopback)?;
-
-        fs::create_dir_all(staging_dir)
-            .map_err(|e| format!("Failed to create update staging directory: {e}"))?;
-        let dir_meta = fs::symlink_metadata(staging_dir)
-            .map_err(|e| format!("Failed to inspect update staging directory: {e}"))?;
-        if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
-            return Err("Update staging directory is invalid.".to_owned());
+        let allow_loopback_feed = allow_loopback_feed || cfg!(test);
+        if !config.has_source() {
+            return Err("Update configuration does not specify a release source.".to_owned());
         }
+        let sig_url = config.signature_url().ok_or_else(|| {
+            "Update configuration must include a pinned publicKey for signed updates.".to_owned()
+        })?;
+        let manifest_url = config.manifest_url();
+        validate_update_url(&manifest_url, allow_loopback_feed)?;
+        validate_update_url(&sig_url, allow_loopback_feed)?;
 
-        let archive_path = staging_dir.join(STAGED_ARCHIVE_NAME);
-        if verify_staged_archive(&archive_path, &update).is_ok() {
+        let manifest = fetcher.get_bytes(&manifest_url, MAX_MANIFEST_BYTES)?;
+        let signature = fetcher.get_bytes(&sig_url, MAX_SIGNATURE_BYTES)?;
+        let update = verify_signed_bundle(config, &manifest, &signature, cfg!(test))?;
+
+        prepare_staging_dir(staging_dir)?;
+        if staged_matches(staging_dir, &manifest, &signature, &update) {
             return Ok(update);
         }
+        // Whatever is staged is another update, or damaged: it must not be mistaken for this one.
+        clear_staging(staging_dir)?;
 
         let part_path = staging_dir.join(STAGED_PART_NAME);
-        remove_if_exists(&part_path)?;
-
         let mut part_file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -534,23 +683,26 @@ mod imp {
         let mut verifier = Download::new(&update.sha256, update.size);
 
         let download_result = (|| -> Result<(), String> {
-            fetcher.download_to_writer(&update.url, max_bytes, &mut |chunk| {
+            let written = fetcher.download_to_writer(&update.url, max_bytes, &mut |chunk| {
                 verifier
                     .update(chunk)
                     .map_err(|e| format!("Update download verification failed: {e}"))?;
                 part_file
                     .write_all(chunk)
-                    .map_err(|e| format!("Failed writing update archive: {e}"))
+                    .map_err(|e| format!("Failed writing update package: {e}"))
             })?;
+            if written == 0 {
+                return Err("Downloaded update package is empty.".to_owned());
+            }
             part_file
                 .flush()
-                .map_err(|e| format!("Failed flushing update archive: {e}"))?;
+                .map_err(|e| format!("Failed flushing update package: {e}"))?;
             part_file
                 .sync_all()
-                .map_err(|e| format!("Failed syncing update archive: {e}"))?;
+                .map_err(|e| format!("Failed syncing update package: {e}"))?;
             verifier
                 .finish()
-                .map_err(|e| format!("Update archive hash verification failed: {e}"))?;
+                .map_err(|e| format!("Update package hash verification failed: {e}"))?;
             Ok(())
         })();
 
@@ -560,34 +712,43 @@ mod imp {
             let _ = fs::remove_file(&part_path);
             return Err(err);
         }
-
-        if let Err(err) = verify_zip_archive(&part_path, &update.installer_name) {
+        if let Err(err) = verify_package_file(&part_path, &update) {
             let _ = fs::remove_file(&part_path);
             return Err(err);
         }
 
-        replace_file(&part_path, &archive_path)?;
+        // The package first, the feed that names it last: the helper needs all three.
+        replace_file(&part_path, &staging_dir.join(STAGED_PACKAGE_NAME))?;
+        let staged = write_staged_file(&staging_dir.join(STAGED_MANIFEST_NAME), &manifest)
+            .and_then(|()| write_staged_file(&staging_dir.join(STAGED_SIGNATURE_NAME), &signature));
+        if let Err(err) = staged {
+            let _ = clear_staging(staging_dir);
+            return Err(err);
+        }
         Ok(update)
     }
 
+    /// Re-verifies the staged update offline and, if it is whole, asks for the elevated install.
     pub(crate) fn install_update_with(
         config: &Config,
         staging_dir: &Path,
         helper_exe: &Path,
         working_dir: &Path,
-        fetcher: &dyn HttpFetcher,
         launcher: &dyn ElevatedLauncher,
     ) -> Result<(), String> {
-        let allow_loopback = cfg!(test);
-        // Explicit click recheck: verify fresh signed manifest before prompting UAC.
-        let update = fetch_and_verify_manifest(config, fetcher, allow_loopback)?;
-
-        let archive_path = staging_dir.join(STAGED_ARCHIVE_NAME);
-        if verify_staged_archive(&archive_path, &update).is_err() {
-            return Err(
-                "Downloaded update is missing or does not match the latest signed release. Download the update again."
-                    .to_owned(),
-            );
+        const MISSING: &str = "Downloaded update is missing or does not match a signed release. Download the update again.";
+        let read = |name: &str, max: u64| {
+            read_staged_file(&staging_dir.join(name), max)
+                .ok()
+                .flatten()
+                .ok_or_else(|| MISSING.to_owned())
+        };
+        let manifest = read(STAGED_MANIFEST_NAME, MAX_MANIFEST_BYTES)?;
+        let signature = read(STAGED_SIGNATURE_NAME, MAX_SIGNATURE_BYTES)?;
+        let update = verify_signed_bundle(config, &manifest, &signature, cfg!(test))
+            .map_err(|_| MISSING.to_owned())?;
+        if verify_package_file(&staging_dir.join(STAGED_PACKAGE_NAME), &update).is_err() {
+            return Err(MISSING.to_owned());
         }
 
         if helper_exe.file_name().and_then(|n| n.to_str()) != Some(HELPER_EXE_NAME) {
@@ -597,9 +758,29 @@ mod imp {
         launcher.launch_install_update(helper_exe, working_dir)
     }
 
-    fn verify_staged_archive(archive_path: &Path, update: &VerifiedUpdate) -> Result<(), String> {
-        verify_archive_hash_and_size(archive_path, &update.sha256, update.size)?;
-        verify_zip_archive(archive_path, &update.installer_name)?;
+    /// Verify that `path` is a non-symlink regular file that is exactly the package the signed
+    /// manifest names (SHA-256, size, and the structure its kind requires).
+    pub fn verify_package_file(path: &Path, update: &VerifiedUpdate) -> Result<(), String> {
+        verify_archive_hash_and_size(path, &update.sha256, update.size)?;
+        match update.kind {
+            PackageKind::Zip => {
+                verify_zip_archive(path, &update.installer_name)?;
+            }
+            PackageKind::Setup => verify_setup_file(path)?,
+        }
+        Ok(())
+    }
+
+    /// A setup program starts with the DOS header `MZ` (and is not an archive).
+    fn verify_setup_file(path: &Path) -> Result<(), String> {
+        let mut file =
+            File::open(path).map_err(|e| format!("Failed to open staged update package: {e}"))?;
+        let mut magic = [0u8; 2];
+        file.read_exact(&mut magic)
+            .map_err(|_| "Staged update package is too small to be a setup program.".to_owned())?;
+        if &magic != b"MZ" {
+            return Err("Staged update package is not a Windows setup program.".to_owned());
+        }
         Ok(())
     }
 
@@ -614,26 +795,26 @@ mod imp {
             return Err("Expected SHA-256 hash is invalid.".to_owned());
         }
         let meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("Failed to inspect staged update archive: {e}"))?;
+            .map_err(|e| format!("Failed to inspect staged update package: {e}"))?;
         if is_symlink_or_reparse(&meta) || !meta.is_file() {
-            return Err("Staged update archive is not a regular file.".to_owned());
+            return Err("Staged update package is not a regular file.".to_owned());
         }
         if meta.len() == 0 || meta.len() > MAX_ARCHIVE_BYTES {
-            return Err("Staged update archive size is out of bounds.".to_owned());
+            return Err("Staged update package size is out of bounds.".to_owned());
         }
         let mut file =
-            File::open(path).map_err(|e| format!("Failed to open staged update archive: {e}"))?;
+            File::open(path).map_err(|e| format!("Failed to open staged update package: {e}"))?;
         let mut verifier = Download::new(expected_sha256, expected_size);
         let max_bytes = expected_size.map_or(MAX_ARCHIVE_BYTES, |s| s.min(MAX_ARCHIVE_BYTES));
         let total = read_bounded(&mut file, max_bytes, |chunk| {
             verifier
                 .update(chunk)
                 .map(|_| ())
-                .map_err(|e| format!("Staged archive verification failed: {e}"))
+                .map_err(|e| format!("Staged package verification failed: {e}"))
         })?;
         verifier
             .finish()
-            .map_err(|e| format!("Staged archive hash mismatch: {e}"))?;
+            .map_err(|e| format!("Staged package hash mismatch: {e}"))?;
         Ok(total)
     }
 
@@ -644,12 +825,42 @@ mod imp {
         inspect_single_entry_zip(archive_path, expected_installer, |_, _| Ok(()))
     }
 
-    /// Verify `archive_path` and extract its sole `expected_installer` entry into `dest_dir`.
+    /// Turns the verified package at `package_path` into `dest_dir/<installer_name>` and returns
+    /// that path: a `.zip`'s sole entry is extracted, a setup program is moved into place.
     ///
     /// Callers running elevated MUST pass a freshly created admin-only `dest_dir` (e.g. under
-    /// `%ProgramData%\Dingo\updates\`) and MUST have already verified `archive_path`'s SHA-256
-    /// after copying it into that protected directory.
-    #[allow(dead_code)]
+    /// `%ProgramData%\Dingo\updates\`) holding the package they already verified there; a
+    /// `Setup` package is consumed (renamed), a `Zip` is left for the caller to delete.
+    pub fn install_package(
+        package_path: &Path,
+        update: &VerifiedUpdate,
+        dest_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        match update.kind {
+            PackageKind::Zip => {
+                verify_and_extract_installer(package_path, &update.installer_name, dest_dir)
+            }
+            PackageKind::Setup => {
+                let dir_meta = fs::symlink_metadata(dest_dir)
+                    .map_err(|e| format!("Failed to inspect destination directory: {e}"))?;
+                if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+                    return Err("Destination directory is invalid.".to_owned());
+                }
+                if package_path.parent() != Some(dest_dir) {
+                    return Err("The setup package must be inside the destination directory.".to_owned());
+                }
+                let dest_path = dest_dir.join(&update.installer_name);
+                if fs::symlink_metadata(&dest_path).is_ok() {
+                    return Err("The setup program already exists in the staging directory.".to_owned());
+                }
+                fs::rename(package_path, &dest_path)
+                    .map_err(|e| format!("Failed to prepare the setup program: {e}"))?;
+                Ok(dest_path)
+            }
+        }
+    }
+
+    /// Verify `archive_path` and extract its sole `expected_installer` entry into `dest_dir`.
     pub fn verify_and_extract_installer(
         archive_path: &Path,
         expected_installer: &str,
@@ -766,7 +977,7 @@ mod imp {
         remove_if_exists(to)?;
         fs::rename(from, to).map_err(|e| {
             let _ = fs::remove_file(from);
-            format!("Failed to finalize staged update archive: {e}")
+            format!("Failed to finalize staged update file: {e}")
         })
     }
 
@@ -1054,6 +1265,7 @@ mod imp {
         }
     }
 
+
     #[cfg(test)]
     mod tests {
         use std::collections::HashMap;
@@ -1069,6 +1281,12 @@ mod imp {
         use zip::write::SimpleFileOptions;
 
         use super::*;
+
+        const FEED: &str = "https://updates.example.com/latest.json";
+        const FEED_SIG: &str = "https://updates.example.com/latest.json.sig";
+        const ZIP_URL: &str = "https://cdn.example.com/Dingo-1.6.0-windows-x86_64.zip";
+        const SETUP_URL: &str = "https://cdn.example.com/Dingo-1.6.0-windows-x64-setup.exe";
+        const SETUP_NAME: &str = "Dingo-1.6.0-windows-x64-setup.exe";
 
         struct TempDir(PathBuf);
 
@@ -1095,14 +1313,18 @@ mod imp {
             public_b64: String,
         }
 
-        fn test_keypair() -> KeyPair {
-            let seed = [0x42u8; 32];
+        fn keypair(seed: u8) -> KeyPair {
+            let seed = [seed; 32];
             let signing = SigningKey::from_bytes(&seed);
             let verifying = signing.verifying_key();
             KeyPair {
                 secret_b64: B64.encode(seed),
                 public_b64: B64.encode(verifying.to_bytes()),
             }
+        }
+
+        fn test_keypair() -> KeyPair {
+            keypair(0x42)
         }
 
         fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1120,9 +1342,10 @@ mod imp {
             cursor.into_inner()
         }
 
+        #[derive(Default)]
         struct MockFetcher {
             responses: HashMap<String, Vec<u8>>,
-            get_calls: AtomicUsize,
+            requested: std::sync::Mutex<Vec<String>>,
             download_calls: AtomicUsize,
         }
 
@@ -1133,15 +1356,18 @@ mod imp {
                         .into_iter()
                         .map(|(k, v)| (k.to_owned(), v))
                         .collect(),
-                    get_calls: AtomicUsize::new(0),
-                    download_calls: AtomicUsize::new(0),
+                    ..Self::default()
                 }
+            }
+
+            fn requested(&self) -> Vec<String> {
+                self.requested.lock().unwrap().clone()
             }
         }
 
         impl HttpFetcher for MockFetcher {
             fn get_bytes(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                self.requested.lock().unwrap().push(url.to_owned());
                 let data = self
                     .responses
                     .get(url)
@@ -1158,6 +1384,7 @@ mod imp {
                 max_bytes: u64,
                 sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
             ) -> Result<u64, String> {
+                self.requested.lock().unwrap().push(url.to_owned());
                 self.download_calls.fetch_add(1, Ordering::SeqCst);
                 let data = self
                     .responses
@@ -1174,14 +1401,14 @@ mod imp {
         }
 
         struct RecordingLauncher {
-            launches: Mutex<Vec<(PathBuf, PathBuf)>>,
+            launches: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
             fail_with: Option<String>,
         }
 
         impl RecordingLauncher {
             fn ok() -> Self {
                 Self {
-                    launches: Mutex::new(Vec::new()),
+                    launches: std::sync::Mutex::new(Vec::new()),
                     fail_with: None,
                 }
             }
@@ -1211,6 +1438,57 @@ mod imp {
                 .join("nsh-updater.json");
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        }
+
+        fn config_json(keys: &KeyPair, version: &str) -> serde_json::Value {
+            json!({
+                "id": "net.xvv.dingo",
+                "version": version,
+                "url": FEED,
+                "publicKey": keys.public_b64,
+                "source": "runtime"
+            })
+        }
+
+        fn config_for(keys: &KeyPair, version: &str) -> Config {
+            parse_config(config_json(keys, version).to_string().as_bytes(), false).unwrap()
+        }
+
+        /// A manifest for `version` naming `asset_url`, and its signature by `keys`.
+        fn signed(keys: &KeyPair, version: &str, asset_url: &str, package: &[u8]) -> (Vec<u8>, Vec<u8>) {
+            let manifest = serde_json::to_vec(&json!({
+                "id": "net.xvv.dingo",
+                "version": version,
+                "platforms": {
+                    "windows-x86_64": {
+                        "url": asset_url,
+                        "sha256": nsh_updater::sha256(package),
+                        "size": package.len()
+                    }
+                }
+            }))
+            .unwrap();
+            let sig = nsh_updater::sign(&keys.secret_b64, &manifest)
+                .unwrap()
+                .into_bytes();
+            (manifest, sig)
+        }
+
+        fn feed_fetcher(manifest: &[u8], sig: &[u8], asset_url: &str, package: &[u8]) -> MockFetcher {
+            MockFetcher::new(vec![
+                (FEED, manifest.to_vec()),
+                (FEED_SIG, sig.to_vec()),
+                (asset_url, package.to_vec()),
+            ])
+        }
+
+        fn staged(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
         }
 
         #[test]
@@ -1244,193 +1522,194 @@ mod imp {
             assert!(load_config(dir.path(), true).is_ok());
 
             // Valid signed HTTPS config loads.
-            write_config(
-                dir.path(),
-                json!({
-                    "id": "net.xvv.dingo",
-                    "version": "1.5.0",
-                    "url": "https://updates.example.com/latest.json",
-                    "publicKey": keys.public_b64
-                }),
-            );
+            write_config(dir.path(), config_json(&keys, "1.5.0"));
             let cfg = load_config(dir.path(), false).unwrap();
             assert_eq!(cfg.version, "1.5.0");
-            assert_eq!(
-                cfg.signature_url().as_deref(),
-                Some("https://updates.example.com/latest.json.sig")
-            );
+            assert_eq!(cfg.signature_url().as_deref(), Some(FEED_SIG));
         }
 
         #[test]
-        fn download_and_install_happy_path_and_idempotency() {
-            let install_dir = TempDir::new();
-            let staging_dir = TempDir::new();
+        fn zip_update_is_staged_then_installed_offline() {
+            let staging = TempDir::new();
             let keys = test_keypair();
+            let package = make_zip(&[(SETUP_NAME, b"MZ-fake-inno-setup-payload")]);
+            let (manifest, sig) = signed(&keys, "1.6.0", ZIP_URL, &package);
+            let cfg = config_for(&keys, "1.5.0");
+            let fetcher = feed_fetcher(&manifest, &sig, ZIP_URL, &package);
 
-            let installer_bytes = b"MZ-fake-inno-setup-payload";
-            let zip_bytes = make_zip(&[("Dingo-1.6.0-windows-x64-setup.exe", installer_bytes)]);
-            let zip_sha = nsh_updater::sha256(&zip_bytes);
-
-            let manifest = serde_json::to_vec(&json!({
-                "id": "net.xvv.dingo",
-                "version": "1.6.0",
-                "platforms": {
-                    "windows-x86_64": {
-                        "url": "https://cdn.example.com/Dingo-1.6.0-windows-x64-setup.zip?token=abc",
-                        "sha256": zip_sha,
-                        "size": zip_bytes.len()
-                    }
-                }
-            }))
-            .unwrap();
-            let sig = nsh_updater::sign(&keys.secret_b64, &manifest)
-                .unwrap()
-                .into_bytes();
-
-            write_config(
-                install_dir.path(),
-                json!({
-                    "id": "net.xvv.dingo",
-                    "version": "1.5.0",
-                    "url": "https://updates.example.com/latest.json",
-                    "publicKey": keys.public_b64
-                }),
-            );
-            let cfg = load_config(install_dir.path(), false).unwrap();
-
-            let fetcher = MockFetcher::new(vec![
-                ("https://updates.example.com/latest.json", manifest),
-                ("https://updates.example.com/latest.json.sig", sig),
-                (
-                    "https://cdn.example.com/Dingo-1.6.0-windows-x64-setup.zip?token=abc",
-                    zip_bytes,
-                ),
-            ]);
-
-            let verified = download_update_with(&cfg, staging_dir.path(), &fetcher).unwrap();
+            let verified = download_update_with(&cfg, staging.path(), &fetcher, false).unwrap();
             assert_eq!(verified.version, "1.6.0");
-            assert_eq!(verified.installer_name, "Dingo-1.6.0-windows-x64-setup.exe");
+            assert_eq!(verified.kind, PackageKind::Zip);
+            assert_eq!(verified.installer_name, SETUP_NAME);
+            assert_eq!(fetcher.download_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                staged(staging.path()),
+                [STAGED_MANIFEST_NAME, STAGED_SIGNATURE_NAME, STAGED_PACKAGE_NAME]
+            );
+            // The original signed bytes are what is staged.
+            assert_eq!(fs::read(staging.path().join(STAGED_MANIFEST_NAME)).unwrap(), manifest);
+            assert_eq!(fs::read(staging.path().join(STAGED_SIGNATURE_NAME)).unwrap(), sig);
+
+            // Second download reuses the verified staged package without fetching it again.
+            download_update_with(&cfg, staging.path(), &fetcher, false).unwrap();
             assert_eq!(fetcher.download_calls.load(Ordering::SeqCst), 1);
 
-            // Second download reuses verified staged archive without hitting CDN again.
-            download_update_with(&cfg, staging_dir.path(), &fetcher).unwrap();
-            assert_eq!(fetcher.download_calls.load(Ordering::SeqCst), 1);
-
-            // Install re-checks manifest and invokes launcher with sibling DingoUpdate.exe.
+            // Install needs no fetcher at all: it verifies the staged triple and launches.
+            let install_dir = TempDir::new();
             let helper_exe = install_dir.path().join("DingoUpdate.exe");
             let launcher = RecordingLauncher::ok();
-            install_update_with(
-                &cfg,
-                staging_dir.path(),
-                &helper_exe,
-                install_dir.path(),
-                &fetcher,
-                &launcher,
-            )
-            .unwrap();
+            install_update_with(&cfg, staging.path(), &helper_exe, install_dir.path(), &launcher)
+                .unwrap();
             let launches = launcher.launches.lock().unwrap();
             assert_eq!(launches.len(), 1);
             assert_eq!(launches[0], (helper_exe, install_dir.path().to_path_buf()));
         }
 
         #[test]
-        fn rejects_bad_signature_downgrade_wrong_platform_and_hash_mismatch() {
-            let install_dir = TempDir::new();
-            let staging_dir = TempDir::new();
+        fn setup_program_package_is_staged_installed_and_checked() {
+            let staging = TempDir::new();
             let keys = test_keypair();
-            let zip_bytes = make_zip(&[("Dingo-1.6.0-windows-x64-setup.exe", b"payload")]);
-            let zip_sha = nsh_updater::sha256(&zip_bytes);
+            let package = b"MZ-fake-inno-setup-payload".to_vec();
+            let (manifest, sig) = signed(&keys, "1.6.0", SETUP_URL, &package);
+            let cfg = config_for(&keys, "1.5.0");
+            let fetcher = feed_fetcher(&manifest, &sig, SETUP_URL, &package);
 
-            write_config(
+            let verified = download_update_with(&cfg, staging.path(), &fetcher, false).unwrap();
+            assert_eq!(verified.kind, PackageKind::Setup);
+            assert_eq!(fs::read(staging.path().join(STAGED_PACKAGE_NAME)).unwrap(), package);
+
+            let work = TempDir::new();
+            let copy = work.path().join(STAGED_PACKAGE_NAME);
+            fs::copy(staging.path().join(STAGED_PACKAGE_NAME), &copy).unwrap();
+            let installer = install_package(&copy, &verified, work.path()).unwrap();
+            assert_eq!(installer, work.path().join(SETUP_NAME));
+            assert_eq!(fs::read(&installer).unwrap(), package);
+            assert!(!copy.exists());
+
+            let install_dir = TempDir::new();
+            let launcher = RecordingLauncher::ok();
+            install_update_with(
+                &cfg,
+                staging.path(),
+                &install_dir.path().join("DingoUpdate.exe"),
                 install_dir.path(),
-                json!({
-                    "id": "net.xvv.dingo",
-                    "version": "1.5.0",
-                    "url": "https://updates.example.com/latest.json",
-                    "publicKey": keys.public_b64
-                }),
+                &launcher,
+            )
+            .unwrap();
+            assert_eq!(launcher.launches.lock().unwrap().len(), 1);
+
+            // A setup program must be named for its own version, and must be a program.
+            let wrong_name = "https://cdn.example.com/Dingo-1.7.0-windows-x64-setup.exe";
+            let (m, s) = signed(&keys, "1.6.0", wrong_name, &package);
+            let err = verify_signed_bundle(&cfg, &m, &s, false).unwrap_err();
+            assert!(err.contains(SETUP_NAME), "{err}");
+            let not_a_program = b"PK\x03\x04 an archive, not a setup".to_vec();
+            let (m, s) = signed(&keys, "1.6.0", SETUP_URL, &not_a_program);
+            let staging2 = TempDir::new();
+            let f = feed_fetcher(&m, &s, SETUP_URL, &not_a_program);
+            assert!(download_update_with(&cfg, staging2.path(), &f, false).is_err());
+            assert!(staged(staging2.path()).is_empty());
+        }
+
+        #[test]
+        fn a_configured_servers_feed_replaces_the_packaged_one_and_nothing_else() {
+            let keys = test_keypair();
+            let cfg = config_for(&keys, "1.5.0");
+            let feed = "https://dingo.example.com/v1/updates/latest.json";
+            let proxied = config_with_feed(&cfg, Some(feed)).unwrap();
+            assert_eq!(proxied.manifest_url(), feed);
+            assert_eq!(
+                proxied.signature_url().as_deref(),
+                Some("https://dingo.example.com/v1/updates/latest.json.sig")
             );
-            let cfg = load_config(install_dir.path(), false).unwrap();
+            // Same key, id, version: the packaged configuration still decides what is trusted.
+            assert_eq!(proxied.public_key, cfg.public_key);
+            assert_eq!(proxied.version, cfg.version);
+            assert_eq!(config_with_feed(&cfg, None).unwrap().manifest_url(), FEED);
+            assert!(config_with_feed(&cfg, Some("http://example.com/latest.json")).is_err());
+            assert!(config_with_feed(&cfg, Some("https://u:p@example.com/latest.json")).is_err());
+            assert!(config_with_feed(&cfg, Some("file:///C:/latest.json")).is_err());
 
-            // 1. Bad signature.
-            let manifest = serde_json::to_vec(&json!({
-                "id": "net.xvv.dingo",
-                "version": "1.6.0",
-                "platforms": {
-                    "windows-x86_64": {
-                        "url": "https://cdn.example.com/app.zip",
-                        "sha256": zip_sha
-                    }
-                }
-            }))
-            .unwrap();
+            // The feed is fetched from the server; the package from the URL the signed manifest
+            // names (the transport maps that to the server; here the mock stands for it).
+            let package = make_zip(&[(SETUP_NAME, b"MZ")]);
+            let (manifest, sig) = signed(&keys, "1.6.0", ZIP_URL, &package);
             let fetcher = MockFetcher::new(vec![
-                ("https://updates.example.com/latest.json", manifest.clone()),
-                (
-                    "https://updates.example.com/latest.json.sig",
-                    B64.encode([0u8; 64]).into_bytes(),
-                ),
+                (feed, manifest),
+                ("https://dingo.example.com/v1/updates/latest.json.sig", sig),
+                (ZIP_URL, package),
             ]);
-            assert!(fetch_and_verify_manifest(&cfg, &fetcher, false).is_err());
+            let staging = TempDir::new();
+            download_update_with(&proxied, staging.path(), &fetcher, true).unwrap();
+            assert_eq!(
+                fetcher.requested(),
+                [
+                    feed,
+                    "https://dingo.example.com/v1/updates/latest.json.sig",
+                    ZIP_URL
+                ]
+            );
+        }
 
-            // 2. Same or older version rejected.
-            let old_manifest = serde_json::to_vec(&json!({
-                "id": "net.xvv.dingo",
-                "version": "1.5.0",
-                "platforms": {
-                    "windows-x86_64": {
-                        "url": "https://cdn.example.com/app.zip",
-                        "sha256": zip_sha
-                    }
-                }
-            }))
-            .unwrap();
-            let old_sig = nsh_updater::sign(&keys.secret_b64, &old_manifest)
-                .unwrap()
-                .into_bytes();
-            let fetcher = MockFetcher::new(vec![
-                ("https://updates.example.com/latest.json", old_manifest),
-                ("https://updates.example.com/latest.json.sig", old_sig),
-            ]);
-            let err = fetch_and_verify_manifest(&cfg, &fetcher, false).unwrap_err();
+        #[test]
+        fn a_manifest_signed_by_another_key_or_failing_in_any_way_stages_nothing() {
+            let staging = TempDir::new();
+            let keys = test_keypair();
+            let cfg = config_for(&keys, "1.5.0");
+            let package = make_zip(&[(SETUP_NAME, b"payload")]);
+
+            // 1. Bad signature, and a signature by another key.
+            let (manifest, _) = signed(&keys, "1.6.0", ZIP_URL, &package);
+            let bad = B64.encode([0u8; 64]).into_bytes();
+            let f = feed_fetcher(&manifest, &bad, ZIP_URL, &package);
+            assert!(download_update_with(&cfg, staging.path(), &f, false).is_err());
+            let other = keypair(0x07);
+            let (m_other, s_other) = signed(&other, "1.6.0", ZIP_URL, &package);
+            let f = feed_fetcher(&m_other, &s_other, ZIP_URL, &package);
+            let err = download_update_with(&cfg, staging.path(), &f, false).unwrap_err();
+            assert!(err.contains("verification failed"), "{err}");
+
+            // 2. Same or older version.
+            let (m, s) = signed(&keys, "1.5.0", ZIP_URL, &package);
+            let err = verify_signed_bundle(&cfg, &m, &s, false).unwrap_err();
             assert!(err.contains("No newer"), "{err}");
 
             // 3. Wrong platform only.
-            let mac_manifest = serde_json::to_vec(&json!({
+            let mac = serde_json::to_vec(&json!({
                 "id": "net.xvv.dingo",
                 "version": "1.6.0",
-                "platforms": {
-                    "macos-aarch64": {
-                        "url": "https://cdn.example.com/app.zip",
-                        "sha256": zip_sha
-                    }
-                }
+                "platforms": { "macos-aarch64": { "url": ZIP_URL, "sha256": nsh_updater::sha256(&package) } }
             }))
             .unwrap();
-            let mac_sig = nsh_updater::sign(&keys.secret_b64, &mac_manifest)
-                .unwrap()
-                .into_bytes();
-            let fetcher = MockFetcher::new(vec![
-                ("https://updates.example.com/latest.json", mac_manifest),
-                ("https://updates.example.com/latest.json.sig", mac_sig),
-            ]);
-            assert!(fetch_and_verify_manifest(&cfg, &fetcher, false).is_err());
+            let mac_sig = nsh_updater::sign(&keys.secret_b64, &mac).unwrap().into_bytes();
+            assert!(verify_signed_bundle(&cfg, &mac, &mac_sig, false).is_err());
 
-            // 4. Archive hash mismatch removes .part and leaves no update.zip.
-            let sig = nsh_updater::sign(&keys.secret_b64, &manifest)
-                .unwrap()
-                .into_bytes();
-            let fetcher = MockFetcher::new(vec![
-                ("https://updates.example.com/latest.json", manifest),
-                ("https://updates.example.com/latest.json.sig", sig),
-                (
-                    "https://cdn.example.com/app.zip",
-                    b"tampered-bytes".to_vec(),
-                ),
-            ]);
-            assert!(download_update_with(&cfg, staging_dir.path(), &fetcher).is_err());
-            assert!(!staging_dir.path().join(STAGED_ARCHIVE_NAME).exists());
-            assert!(!staging_dir.path().join(STAGED_PART_NAME).exists());
+            // 4. Package hash mismatch leaves no package and no feed behind.
+            let (m, s) = signed(&keys, "1.6.0", ZIP_URL, &package);
+            let f = feed_fetcher(&m, &s, ZIP_URL, b"tampered-bytes");
+            assert!(download_update_with(&cfg, staging.path(), &f, false).is_err());
+            assert!(staged(staging.path()).is_empty(), "{:?}", staged(staging.path()));
+
+            // 5. Missing SHA-256, an asset that is neither a zip nor the setup program, and a
+            //    URL that is not HTTPS.
+            let no_sha = serde_json::to_vec(&json!({
+                "id": "net.xvv.dingo",
+                "version": "1.6.0",
+                "platforms": { "windows-x86_64": { "url": ZIP_URL } }
+            }))
+            .unwrap();
+            let s = nsh_updater::sign(&keys.secret_b64, &no_sha).unwrap().into_bytes();
+            assert!(verify_signed_bundle(&cfg, &no_sha, &s, false).is_err());
+            for url in [
+                "https://cdn.example.com/setup.exe",
+                "https://cdn.example.com/app.msi",
+                "https://cdn.example.com/Dingo-1.6.0-windows-x64-setup.exe.zip.exe",
+            ] {
+                let (m, s) = signed(&keys, "1.6.0", url, &package);
+                assert!(verify_signed_bundle(&cfg, &m, &s, false).is_err(), "{url}");
+            }
+            let (m, s) = signed(&keys, "1.6.0", "http://cdn.example.com/a.zip", &package);
+            assert!(verify_signed_bundle(&cfg, &m, &s, false).is_err());
         }
 
         #[test]
@@ -1479,73 +1758,112 @@ mod imp {
         }
 
         #[test]
-        fn install_rejects_missing_or_tampered_staged_archive_without_launching() {
+        fn install_rejects_missing_tampered_or_foreign_staged_files_without_launching() {
             let install_dir = TempDir::new();
-            let staging_dir = TempDir::new();
+            let staging = TempDir::new();
             let keys = test_keypair();
-            let zip_bytes = make_zip(&[("Dingo-1.6.0-windows-x64-setup.exe", b"good")]);
-            let zip_sha = nsh_updater::sha256(&zip_bytes);
-
-            let manifest = serde_json::to_vec(&json!({
-                "id": "net.xvv.dingo",
-                "version": "1.6.0",
-                "platforms": {
-                    "windows-x86_64": {
-                        "url": "https://cdn.example.com/app.zip",
-                        "sha256": zip_sha
-                    }
-                }
-            }))
-            .unwrap();
-            let sig = nsh_updater::sign(&keys.secret_b64, &manifest)
-                .unwrap()
-                .into_bytes();
-
-            write_config(
-                install_dir.path(),
-                json!({
-                    "id": "net.xvv.dingo",
-                    "version": "1.5.0",
-                    "url": "https://updates.example.com/latest.json",
-                    "publicKey": keys.public_b64
-                }),
-            );
-            let cfg = load_config(install_dir.path(), false).unwrap();
-            let fetcher = MockFetcher::new(vec![
-                ("https://updates.example.com/latest.json", manifest),
-                ("https://updates.example.com/latest.json.sig", sig),
-            ]);
+            let package = make_zip(&[(SETUP_NAME, b"good")]);
+            let (manifest, sig) = signed(&keys, "1.6.0", ZIP_URL, &package);
+            let cfg = config_for(&keys, "1.5.0");
             let launcher = RecordingLauncher::ok();
             let helper_exe = install_dir.path().join("DingoUpdate.exe");
+            let install = || {
+                install_update_with(&cfg, staging.path(), &helper_exe, install_dir.path(), &launcher)
+            };
 
-            // Missing file.
+            // Nothing staged.
+            assert!(install().is_err());
+            // A package without the signed feed that names it.
+            fs::write(staging.path().join(STAGED_PACKAGE_NAME), &package).unwrap();
+            assert!(install().is_err());
+            // The feed, but a tampered package.
+            fs::write(staging.path().join(STAGED_MANIFEST_NAME), &manifest).unwrap();
+            fs::write(staging.path().join(STAGED_SIGNATURE_NAME), &sig).unwrap();
+            fs::write(staging.path().join(STAGED_PACKAGE_NAME), b"evil").unwrap();
+            assert!(install().is_err());
+            // A feed signed by someone else.
+            let (m, s) = signed(&keypair(9), "1.6.0", ZIP_URL, &package);
+            fs::write(staging.path().join(STAGED_PACKAGE_NAME), &package).unwrap();
+            fs::write(staging.path().join(STAGED_MANIFEST_NAME), &m).unwrap();
+            fs::write(staging.path().join(STAGED_SIGNATURE_NAME), &s).unwrap();
+            assert!(install().is_err());
+            assert!(launcher.launches.lock().unwrap().is_empty());
+
+            // The genuine triple installs; a helper that is not DingoUpdate.exe does not.
+            fs::write(staging.path().join(STAGED_MANIFEST_NAME), &manifest).unwrap();
+            fs::write(staging.path().join(STAGED_SIGNATURE_NAME), &sig).unwrap();
             assert!(
                 install_update_with(
                     &cfg,
-                    staging_dir.path(),
-                    &helper_exe,
+                    staging.path(),
+                    &install_dir.path().join("Other.exe"),
                     install_dir.path(),
-                    &fetcher,
-                    &launcher,
+                    &launcher
                 )
                 .is_err()
             );
-            assert!(launcher.launches.lock().unwrap().is_empty());
+            install().unwrap();
+            assert_eq!(launcher.launches.lock().unwrap().len(), 1);
+        }
 
-            // Tampered file.
-            fs::write(staging_dir.path().join(STAGED_ARCHIVE_NAME), b"evil").unwrap();
-            assert!(
-                install_update_with(
-                    &cfg,
-                    staging_dir.path(),
-                    &helper_exe,
-                    install_dir.path(),
-                    &fetcher,
-                    &launcher,
-                )
-                .is_err()
+        #[test]
+        fn a_new_download_replaces_a_stale_one_and_clears_leftovers() {
+            let staging = TempDir::new();
+            let keys = test_keypair();
+            let cfg = config_for(&keys, "1.5.0");
+
+            let old = make_zip(&[("Dingo-1.6.0-windows-x64-setup.exe", b"old")]);
+            let (m1, s1) = signed(&keys, "1.6.0", ZIP_URL, &old);
+            let f1 = feed_fetcher(&m1, &s1, ZIP_URL, &old);
+            download_update_with(&cfg, staging.path(), &f1, false).unwrap();
+
+            // Leftovers of earlier runs: a half download, a legacy archive, an interrupted write.
+            fs::write(staging.path().join("update.pkg.part"), b"half").unwrap();
+            fs::write(staging.path().join("update.zip"), b"legacy").unwrap();
+            fs::write(staging.path().join("latest.json.tmp"), b"torn").unwrap();
+
+            let newer_url = "https://cdn.example.com/Dingo-1.7.0-windows-x86_64.zip";
+            let new = make_zip(&[("Dingo-1.7.0-windows-x64-setup.exe", b"new")]);
+            let (m2, s2) = signed(&keys, "1.7.0", newer_url, &new);
+            let f2 = feed_fetcher(&m2, &s2, newer_url, &new);
+            let verified = download_update_with(&cfg, staging.path(), &f2, false).unwrap();
+            assert_eq!(verified.version, "1.7.0");
+            assert_eq!(
+                staged(staging.path()),
+                [STAGED_MANIFEST_NAME, STAGED_SIGNATURE_NAME, STAGED_PACKAGE_NAME]
             );
-            assert!(launcher.launches.lock().unwrap().is_empty());
+            assert_eq!(fs::read(staging.path().join(STAGED_MANIFEST_NAME)).unwrap(), m2);
+
+            clear_staging(staging.path()).unwrap();
+            assert!(staged(staging.path()).is_empty());
+        }
+
+        #[test]
+        fn the_transport_is_bounded_and_in_order() {
+            let fetch: &Fetch = &|url, _from, sink| match url {
+                "https://t/ok" => {
+                    sink(0, b"abc", Some(6))?;
+                    sink(3, b"def", Some(6))
+                }
+                "https://t/restart" => {
+                    sink(0, b"abc", None)?;
+                    sink(0, b"abc", None)
+                }
+                "https://t/big" => sink(0, &[0u8; 64], Some(1 << 40)),
+                "https://t/endless" => {
+                    for i in 0..100u64 {
+                        sink(i * 64, &[0u8; 64], None)?;
+                    }
+                    Ok(())
+                }
+                _ => Err("404".to_owned()),
+            };
+            let t = TransportFetcher { fetch };
+            assert_eq!(t.get_bytes("https://t/ok", 100).unwrap(), b"abcdef");
+            assert!(t.get_bytes("https://t/restart", 100).is_err());
+            assert!(t.get_bytes("https://t/big", 100).is_err());
+            assert!(t.get_bytes("https://t/endless", 1000).is_err());
+            assert_eq!(t.get_bytes("https://t/missing", 100).unwrap_err(), "404");
         }
 
         #[test]
@@ -1587,15 +1905,20 @@ mod imp {
 
             #[cfg(not(target_os = "windows"))]
             {
+                let fetch: &Fetch = &|_, _, _| Err("no network in this test".to_owned());
+                let source = Source {
+                    feed: Ok(None),
+                    fetch,
+                };
                 let parsed: serde_json::Value =
-                    serde_json::from_str(&super::super::request("download")).unwrap();
+                    serde_json::from_str(&super::super::request("download", &source)).unwrap();
                 assert_eq!(parsed["ok"], false);
                 assert!(parsed["error"].as_str().unwrap().contains("Windows"));
             }
         }
 
         #[test]
-        fn validates_urls_installer_names_and_manifest_constraints() {
+        fn validates_urls_and_installer_names() {
             assert!(validate_update_url("https://updates.example.com/a.zip", false).is_ok());
             assert!(validate_update_url("http://updates.example.com/a.zip", false).is_err());
             assert!(validate_update_url("http://updates.example.com/a.zip", true).is_err());
@@ -1611,71 +1934,51 @@ mod imp {
             for bad in ["", "1.0/../2.0", "1.0/2.0", r"1.0\2.0", "1.0:2.0", "1.0 2.0"] {
                 assert!(expected_installer_name(bad).is_err(), "bad={bad:?}");
             }
-
-            let install_dir = TempDir::new();
-            let keys = test_keypair();
-            write_config(
-                install_dir.path(),
-                json!({
-                    "id": "net.xvv.dingo",
-                    "version": "1.5.0",
-                    "url": "https://updates.example.com/latest.json",
-                    "publicKey": keys.public_b64
-                }),
-            );
-            let cfg = load_config(install_dir.path(), false).unwrap();
-            let valid_sha = "a".repeat(64);
-
-            // Missing sha256 rejected.
-            let m_no_sha = serde_json::to_vec(&json!({
-                "id": "net.xvv.dingo",
-                "version": "1.6.0",
-                "platforms": { "windows-x86_64": { "url": "https://cdn.example.com/a.zip" } }
-            }))
-            .unwrap();
-            let s_no_sha = nsh_updater::sign(&keys.secret_b64, &m_no_sha).unwrap().into_bytes();
-            let f = MockFetcher::new(vec![
-                ("https://updates.example.com/latest.json", m_no_sha),
-                ("https://updates.example.com/latest.json.sig", s_no_sha),
-            ]);
-            assert!(fetch_and_verify_manifest(&cfg, &f, false).is_err());
-
-            // Non-.zip asset URL rejected.
-            let m_exe = serde_json::to_vec(&json!({
-                "id": "net.xvv.dingo",
-                "version": "1.6.0",
-                "platforms": { "windows-x86_64": { "url": "https://cdn.example.com/setup.exe", "sha256": valid_sha } }
-            }))
-            .unwrap();
-            let s_exe = nsh_updater::sign(&keys.secret_b64, &m_exe).unwrap().into_bytes();
-            let f = MockFetcher::new(vec![
-                ("https://updates.example.com/latest.json", m_exe),
-                ("https://updates.example.com/latest.json.sig", s_exe),
-            ]);
-            assert!(fetch_and_verify_manifest(&cfg, &f, false).is_err());
         }
 
         #[cfg(unix)]
         #[test]
-        fn rejects_symlinked_config() {
+        fn rejects_symlinked_config_and_staged_files() {
             let dir = TempDir::new();
             let keys = test_keypair();
             let target = dir.path().join("real.json");
             fs::write(
                 &target,
-                serde_json::to_vec(&json!({
-                    "id": "net.xvv.dingo",
-                    "version": "1.5.0",
-                    "url": "https://updates.example.com/latest.json",
-                    "publicKey": keys.public_b64
-                }))
-                .unwrap(),
+                serde_json::to_vec(&config_json(&keys, "1.5.0")).unwrap(),
             )
             .unwrap();
             let assets = dir.path().join("nsh").join("assets");
             fs::create_dir_all(&assets).unwrap();
             std::os::unix::fs::symlink(&target, assets.join("nsh-updater.json")).unwrap();
             assert!(load_config(dir.path(), false).is_err());
+
+            // A staged file that is a link is not read, whatever it points at.
+            let staging = TempDir::new();
+            let package = make_zip(&[(SETUP_NAME, b"good")]);
+            let (manifest, sig) = signed(&keys, "1.6.0", ZIP_URL, &package);
+            let real = TempDir::new();
+            fs::write(real.path().join("m"), &manifest).unwrap();
+            std::os::unix::fs::symlink(real.path().join("m"), staging.path().join(STAGED_MANIFEST_NAME))
+                .unwrap();
+            fs::write(staging.path().join(STAGED_SIGNATURE_NAME), &sig).unwrap();
+            fs::write(staging.path().join(STAGED_PACKAGE_NAME), &package).unwrap();
+            let cfg = config_for(&keys, "1.5.0");
+            let launcher = RecordingLauncher::ok();
+            let dir = TempDir::new();
+            assert!(
+                install_update_with(
+                    &cfg,
+                    staging.path(),
+                    &dir.path().join("DingoUpdate.exe"),
+                    dir.path(),
+                    &launcher
+                )
+                .is_err()
+            );
+            // Clearing removes the link, never its target.
+            clear_staging(staging.path()).unwrap();
+            assert!(real.path().join("m").exists());
+            assert!(staged(staging.path()).is_empty());
         }
     }
 }

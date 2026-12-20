@@ -93,3 +93,116 @@ describe("Windows updates", () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe("update source", () => {
+  const SERVER = "https://dingo.example.com";
+  const FEED = `${SERVER}/v1/updates/latest.json`;
+  const MAC = { platform: "macos", width: 410, height: 540, locale: "en-US" } as const;
+  const macFound = { version: "1.1.0", notes: "Fixes", url: "https://github.com/xvvnet/dingo/releases/download/v1.1.0/Dingo-1.1.0-macos-aarch64.tar.gz", canInstall: true, shell: false };
+
+  type Options = { url?: string; locale?: string };
+
+  async function sourceApp(window: typeof MAC | typeof WINDOW, serverUrl: string, check: (options: Options) => unknown) {
+    const asked: Options[] = [];
+    const steps: string[] = [];
+    const wire = { configured: true, account: "me@example.com", state: "disconnected", uploaded: 0, downloaded: 0, connectedAt: null, revision: 3, reporting: false, error: null, serverUrl, serverKey: "k" };
+    const app = await open("./App.tsx", {
+      ...window,
+      modules: {
+        "dingo-native": {
+          "Dingo.request": () => JSON.stringify(wire),
+          "Dingo.windowsUpdate": (action: string) => {
+            steps.push(action);
+            return JSON.stringify({ ok: true });
+          },
+        },
+        "nsh/updater": {
+          shellInfo: version,
+          checkForUpdate: (options: Options) => {
+            asked.push(options);
+            return check(options);
+          },
+          downloadUpdate: () => {},
+          installAndRestart: () => {},
+        } as never,
+      },
+    });
+    await app.waitFor(SEL.openSettings);
+    await app.press(SEL.openSettings);
+    await app.waitFor(SEL.update);
+    return { app, asked, steps };
+  }
+
+  test("with a Dingo server the manifest is asked of that server", async () => {
+    const { app, asked } = await sourceApp(MAC, SERVER, () => macFound);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "1.1.0"));
+    expect(asked).toEqual([{ locale: "en", url: FEED }]);
+  });
+
+  test("a server that cannot answer is an error, never a second try at the official feed", async () => {
+    const { app, asked } = await sourceApp(MAC, SERVER, () => {
+      throw new Error("HTTP 502");
+    });
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "HTTP 502"));
+    expect(asked).toEqual([{ locale: "en", url: FEED }]);
+  });
+
+  test("a feed that fails its signature is an error too", async () => {
+    const { app, asked } = await sourceApp(MAC, SERVER, () => {
+      throw new Error("manifest signature does not verify");
+    });
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "signature"));
+    expect(asked).toEqual([{ locale: "en", url: FEED }]);
+    expect(has(app.texts(), "1.1.0")).toBe(false);
+  });
+
+  test("a server that says there is no update is believed", async () => {
+    const { app, asked } = await sourceApp(MAC, SERVER, () => null);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "up to date"));
+    expect(asked).toEqual([{ locale: "en", url: FEED }]);
+  });
+
+  test("without a Dingo server the official feed is used as before", async () => {
+    const { app, asked } = await sourceApp(MAC, "", () => macFound);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "1.1.0"));
+    expect(asked).toEqual([{ locale: "en" }]);
+  });
+
+  test("a server under a path prefix keeps it, and a trailing slash is dropped", async () => {
+    const { app, asked } = await sourceApp(MAC, "https://example.com/dingo/", () => macFound);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "1.1.0"));
+    expect(asked).toEqual([{ locale: "en", url: "https://example.com/dingo/v1/updates/latest.json" }]);
+  });
+
+  test("Windows asks the same server and installs the setup program too", async () => {
+    const setup = { ...found, url: "https://github.com/xvvnet/dingo/releases/download/v1.1.0/Dingo-1.1.0-windows-x64-setup.exe" };
+    const { app, asked, steps } = await sourceApp(WINDOW, SERVER, () => setup);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "1.1.0"));
+    expect(asked).toEqual([{ locale: "en", url: FEED }]);
+    await app.press(SEL.update);
+    await app.waitUntil(() => steps.includes("download"));
+    expect(app.openedUrls()).toEqual([]);
+  });
+
+  test("Windows tidies what an earlier update staged once it is up to date", async () => {
+    const { app, asked, steps } = await sourceApp(WINDOW, SERVER, () => null);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "up to date"));
+    await app.waitUntil(() => steps.includes("cleanup"));
+    expect(asked).toEqual([{ locale: "en", url: FEED }]);
+  });
+
+  test("Windows without a server asks the official feed", async () => {
+    const { app, asked } = await sourceApp(WINDOW, "", () => found);
+    await app.press(SEL.update);
+    await app.waitUntil(() => has(app.texts(), "1.1.0"));
+    expect(asked).toEqual([{ locale: "en" }]);
+  });
+});

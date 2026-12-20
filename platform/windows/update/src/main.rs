@@ -4,18 +4,17 @@
 //! Invoked by `Dingo.exe` via `ShellExecuteExW("runas")` with the single fixed literal argument
 //! `--install-update` after explicit user confirmation.
 //!
-//! This binary performs its own authoritative verification of `nsh\assets\nsh-updater.json`,
-//! the signed `latest.json` + `latest.json.sig` feed, and the update `.zip` inside a freshly
-//! created admin-only staging directory under `%ProgramData%\Dingo\updates\`, extracts the sole
-//! `Dingo-<version>-windows-x64-setup.exe` installer there, launches it directly, and exits
+//! This binary has no network code. It takes the signed `latest.json`, `latest.json.sig` and
+//! package that the unelevated `Dingo.exe` staged in the caller's `%LOCALAPPDATA%\Dingo\updates`,
+//! copies them into a freshly created admin-only directory under `%ProgramData%\Dingo\updates\`,
+//! and itself verifies them against the protected `nsh\assets\nsh-updater.json` (pinned public
+//! key, signature, newer version, SHA-256, package structure). Only then does it extract (or move)
+//! the sole `Dingo-<version>-windows-x64-setup.exe` there, launch it directly, and exit
 //! immediately so Inno Setup can replace all installed binaries.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod cli;
-
-#[cfg(any(target_os = "windows", test))]
-mod feed;
 
 #[cfg(any(target_os = "windows", test))]
 #[path = "../../../../ext/dingo-native/src/windows_update.rs"]
@@ -62,9 +61,7 @@ fn main() {
 fn run_elevated() -> Result<(), String> {
     let install_dir = win::resolve_protected_install_dir()?;
     let config_bytes = win::read_protected_config(&install_dir)?;
-    let config = feed::parse_and_validate_config(&config_bytes)?;
-    let user_agent = feed::format_user_agent(&config.version);
-    let fetcher = feed::UreqFetcher::new(&user_agent);
+    let config = shared_update::parse_config(&config_bytes, false)?;
     let env = win::WindowsUpdateEnv;
-    workflow::run_install(&config, &fetcher, &env).map(|_| ())
+    workflow::run_install(&config, &env).map(|_| ())
 }

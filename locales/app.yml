@@ -452,6 +452,9 @@ update.progress:
 update.checkFailed:
   zh: "检查更新失败：%{message}"
   en: "Update check failed: %{message}"
+update.notReady:
+  zh: "Dingo 还在读取服务设置，请稍后再试。"
+  en: "Dingo is still loading its server settings; try again in a moment."
 update.checkFailedPlain:
   zh: "检查更新失败。"
   en: "Update check failed."

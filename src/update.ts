@@ -6,17 +6,26 @@
 //
 // An update is the whole signed app (native shell and UI together), so there is one
 // path for everything. On Windows, Dingo lives under Program Files with a service, so NSH can only check and verify:
-// the signed Windows archive (`.zip`) is fetched and installed by native (`Dingo.windowsUpdate`), through the same
-// states below. Settings can check by hand. Besides that `startAutoUpdate`
+// the signed Windows package (the `.zip` of the setup program, or `Dingo-<version>-windows-x64-setup.exe` itself) is
+// fetched by native (`Dingo.windowsUpdate`, unelevated) and installed by the elevated helper, which never touches the
+// network, through the same states below. Settings can check by hand. Besides that `startAutoUpdate`
 // checks quietly after launch and then every few hours, and downloads a release it
 // finds in the background; only the restart that installs it waits for the user's
 // yes, because restarting stops the VPN. Every step goes through the one `state`,
 // and nothing starts while another step is running.
+//
+// Where updates come from, on every desktop platform: with a Dingo server set up, the update manifest is that server's
+// copy of the official feed (`proxiedFeed`), and native routes the manifest signature and the official release package
+// the signed manifest names through the same server (`dingo-core`'s `update_proxy`) and nowhere else. A server that
+// cannot answer, or a feed that fails its signature, is an error shown as such: there is no second attempt at the
+// official feed. Only without a server is the official GitHub release feed asked. The server only relays the original
+// files; the manifest signature, the package SHA-256 and the package checks are the same either way.
 
 import { appInfo, openUrl, platform, signal, untracked } from "nsh";
 import { Dingo } from "dingo-native";
 import { t } from "nsh/i18n";
 import { checkForUpdate, downloadUpdate, installAndRestart, shellInfo, type AppUpdate } from "nsh/updater";
+import { ready, snapshot } from "./client";
 import { currentLanguage } from "./language";
 import { quitApp } from "./lifecycle";
 
@@ -62,6 +71,32 @@ export function updatesConfigured(): boolean {
   return shellInfo().version != null;
 }
 
+/**
+ * The update manifest on the configured Dingo server, or null when there is none and the packaged official feed is
+ * the one to ask. Needs the server settings: they come with the first snapshot, so before that there is nothing to say.
+ */
+export function proxiedFeed(): string | null {
+  const server = untracked(snapshot).serverUrl.trim().replace(/\/+$/, "");
+  return server === "" ? null : `${server}/v1/updates/latest.json`;
+}
+
+/**
+ * Asks for a newer, signed version from the one source there is: the configured server's copy of the official feed,
+ * or, with no server, the official feed. A failure of either is the check's failure.
+ */
+async function checkSources(): Promise<AppUpdate | null> {
+  // Without the settings "no server" cannot be told from "not loaded yet": do not guess towards the official feed.
+  if (!untracked(ready)) throw new Error(t("update.notReady"));
+  const locale = untracked(currentLanguage) === "zh" ? "zh-CN" : "en";
+  const feed = proxiedFeed();
+  return feed != null ? checkForUpdate({ locale, url: feed }) : checkForUpdate({ locale });
+}
+
+/** On Windows, drops what an earlier update left staged once the check finds nothing newer. Best effort. */
+function tidyWindowsStaging(): void {
+  if (platform.os === "windows") void windowsStep("cleanup").catch(() => {});
+}
+
 function failed(reason: UpdateFailure, error: unknown): UpdateState {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   return { kind: "error", reason, detail: message.trim() };
@@ -82,11 +117,12 @@ export function updateErrorText(u: Extract<UpdateState, { kind: "error" }>): str
 }
 
 /**
- * Whether this is a signed Windows release that native installs: NSH's signed check found a `.zip` archive on Windows.
- * NSH says `canInstall: false` there because Program Files is only writable by the system, so it must not decide.
+ * Whether this is a signed Windows release that native installs: NSH's signed check found a `.zip` archive, or the
+ * `Dingo-<version>-windows-x64-setup.exe` installer itself, on Windows. NSH says `canInstall: false` there because
+ * Program Files is only writable by the system, so it must not decide.
  */
 function isWindowsPackage(update: AppUpdate): boolean {
-  return platform.os === "windows" && /\.zip(?:[?#].*)?$/i.test(update.url);
+  return platform.os === "windows" && /(?:\.zip|\/Dingo-[^/?#]+-windows-x64-setup\.exe)(?:[?#].*)?$/i.test(update.url);
 }
 
 /** What the UI is offered: a Windows release native installs counts as installable (download, then restart). */
@@ -95,7 +131,7 @@ function offered(update: AppUpdate): AppUpdate {
 }
 
 /** Runs one step of the Windows update in native; rejects with its words when it says it failed. */
-async function windowsStep(action: "download" | "install"): Promise<void> {
+async function windowsStep(action: "download" | "install" | "cleanup"): Promise<void> {
   const reply = await Dingo.windowsUpdate(action);
   let result: { ok?: boolean; error?: string } | null = null;
   try {
@@ -121,7 +157,8 @@ export async function checkUpdate(): Promise<void> {
   }
   state.set({ kind: "checking" });
   try {
-    const update = await checkForUpdate({ locale: untracked(currentLanguage) === "zh" ? "zh-CN" : "en" });
+    const update = await checkSources();
+    if (!update) tidyWindowsStaging();
     state.set(update ? { kind: "available", update: offered(update) } : { kind: "latest", version: currentVersion() });
   } catch (error) {
     state.set(failed("check", error));
@@ -196,12 +233,13 @@ async function fetchUpdate(quiet: boolean): Promise<void> {
   state.set({ kind: "checking" });
   let update: AppUpdate | null;
   try {
-    update = await checkForUpdate({ locale: untracked(currentLanguage) === "zh" ? "zh-CN" : "en" });
+    update = await checkSources();
   } catch (error) {
     state.set(quiet ? before : failed("check", error));
     return;
   }
   if (!update) {
+    tidyWindowsStaging();
     state.set({ kind: "latest", version: currentVersion() });
     return;
   }

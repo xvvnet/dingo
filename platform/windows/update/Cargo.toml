@@ -13,14 +13,14 @@ path = "src/main.rs"
 nsh-updater = "0.10.0"
 serde.workspace = true
 serde_json.workspace = true
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 url.workspace = true
 uuid.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 dirs = "6"
-# Matches ext/dingo-native/src/windows_update.rs (included via #[path]) and rustls-platform-verifier.
+# Matches ext/dingo-native/src/windows_update.rs (included via #[path]). No HTTP client on purpose:
+# the elevated helper never touches the network.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

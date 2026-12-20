@@ -47,7 +47,9 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
 use windows_sys::core::GUID;
 
-use crate::feed::{MAX_ARCHIVE_BYTES, MAX_CONFIG_BYTES, STAGED_ARCHIVE_NAME, read_bounded};
+use crate::shared_update::{
+    MAX_CONFIG_BYTES, STAGED_MANIFEST_NAME, STAGED_PACKAGE_NAME, STAGED_SIGNATURE_NAME, read_bounded,
+};
 use crate::workflow::{
     UpdateEnv, WORK_DIR_PREFIX, build_inno_command_line, is_expected_install_dir,
     strip_win_drive_verbatim,
@@ -449,11 +451,15 @@ impl UpdateEnv for WindowsUpdateEnv {
         Ok(work_dir)
     }
 
-    fn open_staged_archive(&self) -> Result<Option<Box<dyn Read>>, String> {
+    fn open_staged_file(&self, name: &str, max_bytes: u64) -> Result<Option<Box<dyn Read>>, String> {
+        // Only the three fixed names of a staged update: the helper never opens a caller-chosen file.
+        if ![STAGED_MANIFEST_NAME, STAGED_SIGNATURE_NAME, STAGED_PACKAGE_NAME].contains(&name) {
+            return Err("Refusing to open an unexpected staged update file.".to_owned());
+        }
         // Resolve the elevated caller's own LocalAppData via known-folder API (not env vars).
         // When a standard user approves UAC with a separate admin account, this points to the
-        // admin profile where the staged archive is absent, safely returning Ok(None) so the
-        // workflow re-downloads directly from the signed feed.
+        // admin profile where nothing is staged, safely returning Ok(None): the update is then
+        // reported as not downloaded, and nothing is fetched to make up for it.
         let Ok(local_app_data) = known_folder(&FOLDERID_LocalAppData, "LocalAppData") else {
             return Ok(None);
         };
@@ -467,7 +473,7 @@ impl UpdateEnv for WindowsUpdateEnv {
                 return Ok(None);
             }
         }
-        cursor.push(STAGED_ARCHIVE_NAME);
+        cursor.push(name);
         let wide = match path_to_wide(&cursor) {
             Ok(w) => w,
             Err(_) => return Ok(None),
@@ -501,7 +507,7 @@ impl UpdateEnv for WindowsUpdateEnv {
             return Ok(None);
         }
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-        if size == 0 || size > MAX_ARCHIVE_BYTES {
+        if size == 0 || size > max_bytes {
             return Ok(None);
         }
         Ok(Some(Box::new(handle_into_file(handle))))
