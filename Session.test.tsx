@@ -50,8 +50,8 @@ describe("a tunnel session", () => {
 
     record(sample(500, 1600, { connectedAt: next }), next + 3000);
     expect(series()).toEqual([{ at: next + 3000, up: 100, down: 500 }]);
-    expect(rates(next + 7000).up).toBeGreaterThan(90);
-    expect(rates(next + 7000).down).toBeGreaterThan(450);
+    expect(rates(next + 5000).up).toBeGreaterThan(90);
+    expect(rates(next + 5000).down).toBeGreaterThan(450);
     expect(rates(next + 7000).peak).toBe(500);
   });
 

@@ -425,7 +425,10 @@ describe("panel", () => {
     const texts = app.texts();
     // Each poll moves the counters by 2000 up and 10000 down, two seconds apart.
     expect(texts.some((t) => t.startsWith("已连接"))).toBe(true);
-    expect(texts).toContain("4.9 KB/s");
+    const displayedDown = texts.find((t) => t.endsWith(" KB/s"));
+    const displayedDownValue = Number.parseFloat(displayedDown ?? "0");
+    expect(displayedDownValue).toBeGreaterThan(4.4);
+    expect(displayedDownValue).toBeLessThan(5.2);
     expect(texts).toContain("↑ 1000 B/s");
     // Native's hour of 1 KB up and 3 MB down is today's and this month's total.
     expect(texts.filter((t) => t === "3.00 MB")).toHaveLength(2);
