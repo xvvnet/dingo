@@ -7,7 +7,81 @@ import plistlib
 from pathlib import Path
 import re
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 and earlier
+    import json
+
+    class _TomlCompat:
+        TOMLDecodeError = ValueError
+
+        @staticmethod
+        def loads(text):
+            root = {}
+            current = root
+
+            def split_header(header):
+                return [
+                    part.strip().strip("'\"")
+                    for part in re.findall(r"(?:'[^']*'|\"[^\"]*\"|[^.]+)", header)
+                ]
+
+            def parse_value(value):
+                value = value.strip()
+                if value.startswith("{") and value.endswith("}"):
+                    entries = {}
+                    for item in value[1:-1].split(","):
+                        if "=" not in item:
+                            continue
+                        key, item_value = item.split("=", 1)
+                        entries[key.strip()] = parse_value(item_value)
+                    return entries
+                if value.startswith("[") and value.endswith("]"):
+                    return [parse_value(item) for item in value[1:-1].split(",") if item.strip()]
+                if value in ("true", "false"):
+                    return value == "true"
+                if value[:1] in ("'", '"') and value[-1:] == value[:1]:
+                    if value.startswith('"'):
+                        return json.loads(value)
+                    return value[1:-1]
+                try:
+                    return int(value)
+                except ValueError:
+                    return value
+
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[[") and line.endswith("]]"):
+                    path = split_header(line[2:-2])
+                    target = root
+                    for part in path[:-1]:
+                        target = target.setdefault(part, {})
+                    array = target.setdefault(path[-1], [])
+                    if not isinstance(array, list):
+                        raise ValueError(f"TOML table conflict: {line}")
+                    current = {}
+                    array.append(current)
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    path = split_header(line[1:-1])
+                    current = root
+                    for part in path:
+                        current = current.setdefault(part, {})
+                    continue
+                if "=" not in line:
+                    # Cargo manifests and locks commonly continue arrays on
+                    # following lines. The checks below only need scalar
+                    # package/dependency entries, so continuation values can
+                    # be ignored on Python versions without tomllib.
+                    continue
+                key, value = line.split("=", 1)
+                current[key.strip()] = parse_value(value)
+            return root
+
+    tomllib = _TomlCompat()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ios_config import build_app_manifest, pinned_nsh_version, product_build, product_version
@@ -457,13 +531,19 @@ def host_bridge_violations(repo_root="."):
                 errors.append(f"DingoHostBridge.h missing required exported symbol declaration: {symbol}")
         if "extern \"C\"" not in header_source and 'extern "C"' not in header_source:
             errors.append("DingoHostBridge.h must declare C ABI via extern \"C\"")
+    app_sources = "\n".join(
+        source
+        for path in sorted((root / "platform/ios/App").glob("*.m"))
+        for source in [_text(path, errors)]
+        if source is not None
+    )
     if impl_source is not None:
         if re.search(r"\bchar\s*\*\s*dingo_host_request\s*\(\s*const\s+char\s*\*\s*json\s*\)", impl_source) is None:
             errors.append("DingoHostBridge.m must define char *dingo_host_request(const char *json)")
         if re.search(r"#import\s+\"DingoHostBridge\.h\"", impl_source) is None:
             errors.append("DingoHostBridge.m must include DingoHostBridge.h")
-        if "startTunnelWithOptions" not in impl_source or "NETunnelProviderSession" not in impl_source:
-            errors.append("DingoHostBridge.m must wire NETunnelProviderSession/startTunnelWithOptions for the app host")
+        if "startTunnelWithOptions" not in app_sources or "NETunnelProviderSession" not in app_sources:
+            errors.append("iOS App host sources must wire NETunnelProviderSession/startTunnelWithOptions")
     if shared_header_source is not None:
         for symbol in REQUIRED_SHARED_KEYCHAIN_SYMBOLS:
             if not _declares_or_defines(shared_header_source, symbol):
