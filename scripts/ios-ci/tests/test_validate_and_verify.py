@@ -123,10 +123,19 @@ class VerifyBundleTests(unittest.TestCase):
         (app / "nsh").mkdir(parents=True, exist_ok=True)
         ext.mkdir(parents=True, exist_ok=True)
         (app / "nsh" / "bundle.nshc").write_bytes(b"NSHC")
-        (app / "nsh" / "app.json").write_text('{"id":"net.xvv.dingo.ios","name":"Dingo","schemes":["dingo"]}', encoding="utf-8")
+        (app / "nsh" / "app.json").write_text(
+            '{"id":"net.xvv.dingo.ios","name":"Dingo","schemes":["dingo"],'
+            '"version":"1.6.1","build":42,"nsh":"0.10.0"}',
+            encoding="utf-8",
+        )
 
+        notice_markers = {
+            "LICENSE": "Apache License\n",
+            "ThirdPartyNotices.txt": "Notice placeholder nsh-platform-ios\n",
+            "EngineNotices.txt": "Notice placeholder boring-sys meow-ios\n",
+        }
         for notice in notices:
-            (app / notice).write_text(f"Notice placeholder for {notice}\n", encoding="utf-8")
+            (app / notice).write_text(notice_markers.get(notice, f"Notice placeholder for {notice}\n"), encoding="utf-8")
 
         if include_app_privacy:
             shutil.copyfile(
@@ -148,6 +157,7 @@ class VerifyBundleTests(unittest.TestCase):
             "DingoAppGroupIdentifier": "group.net.xvv.dingo.ios",
             "DingoTunnelExtensionBundleIdentifier": "net.xvv.dingo.ios.tunnel",
             "MinimumOSVersion": "17.0",
+            "NSCameraUsageDescription": "Camera for QR scanning",
             "CFBundleURLTypes": [{"CFBundleURLSchemes": ["dingo"]}],
         }
         if app_overrides:
@@ -162,7 +172,10 @@ class VerifyBundleTests(unittest.TestCase):
             "DingoProductVersion": "1.6.1",
             "DingoAppGroupIdentifier": "group.net.xvv.dingo.ios",
             "MinimumOSVersion": "17.0",
-            "NSExtension": {"NSExtensionPointIdentifier": "com.apple.networkextension.packet-tunnel"},
+            "NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.networkextension.packet-tunnel",
+                "NSExtensionPrincipalClass": "DingoPacketTunnelProvider",
+            },
         }
         if ext_overrides:
             ext_info.update(ext_overrides)
@@ -183,11 +196,80 @@ class VerifyBundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app = self._build_fake_app(tmp)
             (app / "nsh/app.json").write_text(
-                '{"id":"net.xvv.dingo","name":"Dingo","schemes":["dingo"],"updater":{}}',
+                '{"id":"net.xvv.dingo","name":"Dingo","schemes":["dingo"],'
+                '"version":"1.6.1","build":42,"nsh":"0.10.0","updater":{}}',
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "NSH app ID"):
                 self.mod.verify_bundle(app, expected_build="42", expected_product_version="1.6.1")
+
+    def test_rejects_inconsistent_or_missing_locked_app_manifest_fields(self):
+        cases = [
+            ('"version":"1.6.1"', '"version":"9.9.9"', "NSH app version"),
+            ('"build":42', '"build":41', "NSH app build"),
+            ('"nsh":"0.10.0"', '"nsh":"0.9.0"', "NSH pinned version"),
+            ('"version":"1.6.1",', '', "NSH app version"),
+            ('"build":42,', '', "NSH app build"),
+            ('"nsh":"0.10.0"', '"nsh":null', "NSH pinned version"),
+        ]
+        for old_fragment, new_fragment, expected_error in cases:
+            with self.subTest(expected_error=expected_error, new_fragment=new_fragment):
+                with tempfile.TemporaryDirectory() as tmp:
+                    app = self._build_fake_app(tmp)
+                    manifest_path = app / "nsh/app.json"
+                    manifest = manifest_path.read_text(encoding="utf-8")
+                    manifest_path.write_text(manifest.replace(old_fragment, new_fragment, 1), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        self.mod.verify_bundle(
+                            app, expected_apple_version="0.1.0", expected_build="42",
+                            expected_product_version="1.6.1", embed_server=False,
+                        )
+
+    def test_rejects_missing_packet_tunnel_principal_and_host_camera_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(
+                tmp,
+                ext_overrides={"NSExtension": {"NSExtensionPointIdentifier": "com.apple.networkextension.packet-tunnel"}},
+            )
+            with self.assertRaisesRegex(ValueError, "NSExtensionPrincipalClass"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            info_path = app / "Info.plist"
+            info = self.mod.read_plist(info_path)
+            info.pop("NSCameraUsageDescription", None)
+            with open(info_path, "wb") as handle:
+                plistlib.dump(info, handle)
+            with self.assertRaisesRegex(ValueError, "NSCameraUsageDescription"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+    def test_rejects_updater_assets_and_source_maps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            assets = app / "nsh/assets"
+            assets.mkdir(parents=True)
+            (assets / "nsh-updater.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "desktop updater settings"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            (app / "nsh/bundle.js.map").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "bundle.js.map"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
 
     def test_verifies_clean_bundle_and_rejects_leaked_embedded_server(self):
         with tempfile.TemporaryDirectory() as tmp:

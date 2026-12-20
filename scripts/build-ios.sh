@@ -188,6 +188,34 @@ mkdir -p "$GENERATED_DIR" "$NSH_OUT_DIR" "$RUNTIME_OUT_DIR" "$CONTROL_OUT_DIR" "
 
 echo "==> Dingo iOS $ACTION (sdk=$IOS_SDK, target=$RUST_TARGET, product=$DINGO_PRODUCT_VERSION, appleVersion=$APPLE_VERSION, build=$IOS_BUILD, embedServer=$DINGO_IOS_EMBED_SERVER)"
 
+# Verify repository architecture boundaries and locked NSH versions before touching any cache or build output.
+echo "==> Verifying iOS/NSH architecture boundaries"
+python3 "$REPO_ROOT/scripts/ios-ci/verify-architecture.py" --repo-root "$REPO_ROOT"
+
+# Cache-restore preflight: validate restored/prebuilt artifacts before building or consuming them.
+if [[ "$DINGO_SKIP_ENGINE_BUILD" == "1" ]]; then
+    echo "==> Preflight verifying cached iOS engine artifacts ($ENGINE_OUT_DIR)"
+    python3 "$REPO_ROOT/scripts/ios-ci/verify-architecture.py" \
+        --repo-root "$REPO_ROOT" \
+        --engine-dir "$ENGINE_OUT_DIR" \
+        --sdk "$IOS_SDK"
+fi
+if [[ "$DINGO_SKIP_NSH_BUILD" == "1" ]]; then
+    echo "==> Preflight verifying cached NSH bundle ($NSH_OUT_DIR)"
+    python3 "$REPO_ROOT/scripts/ios-ci/verify-architecture.py" \
+        --repo-root "$REPO_ROOT" \
+        --nsh-dir "$NSH_OUT_DIR" \
+        --product-version "$DINGO_PRODUCT_VERSION" \
+        --build "$IOS_BUILD"
+fi
+if [[ "$DINGO_SKIP_RUST_BUILD" == "1" ]]; then
+    echo "==> Preflight verifying cached iOS Rust staticlibs"
+    python3 "$REPO_ROOT/scripts/ios-ci/verify-architecture.py" \
+        --repo-root "$REPO_ROOT" \
+        --runtime-lib "$RUNTIME_OUT_DIR/libdingo_ios_runtime.a" \
+        --control-lib "$CONTROL_OUT_DIR/libdingo_tunnel_control.a"
+fi
+
 # Helper: resolve a profile argument that may be a .mobileprovision file path OR a profile Name/UUID.
 # If a .mobileprovision path is given, extract its Name (for PROVISIONING_PROFILE_SPECIFIER) and
 # install it into ~/Library/MobileDevice/Provisioning Profiles/<UUID>.mobileprovision if not already there.
@@ -316,33 +344,28 @@ PY
         rm -f "$NSH_OUT_DIR/assets/nsh-updater.json"
     fi
 
-    # Write canonical iOS app.json (app id net.xvv.dingo.ios, scheme dingo, no desktop window/updater metadata).
-    python3 - "$NSH_OUT_DIR/app.json" "$REPO_ROOT/platform/ios/Config/App-Info.plist" <<'PY'
-import json, plistlib, sys
-with open(sys.argv[2], "rb") as plist:
-    info = plistlib.load(plist)
-app_json = {
-    "id": info["DingoAppBundleIdentifier"],
-    "name": info["CFBundleDisplayName"],
-    "schemes": [scheme for item in info["CFBundleURLTypes"] for scheme in item["CFBundleURLSchemes"]],
-}
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    json.dump(app_json, f, indent=2)
-    f.write("\n")
-PY
+    # Write canonical iOS app.json (app id net.xvv.dingo.ios, locked product/NSH versions,
+    # no desktop window/updater metadata) from tracked plist + nsh.json metadata.
+    python3 "$REPO_ROOT/scripts/ios-ci/verify-architecture.py" \
+        --repo-root "$REPO_ROOT" \
+        --write-app-json "$NSH_OUT_DIR/app.json" \
+        --info-plist "$REPO_ROOT/platform/ios/Config/App-Info.plist" \
+        --product-version "$DINGO_PRODUCT_VERSION" \
+        --build "$IOS_BUILD"
 
     if [[ ! -f "$NSH_OUT_DIR/bundle.nshc" ]]; then
         echo "error: nsh build did not produce $NSH_OUT_DIR/bundle.nshc" >&2
         exit 1
     fi
+    python3 "$REPO_ROOT/scripts/ios-ci/verify-architecture.py" \
+        --repo-root "$REPO_ROOT" \
+        --nsh-dir "$NSH_OUT_DIR" \
+        --product-version "$DINGO_PRODUCT_VERSION" \
+        --build "$IOS_BUILD"
     rm -rf "$NSH_STAGE"
     trap - EXIT
 else
-    echo "==> Skipping NSH TSX build (DINGO_SKIP_NSH_BUILD=1); verifying $NSH_OUT_DIR/bundle.nshc"
-    if [[ ! -f "$NSH_OUT_DIR/bundle.nshc" ]]; then
-        echo "error: DINGO_SKIP_NSH_BUILD=1 set, but $NSH_OUT_DIR/bundle.nshc does not exist" >&2
-        exit 1
-    fi
+    echo "==> Skipping NSH TSX build (DINGO_SKIP_NSH_BUILD=1); cached bundle was verified in preflight"
 fi
 
 # Step 3: Build iOS Rust staticlibs (App Runtime + Tunnel Control).
@@ -408,8 +431,13 @@ PY
         exit 1
     fi
 else
-    echo "==> Skipping Rust staticlib builds (DINGO_SKIP_RUST_BUILD=1)"
+    echo "==> Skipping Rust staticlib builds (DINGO_SKIP_RUST_BUILD=1); cached staticlibs were verified in preflight"
 fi
+
+python3 "$REPO_ROOT/scripts/ios-ci/verify-architecture.py" \
+    --repo-root "$REPO_ROOT" \
+    --runtime-lib "$RUNTIME_OUT_DIR/libdingo_ios_runtime.a" \
+    --control-lib "$CONTROL_OUT_DIR/libdingo_tunnel_control.a"
 
 bash "$REPO_ROOT/platform/ios/build-nativeshell.sh" "$IOS_SDK" "$RUNTIME_OUT_DIR"
 
@@ -425,13 +453,13 @@ if [[ "$DINGO_SKIP_ENGINE_BUILD" != "1" ]]; then
         exit 1
     fi
 else
-    echo "==> Skipping iOS engine build (DINGO_SKIP_ENGINE_BUILD=1); verifying $ENGINE_OUT_DIR/libmeow_core.a"
+    echo "==> Skipping iOS engine build (DINGO_SKIP_ENGINE_BUILD=1); cached artifacts were verified in preflight"
 fi
 
-if [[ ! -f "$ENGINE_OUT_DIR/libmeow_core.a" || ! -f "$ENGINE_OUT_DIR/meow_core.h" ]]; then
-    echo "error: missing iOS engine artifacts in $ENGINE_OUT_DIR (expected libmeow_core.a and meow_core.h)" >&2
-    exit 1
-fi
+python3 "$REPO_ROOT/scripts/ios-ci/verify-architecture.py" \
+    --repo-root "$REPO_ROOT" \
+    --engine-dir "$ENGINE_OUT_DIR" \
+    --sdk "$IOS_SDK"
 
 # Read optional extra link flags published by scripts/build-ios-engine.sh (`link-flags.txt`).
 ENGINE_EXTRA_LDFLAGS=""
@@ -592,69 +620,16 @@ else
     EXT_BUNDLE="$APP_BUNDLE/PlugIns/DingoTunnel.appex"
 fi
 
-# Step 7: Post-build metadata & hygiene verification.
+# Step 7: Post-build metadata & hygiene verification through the shared CI verifier.
 echo "==> Verifying built bundle metadata ($APP_BUNDLE)"
-python3 - "$APP_BUNDLE" "$EXT_BUNDLE" "$DINGO_PRODUCT_VERSION" "$APPLE_VERSION" "$IOS_BUILD" "$DINGO_IOS_EMBED_SERVER" "$DINGO_API_URL" "$DINGO_CONFIG_KEY" <<'PY'
-import os, plistlib, sys
-
-app_bundle, ext_bundle, prod_ver, apple_ver, ios_build, embed_server, api_url, cfg_key = sys.argv[1:9]
-
-def check_plist(bundle, expected_id, is_app):
-    plist_path = os.path.join(bundle, "Info.plist")
-    if not os.path.isfile(plist_path):
-        raise SystemExit(f"Missing Info.plist: {plist_path}")
-    with open(plist_path, "rb") as f:
-        info = plistlib.load(f)
-
-    assert info.get("CFBundleIdentifier") == expected_id, f"CFBundleIdentifier mismatch: {info.get('CFBundleIdentifier')} != {expected_id}"
-    assert info.get("CFBundleShortVersionString") == apple_ver, f"CFBundleShortVersionString mismatch: {info.get('CFBundleShortVersionString')}"
-    assert str(info.get("CFBundleVersion")) == str(ios_build), f"CFBundleVersion mismatch: {info.get('CFBundleVersion')} != {ios_build}"
-    assert info.get("DingoProductVersion") == prod_ver, f"DingoProductVersion mismatch: {info.get('DingoProductVersion')} != {prod_ver}"
-
-    if embed_server == "true":
-        assert info.get("DingoServerURL") == api_url, "DingoServerURL missing or mismatch when DINGO_IOS_EMBED_SERVER=true"
-        assert info.get("DingoServerKey") == cfg_key, "DingoServerKey missing or mismatch when DINGO_IOS_EMBED_SERVER=true"
-    else:
-        assert "DingoServerURL" not in info, "DingoServerURL must NOT be present when DINGO_IOS_EMBED_SERVER=false"
-        assert "DingoServerKey" not in info, "DingoServerKey must NOT be present when DINGO_IOS_EMBED_SERVER=false"
-
-    if is_app:
-        schemes = [
-            s
-            for entry in info.get("CFBundleURLTypes", [])
-            for s in entry.get("CFBundleURLSchemes", [])
-        ]
-        assert "dingo" in schemes, f"Missing URL scheme 'dingo' in {plist_path}"
-        assert info.get("NSCameraUsageDescription"), "Missing NSCameraUsageDescription"
-        nsh_bundle = os.path.join(bundle, "nsh", "bundle.nshc")
-        assert os.path.isfile(nsh_bundle), f"Missing NSH bundle at {nsh_bundle}"
-        nsh_app_json = os.path.join(bundle, "nsh", "app.json")
-        assert os.path.isfile(nsh_app_json), f"Missing NSH app.json at {nsh_app_json}"
-        assert not os.path.exists(os.path.join(bundle, "nsh", "bundle.js.map")), "Source map must not ship in iOS bundle"
-        nsh_updater_cfg = os.path.join(bundle, "nsh", "assets", "nsh-updater.json")
-        assert not os.path.exists(nsh_updater_cfg), "Desktop updater manifest leaked into iOS bundle!"
-        assert os.path.isfile(os.path.join(bundle, "PrivacyInfo.xcprivacy")), "Missing App PrivacyInfo.xcprivacy"
-        for notice, marker in (
-            ("LICENSE", "Apache License"),
-            ("ThirdPartyNotices.txt", "nsh-platform-ios"),
-            ("EngineNotices.txt", "boring-sys"),
-        ):
-            np = os.path.join(bundle, notice)
-            assert os.path.isfile(np) and os.path.getsize(np) > 0, f"Missing non-empty notice file: {notice}"
-            with open(np, "r", encoding="utf-8", errors="replace") as nf:
-                text = nf.read()
-            assert marker in text, f"{notice} missing expected attribution marker {marker!r}"
-            if notice == "EngineNotices.txt":
-                assert "meow-ios" in text, "EngineNotices.txt missing meow-ios attribution"
-    else:
-        ext = info.get("NSExtension", {})
-        assert ext.get("NSExtensionPointIdentifier") == "com.apple.networkextension.packet-tunnel"
-        assert ext.get("NSExtensionPrincipalClass") == "DingoPacketTunnelProvider"
-        assert os.path.isfile(os.path.join(bundle, "PrivacyInfo.xcprivacy")), "Missing TunnelExtension PrivacyInfo.xcprivacy"
-
-check_plist(app_bundle, "net.xvv.dingo.ios", True)
-check_plist(ext_bundle, "net.xvv.dingo.ios.tunnel", False)
-print("Verified App + PacketTunnel Info.plist, NSH bundle, and embedded-server gating.")
-PY
+DINGO_IOS_API_URL="$DINGO_API_URL" \
+DINGO_IOS_CONFIG_KEY="$DINGO_CONFIG_KEY" \
+python3 "$REPO_ROOT/scripts/ios-ci/verify-bundle.py" \
+    --app "$APP_BUNDLE" \
+    --expected-apple-version "$APPLE_VERSION" \
+    --expected-build "$IOS_BUILD" \
+    --expected-product-version "$DINGO_PRODUCT_VERSION" \
+    --embed-server "$DINGO_IOS_EMBED_SERVER" \
+    --repo-root "$REPO_ROOT"
 
 echo "==> Done: $APP_BUNDLE"

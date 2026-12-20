@@ -126,6 +126,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+      - name: Verify iOS/NSH architecture boundaries
+        run: python3 scripts/ios-ci/verify-architecture.py
       - uses: ./.github/actions/setup-nsh
       - name: Prepare Rust iOS device toolchain
         run: |
@@ -136,6 +138,12 @@ jobs:
         uses: ./.github/actions/ios-cache
         with:
           sdk: iphoneos
+      - name: Verify cached iOS engine artifacts
+        if: steps.cache.outputs.engine_hit == 'true'
+        run: |
+          python3 scripts/ios-ci/verify-architecture.py \
+            --engine-dir target/ios/engine/iphoneos \
+            --sdk iphoneos
       - name: Verify iOS host on device and simulator SDKs
         run: ./platform/ios/Tests/verify-ios-host.sh
       - name: Build static iOS engine (iphoneos)

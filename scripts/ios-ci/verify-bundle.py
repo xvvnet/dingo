@@ -12,7 +12,7 @@ import sys
 import xml.parsers.expat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ios_config import marketing_version
+from ios_config import marketing_version, pinned_nsh_version
 
 
 EXPECTED_APP_ID = "net.xvv.dingo.ios"
@@ -20,12 +20,21 @@ EXPECTED_EXT_ID = "net.xvv.dingo.ios.tunnel"
 EXPECTED_APP_GROUP = "group.net.xvv.dingo.ios"
 EXPECTED_URL_SCHEME = "dingo"
 EXPECTED_EXT_POINT = "com.apple.networkextension.packet-tunnel"
+EXPECTED_EXT_PRINCIPAL = "DingoPacketTunnelProvider"
 
 REQUIRED_MAIN_BUNDLE_NOTICES = (
     "LICENSE",
     "ThirdPartyNotices.txt",
     "EngineNotices.txt",
 )
+
+NOTICE_MARKERS = {
+    "LICENSE": ("Apache License",),
+    "ThirdPartyNotices.txt": ("nsh-platform-ios",),
+    "EngineNotices.txt": ("boring-sys", "meow-ios"),
+}
+
+FORBIDDEN_MANIFEST_KEYS = ("updater", "window", "application", "tray")
 
 # Neither Dingo.app nor DingoTunnel.appex declares NSPrivacyAccessedAPICategoryUserDefaults;
 # fail verification if any compiled Mach-O executable retains UserDefaults/CFPreferences references.
@@ -400,6 +409,7 @@ def verify_bundle(
         expected_product_version = json.loads(
             (Path(repo_root) / "nsh.json").read_text(encoding="utf-8")
         )["version"]
+    expected_nsh_version = pinned_nsh_version(repo_root)
 
     if not re.fullmatch(r"[1-9][0-9]*", str(expected_build)):
         raise ValueError(f"Expected build must be a positive integer, got '{expected_build}'")
@@ -439,22 +449,26 @@ def verify_bundle(
             schemes.update(url_type.get("CFBundleURLSchemes") or [])
     if EXPECTED_URL_SCHEME not in schemes:
         errors.append(f"App CFBundleURLTypes missing required scheme '{EXPECTED_URL_SCHEME}'")
+    if not app_info.get("NSCameraUsageDescription"):
+        errors.append("App Info.plist missing NSCameraUsageDescription for the NSH QR scanner")
 
     # Verify full NSH bytecode bundle is embedded (not a stub).
     for rel in ("nsh/bundle.nshc", "nsh/app.json"):
         target = app_path / rel
         if not target.is_file() or target.stat().st_size == 0:
             errors.append(f"App missing non-empty NSH bundle file: {rel}")
+    if (app_path / "nsh/bundle.js.map").exists():
+        errors.append("App must not ship nsh/bundle.js.map source map")
 
     # NSH's release compiler retains imported module names as bytecode atoms.
     bytecode_path = app_path / "nsh/bundle.nshc"
     if bytecode_path.is_file():
         bytecode = bytecode_path.read_bytes()
-        for module in ("nsh/updater", "nsh/desktop"):
+        for module in ("nsh/updater", "nsh/desktop", "nsh-updater"):
             if module.encode("ascii") in bytecode:
-                errors.append(f"iOS bytecode contains desktop module {module}")
-    if (app_path / "nsh/assets/nsh-updater.json").exists():
-        errors.append("iOS bundle contains desktop updater settings")
+                errors.append(f"iOS bytecode contains forbidden desktop/updater token {module}")
+    for updater_asset in sorted((app_path / "nsh").rglob("nsh-updater.json")) if (app_path / "nsh").is_dir() else []:
+        errors.append(f"iOS bundle contains desktop updater settings: {updater_asset}")
 
     manifest_path = app_path / "nsh/app.json"
     if manifest_path.is_file():
@@ -464,14 +478,29 @@ def verify_bundle(
         expect_eq("NSH app ID", manifest.get("id"), app_info.get("CFBundleIdentifier"))
         expect_eq("NSH schemes", manifest.get("schemes"), [EXPECTED_URL_SCHEME])
         expect_eq("NSH display name", manifest.get("name"), app_info.get("CFBundleDisplayName"))
-        if "updater" in manifest:
-            errors.append("iOS nsh/app.json contains desktop updater configuration")
+        expect_eq("NSH app version", manifest.get("version"), expected_product_version)
+        raw_manifest_build = manifest.get("build")
+        if isinstance(raw_manifest_build, bool) or not isinstance(raw_manifest_build, int):
+            errors.append(
+                f"NSH app build must be a positive integer matching CFBundleVersion, got {raw_manifest_build!r}"
+            )
+        else:
+            expect_eq("NSH app build", raw_manifest_build, int(expected_build))
+        expect_eq("NSH pinned version", manifest.get("nsh"), expected_nsh_version)
+        for key in FORBIDDEN_MANIFEST_KEYS:
+            if key in manifest:
+                errors.append(f"iOS nsh/app.json contains forbidden desktop/updater key {key!r}")
 
     # Verify required license and third-party notices in the main app bundle.
     for notice_file in REQUIRED_MAIN_BUNDLE_NOTICES:
         notice_path = app_path / notice_file
         if not notice_path.is_file() or notice_path.stat().st_size == 0:
             errors.append(f"App missing non-empty notice file: {notice_file}")
+            continue
+        notice_text = notice_path.read_text(encoding="utf-8", errors="replace")
+        for marker in NOTICE_MARKERS[notice_file]:
+            if marker not in notice_text:
+                errors.append(f"App {notice_file} missing expected attribution marker {marker!r}")
 
     # Verify App PrivacyInfo.xcprivacy manifest.
     errors.extend(
@@ -521,6 +550,11 @@ def verify_bundle(
                 "Extension NSExtensionPointIdentifier",
                 ns_ext.get("NSExtensionPointIdentifier"),
                 EXPECTED_EXT_POINT,
+            )
+            expect_eq(
+                "Extension NSExtensionPrincipalClass",
+                ns_ext.get("NSExtensionPrincipalClass"),
+                EXPECTED_EXT_PRINCIPAL,
             )
             try:
                 ext_min = parse_version_tuple(ext_info.get("MinimumOSVersion", ""))
@@ -574,6 +608,7 @@ def verify_bundle(
         "apple_version": app_info.get("CFBundleShortVersionString"),
         "build": str(app_info.get("CFBundleVersion")),
         "product_version": app_info.get("DingoProductVersion"),
+        "nsh_version": expected_nsh_version,
         "min_os": app_info.get("MinimumOSVersion"),
         "embed_server": embed_server,
     }
