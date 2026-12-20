@@ -10,7 +10,7 @@ import { Dingo, type NativeSnapshot, type Request as NativeRequest, type Respons
 import { currentLanguage } from "./language";
 import type { TunnelState } from "./format";
 import { createGate, isPermanent, shallowEqual, stampOf, type Origin, type Stamp, type Verdict } from "./replies";
-import { clip, count, MAX_URL, parseFlows, parseHours, text } from "./readings";
+import { clip, count, MAX_URL, readLists, scopeOf, text, type Held } from "./readings";
 import { record, type FlowRow, type Hour, type Sample } from "./telemetry";
 
 export interface Snapshot {
@@ -66,8 +66,12 @@ const working = computed(() => running() > 0);
 
 /** Which replies of native may still change what is shown (see replies.ts). */
 const gate = createGate();
-/** Retain the previous lists so unchanged rows keep their identity. */
-const kept: { hours: Hour[] | null; flows: FlowRow[] | null } = { hours: null, flows: null };
+/**
+ * Retain the previous lists so unchanged rows keep their identity. `held`: the list state native named with them,
+ * when the reply they came from named one: the only id a status request may send, so that native leaves out the
+ * lists that are equal to these. Anything shown from a reply that named none leaves nothing held.
+ */
+const kept: { hours: Hour[] | null; flows: FlowRow[] | null; held: Held | null } = { hours: null, flows: null, held: null };
 
 /** Bumped when a user action starts and when it ends: a status poll that began before either is stale. */
 let epoch = 0;
@@ -142,7 +146,7 @@ type Extras = Pick<Sample, "activeTcp" | "hours" | "flows" | "partial">;
  * reply that is shown.
  */
 type Parsed =
-  | { ok: true; snapshot: Snapshot & ServerInfo; raw: NativeSnapshot; stamp: Stamp }
+  | { ok: true; snapshot: Snapshot & ServerInfo; raw: NativeSnapshot; stamp: Stamp; asked: number | null }
   /** Native's answer was unusable: only this error is shown, on whatever state is shown by then. */
   | { ok: false; message: Message };
 
@@ -154,7 +158,7 @@ function claim(message: Message): string {
 }
 
 /** Validates what native returned. Anything unrecognizable becomes an error, never a fake state. */
-function parse(response: NativeResponse): Parsed {
+function parse(response: NativeResponse, asked: number | null): Parsed {
   if (response.kind !== "snapshot") return { ok: false, message: { key: "err.invalid" } };
   const d = response.snapshot;
   const state = STATES.includes(d.state as TunnelState) ? (d.state as TunnelState) : null;
@@ -164,6 +168,7 @@ function parse(response: NativeResponse): Parsed {
   return {
     ok: true,
     stamp,
+    asked,
     raw: d,
     snapshot: {
       configured: d.configured === true,
@@ -185,16 +190,26 @@ function parse(response: NativeResponse): Parsed {
   };
 }
 
-/** The hours and connections of a reply that is shown; those equal to the ones shown before are those very lists. */
-function readExtras(d: NativeSnapshot): Extras {
-  const hours = parseHours(d.hours, kept.hours);
-  const flows = parseFlows(d.flows, kept.flows);
-  kept.hours = hours;
-  kept.flows = flows;
+/**
+ * The hours and connections of a reply that is shown; those equal to the ones shown before are those very lists,
+ * and those native left out as equal to what was held are not read at all. Null: native left lists out that are
+ * not what is held, so the reply cannot be shown (nothing is held then, and the next poll asks for everything).
+ */
+function readExtras(parsed: Parsed & { ok: true }): Extras | null {
+  const d = parsed.raw;
+  const { account, serverUrl, serverKey } = parsed.snapshot;
+  const lists = readLists(d, kept, parsed.asked, kept.held, scopeOf(account, serverUrl, serverKey, parsed.stamp.sessionEpoch), parsed.stamp.sessionEpoch);
+  if (lists === null) {
+    kept.held = null;
+    return null;
+  }
+  kept.hours = lists.hours;
+  kept.flows = lists.flows;
+  kept.held = lists.held;
   return {
     activeTcp: d.activeTcp === undefined ? null : Math.floor(count(d.activeTcp)),
-    hours,
-    flows,
+    hours: lists.hours,
+    flows: lists.flows,
     partial: d.partial === true,
   };
 }
@@ -206,11 +221,12 @@ function failure(error: unknown): Message {
 
 type ControlRequest = Exclude<NativeRequest, { action: "discoverServer" | "productInfo" | "scanSetupLink" }>;
 
-async function send(request: NativeRequest): Promise<Parsed> {
+/** `asked`: the list state a status request names as held (none for any other request). */
+async function send(request: NativeRequest, asked: number | null = null): Promise<Parsed> {
   try {
     // `locale` tells native which language to write its own messages in.
     const locale = untracked(currentLanguage);
-    return parse(await Dingo.request({ ...request, locale }));
+    return parse(await Dingo.request({ ...request, locale }), asked);
   } catch (error) {
     return { ok: false, message: failure(error) };
   }
@@ -280,6 +296,9 @@ function apply(parsed: Parsed, origin: Origin, since?: number): Verdict {
     if (next.error !== null) surface(next.error);
     return verdict;
   }
+  // Lists native left out are only those this client holds: any other reply is old news, read again.
+  const extras = readExtras(parsed);
+  if (extras === null) return "drop";
   const before = untracked(current);
   const advanced = gate.commit(parsed.stamp);
   // Another session, account or service (or key): what was said about the one before is not said about this one.
@@ -312,7 +331,7 @@ function apply(parsed: Parsed, origin: Origin, since?: number): Verdict {
     uploaded: next.uploaded,
     downloaded: next.downloaded,
     connectedAt: next.connectedAt,
-    ...readExtras(parsed.raw),
+    ...extras,
   });
   return verdict;
 }
@@ -327,7 +346,9 @@ export function refresh(options: { fresh?: boolean } = {}): Promise<void> {
   const seq = ++pollSeq;
   const started = epoch;
   const run = (async () => {
-    const parsed = await send({ action: "status" });
+    // Only a list state that was adopted is named: native leaves out the lists equal to it.
+    const asked = kept.held?.id ?? null;
+    const parsed = await send(asked === null ? { action: "status" } : { action: "status", baseline: asked }, asked);
     if (seq !== pollSeq) return;
     if (started === epoch || !untracked(loaded)) apply(parsed, "poll");
   })();

@@ -6,6 +6,8 @@
 
 pub mod windows_update;
 
+mod baseline;
+
 pub use dingo_core::{
     ProductInfo, api, config, coordination, device_info, host, i18n, operator, product_info,
     service, storage, telemetry, types, user_agent,
@@ -21,12 +23,15 @@ use std::sync::{Arc, OnceLock};
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::baseline::{Baselines, Plan};
 use crate::i18n::Locale;
 use crate::operator::{OperatorManager, OperatorRequest, OperatorResponse, RequestContext};
 use crate::storage::PinSource;
 use crate::types::{ClientRequest, ControlErrorKind, FlowRow, Hour, Snapshot, TunnelState};
 
 static MANAGER: OnceLock<OperatorManager> = OnceLock::new();
+/// The one list state a status reply may be measured against (see `baseline.rs`).
+static BASELINES: Baselines = Baselines::new();
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Wire names match the shared control contract, including multiword error kinds.
@@ -130,6 +135,11 @@ pub enum Request {
         #[prop(skip_none)]
         #[serde(skip_serializing_if = "Option::is_none")]
         locale: Option<String>,
+        /// The `baseline` of the reply whose hours and flows the caller holds. Left out: it holds none, and
+        /// both lists come in full. Only a status request may name one.
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline: Option<u64>,
     },
     #[prop(rename = "login")]
     #[serde(rename = "login")]
@@ -286,8 +296,24 @@ pub struct NativeSnapshot {
     #[serde(default)]
     error_kind: Option<NativeControlErrorKind>,
     active_tcp: u64,
-    hours: Vec<NativeHour>,
-    flows: Vec<NativeFlowRow>,
+    /// The hours, oldest first. Absent (not empty): equal to those of the baseline `reuse` names. An empty
+    /// list is a real one.
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hours: Option<Vec<NativeHour>>,
+    /// The connections, newest first; absent like `hours`.
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flows: Option<Vec<NativeFlowRow>>,
+    /// Names the lists of this reply (those sent here, and those left out as equal to `reuse`'s): what a
+    /// caller that adopted them sends as `baseline` next. Absent: nothing to name.
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline: Option<u64>,
+    /// The `baseline` the absent lists are equal to. Present exactly when `hours` or `flows` is absent.
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reuse: Option<u64>,
     partial: bool,
     server_url: String,
     server_key: String,
@@ -350,13 +376,14 @@ pub enum Response {
     },
 }
 
-impl From<Snapshot> for NativeSnapshot {
-    fn from(snapshot: Snapshot) -> Self {
+impl NativeSnapshot {
+    /// Reads the core's snapshot (shared with its cache, so never moved out of) and sends the lists `plan` says.
+    fn build(snapshot: &Snapshot, server: operator::ServerMeta, plan: Plan) -> Self {
         Self {
             request_id: snapshot.request_id,
             session_epoch: snapshot.session_epoch,
             configured: snapshot.configured,
-            account: snapshot.account,
+            account: snapshot.account.clone(),
             state: match snapshot.state {
                 TunnelState::Disconnected => NativeTunnelState::Disconnected,
                 TunnelState::Connecting => NativeTunnelState::Connecting,
@@ -370,22 +397,28 @@ impl From<Snapshot> for NativeSnapshot {
             revision: snapshot.revision,
             reporting: snapshot.reporting,
             diagnostics: snapshot.diagnostics,
-            error: snapshot.error,
+            error: snapshot.error.clone(),
             error_kind: snapshot.error_kind.map(Into::into),
             active_tcp: snapshot.active_tcp,
-            hours: snapshot.hours.into_iter().map(Into::into).collect(),
-            flows: snapshot.flows.into_iter().map(Into::into).collect(),
+            hours: plan
+                .hours
+                .then(|| snapshot.hours.iter().map(Into::into).collect()),
+            flows: plan
+                .flows
+                .then(|| snapshot.flows.iter().map(Into::into).collect()),
+            baseline: plan.baseline,
+            reuse: plan.reuse,
             partial: snapshot.partial,
-            server_url: String::new(),
-            server_key: String::new(),
-            has_default_server: false,
-            is_custom_server: false,
+            server_url: server.server_url,
+            server_key: server.server_key,
+            has_default_server: server.has_default_server,
+            is_custom_server: server.is_custom_server,
         }
     }
 }
 
-impl From<Hour> for NativeHour {
-    fn from(hour: Hour) -> Self {
+impl From<&Hour> for NativeHour {
+    fn from(hour: &Hour) -> Self {
         Self {
             at: hour.at,
             uploaded: hour.uploaded,
@@ -394,31 +427,57 @@ impl From<Hour> for NativeHour {
     }
 }
 
-impl From<FlowRow> for NativeFlowRow {
-    fn from(flow: FlowRow) -> Self {
+impl From<&FlowRow> for NativeFlowRow {
+    fn from(flow: &FlowRow) -> Self {
+        #[cfg(test)]
+        BUILT_FLOWS.with(|n| n.set(n.get() + 1));
         Self {
-            id: flow.id,
+            id: flow.id.clone(),
             started_at: flow.started_at,
             ended_at: flow.ended_at,
-            domain: flow.domain,
-            rule: flow.rule,
-            policy: flow.policy,
-            outbound: flow.outbound,
+            domain: flow.domain.clone(),
+            rule: flow.rule.clone(),
+            policy: flow.policy.clone(),
+            outbound: flow.outbound.clone(),
             uploaded: flow.uploaded,
             downloaded: flow.downloaded,
             count: flow.count,
-            network: flow.network,
-            status: flow.status,
+            network: flow.network.clone(),
+            status: flow.status.clone(),
             latency_ms: flow.latency_ms,
         }
     }
 }
 
+// How many rows were built for JS in this test thread: what the incremental replies exist to keep down.
+#[cfg(test)]
+thread_local! {
+    static BUILT_FLOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a request's reply may leave out the lists its caller already holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lists {
+    /// Every list in full, nothing named: every request but a status poll.
+    Full,
+    /// A status poll, and the baseline its caller named (none: it holds no lists).
+    Status { baseline: Option<u64> },
+}
+
 impl Request {
+    fn lists(&self) -> Lists {
+        match self {
+            Self::Status { baseline, .. } => Lists::Status {
+                baseline: *baseline,
+            },
+            _ => Lists::Full,
+        }
+    }
+
     fn into_operator(self) -> (OperatorRequest, RequestContext) {
         use OperatorRequest::Service;
         let (action, locale) = match self {
-            Self::Status { locale } => (Service(ClientRequest::Status), locale),
+            Self::Status { locale, .. } => (Service(ClientRequest::Status), locale),
             Self::Login {
                 email,
                 password,
@@ -464,16 +523,22 @@ impl Request {
 
 impl From<OperatorResponse> for Response {
     fn from(response: OperatorResponse) -> Self {
+        Self::from_operator(response, Lists::Full, &BASELINES)
+    }
+}
+
+impl Response {
+    fn from_operator(response: OperatorResponse, lists: Lists, baselines: &Baselines) -> Self {
         match response {
-            OperatorResponse::Snapshot { snapshot, server } => Self::Snapshot {
-                snapshot: NativeSnapshot {
-                    server_url: server.server_url,
-                    server_key: server.server_key,
-                    has_default_server: server.has_default_server,
-                    is_custom_server: server.is_custom_server,
-                    ..Arc::unwrap_or_clone(snapshot).into()
-                },
-            },
+            OperatorResponse::Snapshot { snapshot, server } => {
+                let plan = match lists {
+                    Lists::Full => Plan::FULL,
+                    Lists::Status { baseline } => baselines.plan(baseline, &snapshot, &server),
+                };
+                Self::Snapshot {
+                    snapshot: NativeSnapshot::build(&snapshot, server, plan),
+                }
+            }
             OperatorResponse::Discovery(found) => Self::Discovery {
                 url: found.url,
                 key: found.key,
@@ -617,8 +682,166 @@ mod contract_tests {
         assert_eq!(snapshot.request_id, 7);
         assert_eq!(snapshot.session_epoch, 9);
         assert_eq!(snapshot.error_kind, Some(NativeControlErrorKind::StaleSession));
-        assert_eq!(snapshot.hours[0].downloaded, 3);
-        assert_eq!(snapshot.flows[0].domain, "example.test");
+        assert_eq!(snapshot.hours.as_ref().unwrap()[0].downloaded, 3);
+        assert_eq!(snapshot.flows.as_ref().unwrap()[0].domain, "example.test");
+        // Only a status poll that names a baseline takes part: everything else is full and names nothing.
+        assert_eq!((snapshot.baseline, snapshot.reuse), (None, None));
+    }
+
+    fn status_reply(snapshot: &Arc<Snapshot>, meta: &operator::ServerMeta) -> OperatorResponse {
+        OperatorResponse::Snapshot {
+            snapshot: Arc::clone(snapshot),
+            server: meta.clone(),
+        }
+    }
+
+    fn live_snapshot(flows: usize) -> Arc<Snapshot> {
+        let mut snapshot = Snapshot::disconnected(true);
+        snapshot.session_epoch = 4;
+        snapshot.account = Some("me@example.test".into());
+        snapshot.hours = vec![Hour {
+            at: 3_600_000,
+            uploaded: 1,
+            downloaded: 2,
+        }];
+        snapshot.flows = (0..flows)
+            .map(|i| FlowRow {
+                id: format!("flow-{i}"),
+                domain: format!("d{i}.example.test"),
+                ..FlowRow::default()
+            })
+            .collect();
+        Arc::new(snapshot)
+    }
+
+    fn built() -> usize {
+        BUILT_FLOWS.with(|n| n.replace(0))
+    }
+
+    #[test]
+    fn a_poll_with_nothing_new_builds_no_rows_and_a_changed_list_alone_is() {
+        let baselines = Baselines::new();
+        let meta = operator::ServerMeta::default();
+        let lists = |baseline| Lists::Status { baseline };
+        let snapshot_of = |response: Response| match response {
+            Response::Snapshot { snapshot } => snapshot,
+            _ => panic!("expected snapshot"),
+        };
+        built();
+
+        let first = live_snapshot(2000);
+        let full = snapshot_of(Response::from_operator(
+            status_reply(&first, &meta),
+            lists(None),
+            &baselines,
+        ));
+        assert_eq!(built(), 2000);
+        assert_eq!(full.flows.as_ref().map(Vec::len), Some(2000));
+        assert_eq!(full.hours.as_ref().map(Vec::len), Some(1));
+        let id = full.baseline.expect("first reply names a baseline");
+        assert_eq!(full.reuse, None);
+
+        // The core builds a new snapshot each poll: equal lists, another allocation.
+        let same = Arc::new((*first).clone());
+        let quiet = snapshot_of(Response::from_operator(
+            status_reply(&same, &meta),
+            lists(Some(id)),
+            &baselines,
+        ));
+        assert_eq!(built(), 0, "no row is built for lists that did not change");
+        assert!(quiet.hours.is_none() && quiet.flows.is_none());
+        assert_eq!((quiet.baseline, quiet.reuse), (Some(id), Some(id)));
+        // The scalars still travel: counters, state and ids are never left out.
+        assert_eq!(quiet.session_epoch, 4);
+        assert_eq!(quiet.account.as_deref(), Some("me@example.test"));
+
+        let mut moved = (*first).clone();
+        moved.flows[0].downloaded += 10;
+        let changed = snapshot_of(Response::from_operator(
+            status_reply(&Arc::new(moved), &meta),
+            lists(Some(id)),
+            &baselines,
+        ));
+        assert_eq!(built(), 2000);
+        assert!(changed.hours.is_none());
+        assert_eq!(changed.flows.as_ref().map(Vec::len), Some(2000));
+        assert_eq!(changed.reuse, Some(id));
+        assert_ne!(changed.baseline, Some(id));
+    }
+
+    #[test]
+    fn requests_that_are_not_status_polls_never_use_a_baseline() {
+        let baselines = Baselines::new();
+        let meta = operator::ServerMeta::default();
+        let first = live_snapshot(3);
+        let Response::Snapshot { snapshot } = Response::from_operator(
+            status_reply(&first, &meta),
+            Lists::Status { baseline: None },
+            &baselines,
+        ) else {
+            panic!("expected snapshot")
+        };
+        let id = snapshot.baseline;
+        assert!(id.is_some());
+        assert_eq!(Request::Connect { locale: None }.lists(), Lists::Full);
+        let Response::Snapshot { snapshot } =
+            Response::from_operator(status_reply(&first, &meta), Lists::Full, &baselines)
+        else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(snapshot.flows.as_ref().map(Vec::len), Some(3));
+        assert_eq!((snapshot.baseline, snapshot.reuse), (None, None));
+    }
+
+    #[test]
+    fn the_baseline_travels_in_a_status_request_and_is_left_out_when_not_held() {
+        let with = Request::Status {
+            locale: Some("zh".to_owned()),
+            baseline: Some(12),
+        };
+        assert_eq!(with.lists(), Lists::Status { baseline: Some(12) });
+        assert_eq!(
+            serde_json::to_value(with).unwrap(),
+            serde_json::json!({ "action": "status", "locale": "zh", "baseline": 12 })
+        );
+        let without = Request::Status {
+            locale: None,
+            baseline: None,
+        };
+        assert_eq!(
+            serde_json::to_value(without).unwrap(),
+            serde_json::json!({ "action": "status" })
+        );
+    }
+
+    #[test]
+    fn left_out_lists_are_absent_in_json_and_empty_lists_are_not() {
+        let baselines = Baselines::new();
+        let meta = operator::ServerMeta::default();
+        let first = live_snapshot(1);
+        let id = baselines.plan(None, &first, &meta).baseline;
+        let Response::Snapshot { snapshot: quiet } = Response::from_operator(
+            status_reply(&Arc::new((*first).clone()), &meta),
+            Lists::Status { baseline: id },
+            &baselines,
+        ) else {
+            panic!("expected snapshot")
+        };
+        let value = serde_json::to_value(&quiet).unwrap();
+        assert!(value.get("hours").is_none() && value.get("flows").is_none());
+        assert_eq!(value["reuse"], serde_json::json!(id));
+        let mut empty = (*first).clone();
+        empty.flows.clear();
+        let Response::Snapshot { snapshot: emptied } = Response::from_operator(
+            status_reply(&Arc::new(empty), &meta),
+            Lists::Status { baseline: id },
+            &baselines,
+        ) else {
+            panic!("expected snapshot")
+        };
+        let value = serde_json::to_value(&emptied).unwrap();
+        assert_eq!(value["flows"], serde_json::json!([]));
+        assert!(value.get("hours").is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -739,6 +962,7 @@ impl Dingo {
     /// bridge calls onto a blocking worker thread. Never exposes tokens, passwords, raw YAML
     /// configurations, or raw diagnostic connection records to JavaScript.
     pub async fn request(payload: Request) -> Response {
+        let lists = payload.lists();
         let (request, ctx) = payload.into_operator();
         // Only resolve NSH's data_dir handle on the engine thread (no disk or Keychain I/O here).
         let nsh_data_dir = nsh_core::data_dir();
@@ -752,9 +976,8 @@ impl Dingo {
                     | OperatorRequest::ScanSetupLink
             );
             blocking(move || {
-                global_manager_on_worker(nsh_data_dir)
-                    .handle_request(request, ctx)
-                    .into()
+                let response = global_manager_on_worker(nsh_data_dir).handle_request(request, ctx);
+                Response::from_operator(response, lists, &BASELINES)
             })
             .await
             .unwrap_or_else(|_| worker_failure(ctx, utility))
@@ -762,9 +985,8 @@ impl Dingo {
 
         #[cfg(target_arch = "wasm32")]
         {
-            global_manager_on_worker(nsh_data_dir)
-                .handle_request(request, ctx)
-                .into()
+            let response = global_manager_on_worker(nsh_data_dir).handle_request(request, ctx);
+            Response::from_operator(response, lists, &BASELINES)
         }
     }
 }

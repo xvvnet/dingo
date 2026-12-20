@@ -4,7 +4,7 @@
 // the test holds back and releases in the order it chooses. Every address and account here is synthetic.
 
 import { beforeEach, describe, expect, open, test } from "nsh/test";
-import { parseFlows, parseHours } from "./src/readings";
+import { baselineId, parseFlows, parseHours, readLists, scopeOf, type Held } from "./src/readings";
 import type { NativeControlErrorKind } from "dingo-native";
 import { createGate, isPermanent, reuse, shallowEqual, stampOf } from "./src/replies";
 import { flows, hourly, record, resetTelemetry, series } from "./src/telemetry";
@@ -229,6 +229,71 @@ describe("telemetry that is told the same again", () => {
     // No scope given (the callers that never had one): nothing changes.
     record(at(0, 4000), T0 + 6000);
     expect(series().length).toBe(1);
+  });
+});
+
+describe("lists native leaves out", () => {
+  const HOUR = 3_600_000;
+  const hour = { at: 10 * HOUR, uploaded: 1, downloaded: 2 };
+  const row = { id: "r1", startedAt: 1, endedAt: 0, domain: "example.org", rule: "MATCH", policy: "Proxy", outbound: "node-a", uploaded: 1, downloaded: 2, count: 1 };
+  const scope = scopeOf("me@example.com", "https://dingo.example.com", "key", 3);
+  const held: Held = { id: 11, scope };
+  const have = () => ({ hours: parseHours([hour], null), flows: parseFlows([row], null) });
+  const left = { baseline: 11, reuse: 11 };
+
+  test("a list is left out only for the baseline that was asked with, held, and made for the same sign-in", () => {
+    const before = have();
+    const quiet = readLists(left, before, 11, held, scope, 3)!;
+    // The lists held are handed back as they are: nothing was read, nothing was built.
+    expect(quiet.hours).toBe(before.hours);
+    expect(quiet.flows).toBe(before.flows);
+    expect(quiet.held).toEqual({ id: 11, scope });
+    const grown = readLists({ ...left, baseline: 12, flows: [row, { ...row, id: "r2" }] }, before, 11, held, scope, 3)!;
+    expect(grown.hours).toBe(before.hours);
+    expect(grown.flows!.length).toBe(2);
+    expect(grown.flows![0]).toBe(before.flows![0]);
+    expect(grown.held!.id).toBe(12);
+  });
+
+  test("left out for anything else, it cannot be believed: the reply shows nothing", () => {
+    const before = have();
+    const other = scopeOf("you@example.com", "https://dingo.example.com", "key", 3);
+    for (const [asked, holding, scoped, epoch] of [
+      [null, held, scope, 3], // nothing was asked with
+      [10, held, scope, 3], // an id that was not asked with
+      [11, null, scope, 3], // nothing is held
+      [11, { id: 10, scope }, scope, 3], // another one is held now
+      [11, held, other, 3], // another account
+      [11, held, scopeOf("me@example.com", "https://dingo.example.com", "key", 4), 4], // another sign-in
+      [11, held, scope, 0], // no session epoch to scope by
+    ] as const) expect(readLists(left, before, asked, holding, scoped, epoch)).toBeNull();
+    expect(readLists({ ...left, reuse: "11" }, before, 11, held, scope, 3)).toBeNull();
+    expect(readLists(left, { hours: null, flows: before.flows }, 11, held, scope, 3)).toBeNull();
+    expect(readLists(left, { hours: before.hours, flows: null }, 11, held, scope, 3)).toBeNull();
+  });
+
+  test("an empty list is a list; no list and nothing left out is a native that predates them", () => {
+    const before = have();
+    const emptied = readLists({ ...left, baseline: 12, flows: [] }, before, 11, held, scope, 3)!;
+    expect(emptied.flows).toEqual([]);
+    expect(emptied.hours).toBe(before.hours);
+    const old = readLists({}, before, null, null, scope, 0)!;
+    expect(old.hours).toBeNull();
+    expect(old.flows).toBeNull();
+    expect(old.held).toBeNull();
+  });
+
+  test("a baseline is held only for lists that were read, and only when native says a session", () => {
+    const before = have();
+    expect(readLists({ baseline: 5, hours: [hour], flows: [row] }, before, null, null, scope, 3)!.held).toEqual({ id: 5, scope });
+    expect(readLists({ baseline: 5, hours: [hour], flows: [row] }, before, null, null, scope, 0)!.held).toBeNull();
+    expect(readLists({ baseline: 5, hours: [hour] }, before, null, null, scope, 3)!.held).toBeNull();
+    expect(readLists({ hours: [hour], flows: [row] }, before, null, null, scope, 3)!.held).toBeNull();
+    for (const bad of [0, -1, 1.5, "7", null, Number.NaN, 2 ** 60]) {
+      expect(baselineId(bad)).toBeNull();
+      expect(readLists({ baseline: bad, hours: [hour], flows: [row] }, before, null, null, scope, 3)!.held).toBeNull();
+    }
+    expect(baselineId(7)).toBe(7);
   });
 });
 
@@ -631,5 +696,108 @@ describe("the background", () => {
     expect(native.count("status")).toBe(before);
     await app.setLifecycle("active");
     expect(native.count("status")).toBe(before + 1);
+  });
+});
+
+describe("incremental lists", () => {
+  const at = Date.now() - 5000;
+  const row = (id: string) => ({ id, startedAt: at, endedAt: at + 1000, domain: "example.org", rule: "MATCH", policy: "Proxy", outbound: "node-a", uploaded: 10, downloaded: 2048, count: 1 });
+  const hours = [{ at: Math.floor(at / 3_600_000) * 3_600_000, uploaded: 1, downloaded: 2 }];
+  const full = (baseline: number, rows: string[] = ["r1"]) => ({ hours, flows: rows.map(row), baseline });
+  /** What a poll that brings nothing new looks like: the lists are left out, as equal to those of `reuse`. */
+  const quiet = (reuse: number, baseline = reuse) => ({ hours: undefined, flows: undefined, baseline, reuse });
+  const asked = (native: ReturnType<typeof stamped>) => native.log.filter((r) => r.action === "status").map((r) => r.baseline);
+
+  async function connected(first: Patch = full(11), initial: Patch = {}) {
+    const native = stamped({ state: "connected", connectedAt: at, ...initial });
+    native.nextStatus(first);
+    const app = await open("./App.tsx", { ...IOS, modules: native.modules });
+    await app.waitFor("id:connect-toggle");
+    await app.keyboard.press("mod+2");
+    await app.waitFor("id:flow-connections");
+    return { app, native };
+  }
+  const poll = async (app: Awaited<ReturnType<typeof open>>, native: ReturnType<typeof stamped>, patch: Patch) => {
+    native.nextStatus(patch);
+    await app.clock!.runFor(2000);
+  };
+
+  test("the first poll asks for everything; the baseline native names is the one sent next, until it changes", async () => {
+    const { app, native } = await connected();
+    await poll(app, native, quiet(11));
+    await poll(app, native, quiet(11));
+    expect(app.shows("id:flow-connections")).toBe(true);
+    await poll(app, native, { ...quiet(11, 12), flows: [row("r1"), row("r2")] });
+    await poll(app, native, quiet(12));
+    expect(asked(native)).toEqual([undefined, 11, 11, 11, 12]);
+    expect(app.shows("id:flow-connections")).toBe(true);
+  });
+
+  test("a list that really is empty now is shown as empty, not as left out", async () => {
+    const { app, native } = await connected();
+    await poll(app, native, { ...quiet(11, 12), flows: [] });
+    expect(app.shows("id:flow-connections")).toBe(false);
+    await poll(app, native, quiet(12));
+    expect(app.shows("id:flow-connections")).toBe(false);
+    expect(asked(native)).toEqual([undefined, 11, 12]);
+  });
+
+  test("lists left out for a baseline that is not the held one are not shown, and the next poll asks for everything", async () => {
+    const { app, native } = await connected();
+    await poll(app, native, { ...quiet(99), state: "disconnected", connectedAt: null });
+    // Not taken: the lists held stay, they are not replaced by lists the reply could not have.
+    expect(app.shows("id:flow-connections")).toBe(true);
+    await poll(app, native, full(21, ["r1", "r2"]));
+    expect(asked(native)).toEqual([undefined, 11, undefined]);
+    await poll(app, native, quiet(21));
+    expect(asked(native)).toEqual([undefined, 11, undefined, 21]);
+    expect(app.shows("id:flow-connections")).toBe(true);
+  });
+
+  test("lists left out for another sign-in, or by a native that names none, are not believed", async () => {
+    const { app, native } = await connected();
+    await poll(app, native, { ...quiet(11), sessionEpoch: 4 });
+    await app.clock!.runFor(2000);
+    expect(asked(native)).toEqual([undefined, 11, undefined]);
+    // No epoch: the lists may be kept for identity, but nothing is named to ask with again.
+    const second = await connected(full(21, ["r1", "r2"]), { sessionEpoch: 0 });
+    await second.app.clock!.runFor(2000);
+    await second.app.clock!.runFor(2000);
+    expect(asked(second.native)).toEqual([undefined, undefined, undefined]);
+  });
+
+  test("an action's answer carries whole lists and no baseline, so the next poll asks for everything", async () => {
+    const { app, native } = await connected();
+    await poll(app, native, quiet(11));
+    await app.keyboard.press("mod+1");
+    await app.press("id:connect-toggle");
+    await poll(app, native, full(31));
+    expect(asked(native)).toEqual([undefined, 11, undefined]);
+    await poll(app, native, quiet(31));
+    expect(asked(native)).toEqual([undefined, 11, undefined, 31]);
+  });
+
+  test("an older poll answered after a newer one shows nothing and holds nothing", async () => {
+    const { app, native } = await connected();
+    native.hold("status");
+    const steps: Promise<void>[] = [app.clock!.runFor(2000)];
+    await settle();
+    steps.push(app.setLifecycle("background"));
+    await settle();
+    steps.push(app.setLifecycle("active"));
+    await settle();
+    const [old, fresh] = native.pending("status");
+    expect(asked(native).slice(-2)).toEqual([11, 11]);
+    fresh.answer({ ...quiet(11, 12), flows: [row("r1"), row("r2")] });
+    await settle();
+    old.answer(quiet(11));
+    await settle();
+    native.release("status");
+    steps.push(app.clock!.runFor(2000));
+    await settle();
+    native.drain();
+    await Promise.all(steps);
+    // What the old answer said changed nothing: the baseline held is the newer one.
+    expect(asked(native).slice(-1)).toEqual([12]);
   });
 });

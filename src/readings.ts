@@ -84,3 +84,57 @@ export function parseFlows(value: unknown, previous: FlowRow[] | null): FlowRow[
   }
   return reuse(rows, previous, sameFlow);
 }
+
+/**
+ * The list state this client adopted from native: the `baseline` id native gave with it, and what it was given
+ * for (account, service, key and sign-in). Only an id held here is ever sent back.
+ */
+export interface Held {
+  id: number;
+  scope: string;
+}
+
+/** A baseline id as native names it: a positive whole number; anything else is not one. */
+export function baselineId(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/** What a reply is for, as far as lists are concerned: whom it was made for. */
+export function scopeOf(account: string | null, serverUrl: string, serverKey: string, sessionEpoch: number): string {
+  return JSON.stringify([account, serverUrl, serverKey, sessionEpoch]);
+}
+
+export interface Lists {
+  hours: Hour[] | null;
+  flows: FlowRow[] | null;
+  /** Adopt this as what the lists now are; null: name nothing, the next request asks for everything. */
+  held: Held | null;
+}
+
+/**
+ * The hours and connections of a reply. A list that is absent while `reuse` is named was left out as equal to the
+ * list state `reuse` names, which is only believed when it is the one asked with (`asked`), is still the one held
+ * (`held`), and was made for the same account, service, key and sign-in (`scope`, `epoch` must be known). Then it
+ * is the list already held, itself. An absent list otherwise is a native that predates lists (read as before:
+ * none), and an empty list is a real one. Null: the reply leaves lists out and that cannot be honoured, so it
+ * must show nothing.
+ */
+export function readLists(
+  d: { hours?: unknown; flows?: unknown; baseline?: unknown; reuse?: unknown },
+  previous: { hours: Hour[] | null; flows: FlowRow[] | null },
+  asked: number | null,
+  held: Held | null,
+  scope: string,
+  epoch: number,
+): Lists | null {
+  const reusing = d.reuse !== undefined;
+  if (reusing) {
+    const honest =
+      asked !== null && d.reuse === asked && held !== null && held.id === asked && held.scope === scope && epoch > 0 && previous.hours !== null && previous.flows !== null;
+    if (!honest) return null;
+  }
+  const hours = reusing && d.hours === undefined ? previous.hours : parseHours(d.hours, previous.hours);
+  const flows = reusing && d.flows === undefined ? previous.flows : parseFlows(d.flows, previous.flows);
+  const id = baselineId(d.baseline);
+  return { hours, flows, held: id !== null && epoch > 0 && hours !== null && flows !== null ? { id, scope } : null };
+}
