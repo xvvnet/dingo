@@ -588,18 +588,21 @@ impl DingoService {
     /// Dispatch a raw JSON request string from JS (`Dingo.request`) and always return a JSON `Snapshot`.
     pub fn handle_request_json(&self, raw: &str) -> String {
         let locale = Locale::from_request_json(raw);
-        let req = match serde_json::from_str::<ClientRequest>(raw) {
-            Ok(r) => r,
-            Err(e) => {
-                let mut snap = self.current_snapshot();
-                snap.error = Some(format!("Invalid request payload: {e}"));
-                snap.localize_error(locale);
-                return snap.to_json_string();
-            }
-        };
-        let mut snap = self.handle_request(req);
+        let mut snap = self.handle_payload(raw);
         snap.localize_error(locale);
         snap.to_json_string()
+    }
+
+    /// Keep the snapshot in its canonical language while it is shared by the operator.
+    pub(crate) fn handle_payload(&self, raw: &str) -> Snapshot {
+        match serde_json::from_str::<ClientRequest>(raw) {
+            Ok(request) => self.handle_request(request),
+            Err(error) => {
+                let mut snap = self.current_snapshot();
+                snap.error = Some(format!("Invalid request payload: {error}"));
+                snap
+            }
+        }
     }
 
     /// Execute one typed client request and return the resulting `Snapshot`.

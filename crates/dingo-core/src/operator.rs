@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::ProductInfo;
 use crate::api::{ApiError, ServiceDiscovery, UreqApiClient};
@@ -24,7 +24,8 @@ use crate::storage::{
 use crate::types::{ClientRequest, Snapshot};
 
 /// Top-level server metadata fields attached to every JSON object returned by `Dingo.request`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerMeta {
     pub server_url: String,
     pub server_key: String,
@@ -138,7 +139,7 @@ struct GateState {
     active: Option<ActiveService>,
     in_flight: usize,
     switching: bool,
-    last_snapshot: Option<Value>,
+    last_snapshot: Option<Arc<Snapshot>>,
 }
 
 struct SharedGate {
@@ -509,13 +510,14 @@ impl OperatorManager {
                 let base = g
                     .last_snapshot
                     .clone()
-                    .unwrap_or_else(|| snapshot_to_value(&Snapshot::disconnected(configured)));
+                    .unwrap_or_else(|| Arc::new(Snapshot::disconnected(configured)));
                 let err_override = if is_status {
                     None
                 } else {
                     Some("Server configuration switch is currently in progress; please retry.")
                 };
-                return finalize_value(base, err_override, &meta, locale);
+                drop(g);
+                return snapshot_json(&base, err_override, &meta, locale);
             }
             let generation = active.generation;
             let svc = Arc::clone(&active.service);
@@ -525,10 +527,9 @@ impl OperatorManager {
             (generation, guard, svc, meta)
         };
 
-        let raw_json = svc.handle_request_json(raw);
+        let snapshot = Arc::new(svc.handle_payload(raw));
         drop(svc);
 
-        let parsed = serde_json::from_str::<Value>(&raw_json).ok();
         let Ok(mut g) = self.gate.state.lock() else {
             guard.disarm();
             return error_response_json(
@@ -567,13 +568,14 @@ impl OperatorManager {
             let base = g
                 .last_snapshot
                 .clone()
-                .unwrap_or_else(|| snapshot_to_value(&Snapshot::disconnected(new_configured)));
+                .unwrap_or_else(|| Arc::new(Snapshot::disconnected(new_configured)));
             let err_override = if is_status {
                 None
             } else {
                 Some("Server configuration changed while the request was in progress; please retry.")
             };
-            return finalize_value(base, err_override, &new_meta, locale);
+            drop(g);
+            return snapshot_json(&base, err_override, &new_meta, locale);
         }
 
         let latest_meta = g
@@ -581,17 +583,10 @@ impl OperatorManager {
             .as_ref()
             .map(|a| a.resolved.meta.clone())
             .unwrap_or(meta);
-        if let Some(ref val) = parsed
-            && val.is_object()
-        {
-            g.last_snapshot = Some(val.clone());
-        }
+        g.last_snapshot = Some(Arc::clone(&snapshot));
         drop(g);
 
-        match parsed {
-            Some(val) if val.is_object() => finalize_value(val, None, &latest_meta, locale),
-            _ => attach_server_meta(&raw_json, &latest_meta, locale),
-        }
+        snapshot_json(&snapshot, None, &latest_meta, locale)
     }
 
     fn handle_set_server(
@@ -876,8 +871,7 @@ impl OperatorManager {
         };
 
         let new_service = self.build_service(new_resolved.state.clone());
-        let new_snap = new_service.handle_request(ClientRequest::Status);
-        let new_snap_value = snapshot_to_value(&new_snap);
+        let new_snap = Arc::new(new_service.handle_request(ClientRequest::Status));
         let new_meta = new_resolved.meta.clone();
 
         let previous_slot = {
@@ -894,7 +888,7 @@ impl OperatorManager {
                 service: new_service,
                 resolved: new_resolved,
             });
-            g.last_snapshot = Some(new_snap_value.clone());
+            g.last_snapshot = Some(Arc::clone(&new_snap));
             g.switching = false;
             switching_guard.disarm();
             self.gate.condvar.notify_all();
@@ -909,7 +903,7 @@ impl OperatorManager {
         } else {
             None
         };
-        finalize_value(new_snap_value, err_override, &new_meta, locale)
+        snapshot_json(&new_snap, err_override, &new_meta, locale)
     }
 
     fn current_status_with_error(&self, error_override: Option<&str>, locale: Locale) -> String {
@@ -936,7 +930,7 @@ impl OperatorManager {
         };
 
         let snap = svc.handle_request(ClientRequest::Status);
-        finalize_value(snapshot_to_value(&snap), error_override, &meta, locale)
+        snapshot_json(&snap, error_override, &meta, locale)
     }
 }
 
@@ -951,14 +945,50 @@ fn utility_error_json(message: &str, locale: Locale) -> String {
 /// Attach `serverUrl`, `serverKey`, `hasDefaultServer`, and `isCustomServer` to a raw snapshot
 /// JSON string, localizing `error` when needed for `locale`.
 pub fn attach_server_meta(raw_json: &str, meta: &ServerMeta, locale: Locale) -> String {
-    match serde_json::from_str::<Value>(raw_json) {
-        Ok(val) if val.is_object() => finalize_value(val, None, meta, locale),
-        _ => error_response_json(false, "Failed to serialize Dingo snapshot.", meta, locale),
+    let Ok(Value::Object(mut fields)) = serde_json::from_str(raw_json) else {
+        return error_response_json(false, "Failed to serialize Dingo snapshot.", meta, locale);
+    };
+    if let Some(Value::String(error)) = fields.get_mut("error") {
+        *error = localize_error(error, locale);
     }
+    // Preserve extra fields added by callers of the public JSON adapter.
+    if let Ok(Value::Object(metadata)) = serde_json::to_value(meta) {
+        fields.extend(metadata);
+    }
+    Value::Object(fields).to_string()
 }
 
-fn snapshot_to_value(snap: &Snapshot) -> Value {
-    serde_json::to_value(snap).unwrap_or_else(|_| Value::Object(Map::new()))
+#[derive(Serialize)]
+struct OperatorSnapshot<'a> {
+    #[serde(flatten)]
+    snapshot: &'a Snapshot,
+    #[serde(flatten)]
+    server: &'a ServerMeta,
+}
+
+fn snapshot_json(
+    snapshot: &Snapshot,
+    error_override: Option<&str>,
+    server: &ServerMeta,
+    locale: Locale,
+) -> String {
+    // The common status path borrows both arrays and serializes directly to the wire.
+    // Only localize on the way out, so concurrent readers may use different languages.
+    let mut localized;
+    let snapshot = match error_override.or(snapshot.error.as_deref()) {
+        Some(error) if error_override.is_some() || locale != Locale::En => {
+            localized = snapshot.clone();
+            localized.error = Some(localize_error(error, locale));
+            &localized
+        }
+        _ => snapshot,
+    };
+    serde_json::to_string(&OperatorSnapshot { snapshot, server }).unwrap_or_else(|_| {
+        let error = localize_error("Failed to serialize Dingo snapshot.", locale);
+        let mut fallback = Snapshot::error_snapshot(false, error);
+        fallback.state = crate::types::TunnelState::Error;
+        attach_server_meta(&fallback.to_json_string(), server, locale)
+    })
 }
 
 fn error_response_json(
@@ -967,82 +997,8 @@ fn error_response_json(
     meta: &ServerMeta,
     locale: Locale,
 ) -> String {
-    let snap = Snapshot::error_snapshot(configured, message);
-    finalize_value(snapshot_to_value(&snap), None, meta, locale)
-}
-
-fn finalize_value(
-    mut value: Value,
-    error_override: Option<&str>,
-    meta: &ServerMeta,
-    locale: Locale,
-) -> String {
-    if let Some(map) = value.as_object_mut() {
-        if let Some(err) = error_override {
-            map.insert(
-                "error".to_owned(),
-                Value::String(localize_error(err, locale)),
-            );
-        } else if let Some(Value::String(existing)) = map.get("error") {
-            let localized = localize_error(existing, locale);
-            map.insert("error".to_owned(), Value::String(localized));
-        }
-        map.insert(
-            "serverUrl".to_owned(),
-            Value::String(meta.server_url.clone()),
-        );
-        map.insert(
-            "serverKey".to_owned(),
-            Value::String(meta.server_key.clone()),
-        );
-        map.insert(
-            "hasDefaultServer".to_owned(),
-            Value::Bool(meta.has_default_server),
-        );
-        map.insert(
-            "isCustomServer".to_owned(),
-            Value::Bool(meta.is_custom_server),
-        );
-        if let Ok(serialized) = serde_json::to_string(&value) {
-            return serialized;
-        }
-    }
-
-    let fallback_err = localize_error("Failed to serialize Dingo snapshot.", locale);
-    let mut fallback = Map::new();
-    fallback.insert("configured".to_owned(), Value::Bool(false));
-    fallback.insert("account".to_owned(), Value::Null);
-    fallback.insert("state".to_owned(), Value::String("error".to_owned()));
-    fallback.insert("uploaded".to_owned(), Value::from(0u64));
-    fallback.insert("downloaded".to_owned(), Value::from(0u64));
-    fallback.insert("connectedAt".to_owned(), Value::Null);
-    fallback.insert("revision".to_owned(), Value::from(0u64));
-    fallback.insert("reporting".to_owned(), Value::Bool(false));
-    fallback.insert("diagnostics".to_owned(), Value::Bool(false));
-    fallback.insert("error".to_owned(), Value::String(fallback_err));
-    fallback.insert("activeTcp".to_owned(), Value::from(0u64));
-    fallback.insert("hours".to_owned(), Value::Array(Vec::new()));
-    fallback.insert("flows".to_owned(), Value::Array(Vec::new()));
-    fallback.insert("partial".to_owned(), Value::Bool(false));
-    fallback.insert(
-        "serverUrl".to_owned(),
-        Value::String(meta.server_url.clone()),
-    );
-    fallback.insert(
-        "serverKey".to_owned(),
-        Value::String(meta.server_key.clone()),
-    );
-    fallback.insert(
-        "hasDefaultServer".to_owned(),
-        Value::Bool(meta.has_default_server),
-    );
-    fallback.insert(
-        "isCustomServer".to_owned(),
-        Value::Bool(meta.is_custom_server),
-    );
-    serde_json::to_string(&Value::Object(fallback)).unwrap_or_else(|_| {
-        r#"{"configured":false,"account":null,"state":"error","uploaded":0,"downloaded":0,"connectedAt":null,"revision":0,"reporting":false,"diagnostics":false,"error":"Failed to serialize Dingo snapshot.","activeTcp":0,"hours":[],"flows":[],"partial":false,"serverUrl":"","serverKey":"","hasDefaultServer":false,"isCustomServer":false}"#.to_owned()
-    })
+    let snapshot = Snapshot::error_snapshot(configured, message);
+    snapshot_json(&snapshot, None, meta, locale)
 }
 
 /// Convert a canonical `config.rs` validation error into a user-facing bilingual message for
@@ -1185,5 +1141,37 @@ pub fn localize_error(message: &str, locale: Locale) -> String {
                 i18n::localize_error(other, Locale::Zh)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_snapshot_localizes_per_reader_without_changing_cached_data() {
+        let mut snapshot = Snapshot::error_snapshot(true, "Server URL cannot be empty.");
+        snapshot.hours.push(crate::types::Hour {
+            at: 3_600_000,
+            uploaded: 17,
+            downloaded: 43,
+        });
+        let server = ServerMeta {
+            server_url: "https://example.test".into(),
+            is_custom_server: true,
+            ..ServerMeta::default()
+        };
+        let read = |locale, error| {
+            serde_json::from_str::<Value>(&snapshot_json(&snapshot, error, &server, locale)).unwrap()
+        };
+        let zh = read(Locale::Zh, None);
+        assert_eq!(zh["error"], "服务器地址不能为空。");
+        assert_eq!(zh["hours"][0]["downloaded"], 43);
+        assert_eq!(zh["serverUrl"], server.server_url);
+        assert_eq!(zh["isCustomServer"], true);
+        assert_eq!(read(Locale::En, Some("retry"))["error"], "retry");
+        let english = read(Locale::En, None);
+        assert_eq!(english["error"], "Server URL cannot be empty.");
+        assert_eq!(serde_json::from_value::<Snapshot>(english).unwrap(), snapshot);
     }
 }
