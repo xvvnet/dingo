@@ -199,7 +199,8 @@ assert(DingoSetupQRValidator.normalizedSetupLink(from: "") == nil)
 assert(DingoSetupQRValidator.normalizedSetupLink(from: "dingo://setup?" + String(repeating: "x", count: 4096)) == nil)
 print("DingoSetupQRValidator checks PASSED.")
 SWIFT
-xcrun --sdk macosx swift "$TMP_DIR/validator.swift"
+env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
+    xcrun --sdk macosx swift "$TMP_DIR/validator.swift"
 
 echo "==> 5. Verify DingoDeepLinkRouter on macOS Swift runner"
 cp "$REPO_ROOT/platform/ios/App/DingoDeepLinkRouter.swift" "$TMP_DIR/router.swift"
@@ -210,10 +211,12 @@ assert(DingoDeepLinkRouter.deepLink(from: URL(string: "https://example.com/setup
 assert(DingoDeepLinkRouter.deepLink(from: URL(string: "dingo-other://setup")!) == nil)
 print("DingoDeepLinkRouter checks PASSED.")
 SWIFT
-xcrun --sdk macosx swift "$TMP_DIR/router.swift"
+env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
+    xcrun --sdk macosx swift "$TMP_DIR/router.swift"
 
 echo "==> 6. Run Foundation-only host bridge checks on macOS (request validation, snapshot format, IPC reply parsing)"
-xcrun --sdk macosx clang \
+env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
+    xcrun --sdk macosx clang \
     -fobjc-arc -fblocks -Wall -Wextra -Werror \
     -I "$REPO_ROOT/platform/ios/Shared" \
     -I "$REPO_ROOT/platform/ios/App" \
