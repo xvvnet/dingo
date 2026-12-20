@@ -300,7 +300,9 @@ describe("lists native leaves out", () => {
 // ── The client, with native's answers held back ───────────────────────────────────────────────────────────
 
 const URL_ = "https://dingo.example.com";
-const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+// Distinct 32-byte public-key fixtures filled with 0x01 and 0x02.
+const KEY = "AQEB".repeat(10) + "AQE=";
+const OTHER_KEY = "AgIC".repeat(10) + "AgI=";
 const ME = "me@example.com";
 const IOS = { platform: "ios", width: 390, height: 844, locale: "zh-CN", safeArea: { top: 47, bottom: 34, left: 0, right: 0 }, clock: {} } as const;
 
@@ -714,7 +716,7 @@ describe("answers of a session that is gone", () => {
     await app.clock!.runFor(2000);
     await wait("the error banner", () => app.shows("id:overview-error"));
     native.wire.error = null;
-    native.wire.serverKey = "BBECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    native.wire.serverKey = OTHER_KEY;
     await app.clock!.runFor(2000);
     expect(app.shows("id:overview-error")).toBe(false);
   });
