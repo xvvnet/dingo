@@ -23,7 +23,7 @@ import { readLink } from "./service";
 import { LanguagePage } from "./LanguageChoice";
 import { ServicePage, SettingsHome } from "./Settings";
 import { putOffer, resetNavigation, stacks, tab, tabBarInset, TABS, type TabId } from "./state";
-import { palette } from "./theme";
+import { applyMobileTheme, palette } from "./theme";
 
 /** How often native is read while the app is in front. */
 const POLL_MS = 2000;
@@ -288,6 +288,7 @@ function FallbackTabs() {
 /** Mounts the mobile client as the app's one surface. */
 export function startMobile(): () => void {
   applyTheme();
+  applyMobileTheme();
   void initLanguage();
   return mount(MobileApp);
 }

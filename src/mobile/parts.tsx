@@ -8,7 +8,7 @@ import type { JSX, ViewStyle } from "nsh";
 import { Button, Tab, Tabs } from "nsh/base";
 import { useNotice, usePaneShown } from "./notices";
 import { tabBarInset } from "./state";
-import { applyMobileTheme, HAIRLINE, MAX_COLUMN, palette, RADIUS, SPACE, TRACK_PADDING, TYPE } from "./theme";
+import { HAIRLINE, MAX_COLUMN, palette, RADIUS, SPACE, TRACK_PADDING, TYPE } from "./theme";
 
 /** The share of a balanced page's spare height that goes above it (0.5 would be the exact middle). */
 const BALANCE_ABOVE = 0.4;
@@ -35,7 +35,6 @@ export function Page(props: {
   /** Sit a fitting page a little above the middle of the room it has (the login page); off by default. */
   balanced?: boolean;
 }) {
-  applyMobileTheme();
   const insets = safeAreaInsets();
   const shown = usePaneShown();
   const viewport = signal(0);

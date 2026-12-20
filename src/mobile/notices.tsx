@@ -11,7 +11,7 @@ import { Button } from "nsh/base";
 import { Haptics } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import { tab, type TabId } from "./state";
-import { applyMobileTheme, HAIRLINE, palette, RADIUS, SPACE, TYPE } from "./theme";
+import { HAIRLINE, palette, RADIUS, SPACE, TYPE } from "./theme";
 
 /** The tab whose pane a page is in (`null`: not in a tab, the login page), so a hidden tab's notice waits. */
 export const PaneContext = context<TabId | null>(null);
@@ -95,7 +95,6 @@ export function clearNotices(): void {
 
 /** The notices, over everything at the top of the surface. Mounted once, at the app's root. */
 export function NoticeHost() {
-  applyMobileTheme();
   const insets = safeAreaInsets();
   // Each message is read out once when it first shows, and felt as an error; one closed and said again is new.
   let said = new Set<string>();
