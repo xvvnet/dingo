@@ -145,6 +145,27 @@ async function fillLogin(app: Awaited<ReturnType<typeof open>>, address: string 
   await app.type("id:login-password", PASSWORD);
 }
 
+/** A native whose first status is answered late: the launch link arrives before the app knows who is signed in (`open` waits for the answer, so nothing can be sent in between). */
+function slowNative(initial: Partial<Wire> = {}, delayMs = 400) {
+  const native = fakeNative(initial);
+  const inner = native.modules["dingo-native"]["Dingo.request"];
+  let first = true;
+  return {
+    ...native,
+    modules: {
+      "dingo-native": {
+        "Dingo.request": async (req: Record<string, unknown>) => {
+          if (req.action === "status" && first) {
+            first = false;
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
+          return inner(req);
+        },
+      },
+    },
+  };
+}
+
 async function signedIn(initial: Partial<Wire> = {}, options: Record<string, unknown> = ZH) {
   const native = fakeNative({ account: "me@example.com", revision: 3, ...initial });
   const app = await open("./App.tsx", { ...options, modules: native.modules });
@@ -643,6 +664,87 @@ describe("setup links and scanning", () => {
     expect(app.value("id:service-server")).toBe("vpn.example.net");
     expect(native.actions().filter((a) => a !== "productInfo")).toEqual([]);
     expect(app.shows("id:connect-toggle")).toBe(false);
+  });
+});
+
+describe("setup links before the first status", () => {
+  const selected = (app: Awaited<ReturnType<typeof open>>) => (app.nativeProps("id:tab-bar")?.props as { selectedIndex: number }).selectedIndex;
+
+  test("a cold-start link waits for the restored account, then opens the change-service page once", async () => {
+    const native = slowNative({ account: "me@example.com", revision: 3 });
+    const app = await open("./Mobile.tsx", { ...EN, modules: native.modules, urlScheme: link(OTHER_URL, KEY_B) });
+    await app.waitFor("id:service-key");
+    expect(app.value("id:service-server")).toBe("vpn.example.net");
+    expect(app.value("id:service-key")).toBe(KEY_B);
+    expect(selected(app)).toBe(2);
+    expect(native.actions().filter((a) => a !== "productInfo")).toEqual([]);
+    // Consumed: leaving the page and polling on does not bring it back.
+    await app.keyboard.press("mod+1");
+    await app.wait(5000);
+    expect(selected(app)).toBe(0);
+    await app.setLifecycle("background");
+    await app.setLifecycle("active");
+    await app.wait(3000);
+    expect(selected(app)).toBe(0);
+  });
+
+  test("the offer does not outlive its page: signing out later shows the plain login", async () => {
+    const native = slowNative({ account: "me@example.com", revision: 3 });
+    const app = await open("./Mobile.tsx", { ...EN, modules: native.modules, urlScheme: link(OTHER_URL, KEY_B) });
+    await app.waitFor("id:service-key");
+    await app.keyboard.press("mod+3");
+    await app.waitFor("id:settings-logout");
+    app.onDialog(() => "Sign out");
+    await app.press("id:settings-logout");
+    await app.waitFor("id:mobile-login");
+    expect(app.value("id:login-server")).not.toBe("vpn.example.net");
+    expect(app.shows("id:login-key")).toBe(false);
+  });
+
+  test("a cold-start link with nobody signed in fills the login page", async () => {
+    const native = slowNative();
+    const app = await open("./Mobile.tsx", { ...EN, modules: native.modules, urlScheme: link(OTHER_URL, KEY_B) });
+    await app.waitFor("id:login-key");
+    expect(app.value("id:login-server")).toBe("vpn.example.net");
+    expect(app.value("id:login-key")).toBe(KEY_B);
+    expect(native.actions()).toEqual([]);
+  });
+
+  test("of a launch link and a second one right after it, the last one is used (signed in)", async () => {
+    const native = slowNative({ account: "me@example.com", revision: 3 });
+    const app = await open("./Mobile.tsx", { ...EN, modules: native.modules, urlScheme: link(OTHER_URL, KEY_B) });
+    await app.openWithUrl(link("https://third.example.org", KEY_A));
+    await app.waitFor("id:service-key");
+    expect(app.value("id:service-server")).toBe("third.example.org");
+    expect(app.value("id:service-key")).toBe(KEY_A);
+    expect(native.actions().filter((a) => a !== "productInfo")).toEqual([]);
+  });
+
+  test("of a launch link and a second one right after it, the last one is used (signed out)", async () => {
+    const native = slowNative();
+    const app = await open("./Mobile.tsx", { ...EN, modules: native.modules, urlScheme: link(OTHER_URL, KEY_B) });
+    await app.openWithUrl(link("https://third.example.org", KEY_A));
+    await app.waitFor("id:login-key");
+    expect(app.value("id:login-server")).toBe("third.example.org");
+    expect(app.value("id:login-key")).toBe(KEY_A);
+    expect(native.actions()).toEqual([]);
+  });
+
+  test("a warm link, and another after switching away and back, each open the page and apply nothing", async () => {
+    const { app, native } = await signedIn({}, EN);
+    await app.openWithUrl(link(OTHER_URL, KEY_B));
+    await app.waitFor("id:service-key");
+    expect(app.value("id:service-server")).toBe("vpn.example.net");
+    await app.keyboard.press("mod+1");
+    await app.setLifecycle("background");
+    await app.setLifecycle("active");
+    await app.wait(3000);
+    expect(selected(app)).toBe(0);
+    await app.openWithUrl(link("https://third.example.org", KEY_A));
+    await app.waitUntil(() => selected(app) === 2);
+    await app.waitFor("id:service-key");
+    expect(app.value("id:service-server")).toBe("third.example.org");
+    expect(native.actions().filter((a) => a !== "productInfo")).toEqual([]);
   });
 });
 

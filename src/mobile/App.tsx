@@ -6,7 +6,7 @@
 // the background. Setup links (opened from the system or scanned) only fill in the service's fields: they are
 // confirmed on the login page, or on the change-service page while signed in, never applied as they come.
 
-import { cleanup, computed, effect, keymap, lifecycle, mount, Text, untracked, UrlScheme, View } from "nsh";
+import { cleanup, computed, effect, keymap, lifecycle, mount, signal, Text, untracked, UrlScheme, View } from "nsh";
 import type { JSX } from "nsh";
 import { NavPage, NavStack, Button } from "nsh/base";
 import { Icon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
@@ -56,19 +56,41 @@ function usePolling(): void {
   });
 }
 
-/** Setup links from the system: checked, then shown in the fields of the page that confirms them. */
+/** Which page shows: nothing until native's first answer and the language are in, then the login page or the tabs. */
+const account = computed(() => snapshot().account);
+const configured = computed(() => snapshot().configured);
+const view = computed<"loading" | "login" | "tabs">(() => {
+  if (!ready() || !languageReady()) return "loading";
+  return configured() && account() ? "tabs" : "login";
+});
+
+/**
+ * Setup links from the system: checked, then shown in the fields of the page that confirms them. A link that comes
+ * before the first status (a cold start) is only noted; once it is known who is signed in, an account is taken to the
+ * change-service page, which takes the offer, and no account leaves it to the login page. Noted once, so a later
+ * poll or a return from the background navigates nowhere.
+ */
 function useLinks(): void {
+  const waiting = signal(false);
+  effect(() => {
+    if (!waiting()) return;
+    const shown = view();
+    if (shown === "loading") return;
+    untracked(() => {
+      waiting.set(false);
+      if (shown !== "tabs") return;
+      tab.set("settings");
+      const top = untracked(stacks.settings.routes).at(-1);
+      if (top?.page !== "service") stacks.settings.push({ page: "service" });
+    });
+  });
   effect(() =>
     untracked(() => {
       try {
         return UrlScheme.on("open", ({ url }) => {
           if (!/^dingo:/i.test(url)) return;
           putOffer(readLink(url));
-          if (untracked(snapshot).account) {
-            tab.set("settings");
-            const top = untracked(stacks.settings.routes).at(-1);
-            if (top?.page !== "service") stacks.settings.push({ page: "service" });
-          }
+          waiting.set(true);
         });
       } catch {
         return undefined;
@@ -82,19 +104,12 @@ export function MobileApp() {
   useLinks();
 
   // Signing out lands on the login page; the next sign-in starts at the overview.
-  // Memos of the two things read: a snapshot that changes only its byte counts wakes neither.
-  const account = computed(() => snapshot().account);
-  const configured = computed(() => snapshot().configured);
+  // `account` and `configured` are memos: a snapshot that changes only its byte counts wakes neither.
   let had = false;
   effect(() => {
     const signedIn = !!account();
     if (had && !signedIn) untracked(resetNavigation);
     had = signedIn;
-  });
-
-  const view = computed<"loading" | "login" | "tabs">(() => {
-    if (!ready() || !languageReady()) return "loading";
-    return configured() && account() ? "tabs" : "login";
   });
 
   return (
