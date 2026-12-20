@@ -77,3 +77,60 @@ jobs:
             --sdk iphoneos \
             --expected-build 1 \
             --embed-server false
+
+  simulator-smoke:
+    name: iOS 17+ simulator XCTest smoke
+    needs: [build]
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ios/cargo
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      IOS_SDK: iphonesimulator
+      IOS_BUILD: "1"
+      DINGO_IOS_EMBED_SERVER: "false"
+      DINGO_API_URL: ""
+      DINGO_CONFIG_KEY: ""
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify iOS/NSH architecture boundaries
+        run: python3 scripts/ios-ci/verify-architecture.py
+      - uses: ./.github/actions/setup-nsh
+      - name: Prepare Rust iOS simulator toolchain
+        run: |
+          if [[ "$(uname -m)" != "arm64" ]]; then
+            echo "error: iOS simulator smoke requires an arm64 macOS runner (got $(uname -m))" >&2
+            exit 1
+          fi
+          rustup update stable --no-self-update
+          rustup target add aarch64-apple-ios-sim
+          echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/builder" >> "$GITHUB_ENV"
+      - id: cache
+        uses: ./.github/actions/ios-cache
+        with:
+          sdk: iphonesimulator
+      - name: Verify cached iOS simulator engine artifacts
+        if: steps.cache.outputs.engine_hit == 'true'
+        run: |
+          python3 scripts/ios-ci/verify-architecture.py \
+            --engine-dir target/ios/engine/iphonesimulator \
+            --sdk iphonesimulator
+      - name: Build static iOS engine (iphonesimulator)
+        if: steps.cache.outputs.engine_hit != 'true'
+        run: |
+          env -u CARGO_TARGET_DIR IOS_SDK=iphonesimulator IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            ./scripts/build-ios-engine.sh --sdk iphonesimulator
+      - name: Run iOS simulator XCTest smoke suite
+        timeout-minutes: 30
+        run: |
+          DINGO_SKIP_ENGINE_BUILD=1 \
+          IOS_SDK=iphonesimulator \
+          IOS_BUILD=1 \
+          DINGO_IOS_EMBED_SERVER=false \
+          env -u DINGO_API_URL -u DINGO_CONFIG_KEY \
+            ./scripts/ios-ci/run-simulator-smoke.sh

@@ -111,6 +111,8 @@ FORBIDDEN_MODULE_PREFIXES = (
 )
 FORBIDDEN_RELATIVE_MODULES = {
     "src/desktop.tsx",
+    "src/flow/Flow.tsx",
+    "src/ui/theme.ts",
     "src/tray.tsx",
     "src/trayMenu.ts",
     "src/update.ts",
@@ -748,7 +750,13 @@ def project_config_violations(repo_root="."):
     if text is not None:
         required_snippets = (
             "type: app-extension",
+            "type: bundle.unit-test",
+            "DingoSmokeTests:",
+            "DingoSmoke:",
+            "BUNDLE_LOADER: $(TEST_HOST)",
+            "SKIP_INSTALL: YES",
             "PRODUCT_BUNDLE_IDENTIFIER: net.xvv.dingo.ios.tunnel",
+            "PRODUCT_BUNDLE_IDENTIFIER: net.xvv.dingo.ios.smoketests",
             "CODE_SIGN_ENTITLEMENTS: Config/DingoTunnel.entitlements",
             "SWIFT_OBJC_BRIDGING_HEADER: App/DingoHostBridge.h",
             "TunnelExtension/DingoPacketTunnelProvider.m",
@@ -774,10 +782,33 @@ def project_config_violations(repo_root="."):
             "DingoPacketTunnelProvider.m",
             "DingoTunnelControlBridge.h",
             "DingoSharedKeychain.m",
+            "DingoSmokeTests.swift",
+            "com.apple.product-type.bundle.unit-test",
+            'TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Dingo.app/Dingo"',
+            'BUNDLE_LOADER = "$(TEST_HOST)"',
             "SWIFT_OBJC_BRIDGING_HEADER = App/DingoHostBridge.h",
         ):
             if filename not in pbx_text:
                 errors.append(f"Dingo.xcodeproj/project.pbxproj missing required architecture reference: {filename}")
+
+    app_scheme = root / "platform/ios/Dingo.xcodeproj/xcshareddata/xcschemes/Dingo.xcscheme"
+    app_scheme_text = _text(app_scheme, errors)
+    if app_scheme_text is not None and "DingoSmokeTests" in app_scheme_text:
+        errors.append("Dingo.xcscheme must remain production-only and must not include DingoSmokeTests")
+
+    smoke_scheme = root / "platform/ios/Dingo.xcodeproj/xcshareddata/xcschemes/DingoSmoke.xcscheme"
+    smoke_scheme_text = _text(smoke_scheme, errors)
+    if smoke_scheme_text is not None:
+        for snippet in (
+            "DingoSmokeTests.xctest",
+            "Dingo.app",
+            'buildForArchiving = "NO"',
+        ):
+            if snippet not in smoke_scheme_text:
+                errors.append(f"DingoSmoke.xcscheme missing required test-only configuration: {snippet}")
+
+    smoke_test = root / "platform/ios/SmokeTests/DingoSmokeTests.swift"
+    _text(smoke_test, errors)
     return errors
 
 

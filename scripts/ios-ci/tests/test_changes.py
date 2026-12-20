@@ -23,6 +23,8 @@ class ChangesTests(unittest.TestCase):
     def test_ios_only_paths_do_not_trigger_desktop_blanket(self):
         ios_paths = [
             "platform/ios/App/AppDelegate.swift",
+            "platform/ios/SmokeTests/DingoSmokeTests.swift",
+            "platform/ios/Dingo.xcodeproj/xcshareddata/xcschemes/DingoSmoke.xcscheme",
             "platform/ios/Config/App-Info.plist",
             "platform/ios/TunnelExtension/DingoPacketTunnelProvider.m",
             "platform/ios/DingoIOSRuntime/Cargo.toml",
@@ -33,6 +35,8 @@ class ChangesTests(unittest.TestCase):
             "scripts/build-ios.sh",
             "scripts/build-ios-engine.sh",
             "scripts/ios-ci/allocate-build.py",
+            "scripts/ios-ci/select-simulator.py",
+            "scripts/ios-ci/run-simulator-smoke.sh",
             ".github/workflows/ios.yml",
             ".github/workflows/testflight.yml",
             ".github/actions/ios-cache/action.yml",

@@ -30,6 +30,7 @@
 		C24EAF428984F0D68109E576 /* DingoHostRequest.m in Sources */ = {isa = PBXBuildFile; fileRef = EBB4ADB7219CE3296C261B2C /* DingoHostRequest.m */; };
 		D27250634920AC25F2469DE7 /* DingoSharedKeychain.m in Sources */ = {isa = PBXBuildFile; fileRef = 0670B260A4CC875EA7BDC160 /* DingoSharedKeychain.m */; };
 		D2A5D8D3D4AC5D6D3E5CE293 /* DingoPacketTunnelProvider.m in Sources */ = {isa = PBXBuildFile; fileRef = E6C77D0EE7316667285C4CD3 /* DingoPacketTunnelProvider.m */; };
+		D85AB041C0011B06D1148E67 /* DingoSmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B7C58D2F8EC8C3430C507EF /* DingoSmokeTests.swift */; };
 		E31EB78D1A211295FA79F99D /* DingoHostTunnelCoordinator.m in Sources */ = {isa = PBXBuildFile; fileRef = A6554752A88826CE151FAB9D /* DingoHostTunnelCoordinator.m */; };
 		EA19A9E5F52BD2BDFB8E70CC /* DingoHostProviderIPC.m in Sources */ = {isa = PBXBuildFile; fileRef = C0B861FD6C750E543454B965 /* DingoHostProviderIPC.m */; };
 		FCF9ED5648299D49834A5F40 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 4BFF84452EC6E5AFC22532B5 /* PrivacyInfo.xcprivacy */; };
@@ -42,6 +43,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = F2203D7FA6DFE9426EE9481D;
 			remoteInfo = DingoTunnel;
+		};
+		A7F12757466E38D72BDB1F99 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A532856A03CCF8040940C544 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D3519085385436BDA625A360;
+			remoteInfo = Dingo;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -81,6 +89,7 @@
 		545F72182B143FC3D6586F38 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
 		55C014A4FCAD43A9FF15E449 /* App.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
 		59618D1CFDEA070C62BAE76A /* DingoTunnelEngine.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = DingoTunnelEngine.m; sourceTree = "<group>"; };
+		5B7C58D2F8EC8C3430C507EF /* DingoSmokeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DingoSmokeTests.swift; sourceTree = "<group>"; };
 		60194DFF1D384D4571450EB8 /* RootViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
 		66977BD95579E7E457758457 /* DingoHostBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = DingoHostBridge.m; sourceTree = "<group>"; };
 		71A6AF2C92CCA0F03AB92694 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
@@ -98,6 +107,7 @@
 		BEC08AB9B8311503416FDD9F /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		C0B861FD6C750E543454B965 /* DingoHostProviderIPC.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = DingoHostProviderIPC.m; sourceTree = "<group>"; };
 		C3A61325211521D13EB47049 /* DingoTunnelSettings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = DingoTunnelSettings.h; sourceTree = "<group>"; };
+		CC69953A72A10F60BB1A4457 /* DingoSmokeTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = DingoSmokeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		CD4B0286438EC831BF0EB6F9 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		D4E078DDAE2F7230A296C09D /* DingoHostProviderReply.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = DingoHostProviderReply.h; sourceTree = "<group>"; };
 		D8B7D8976FC01EC9746BC0F5 /* DingoIOSIPC.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = DingoIOSIPC.h; sourceTree = "<group>"; };
@@ -116,6 +126,7 @@
 			isa = PBXGroup;
 			children = (
 				4153EC5ADDB2947DC651CDE4 /* Dingo.app */,
+				CC69953A72A10F60BB1A4457 /* DingoSmokeTests.xctest */,
 				A0F26EFED12A7CD525727F14 /* DingoTunnel.appex */,
 			);
 			name = Products;
@@ -213,6 +224,14 @@
 			path = Resources;
 			sourceTree = "<group>";
 		};
+		A536E236E4106657702C534F /* SmokeTests */ = {
+			isa = PBXGroup;
+			children = (
+				5B7C58D2F8EC8C3430C507EF /* DingoSmokeTests.swift */,
+			);
+			path = SmokeTests;
+			sourceTree = "<group>";
+		};
 		BB1783234661D6AD3862B341 /* Config */ = {
 			isa = PBXGroup;
 			children = (
@@ -250,6 +269,7 @@
 				49EA583FD8E6E63849D26AED /* platform */,
 				400764C30B7133946EF7CCCF /* Privacy */,
 				E9B68455D9D73FE7DE6DFF96 /* Shared */,
+				A536E236E4106657702C534F /* SmokeTests */,
 				4FC261C2E53D453381B3D04F /* TunnelExtension */,
 				00BCD46A556A435CDFAE8733 /* Products */,
 			);
@@ -266,6 +286,24 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		12485109713D44857C0F3D59 /* DingoSmokeTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6238B7EC4EE478F5493A5637 /* Build configuration list for PBXNativeTarget "DingoSmokeTests" */;
+			buildPhases = (
+				30C3488D4892DDBCA452DADC /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				E444216E346E262D55E2823B /* PBXTargetDependency */,
+			);
+			name = DingoSmokeTests;
+			packageProductDependencies = (
+			);
+			productName = DingoSmokeTests;
+			productReference = CC69953A72A10F60BB1A4457 /* DingoSmokeTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		D3519085385436BDA625A360 /* Dingo */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 5D8E3631766568873A68DF8A /* Build configuration list for PBXNativeTarget "Dingo" */;
@@ -314,6 +352,10 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					12485109713D44857C0F3D59 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
 					D3519085385436BDA625A360 = {
 						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
@@ -340,6 +382,7 @@
 			projectRoot = "";
 			targets = (
 				D3519085385436BDA625A360 /* Dingo */,
+				12485109713D44857C0F3D59 /* DingoSmokeTests */,
 				F2203D7FA6DFE9426EE9481D /* DingoTunnel */,
 			);
 		};
@@ -412,6 +455,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		30C3488D4892DDBCA452DADC /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D85AB041C0011B06D1148E67 /* DingoSmokeTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A9F3B6C89173E57E6B928747 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -427,6 +478,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		E444216E346E262D55E2823B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D3519085385436BDA625A360 /* Dingo */;
+			targetProxy = A7F12757466E38D72BDB1F99 /* PBXContainerItemProxy */;
+		};
 		E8323DDD41975D8D88B03619 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = F2203D7FA6DFE9426EE9481D /* DingoTunnel */;
@@ -455,6 +511,38 @@
 			};
 			name = Release;
 		};
+		26F395AA60238955172FB14E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_ENTITLEMENTS = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = net.xvv.dingo.ios.smoketests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = "$(inherited) \"$(DINGO_IOS_TARGET_DIR)/runtime/$(PLATFORM_NAME)\"";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Dingo.app/Dingo";
+			};
+			name = Release;
+		};
+		2FA81782EE9131BAE5826AE6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_ENTITLEMENTS = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = net.xvv.dingo.ios.smoketests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = "$(inherited) \"$(DINGO_IOS_TARGET_DIR)/runtime/$(PLATFORM_NAME)\"";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Dingo.app/Dingo";
+			};
+			name = Debug;
+		};
 		6552E3F60B03DEE00B82562F /* Release */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 25306209D27357AEB2E1114D /* TunnelExtension.xcconfig */;
@@ -472,6 +560,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Config/DingoApp.entitlements;
+				ENABLE_TESTABILITY = YES;
 				INFOPLIST_FILE = "$(DINGO_APP_INFOPLIST_FILE)";
 				PRODUCT_BUNDLE_IDENTIFIER = net.xvv.dingo.ios;
 				SWIFT_OBJC_BRIDGING_HEADER = App/DingoHostBridge.h;
@@ -526,6 +615,15 @@
 			buildConfigurations = (
 				86E4E7B8DD1C31D2FA8F4FA7 /* Debug */,
 				CBA7808B6055D0D45594DC00 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		6238B7EC4EE478F5493A5637 /* Build configuration list for PBXNativeTarget "DingoSmokeTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2FA81782EE9131BAE5826AE6 /* Debug */,
+				26F395AA60238955172FB14E /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

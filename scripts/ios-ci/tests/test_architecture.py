@@ -46,6 +46,7 @@ class ArchitectureGuardTests(unittest.TestCase):
         dirs = (
             "src",
             "platform/ios/App",
+            "platform/ios/SmokeTests",
             "platform/ios/TunnelExtension",
             "platform/ios/Config",
             "platform/ios/Shared",
@@ -79,11 +80,17 @@ class ArchitectureGuardTests(unittest.TestCase):
             root = Path(tmp)
             (root / "src/mobile").mkdir(parents=True)
             (root / "src/desktop.tsx").write_text("export const desktop = 1;\n", encoding="utf-8")
+            (root / "src/flow").mkdir()
+            (root / "src/ui").mkdir()
+            (root / "src/flow/Flow.tsx").touch()
+            (root / "src/ui/theme.ts").touch()
             (root / "src/update.ts").write_text("export const update = 1;\n", encoding="utf-8")
             (root / "src/mobile/App.tsx").write_text(
                 'import { nshDesktop } from "nsh/desktop";\n'
                 'import { check } from "nsh/updater";\n'
                 'import { desktop } from "../desktop";\n'
+                'import "../flow/Flow";\n'
+                'import "../ui/theme";\n'
                 'import { update } from "../update";\n'
                 "// import from nsh/updater in a comment is ignored\n",
                 encoding="utf-8",
@@ -96,6 +103,8 @@ class ArchitectureGuardTests(unittest.TestCase):
             self.assertIn("nsh/desktop", text)
             self.assertIn("nsh/updater", text)
             self.assertIn("src/desktop.tsx", text)
+            self.assertIn("src/flow/Flow.tsx", text)
+            self.assertIn("src/ui/theme.ts", text)
             self.assertIn("src/update.ts", text)
 
     def test_host_uses_nsh_app_view_and_registers_native_component(self):
@@ -407,6 +416,66 @@ class ArchitectureGuardTests(unittest.TestCase):
 
         macos_script = (REPO_ROOT / "scripts/test-macos.sh").read_text(encoding="utf-8")
         self.assertIn('"$REPO_ROOT/scripts/test-ios-provider.sh" "$HEADER_DIR"', macos_script)
+
+    def test_smoke_target_stays_test_only_and_excluded_from_production_scheme(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._copy_repo(tmp)
+            self.assertEqual(self.mod.project_config_violations(root), [])
+
+            app_scheme = root / "platform/ios/Dingo.xcodeproj/xcshareddata/xcschemes/Dingo.xcscheme"
+            original = app_scheme.read_text(encoding="utf-8")
+            app_scheme.write_text(original + "\n<!-- DingoSmokeTests -->\n", encoding="utf-8")
+            errors = "\n".join(self.mod.project_config_violations(root))
+            self.assertIn("Dingo.xcscheme must remain production-only", errors)
+
+            app_scheme.write_text(original, encoding="utf-8")
+            smoke_scheme = root / "platform/ios/Dingo.xcodeproj/xcshareddata/xcschemes/DingoSmoke.xcscheme"
+            smoke_scheme.unlink()
+            errors = "\n".join(self.mod.project_config_violations(root))
+            self.assertIn("DingoSmoke.xcscheme", errors)
+
+    def test_ios_workflow_runs_isolated_simulator_smoke_after_unsigned_device_build_only(self):
+        ios = (REPO_ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
+        self.assertIn("\n  simulator-smoke:\n", ios)
+        build_part, sim_part = ios.split("\n  simulator-smoke:\n", 1)
+
+        # Unsigned device build stays strictly iphoneos.
+        self.assertIn("IOS_SDK: iphoneos", build_part)
+        self.assertIn("sdk: iphoneos", build_part)
+        self.assertIn("Verify unsigned iOS bundle metadata", build_part)
+        self.assertNotIn("sdk: iphonesimulator", build_part)
+
+        # Simulator smoke runs only after unsigned device build & bundle verification succeed.
+        self.assertIn("needs: [build]", sim_part)
+        self.assertIn("runs-on: ${{ inputs.runner }}", sim_part)
+        self.assertIn("IOS_SDK: iphonesimulator", sim_part)
+        self.assertIn('IPHONEOS_DEPLOYMENT_TARGET: "17.0"', sim_part)
+        self.assertIn('uname -m', sim_part)
+        self.assertIn("arm64", sim_part)
+        self.assertIn("rustup target add aarch64-apple-ios-sim", sim_part)
+        self.assertIn("sdk: iphonesimulator", sim_part)
+        self.assertNotIn("sdk: iphoneos", sim_part)
+        self.assertIn("--engine-dir target/ios/engine/iphonesimulator", sim_part)
+        self.assertIn("./scripts/build-ios-engine.sh --sdk iphonesimulator", sim_part)
+        self.assertIn("./scripts/ios-ci/run-simulator-smoke.sh", sim_part)
+        self.assertLess(
+            sim_part.index("Verify iOS/NSH architecture boundaries"),
+            sim_part.index("- id: cache"),
+        )
+        self.assertLess(
+            sim_part.index("- id: cache"),
+            sim_part.index("Verify cached iOS simulator engine artifacts"),
+        )
+        self.assertLess(
+            sim_part.index("Build static iOS engine (iphonesimulator)"),
+            sim_part.index("Run iOS simulator XCTest smoke suite"),
+        )
+
+        # TestFlight workflow must remain completely unaffected and iphoneos-only.
+        testflight = (REPO_ROOT / ".github/workflows/testflight.yml").read_text(encoding="utf-8")
+        self.assertNotIn("simulator-smoke", testflight)
+        self.assertNotIn("run-simulator-smoke.sh", testflight)
+        self.assertNotIn("sdk: iphonesimulator", testflight)
 
 
 if __name__ == "__main__":

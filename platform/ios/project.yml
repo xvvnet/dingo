@@ -83,6 +83,9 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Config/DingoApp.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: net.xvv.dingo.ios
         SWIFT_OBJC_BRIDGING_HEADER: App/DingoHostBridge.h
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
 
   DingoTunnel:
     type: app-extension
@@ -124,6 +127,26 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Config/DingoTunnel.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: net.xvv.dingo.ios.tunnel
 
+  DingoSmokeTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SmokeTests
+    dependencies:
+      - target: Dingo
+    settings:
+      base:
+        PRODUCT_NAME: $(TARGET_NAME)
+        BUNDLE_LOADER: $(TEST_HOST)
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: net.xvv.dingo.ios.smoketests
+        SWIFT_INCLUDE_PATHS: $(inherited) "$(DINGO_IOS_TARGET_DIR)/runtime/$(PLATFORM_NAME)"
+        LD_RUNPATH_SEARCH_PATHS: $(inherited) @executable_path/Frameworks @loader_path/Frameworks
+        CODE_SIGN_ENTITLEMENTS: ""
+        PROVISIONING_PROFILE_SPECIFIER: ""
+
 schemes:
   Dingo:
     build:
@@ -134,3 +157,13 @@ schemes:
       config: Debug
     archive:
       config: Release
+  DingoSmoke:
+    build:
+      targets:
+        Dingo: [running, testing]
+        DingoTunnel: [running, testing]
+        DingoSmokeTests: [testing]
+    test:
+      config: Debug
+      targets:
+        - DingoSmokeTests
