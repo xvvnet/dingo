@@ -233,6 +233,7 @@ impl DingoService {
         let epoch_lock = coordination
             .as_ref()
             .and_then(|c| c.lock_session_epoch().ok());
+        let can_persist = coordination.is_none() || epoch_lock.is_some();
 
         let (mut persisted, state_load_failed) = match state_store.load() {
             Ok(p) => (p, false),
@@ -264,10 +265,14 @@ impl DingoService {
                 persisted.reporting = false;
                 persisted.diagnostics_auto = false;
                 persisted.pending_reports.clear();
-                let _ = state_store.save(&persisted);
+                if can_persist {
+                    let _ = state_store.save(&persisted);
+                }
             } else if token.is_some() && persisted.account.is_none() {
-                let _ = secret_store.delete_token();
-                let _ = secret_store.delete_config();
+                if can_persist {
+                    let _ = secret_store.delete_token();
+                    let _ = secret_store.delete_config();
+                }
                 token = None;
                 if persisted.reporting
                     || persisted.diagnostics_auto
@@ -276,7 +281,9 @@ impl DingoService {
                     persisted.reporting = false;
                     persisted.diagnostics_auto = false;
                     persisted.pending_reports.clear();
-                    let _ = state_store.save(&persisted);
+                    if can_persist {
+                        let _ = state_store.save(&persisted);
+                    }
                 }
             }
         }
@@ -311,10 +318,14 @@ impl DingoService {
                     expired_config_pending_disconnect = true;
                 }
                 cached_config = None;
-                let _ = secret_store.delete_config();
+                if can_persist {
+                    let _ = secret_store.delete_config();
+                }
             } else if cfg.revision > persisted.min_revision {
                 persisted.min_revision = cfg.revision;
-                let _ = state_store.save(&persisted);
+                if can_persist {
+                    let _ = state_store.save(&persisted);
+                }
             }
         }
 
@@ -494,6 +505,14 @@ impl DingoService {
             return;
         };
         let scope_fp = self.scope_fingerprint();
+        if st.state_load_failed || st.token_load_failed {
+            if let Some(ep) = lock.read()
+                && ep.scope_fingerprint == scope_fp
+            {
+                st.last_seen_epoch = ep.epoch;
+            }
+            return;
+        }
         let signed_in = self.is_signed_in_state(&st);
         let account = signed_in.then(|| st.persisted.account.clone()).flatten();
         match lock.read() {
@@ -566,59 +585,46 @@ impl DingoService {
         let now_ms = self.clock.now_ms();
 
         // 1. Check cross-process session epoch for extension-triggered revocation or external sign-out.
-        if let Some(ep) = coord.read_session_epoch() {
-            let needs_reconcile = self
-                .state
-                .lock()
-                .ok()
-                .is_some_and(|st| ep.epoch > st.last_seen_epoch);
-            if needs_reconcile {
-                let mut should_reload_hours = None;
-                if let Ok(mut st) = self.state.lock() {
-                    st.last_seen_epoch = ep.epoch;
-                    if !ep.signed_in && st.token.is_some() {
-                        // Extension revoked session or another instance signed out.
-                        self.begin_auth_transition(&mut st);
-                        st.token = None;
-                        st.last_host = HostResponse::default();
-                        st.last_host_observed_at = None;
-                        st.has_observed_host = false;
-                        st.cached_config = None;
-                        st.active_session = None;
-                        st.traffic_tracker = None;
-                        st.flow_tracker.clear();
-                        st.hourly_tracker.clear();
-                        st.diagnostics = false;
-                        st.expired_config_pending_disconnect = false;
-                        st.persisted.account = None;
-                        st.persisted.reporting = false;
-                        st.persisted.diagnostics_auto = false;
-                        st.persisted.min_revision = 0;
-                        st.persisted.pending_reports.clear();
-                        if ep.revoked && ep.scope_fingerprint == scope_fp {
-                            st.last_error = Some(
-                                "Session expired or was revoked. Tunnel disconnected; please sign in again."
-                                    .to_owned(),
-                            );
-                        }
-                        self.finish_auth_transition(&mut st);
-                    } else if ep.signed_in && ep.scope_fingerprint == scope_fp {
-                        should_reload_hours = st.persisted.account.clone();
-                    }
+        if let Some(ep) = coord.read_session_epoch()
+            && ep.scope_fingerprint == scope_fp
+            && !ep.signed_in
+            && let Ok(mut st) = self.state.lock()
+            && ep.epoch > st.last_seen_epoch
+        {
+            st.last_seen_epoch = ep.epoch;
+            if st.token.is_some() {
+                // Extension revoked session or another instance signed out.
+                self.begin_auth_transition(&mut st);
+                st.token = None;
+                st.last_host = HostResponse::default();
+                st.last_host_observed_at = None;
+                st.has_observed_host = false;
+                st.cached_config = None;
+                st.active_session = None;
+                st.traffic_tracker = None;
+                st.flow_tracker.clear();
+                st.hourly_tracker.clear();
+                st.diagnostics = false;
+                st.expired_config_pending_disconnect = false;
+                st.persisted.account = None;
+                st.persisted.reporting = false;
+                st.persisted.diagnostics_auto = false;
+                st.persisted.min_revision = 0;
+                st.persisted.pending_reports.clear();
+                if ep.revoked {
+                    st.last_error = Some(
+                        "Session expired or was revoked. Tunnel disconnected; please sign in again."
+                            .to_owned(),
+                    );
                 }
-                if let Some(acct) = should_reload_hours
-                    && let Ok(saved_hours) = self.state_store.load_hours(&acct)
-                    && let Ok(mut st) = self.state.lock()
-                {
-                    st.hourly_tracker.load_from(saved_hours, now_ms);
-                }
+                self.finish_auth_transition(&mut st);
             }
         }
 
         // 2. While extension holds WS/tunnel ownership, refresh non-secret persisted state
         //    (min_revision, hourly totals) and verified cached config from shared storage so the
         //    App UI reflects background updates made by the Extension without racing its writes.
-        if self.policy.yield_ws_to_extension {
+        if self.policy.yield_ws_to_extension && !self.session_superseded() {
             let signed_in_acct = self.state.lock().ok().and_then(|st| {
                 (st.token.is_some() && !st.state_load_failed).then(|| st.persisted.account.clone())
             }).flatten();
@@ -757,9 +763,22 @@ impl DingoService {
         else {
             return false;
         };
+        let scope_fp = self.scope_fingerprint();
         self.state
             .lock()
-            .is_ok_and(|st| epoch.epoch > st.last_seen_epoch)
+            .is_ok_and(|st| epoch.scope_fingerprint != scope_fp || epoch.epoch > st.last_seen_epoch)
+    }
+
+    fn epoch_lock_owns_session(
+        &self,
+        lock: &crate::coordination::SessionEpochLock<'_>,
+        expected_epoch: u64,
+    ) -> bool {
+        let scope_fp = self.scope_fingerprint();
+        match lock.read() {
+            Some(ep) => ep.scope_fingerprint == scope_fp && ep.epoch == expected_epoch,
+            None => expected_epoch == 0,
+        }
     }
 
     fn request_host(&self, request_id: u64, mut request: HostRequest) -> Option<HostResponse> {
@@ -817,10 +836,26 @@ impl DingoService {
             return;
         }
 
-        let epoch_lock = self
-            .coordination
-            .as_ref()
-            .and_then(|c| c.lock_session_epoch().ok());
+        let epoch_lock = match self.coordination.as_ref() {
+            Some(coord) => match coord.lock_session_epoch() {
+                Ok(lock) => Some(lock),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        if let Some(lock) = epoch_lock.as_ref()
+            && let Some(ep) = lock.read()
+        {
+            let scope_fp = self.scope_fingerprint();
+            let superseded = self
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|st| ep.scope_fingerprint != scope_fp || ep.epoch > st.last_seen_epoch);
+            if superseded {
+                return;
+            }
+        }
 
         let state_res = if need_state {
             Some(self.state_store.load())
@@ -1304,6 +1339,9 @@ impl DingoService {
     }
 
     fn enforce_config_expiry_locked(&self, request_id: u64) {
+        if self.session_superseded() {
+            return;
+        }
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
 
@@ -1344,7 +1382,7 @@ impl DingoService {
         if need_purge_config {
             if let Some(coord) = self.coordination.as_ref() {
                 if let Ok(lock) = coord.lock_session_epoch()
-                    && lock.current_epoch() == expected_epoch
+                    && self.epoch_lock_owns_session(&lock, expected_epoch)
                 {
                     let _ = self.secret_store.delete_config();
                 }
@@ -1863,25 +1901,44 @@ impl DingoService {
         //    an active iOS Tunnel Extension immediately observes logout even before NE disconnect.
         let mut logout_epoch: Option<u64> = None;
         if let Some(coord) = self.coordination.as_ref() {
-            let mut lock = coord.lock_session_epoch().ok();
-            if let Ok(mut st) = self.state.lock() {
-                self.begin_auth_transition(&mut st);
-                if let Some(lock) = lock.as_mut()
-                    && let Ok(ep) = lock.publish(&scope_fp, None, false, false, now_ms)
-                {
-                    st.last_seen_epoch = ep.epoch;
-                    logout_epoch = Some(ep.epoch);
-                }
+            let mut lock = match coord.lock_session_epoch() {
+                Ok(lock) => lock,
+                Err(err) => return self.fail_and_snapshot(err),
+            };
+            let current_shared = lock.read();
+            let Ok(mut st) = self.state.lock() else {
+                return Snapshot::error_snapshot(
+                    self.operator.is_configured(),
+                    "Dingo internal state lock failed.",
+                );
+            };
+            let superseded = current_shared
+                .as_ref()
+                .is_some_and(|ep| ep.scope_fingerprint != scope_fp || ep.epoch > st.last_seen_epoch);
+            if superseded {
+                drop(st);
+                drop(lock);
+                return self.stale_snapshot();
             }
+            let ep = match lock.publish(&scope_fp, None, false, false, now_ms) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    st.last_error = Some(err);
+                    return self.build_snapshot(&st);
+                }
+            };
+            st.last_seen_epoch = ep.epoch;
+            logout_epoch = Some(ep.epoch);
+            self.begin_auth_transition(&mut st);
         } else if let Ok(mut st) = self.state.lock() {
             self.begin_auth_transition(&mut st);
         }
 
-        // 2. Capture final traffic counters and disconnect tunnel.
-        let pre_status = self
-            .request_host(request_id, HostRequest::status(false))
-            .unwrap_or_default();
-        let pre_yielded = self.sync_ws_yield_state(pre_status.state, now_ms);
+        // 2. Capture final traffic counters and disconnect tunnel (never hold coordination lock across IPC/network).
+        let pre_status = self.request_host(request_id, HostRequest::status(false));
+        let pre_yielded = pre_status
+            .as_ref()
+            .is_some_and(|status| self.sync_ws_yield_state(status.state, now_ms));
         let (token_opt, reporting_enabled) = {
             let Ok(mut st) = self.state.lock() else {
                 return Snapshot::error_snapshot(
@@ -1892,32 +1949,34 @@ impl DingoService {
             st.last_error = None;
             st.diagnostics = false;
             st.expired_config_pending_disconnect = false;
-            let baseline_only = !st.has_observed_host;
-            self.observe_host_response(
-                &mut st,
-                pre_status,
-                now_ms,
-                ObserveOpts {
-                    apply_flows: true,
-                    baseline_only,
-                },
-                pre_yielded,
-            );
-            if !pre_yielded {
-                self.finalize_active_session(&mut st, now_ms);
+            if let Some(status) = pre_status {
+                let baseline_only = !st.has_observed_host;
+                self.observe_host_response(
+                    &mut st,
+                    status,
+                    now_ms,
+                    ObserveOpts {
+                        apply_flows: true,
+                        baseline_only,
+                    },
+                    pre_yielded,
+                );
+                if !pre_yielded {
+                    self.finalize_active_session(&mut st, now_ms);
+                }
             }
             (st.token.clone(), st.persisted.reporting)
         };
 
-        let disconnect_resp = self
-            .request_host(request_id, HostRequest::disconnect())
-            .unwrap_or_default();
-        let after_ms = self.clock.now_ms();
-        let _ = self.sync_ws_yield_state(disconnect_resp.state, after_ms);
+        let disconnect_resp = self.request_host(request_id, HostRequest::disconnect());
+        if let Some(resp) = disconnect_resp.as_ref() {
+            let after_ms = self.clock.now_ms();
+            let _ = self.sync_ws_yield_state(resp.state, after_ms);
+        }
 
         // Best-effort flush of opt-in report before revoking server token (do not turn an explicit
         // logout into a `revoked` epoch if the server already invalidated the token).
-        if reporting_enabled && token_opt.is_some() {
+        if reporting_enabled && token_opt.is_some() && !self.session_superseded() {
             self.flush_pending_reports_inner(request_id, false);
         }
 
@@ -1935,21 +1994,68 @@ impl DingoService {
             }
         }
 
-        let mut epoch_lock = self
-            .coordination
-            .as_ref()
-            .and_then(|c| c.lock_session_epoch().ok());
+        let mut epoch_lock = match self.coordination.as_ref() {
+            Some(coord) => match coord.lock_session_epoch() {
+                Ok(lock) => Some(lock),
+                Err(err) => {
+                    if let Ok(mut st) = self.state.lock() {
+                        if let Some(resp) = disconnect_resp {
+                            st.last_host = resp;
+                            st.last_host_observed_at = Some(Instant::now());
+                        }
+                        st.last_error = Some(err);
+                        self.finish_auth_transition(&mut st);
+                        return self.build_snapshot(&st);
+                    }
+                    return Snapshot::error_snapshot(
+                        self.operator.is_configured(),
+                        "Dingo internal state lock failed.",
+                    );
+                }
+            },
+            None => None,
+        };
         let current_shared = epoch_lock
             .as_ref()
             .and_then(crate::coordination::SessionEpochLock::read);
         let superseded_by_other_scope = current_shared
             .as_ref()
             .is_some_and(|ep| ep.scope_fingerprint != scope_fp);
-        let superseded_by_newer_same_scope_login = current_shared.as_ref().is_some_and(|ep| {
+        let superseded_by_newer_same_scope_login = current_shared
+            .as_ref()
+            .is_some_and(|ep| ep.scope_fingerprint == scope_fp && ep.signed_in);
+        let already_signed_out_same_scope = current_shared.as_ref().is_some_and(|ep| {
             ep.scope_fingerprint == scope_fp
-                && ep.signed_in
-                && logout_epoch.is_some_and(|le| ep.epoch > le)
+                && !ep.signed_in
+                && logout_epoch.is_some_and(|le| ep.epoch >= le)
         });
+
+        let mut republished_epoch: Option<u64> = None;
+        if let Some(lock) = epoch_lock.as_mut()
+            && !superseded_by_other_scope
+            && !superseded_by_newer_same_scope_login
+            && !already_signed_out_same_scope
+        {
+            match lock.publish(&scope_fp, None, false, false, self.clock.now_ms()) {
+                Ok(ep) => republished_epoch = Some(ep.epoch),
+                Err(err) => {
+                    drop(epoch_lock);
+                    if let Ok(mut st) = self.state.lock() {
+                        if let Some(resp) = disconnect_resp {
+                            st.last_host = resp;
+                            st.last_host_observed_at = Some(Instant::now());
+                        }
+                        st.last_error = Some(err);
+                        self.finish_auth_transition(&mut st);
+                        return self.build_snapshot(&st);
+                    }
+                    return Snapshot::error_snapshot(
+                        self.operator.is_configured(),
+                        "Dingo internal state lock failed.",
+                    );
+                }
+            }
+        }
 
         if !superseded_by_newer_same_scope_login {
             let _ = self.secret_store.delete_token();
@@ -1982,28 +2088,24 @@ impl DingoService {
         if !st.state_load_failed && !superseded_by_newer_same_scope_login {
             let _ = self.state_store.save(&st.persisted);
         }
-        if let Some(lock) = epoch_lock.as_mut()
-            && !superseded_by_other_scope
-            && !superseded_by_newer_same_scope_login
+        if let Some(ep) = republished_epoch {
+            st.last_seen_epoch = ep;
+        } else if already_signed_out_same_scope
+            && let Some(ep) = current_shared.as_ref()
         {
-            let already_matches = current_shared.as_ref().is_some_and(|ep| {
-                logout_epoch.is_some_and(|le| ep.epoch == le)
-                    && ep.scope_fingerprint == scope_fp
-                    && !ep.signed_in
-                    && !ep.revoked
-                    && ep.account.is_none()
-            });
-            if !already_matches
-                && let Ok(ep) = lock.publish(&scope_fp, None, false, false, self.clock.now_ms())
-            {
-                st.last_seen_epoch = ep.epoch;
-            }
+            st.last_seen_epoch = st.last_seen_epoch.max(ep.epoch);
         }
 
-        st.last_host = disconnect_resp;
+        st.last_host = disconnect_resp.unwrap_or_default();
         st.last_host_observed_at = Some(Instant::now());
         st.last_error = logout_warning;
         self.finish_auth_transition(&mut st);
+        if superseded_by_other_scope || superseded_by_newer_same_scope_login {
+            // The old service is retired, but its reply must not sign the new UI session out.
+            drop(st);
+            drop(epoch_lock);
+            return self.stale_snapshot();
+        }
         self.build_snapshot(&st)
     }
 
@@ -2392,7 +2494,7 @@ impl DingoService {
                 })?;
             if epoch_lock
                 .as_ref()
-                .is_some_and(|lock| lock.current_epoch() != expected_epoch)
+                .is_some_and(|lock| !self.epoch_lock_owns_session(lock, expected_epoch))
             {
                 return Err(SyncFailure::StaleSession);
             }
@@ -2454,7 +2556,7 @@ impl DingoService {
                 })?;
             if epoch_lock
                 .as_ref()
-                .is_some_and(|lock| lock.current_epoch() != expected_epoch)
+                .is_some_and(|lock| !self.epoch_lock_owns_session(lock, expected_epoch))
             {
                 return Err(SyncFailure::StaleSession);
             }
@@ -2581,7 +2683,7 @@ impl DingoService {
         };
         if epoch_lock
             .as_ref()
-            .is_some_and(|lock| lock.current_epoch() != expected)
+            .is_some_and(|lock| !self.epoch_lock_owns_session(lock, expected))
         {
             drop(epoch_lock);
             self.reconcile_external_shared_state_locked();
@@ -2593,9 +2695,26 @@ impl DingoService {
             return false;
         }
 
+        let scope_fp = self.scope_fingerprint();
+        let published_epoch = if let Some(lock) = epoch_lock.as_mut() {
+            match lock.publish(&scope_fp, None, false, true, self.clock.now_ms()) {
+                Ok(ep) => Some(ep.epoch),
+                Err(_) => {
+                    drop(epoch_lock);
+                    if let Ok(mut st) = self.state.lock()
+                        && st.auth_transition
+                    {
+                        self.finish_auth_transition(&mut st);
+                    }
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+
         let _ = self.secret_store.delete_token();
         let _ = self.secret_store.delete_config();
-        let scope_fp = self.scope_fingerprint();
 
         if let Ok(mut st) = self.state.lock() {
             st.token = None;
@@ -2618,10 +2737,8 @@ impl DingoService {
             if !st.state_load_failed {
                 let _ = self.state_store.save(&st.persisted);
             }
-            if let Some(lock) = epoch_lock.as_mut()
-                && let Ok(ep) = lock.publish(&scope_fp, None, false, true, self.clock.now_ms())
-            {
-                st.last_seen_epoch = ep.epoch;
+            if let Some(ep) = published_epoch {
+                st.last_seen_epoch = ep;
             }
 
             st.last_host = disconnect_resp;
@@ -2961,7 +3078,7 @@ impl DingoService {
             };
             if epoch_lock
                 .as_ref()
-                .is_some_and(|lock| lock.current_epoch() != expected_epoch)
+                .is_some_and(|lock| !self.epoch_lock_owns_session(lock, expected_epoch))
             {
                 drop(epoch_lock);
                 self.reconcile_external_shared_state_locked();

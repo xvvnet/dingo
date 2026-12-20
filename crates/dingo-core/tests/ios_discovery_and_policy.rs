@@ -32,8 +32,8 @@ use dingo_core::storage::{
     SharedKeychainSecretStore, StateStore, StorageScope,
 };
 use dingo_core::types::{
-    ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostAction, HostRequest,
-    HostResponse, Hour, LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
+    ClientRequest, ConfigApiResponse, ControlErrorKind, DiagnosticConnection, FlowRow, HostAction,
+    HostRequest, HostResponse, Hour, LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
 };
 use dingo_core::ProductInfo;
 
@@ -1168,7 +1168,8 @@ fn server_switch_a_to_b_retires_a_without_overwriting_b_shared_epoch() {
         email: "alice@alpha.example".to_owned(),
         password: "pw".to_owned(),
     });
-    let _ = svc_a2.handle_request(ClientRequest::Logout);
+    let late_logout = svc_a2.handle_request(ClientRequest::Logout);
+    assert_eq!(late_logout.error_kind, Some(ControlErrorKind::StaleSession));
     assert_eq!(secrets_a2.get_token().unwrap(), None);
     let final_ep = coord2.read_session_epoch().unwrap();
     assert_eq!(final_ep.scope_fingerprint, op_b.scope_fingerprint());
@@ -1248,4 +1249,358 @@ fn login_keychain_failure_releases_epoch_lock_and_recovers_on_retry() {
     assert!(ep.signed_in);
     assert_eq!(ep.account.as_deref(), Some("recover@example.com"));
     assert_eq!(recovered.session_epoch, 1);
+}
+
+#[test]
+fn stale_service_logout_does_not_overwrite_other_scope_or_newer_same_scope_login() {
+    let (signing_a, _pk_a, key_a) = test_keypair(65);
+    let (_signing_b, _pk_b, key_b) = test_keypair(66);
+    let op_a = parse_operator_pair("https://stale-a.example", &key_a).unwrap();
+    let op_b = parse_operator_pair("https://stale-b.example", &key_b).unwrap();
+
+    // 1. Old scope-A service called AFTER scope B already owns the shared epoch:
+    //    must leave B's epoch untouched and send no tunnel IPC (no Disconnect/Status).
+    {
+        let dir = TempDir::new("stale-logout-scope-b");
+        let coord = SharedCoordinationStore::new(&dir.0);
+        let scope_a = StorageScope::new(
+            "net.xvv.dingo.ios",
+            &OperatorConfigState::Configured(op_a.clone()),
+        );
+        let state_a = Arc::new(FileStateStore::new_scoped(dir.0.clone(), &scope_a));
+        let mut persisted = state_a.load().unwrap();
+        persisted.device_id = "00000000-0000-4000-8000-000000000001".to_owned();
+        state_a.save(&persisted).unwrap();
+        let secrets_a: Arc<dyn SecretStore> = Arc::new(SharedKeychainSecretStore::new(
+            scope_a,
+            SharedMemoryKeychain::default(),
+        ));
+        let host = Arc::new(FakeHost::default());
+        let api = Arc::new(HookedLogoutApi {
+            signing: signing_a.clone(),
+            token: "tok-a-old".to_owned(),
+            account: "alice@alpha.example".to_owned(),
+            logout_calls: AtomicUsize::new(0),
+            on_logout: Mutex::new(None),
+        });
+        let svc_a = DingoService::new_with_options(
+            OperatorConfigState::Configured(op_a.clone()),
+            Arc::clone(&api) as Arc<dyn ControlApi>,
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            Arc::clone(&state_a) as Arc<dyn StateStore>,
+            Arc::clone(&secrets_a),
+            Arc::new(FakeClock::new(1_700_000_000_000)),
+            ServicePlatformPolicy::ios_app(),
+            Some(coord.clone()),
+        );
+
+        let login = svc_a.handle_request(ClientRequest::Login {
+            email: "alice@alpha.example".to_owned(),
+            password: "pw".to_owned(),
+        });
+        assert_eq!(login.session_epoch, 1);
+
+        let ep_b = coord
+            .publish_session_epoch(
+                &op_b.scope_fingerprint(),
+                Some("bob@beta.example"),
+                true,
+                false,
+                1_700_000_005_000,
+            )
+            .unwrap();
+        host.take_requests();
+
+        for _ in 0..2 {
+            let stale = svc_a.handle_request(ClientRequest::Logout);
+            assert_eq!(stale.error_kind, Some(ControlErrorKind::StaleSession));
+            assert_eq!(coord.read_session_epoch(), Some(ep_b.clone()));
+            let reqs = host.take_requests();
+            assert!(
+                !reqs
+                    .iter()
+                    .any(|r| matches!(r.action, HostAction::Disconnect | HostAction::Status)),
+                "stale scope-A logout must not touch scope-B tunnel: {reqs:?}"
+            );
+            assert_eq!(api.logout_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    // 2. Old scope-A service called AFTER a newer login in the SAME scope (both pre-existing
+    //    and in-flight during POST /v1/logout): must never wipe the newer login's secrets, state,
+    //    epoch, or tunnel.
+    for in_flight_login in [false, true] {
+        let dir = TempDir::new("stale-logout-same-scope");
+        let coord = SharedCoordinationStore::new(&dir.0);
+        let scope_a = StorageScope::new(
+            "net.xvv.dingo.ios",
+            &OperatorConfigState::Configured(op_a.clone()),
+        );
+        let state_a = Arc::new(FileStateStore::new_scoped(dir.0.clone(), &scope_a));
+        let mut persisted = state_a.load().unwrap();
+        persisted.device_id = "00000000-0000-4000-8000-000000000001".to_owned();
+        state_a.save(&persisted).unwrap();
+        let secrets_a: Arc<dyn SecretStore> = Arc::new(SharedKeychainSecretStore::new(
+            scope_a,
+            SharedMemoryKeychain::default(),
+        ));
+        let host = Arc::new(FakeHost::default());
+        let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+
+        let api_new = Arc::new(FakeApi {
+            signing: signing_a.clone(),
+            token: "tok-a-new".to_owned(),
+            account: "bob@alpha.example".to_owned(),
+            diagnostics_calls: AtomicUsize::new(0),
+            login_calls: AtomicUsize::new(0),
+        });
+        let svc_new = Arc::new(DingoService::new_with_options(
+            OperatorConfigState::Configured(op_a.clone()),
+            Arc::clone(&api_new) as Arc<dyn ControlApi>,
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            Arc::clone(&state_a) as Arc<dyn StateStore>,
+            Arc::clone(&secrets_a),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            ServicePlatformPolicy::ios_app(),
+            Some(coord.clone()),
+        ));
+
+        let on_logout: Option<Box<dyn FnOnce() + Send>> = if in_flight_login {
+            let svc_new_hook = Arc::clone(&svc_new);
+            Some(Box::new(move || {
+                let snap = svc_new_hook.handle_request(ClientRequest::Login {
+                    email: "bob@alpha.example".to_owned(),
+                    password: "pw".to_owned(),
+                });
+                assert_eq!(snap.account.as_deref(), Some("bob@alpha.example"));
+            }))
+        } else {
+            None
+        };
+        let api_old = Arc::new(HookedLogoutApi {
+            signing: signing_a.clone(),
+            token: "tok-a-old".to_owned(),
+            account: "alice@alpha.example".to_owned(),
+            logout_calls: AtomicUsize::new(0),
+            on_logout: Mutex::new(on_logout),
+        });
+        let svc_old = DingoService::new_with_options(
+            OperatorConfigState::Configured(op_a.clone()),
+            Arc::clone(&api_old) as Arc<dyn ControlApi>,
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            Arc::clone(&state_a) as Arc<dyn StateStore>,
+            Arc::clone(&secrets_a),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            ServicePlatformPolicy::ios_app(),
+            Some(coord.clone()),
+        );
+
+        let old_login = svc_old.handle_request(ClientRequest::Login {
+            email: "alice@alpha.example".to_owned(),
+            password: "pw".to_owned(),
+        });
+        assert_eq!(old_login.session_epoch, 1);
+
+        if !in_flight_login {
+            let new_login = svc_new.handle_request(ClientRequest::Login {
+                email: "bob@alpha.example".to_owned(),
+                password: "pw".to_owned(),
+            });
+            assert_eq!(new_login.session_epoch, 2);
+            host.take_requests();
+        }
+
+        let snap = svc_old.handle_request(ClientRequest::Logout);
+        assert_eq!(snap.error_kind, Some(ControlErrorKind::StaleSession));
+        if !in_flight_login {
+            assert!(
+                !host
+                    .take_requests()
+                    .iter()
+                    .any(|r| r.action == HostAction::Disconnect),
+                "stale same-scope logout must not disconnect newer login's tunnel"
+            );
+            assert_eq!(api_old.logout_calls.load(Ordering::SeqCst), 0);
+            // A second stale call must still remain rejected without adopting the newer epoch.
+            let second = svc_old.handle_request(ClientRequest::Logout);
+            assert_eq!(second.error_kind, Some(ControlErrorKind::StaleSession));
+            assert!(
+                !host
+                    .take_requests()
+                    .iter()
+                    .any(|r| r.action == HostAction::Disconnect)
+            );
+        }
+
+        assert_eq!(secrets_a.get_token().unwrap().as_deref(), Some("tok-a-new"));
+        assert!(secrets_a.get_config().unwrap().is_some());
+        assert_eq!(
+            state_a.load().unwrap().account.as_deref(),
+            Some("bob@alpha.example")
+        );
+        let ep = coord.read_session_epoch().unwrap();
+        assert_eq!(ep.scope_fingerprint, op_a.scope_fingerprint());
+        assert!(ep.signed_in);
+        assert_eq!(ep.account.as_deref(), Some("bob@alpha.example"));
+    }
+}
+
+#[test]
+fn logout_coordination_lock_or_publish_failure_preserves_shared_persistence_and_recovers_on_retry() {
+    let (signing, pub_bytes, _key_b64) = test_keypair(67);
+    let op_cfg = OperatorConfig {
+        api_url: "https://logout-lock.example".to_owned(),
+        config_key: pub_bytes,
+    };
+    let op_state = OperatorConfigState::Configured(op_cfg.clone());
+    let dir = TempDir::new("logout-lock-fail");
+    let coord = SharedCoordinationStore::new(&dir.0);
+    let scope = StorageScope::new("net.xvv.dingo.ios", &op_state);
+    let state_store = Arc::new(FileStateStore::new_scoped(dir.0.clone(), &scope));
+    let mut persisted = state_store.load().unwrap();
+    persisted.device_id = "00000000-0000-4000-8000-000000000001".to_owned();
+    state_store.save(&persisted).unwrap();
+    let secret_store: Arc<dyn SecretStore> = Arc::new(SharedKeychainSecretStore::new(
+        scope,
+        SharedMemoryKeychain::default(),
+    ));
+    let host = Arc::new(FakeHost::default());
+    let api = Arc::new(HookedLogoutApi {
+        signing,
+        token: "tok-lock".to_owned(),
+        account: "lock@example.com".to_owned(),
+        logout_calls: AtomicUsize::new(0),
+        on_logout: Mutex::new(None),
+    });
+    let svc = DingoService::new_with_options(
+        op_state,
+        Arc::clone(&api) as Arc<dyn ControlApi>,
+        Arc::clone(&host) as Arc<dyn HostBridge>,
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        Arc::clone(&secret_store),
+        Arc::new(FakeClock::new(1_700_000_000_000)),
+        ServicePlatformPolicy::ios_app(),
+        Some(coord.clone()),
+    );
+
+    let login = svc.handle_request(ClientRequest::Login {
+        email: "lock@example.com".to_owned(),
+        password: "pw".to_owned(),
+    });
+    assert_eq!(login.account.as_deref(), Some("lock@example.com"));
+    let epoch_before = coord.read_session_epoch().unwrap();
+    assert_eq!(epoch_before.epoch, 1);
+    let lock_path = coord.session_epoch_path().with_extension("lock");
+
+    // 1. Phase-1 lock failure: must not disconnect, revoke, delete credentials, or save state.
+    fs::remove_file(&lock_path).unwrap();
+    fs::create_dir(&lock_path).unwrap();
+    host.take_requests();
+    let phase1_lock_err = svc.handle_request(ClientRequest::Logout);
+    assert!(phase1_lock_err.error.is_some());
+    assert_eq!(phase1_lock_err.account.as_deref(), Some("lock@example.com"));
+    assert_eq!(secret_store.get_token().unwrap().as_deref(), Some("tok-lock"));
+    assert!(secret_store.get_config().unwrap().is_some());
+    assert_eq!(
+        state_store.load().unwrap().account.as_deref(),
+        Some("lock@example.com")
+    );
+    assert_eq!(coord.read_session_epoch(), Some(epoch_before.clone()));
+    assert!(
+        !host
+            .take_requests()
+            .iter()
+            .any(|r| r.action == HostAction::Disconnect)
+    );
+    assert_eq!(api.logout_calls.load(Ordering::SeqCst), 0);
+    fs::remove_dir(&lock_path).unwrap();
+
+    // 2. Phase-1 publish failure: must not delete credentials or overwrite state without valid guard.
+    let epoch_path = coord.session_epoch_path().to_path_buf();
+    let saved_epoch_bytes = fs::read(&epoch_path).unwrap();
+    fs::remove_file(&epoch_path).unwrap();
+    fs::create_dir(&epoch_path).unwrap();
+    host.take_requests();
+    let phase1_pub_err = svc.handle_request(ClientRequest::Logout);
+    assert!(phase1_pub_err.error.is_some());
+    assert_eq!(phase1_pub_err.account.as_deref(), Some("lock@example.com"));
+    assert_eq!(secret_store.get_token().unwrap().as_deref(), Some("tok-lock"));
+    assert!(secret_store.get_config().unwrap().is_some());
+    assert_eq!(
+        state_store.load().unwrap().account.as_deref(),
+        Some("lock@example.com")
+    );
+    assert!(
+        !host
+            .take_requests()
+            .iter()
+            .any(|r| r.action == HostAction::Disconnect)
+    );
+    assert_eq!(api.logout_calls.load(Ordering::SeqCst), 0);
+    fs::remove_dir(&epoch_path).unwrap();
+    fs::write(&epoch_path, saved_epoch_bytes).unwrap();
+
+    // 3. Phase-2 lock failure (lock breaks while POST /v1/logout is in flight):
+    //    must not delete shared credentials or write state unlocked, must converge auth_transition,
+    //    and must succeed cleanly once the lock recovers on retry.
+    let lock_path_hook = lock_path.clone();
+    *api.on_logout.lock().unwrap() = Some(Box::new(move || {
+        fs::remove_file(&lock_path_hook).unwrap();
+        fs::create_dir(&lock_path_hook).unwrap();
+    }));
+    host.take_requests();
+    let phase2_lock_err = svc.handle_request(ClientRequest::Logout);
+    assert!(phase2_lock_err.error.is_some());
+    assert_eq!(phase2_lock_err.account.as_deref(), Some("lock@example.com"));
+    assert!(
+        host.take_requests()
+            .iter()
+            .any(|r| r.action == HostAction::Disconnect),
+        "phase-1 owned the epoch so tunnel disconnect should run before phase-2 lock failure"
+    );
+    assert_eq!(secret_store.get_token().unwrap().as_deref(), Some("tok-lock"));
+    assert!(secret_store.get_config().unwrap().is_some());
+    assert_eq!(
+        state_store.load().unwrap().account.as_deref(),
+        Some("lock@example.com")
+    );
+
+    // 4. Phase-2 publish failure (epoch file becomes unwritable while POST /v1/logout is in flight):
+    //    must not delete shared credentials or write state without a valid published guard.
+    fs::remove_dir(&lock_path).unwrap();
+    let epoch_path_hook = epoch_path.clone();
+    *api.on_logout.lock().unwrap() = Some(Box::new(move || {
+        fs::remove_file(&epoch_path_hook).unwrap();
+        fs::create_dir(&epoch_path_hook).unwrap();
+    }));
+    let phase2_pub_err = svc.handle_request(ClientRequest::Logout);
+    assert!(phase2_pub_err.error.is_some());
+    assert_eq!(phase2_pub_err.account.as_deref(), Some("lock@example.com"));
+    assert_eq!(secret_store.get_token().unwrap().as_deref(), Some("tok-lock"));
+    assert!(secret_store.get_config().unwrap().is_some());
+    assert_eq!(
+        state_store.load().unwrap().account.as_deref(),
+        Some("lock@example.com")
+    );
+
+    // Repair epoch path -> retry logout succeeds and leaves service usable for subsequent login.
+    fs::remove_dir(&epoch_path).unwrap();
+    let retry_logout = svc.handle_request(ClientRequest::Logout);
+    assert!(retry_logout.error.is_none());
+    assert_eq!(retry_logout.account, None);
+    assert_eq!(secret_store.get_token().unwrap(), None);
+    assert_eq!(secret_store.get_config().unwrap(), None);
+    assert_eq!(state_store.load().unwrap().account, None);
+    let final_ep = coord.read_session_epoch().unwrap();
+    assert_eq!(final_ep.scope_fingerprint, op_cfg.scope_fingerprint());
+    assert!(!final_ep.signed_in);
+    assert_eq!(final_ep.epoch, retry_logout.session_epoch);
+
+    let relogin = svc.handle_request(ClientRequest::Login {
+        email: "lock@example.com".to_owned(),
+        password: "pw".to_owned(),
+    });
+    assert!(relogin.error.is_none());
+    assert_eq!(relogin.account.as_deref(), Some("lock@example.com"));
+    assert!(relogin.session_epoch > final_ep.epoch);
 }
