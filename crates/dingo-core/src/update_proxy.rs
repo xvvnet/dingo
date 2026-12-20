@@ -663,9 +663,11 @@ mod tests {
     }
 
     /// A one-connection-at-a-time HTTP server on loopback. `routes` answers by request path.
+    type RequestLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
     struct Mock {
         base: String,
-        requests: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        requests: RequestLog,
     }
 
     fn mock(routes: impl Fn(&str, Option<&str>) -> Vec<u8> + Send + 'static) -> Mock {
