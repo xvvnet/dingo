@@ -1,0 +1,14 @@
+[package]
+name = "dingo-provider-policy-test-lib"
+license = "Apache-2.0"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+# The production crate already runs the policy unit tests.
+test = false
+
+[dependencies]
+dingo-core = { path = "../dingo-core" }

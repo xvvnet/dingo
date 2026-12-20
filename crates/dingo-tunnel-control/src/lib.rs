@@ -6,6 +6,10 @@
 //! anti-rollback, session, or WebSocket code.
 
 pub mod engine;
+pub mod provider_policy;
+pub mod provider_policy_ffi;
+
+pub use provider_policy_ffi::*;
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;

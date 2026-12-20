@@ -58,6 +58,7 @@ static int gEngineRunning = 0;
 static int gEngineStarts = 0;
 static int gEngineStops = 0;
 static int gEngineReloads = 0;
+static BOOL gFailNextEngineStart = NO;
 static int gIpv6Flag = 0;
 static int gDiagEnableCalls = 0;
 static int gDiagEnabledTrueCalls = 0;
@@ -91,6 +92,7 @@ static void ResetMockEngineFFI(void) {
     gEngineStarts = 0;
     gEngineStops = 0;
     gEngineReloads = 0;
+    gFailNextEngineStart = NO;
     gIpv6Flag = 0;
     gDiagEnableCalls = 0;
     gDiagEnabledTrueCalls = 0;
@@ -191,7 +193,8 @@ int meow_engine_start(const char *config_path) {
         content[nr] = '\0';
         fclose(fp);
     }
-    if (strstr(content, "FAIL_START") != NULL) {
+    if (gFailNextEngineStart || strstr(content, "FAIL_START") != NULL) {
+        gFailNextEngineStart = NO;
         snprintf(gLastError, sizeof(gLastError), "simulated runtime start failure");
         return -1;
     }
@@ -482,6 +485,9 @@ void dingo_tunnel_control_free_string(char *s) {
     }
 }
 
+// Provider policy FFI (dingo_provider_policy_*) is NOT mocked: scripts/test-ios-provider.sh
+// links the production Rust static library for those symbols.
+
 #pragma mark - Mock PacketFlow, Fake NWPath, and Provider Subclass
 
 @interface MockIOSPacketFlow : NSObject <DingoPacketFlow>
@@ -666,6 +672,7 @@ static void TestMobilePacketBurstsAndBackpressure(void) {
 @property (nonatomic, strong, nullable) FakeNWPath *mockDefaultPath;
 @property (nonatomic, assign) int networkSettingsApplyCount;
 @property (nonatomic, strong, nullable) NEPacketTunnelNetworkSettings *lastAppliedSettings;
+@property (nonatomic, strong, nullable) NSError *nextNetworkSettingsError;
 @property (nonatomic, assign) int ipv6FlagWhenSettingsApplied;
 @property (nonatomic, assign) int cancelCount;
 @property (nonatomic, strong, nullable) NSError *lastCancelError;
@@ -726,12 +733,15 @@ static void TestMobilePacketBurstsAndBackpressure(void) {
 
 - (void)setTunnelNetworkSettings:(nullable NETunnelNetworkSettings *)tunnelNetworkSettings
                completionHandler:(nullable void (^)(NSError *_Nullable error))completionHandler {
+    NSError *err = nil;
     @synchronized (self) {
         self.networkSettingsApplyCount++;
         self.ipv6FlagWhenSettingsApplied = gIpv6Flag;
         self.lastAppliedSettings = (NEPacketTunnelNetworkSettings *)tunnelNetworkSettings;
+        err = self.nextNetworkSettingsError;
+        self.nextNetworkSettingsError = nil;
     }
-    if (completionHandler) completionHandler(nil);
+    if (completionHandler) completionHandler(err);
 }
 
 - (void)cancelTunnelWithError:(nullable NSError *)error {
@@ -1547,6 +1557,78 @@ static void TestStartFailsClosedWithoutWatchingControlPlane(void) {
     [[NSFileManager defaultManager] removeItemAtPath:base error:nil];
 }
 
+static void TestPolicyConfigExpiryIPv6RollbackAndRecoveryCancel(void) {
+    InstallNEProviderTestInitBypass();
+    ResetMockEngineFFI();
+    ResetMockControlFFI();
+
+    NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"dingo-ios-test8-%u", arc4random()]];
+    NSString *homeDir = [base stringByAppendingPathComponent:@"home"];
+    NSString *groupDir = [base stringByAppendingPathComponent:@"group"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:groupDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    TestIOSPacketTunnelProvider *provider = [[TestIOSPacketTunnelProvider alloc] initWithHomeDir:homeDir groupDir:groupDir];
+    provider.mockDefaultPath = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"wifi-1"];
+    int64_t futureExp = (int64_t)time(NULL) + 3600;
+    NSString *yamlV4 = @"proxies:\n  - name: p1\n    type: direct\nrules:\n  - MATCH,p1\n";
+    NSString *yamlV6 = @"ipv6: true\nproxies:\n  - name: p1\n    type: direct\nrules:\n  - MATCH,p1\n";
+
+    // 1. Start routes through policy plan_start_config.
+    CHECK(StartProviderSync(provider, @{
+        DingoTunnelOptionYAMLKey: yamlV4,
+        DingoTunnelOptionRevisionKey: @1,
+        DingoTunnelOptionExpiresAtKey: @(futureExp),
+    }) == nil, "start succeeded");
+
+    // 2. Expired reload rejected by policy via IPC and control callback.
+    NSDictionary *expReload = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandReload,
+        DingoIPCFieldYAML: yamlV6,
+        DingoIPCFieldRevision: @2,
+        DingoIPCFieldExpiresAt: @1000,
+    });
+    CHECK(![expReload[DingoIPCFieldOK] boolValue] &&
+          [expReload[DingoIOSIPCFieldErrorKind] isEqualToString:DingoIOSErrorKindExpired],
+          "expired IPC reload rejected via policy");
+    char errBuf[256] = {0};
+    int32_t expRC = gLastControl->callbacks.on_reload_config(
+        gLastControl->callbacks.ctx, yamlV6.UTF8String, 2, 1000, false, errBuf, sizeof(errBuf));
+    CHECK(expRC != 0 && gIpv6Flag == 0, "expired control reload rejected without touching IPv6");
+
+    // 3. OS network settings failure when enabling IPv6 keeps engine IPv6 OFF and tunnel connected.
+    provider.nextNetworkSettingsError = [NSError errorWithDomain:@"TestNet" code:42 userInfo:nil];
+    int32_t v6FailRC = gLastControl->callbacks.on_reload_config(
+        gLastControl->callbacks.ctx, yamlV6.UTF8String, 3, (uint64_t)futureExp, false, errBuf, sizeof(errBuf));
+    CHECK(v6FailRC == 0 && provider.ipv6FlagWhenSettingsApplied == 0 && gIpv6Flag == 0 &&
+          !provider.reasserting && provider.cancelCount == 0,
+          "failed IPv6 OS settings update kept engine IPv6 off and tunnel healthy");
+
+    // 4. Subsequent IPv6 ON succeeds, then IPv6 ON -> OFF disables engine IPv6 BEFORE OS settings update.
+    int32_t v6OnRC = gLastControl->callbacks.on_reload_config(
+        gLastControl->callbacks.ctx, yamlV6.UTF8String, 4, (uint64_t)futureExp, false, errBuf, sizeof(errBuf));
+    CHECK(v6OnRC == 0 && provider.ipv6FlagWhenSettingsApplied == 0 && gIpv6Flag == 1,
+          "IPv6 ON enables engine IPv6 only after OS settings succeed");
+    int32_t v6OffRC = gLastControl->callbacks.on_reload_config(
+        gLastControl->callbacks.ctx, yamlV4.UTF8String, 5, (uint64_t)futureExp, false, errBuf, sizeof(errBuf));
+    CHECK(v6OffRC == 0 && provider.ipv6FlagWhenSettingsApplied == 0 && gIpv6Flag == 0,
+          "IPv6 OFF disables engine IPv6 before OS settings update");
+
+    // A failed restart must propagate the engine start error through cancellation.
+    gHealthProbeRC = -1;
+    gFailNextEngineStart = YES;
+    FakeNWPath *wifi2 = [[FakeNWPath alloc] initWithStatus:NWPathStatusSatisfied pathID:@"wifi-2"];
+    provider.mockDefaultPath = wifi2;
+    [provider handleDefaultPathChange:(NWPath *)wifi2];
+    CHECK(WaitUntil(3.0, ^BOOL { return provider.cancelCount == 1 && gCtrlDestroyCalls == 1; }),
+          "failed recovery restart cancelled tunnel and cleaned up control");
+    CHECK(provider.lastCancelError.code == 2040 &&
+          gEngineRunning == 0 && !provider.reasserting,
+          "recovery failure routed through policy and tore down cleanly");
+
+    [[NSFileManager defaultManager] removeItemAtPath:base error:nil];
+}
+
 int main(void) {
     @autoreleasepool {
         RUN_TEST(TestMobilePacketBurstsAndBackpressure);
@@ -1557,6 +1639,7 @@ int main(void) {
         RUN_TEST(TestValidateReloadRollbackAndConcurrentSyncStop);
         RUN_TEST(TestContractCorrelationStaleGuardAndRedactedTrace);
         RUN_TEST(TestStartFailsClosedWithoutWatchingControlPlane);
+        RUN_TEST(TestPolicyConfigExpiryIPv6RollbackAndRecoveryCancel);
         printf("DingoIOSProviderTests: %d run, %d failed\n", gTestsRun, gTestsFailed);
         return gTestsFailed == 0 ? 0 : 1;
     }

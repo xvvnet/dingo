@@ -160,6 +160,10 @@ REQUIRED_TUNNEL_BRIDGE_FUNCTIONS = (
     "dingo_tunnel_control_stop",
     "dingo_tunnel_control_destroy",
     "dingo_tunnel_control_free_string",
+    "dingo_provider_policy_create",
+    "dingo_provider_policy_destroy",
+    "dingo_provider_policy_on_health_probe_result",
+    "dingo_provider_policy_plan_reload_config",
 )
 
 
@@ -675,11 +679,15 @@ def packet_tunnel_violations(repo_root="."):
         if "NSExtensionPrincipalClass" in provider_m_source:
             errors.append("DingoPacketTunnelProvider.m must not override Info.plist extension configuration")
 
+    control_header = "crates/dingo-tunnel-control/include/dingo_tunnel_control.h"
     bridge_source = _text(bridge_h, errors)
-    if bridge_source is not None:
+    if bridge_source is not None and f'#import "../../../{control_header}"' not in bridge_source:
+        errors.append("DingoTunnelControlBridge.h must import the shared tunnel control ABI")
+    control_source = _text(root / control_header, errors)
+    if control_source is not None:
         for symbol in REQUIRED_TUNNEL_BRIDGE_FUNCTIONS:
-            if not _declares_or_defines(bridge_source, symbol):
-                errors.append(f"DingoTunnelControlBridge.h missing required bridge declaration: {symbol}")
+            if not _declares_or_defines(control_source, symbol):
+                errors.append(f"{control_header} missing required bridge declaration: {symbol}")
 
     tunnel_xcconfig_source = _text(tunnel_xcconfig, errors)
     if tunnel_xcconfig_source is not None:

@@ -2,8 +2,16 @@
 set -euo pipefail
 
 # Compile and run iOS PacketTunnelProvider unit tests on host macOS against
-# shared Apple tunnel code, plus strict -Werror Objective-C compile checks
-# across both iphoneos and iphonesimulator SDKs.
+# shared Apple tunnel code and the PRODUCTION Rust provider policy
+# (dingo_provider_policy_* from crates/dingo-tunnel-control, linked from a
+# `cargo build --locked` static library), plus strict -Werror Objective-C
+# compile checks across both iphoneos and iphonesimulator SDKs.
+#
+# The test mocks dingo_tunnel_control_* and meow_* itself, so it links the
+# policy-only staticlib crates/dingo-provider-policy-test-lib. That crate
+# compiles the production provider_policy.rs / provider_policy_ffi.rs sources
+# verbatim but exports no dingo_tunnel_control_* symbols (which would collide
+# with the mocks).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -96,17 +104,50 @@ PROVIDER_SRCS=(
     "$REPO_ROOT/platform/ios/TunnelExtension/DingoPacketTunnelProvider.m"
 )
 
-echo "[test-ios-provider] 1/2 Build and run DingoIOSProviderTests (macOS host)..."
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "error: cargo not found; required to build the Rust provider policy static library" >&2
+    exit 1
+fi
+
+echo "[test-ios-provider] 1/3 Build production Rust provider policy (cargo build --locked)..."
+CARGO_JSON="$WORK_DIR/cargo-build.json"
+MACOSX_DEPLOYMENT_TARGET=14.0 \
+    cargo build --locked -q \
+    --manifest-path "$REPO_ROOT/crates/Cargo.toml" \
+    -p dingo-provider-policy-test-lib --lib \
+    --message-format=json-render-diagnostics >"$CARGO_JSON"
+# Resolve the archive from Cargo so local and CI target caches can both be reused.
+POLICY_LIB="$(python3 - "$CARGO_JSON" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    for line in stream:
+        for path in json.loads(line).get("filenames", []):
+            if path.endswith("/libdingo_provider_policy_test_lib.a"):
+                print(path)
+                sys.exit(0)
+PY
+)"
+if [[ -z "$POLICY_LIB" || ! -f "$POLICY_LIB" ]]; then
+    echo "error: libdingo_provider_policy_test_lib.a not produced by cargo build" >&2
+    exit 1
+fi
+
+echo "[test-ios-provider] 2/3 Build and run DingoIOSProviderTests (macOS host, real Rust policy)..."
 "$MACOS_CLANG" -arch "$HOST_ARCH" -isysroot "$MACOS_SDK_PATH" -mmacosx-version-min=14.0 \
     -fobjc-arc -fblocks -Wall -Wextra -Werror \
     "${INCLUDE_ARGS[@]}" \
     "${PROVIDER_SRCS[@]}" \
     "$TEST_SRC" \
+    "$POLICY_LIB" \
     -framework Foundation -framework NetworkExtension -framework Network \
+    -framework Security -framework CoreFoundation -framework SystemConfiguration -framework IOKit \
+    -lresolv -liconv \
     -o "$WORK_DIR/DingoIOSProviderTests"
 "$WORK_DIR/DingoIOSProviderTests"
 
-echo "[test-ios-provider] 2/2 Strict -Werror compile check for iphoneos & iphonesimulator..."
+echo "[test-ios-provider] 3/3 Strict -Werror compile check for iphoneos & iphonesimulator..."
 for ios_sdk in iphoneos iphonesimulator; do
     IOS_SDK_PATH="$(xcrun --sdk "$ios_sdk" --show-sdk-path 2>/dev/null || true)"
     if [[ -z "$IOS_SDK_PATH" ]]; then

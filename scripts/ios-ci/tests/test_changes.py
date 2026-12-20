@@ -84,6 +84,7 @@ class ChangesTests(unittest.TestCase):
         )
         self.assertEqual(self.changes.affected("scripts/test-macos.sh"), {"engine"})
         self.assertEqual(self.changes.affected("scripts/test-ios-provider.sh"), {"engine", "ios"})
+        self.assertEqual(self.changes.affected("crates/dingo-provider-policy-test-lib/src/lib.rs"), {"engine", "ios"})
         self.assertEqual(
             self.changes.affected("platform/ios/TunnelExtension/Tests/DingoIOSProviderTests.m"),
             {"ios"},

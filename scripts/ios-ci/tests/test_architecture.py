@@ -37,6 +37,7 @@ class ArchitectureGuardTests(unittest.TestCase):
             "Mobile.tsx",
             "scripts/build-ios.sh",
             "ext/dingo-native/Cargo.toml",
+            "crates/dingo-tunnel-control/include/dingo_tunnel_control.h",
             "platform/ios/project.yml",
         )
         for rel in files:
@@ -155,6 +156,14 @@ class ArchitectureGuardTests(unittest.TestCase):
             lock.write_text(json.dumps(data), encoding="utf-8")
             errors = "\n".join(self.mod.nsh_version_lock_violations(root))
             self.assertIn("nsh.lock pins dingo-native 9.9.9", errors)
+
+    def test_provider_requires_the_shared_policy_abi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._copy_repo(tmp)
+            header = root / "crates/dingo-tunnel-control/include/dingo_tunnel_control.h"
+            symbol = "dingo_provider_policy_plan_reload_config"
+            header.write_text(header.read_text(encoding="utf-8").replace(symbol, "obsolete"), encoding="utf-8")
+            self.assertIn(symbol, "\n".join(self.mod.packet_tunnel_violations(root)))
 
     def test_host_bridge_and_packet_tunnel_required_exports_and_config(self):
         with tempfile.TemporaryDirectory() as tmp:

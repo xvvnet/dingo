@@ -2,5 +2,6 @@
 resolver = "3"
 members = [
     "dingo-core",
+    "dingo-provider-policy-test-lib",
     "dingo-tunnel-control",
 ]

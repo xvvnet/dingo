@@ -14,12 +14,44 @@
 #import <unistd.h>
 
 static const NSTimeInterval kIOSSettingsUpdateTimeoutSec = 5.0;
-static const int kIOSHealthProbeTimeoutMs = 1500;
 static void *const kDingoIOSControlQueueKey = (void *)&kDingoIOSControlQueueKey;
 static void *const kDingoIOSDefaultPathKVOContext = (void *)&kDingoIOSDefaultPathKVOContext;
 static _Atomic uint64_t gDingoIOSNextRequestID = 1;
 static NSString *const kDingoIOSTimeoutSettingsUpdate = @"settingsUpdate";
 static NSString *const kDingoIOSTimeoutHealthProbe = @"healthProbe";
+
+static NSString *DingoIOSTimeoutKindString(uint32_t kind) {
+    switch ((DingoProviderTimeoutKind)kind) {
+        case DINGO_PROVIDER_TIMEOUT_HEALTH_PROBE:    return kDingoIOSTimeoutHealthProbe;
+        case DINGO_PROVIDER_TIMEOUT_SETTINGS_UPDATE: return kDingoIOSTimeoutSettingsUpdate;
+        default:                                     return DingoIOSTimeoutKindNone;
+    }
+}
+
+static NSString *DingoIOSTraceOutcomeString(uint32_t outcome) {
+    switch ((DingoProviderTraceOutcome)outcome) {
+        case DINGO_PROVIDER_TRACE_TIMEOUT: return @"timeout";
+        case DINGO_PROVIDER_TRACE_FAILED:  return @"failed";
+        default:                           return @"none";
+    }
+}
+
+static NSString *_Nullable DingoIOSErrorKindStringFromCode(uint32_t code) {
+    switch ((DingoTunnelErrorKind)code) {
+        case DINGO_TUNNEL_ERROR_INVALID_REQUEST: return DingoIOSErrorKindInvalidRequest;
+        case DINGO_TUNNEL_ERROR_UNCONFIGURED:    return DingoIOSErrorKindUnconfigured;
+        case DINGO_TUNNEL_ERROR_UNAUTHORIZED:    return DingoIOSErrorKindUnauthorized;
+        case DINGO_TUNNEL_ERROR_REVOKED:         return DingoIOSErrorKindRevoked;
+        case DINGO_TUNNEL_ERROR_EXPIRED:         return DingoIOSErrorKindExpired;
+        case DINGO_TUNNEL_ERROR_STALE_SESSION:   return DingoIOSErrorKindStaleSession;
+        case DINGO_TUNNEL_ERROR_CANCELLED:       return DingoIOSErrorKindCancelled;
+        case DINGO_TUNNEL_ERROR_NETWORK:         return DingoIOSErrorKindNetwork;
+        case DINGO_TUNNEL_ERROR_SERVER:          return DingoIOSErrorKindServer;
+        case DINGO_TUNNEL_ERROR_ENGINE:          return DingoIOSErrorKindEngine;
+        case DINGO_TUNNEL_ERROR_INTERNAL:        return DingoIOSErrorKindInternal;
+        default:                                 return nil;
+    }
+}
 
 typedef void (^DingoIOSProviderTraceObserver)(NSString *line, BOOL isError);
 static DingoIOSProviderTraceObserver gDingoIOSProviderTraceObserver = nil;
@@ -416,6 +448,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
 @implementation DingoPacketTunnelProvider {
     DingoTunnelEngine *_engine;
     DingoIOSControlHandle *_controlHandle;
+    DingoProviderPolicy *_policy;
 
     dispatch_queue_t _controlQueue;
     dispatch_queue_t _syncQueue;
@@ -423,21 +456,13 @@ static void DingoIOSControlTerminateCB(void *ctx,
 
     NSString *_lastError;
     NSString *_lastTracedState;
-    BOOL _osIPv6Enabled;
-    BOOL _tunnelEstablished;
-    BOOL _stopping;
-    uint64_t _lifecycleGeneration;
     // Shared persistent auth `sessionEpoch` observed from App Group coordination
-    // or Rust tunnel control (`0` = unknown). Strictly distinct from `_lifecycleGeneration`.
+    // or Rust tunnel control (`0` = unknown). Strictly distinct from lifecycle generation.
     uint64_t _activeSessionEpoch;
     // Epoch the running tunnel was started under (reported through `get_stats`,
     // which Rust matches against the epoch its worker owns). 0 = unknown.
     uint64_t _tunnelSessionEpoch;
-    BOOL _pathUnsatisfied;
     BOOL _observingDefaultPath;
-    uint64_t _pathGeneration;
-    int _lastPhysicalNetworkKind;
-    BOOL _physicalPathUnavailable;
     NWPath *_lastDefaultPath;
 }
 
@@ -462,7 +487,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
                                                     QOS_CLASS_UTILITY,
                                                     0);
         _syncQueue = dispatch_queue_create("net.xvv.dingo.ios.tunnel.sync", syncAttr);
-        _lastPhysicalNetworkKind = MEOW_NETWORK_KIND_NONE;
+        _policy = dingo_provider_policy_create();
         _lastTracedState = DingoStateDisconnected;
     }
     return self;
@@ -470,10 +495,17 @@ static void DingoIOSControlTerminateCB(void *ctx,
 
 #pragma mark - Shared Session Epoch & Redacted State Trace
 
-- (uint64_t)currentLifecycleGeneration {
-    @synchronized (self) {
-        return _lifecycleGeneration;
+- (DingoProviderStateSnapshot)policySnapshot {
+    DingoProviderStateSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    if (_policy) {
+        dingo_provider_policy_snapshot(_policy, &snap);
     }
+    return snap;
+}
+
+- (uint64_t)currentLifecycleGeneration {
+    return [self policySnapshot].lifecycle_generation;
 }
 
 /// Reads the App Group epoch file once (the Rust core owns its contents) and
@@ -519,9 +551,8 @@ static void DingoIOSControlTerminateCB(void *ctx,
         return;
     }
     NSString *prevState = nil;
-    uint64_t lifeGen = 0;
+    uint64_t lifeGen = [self currentLifecycleGeneration];
     @synchronized (self) {
-        lifeGen = _lifecycleGeneration;
         if ([_lastTracedState isEqualToString:newState]) {
             return;
         }
@@ -538,13 +569,12 @@ static void DingoIOSControlTerminateCB(void *ctx,
 - (NSMutableDictionary *)nonDestructiveStatusSnapshotWithCollect:(BOOL)collect {
     DingoTunnelEngine *engine = nil;
     NSString *lastErr = nil;
-    BOOL established = NO;
-    BOOL stopping = NO;
+    DingoProviderStateSnapshot policySnap = [self policySnapshot];
+    BOOL established = policySnap.tunnel_established;
+    BOOL stopping = policySnap.stopping;
     @synchronized (self) {
         engine = _engine;
         lastErr = _lastError;
-        established = _tunnelEstablished;
-        stopping = _stopping;
     }
     uint8_t st = 0;
     uint64_t up = 0, down = 0, connAt = 0, rev = 0, activeTcp = 0;
@@ -584,6 +614,10 @@ static void DingoIOSControlTerminateCB(void *ctx,
     DingoIOSControlHandle *handle = _controlHandle;
     _controlHandle = nil;
     [handle stop];
+    if (_policy) {
+        dingo_provider_policy_destroy(_policy);
+        _policy = NULL;
+    }
 }
 
 #pragma mark - Overridable Configuration Hooks (for tests)
@@ -694,11 +728,8 @@ static void DingoIOSControlTerminateCB(void *ctx,
 #pragma mark - Reassertion Helper
 
 - (void)updateReassertingIfEstablished:(BOOL)reasserting {
-    BOOL shouldUpdate = NO;
-    @synchronized (self) {
-        shouldUpdate = (_tunnelEstablished && !_stopping);
-    }
-    if (!shouldUpdate) {
+    DingoProviderStateSnapshot snap = [self policySnapshot];
+    if (!snap.tunnel_established || snap.stopping) {
         return;
     }
     if (self.reasserting != reasserting) {
@@ -754,13 +785,17 @@ static void DingoIOSControlTerminateCB(void *ctx,
 #pragma mark - Default Path KVO & Physical Network Transition Handling
 
 - (void)startDefaultPathObserver {
+    BOOL initialUnsatisfied = NO;
     @synchronized (self) {
         if (_observingDefaultPath) {
             return;
         }
         _observingDefaultPath = YES;
         _lastDefaultPath = self.defaultPath;
-        _pathUnsatisfied = (_lastDefaultPath != nil && _lastDefaultPath.status == NWPathStatusUnsatisfied);
+        initialUnsatisfied = (_lastDefaultPath != nil && _lastDefaultPath.status == NWPathStatusUnsatisfied);
+    }
+    if (_policy) {
+        dingo_provider_policy_set_path_observer(_policy, true, initialUnsatisfied);
     }
     [self addObserver:self
            forKeyPath:@"defaultPath"
@@ -773,11 +808,10 @@ static void DingoIOSControlTerminateCB(void *ctx,
     @synchronized (self) {
         wasObserving = _observingDefaultPath;
         _observingDefaultPath = NO;
-        _pathGeneration++;
-        _lastPhysicalNetworkKind = MEOW_NETWORK_KIND_NONE;
-        _physicalPathUnavailable = NO;
         _lastDefaultPath = nil;
-        _pathUnsatisfied = NO;
+    }
+    if (_policy) {
+        dingo_provider_policy_set_path_observer(_policy, false, false);
     }
     if (wasObserving) {
         @try {
@@ -802,133 +836,174 @@ static void DingoIOSControlTerminateCB(void *ctx,
     [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
 }
 
-- (void)handleDefaultPathChange:(nullable NWPath *)newPath {
-    if (!newPath) return;
-    BOOL satisfied = newPath.status == NWPathStatusSatisfied;
-    uint64_t generation;
+- (void)notifyControlWake {
+    DingoIOSControlHandle *handle = nil;
     @synchronized (self) {
-        if (!_tunnelEstablished || _stopping || !_engine) return;
-        if (satisfied ? [_lastDefaultPath isEqualToPath:newPath] : _pathUnsatisfied) return;
-        _lastDefaultPath = newPath;
-        _pathUnsatisfied = !satisfied;
-        generation = ++_pathGeneration;
+        handle = _controlHandle;
     }
-
-    __weak __typeof__(self) weak = self;
-    dispatch_async(_controlQueue, ^{
-        __strong __typeof__(weak) self = weak;
-        if (!self) return;
-
-        DingoTunnelEngine *engine;
-        int kind;
-        @synchronized (self) {
-            if (!self->_tunnelEstablished || self->_stopping || generation != self->_pathGeneration) return;
-            engine = self->_engine;
-            kind = self->_physicalPathUnavailable ? MEOW_NETWORK_KIND_NONE : self->_lastPhysicalNetworkKind;
-        }
-        if (!engine.isStarted) return;
-        if (!satisfied) {
-            os_log_info(DingoIOSProviderLog(), "Underlying network path unavailable");
-            [self updateReassertingIfEstablished:YES];
-            [engine updateNetworkKind:MEOW_NETWORK_KIND_NONE];
-            malloc_zone_pressure_relief(NULL, 0);
-            return;
-        }
-
-        // KVO can report changed path properties on the same working
-        // interface. Only the physical monitor can establish a handoff.
-        if (kind != MEOW_NETWORK_KIND_NONE) {
-            [engine updateNetworkKind:kind];
-        }
-        if (![self verifyOrRecoverEngineOnControlQueue:engine generation:generation]) return;
-        [self updateReassertingIfEstablished:NO];
-        [engine evaluateExpiryIfNeeded];
-        DingoIOSControlHandle *handle = self->_controlHandle;
-        if (handle.rawHandle) {
-            dingo_tunnel_control_notify_wake(handle.rawHandle);
-        }
-    });
-}
-
-- (void)handlePhysicalNetworkKindTransitionSatisfied:(BOOL)satisfied kind:(int)kind {
-    // Both observers publish on the control queue. Keep the last known
-    // interface through an outage to distinguish a return from a handoff.
-    DingoTunnelEngine *engine;
-    BOOL handoff;
-    int effectiveKind;
-    @synchronized (self) {
-        if (!_tunnelEstablished || _stopping) return;
-        engine = _engine;
-        _physicalPathUnavailable = !satisfied || kind == MEOW_NETWORK_KIND_NONE;
-        handoff = !_physicalPathUnavailable && _lastPhysicalNetworkKind != MEOW_NETWORK_KIND_NONE &&
-                  _lastPhysicalNetworkKind != kind;
-        if (!_physicalPathUnavailable) _lastPhysicalNetworkKind = kind;
-        effectiveKind = _physicalPathUnavailable || _pathUnsatisfied ? MEOW_NETWORK_KIND_NONE : kind;
-    }
-    [engine updateNetworkKind:effectiveKind];
-    if (!handoff) return;
-    int aborted = [engine closeAllTCPFlows];
-    os_log(DingoIOSProviderLog(), "Physical interface handoff, abortedTcp=%d", aborted);
-    DingoIOSControlHandle *handle = _controlHandle;
     if (handle.rawHandle) {
         dingo_tunnel_control_notify_wake(handle.rawHandle);
     }
 }
 
-- (BOOL)verifyOrRecoverEngineOnControlQueue:(DingoTunnelEngine *)engine generation:(uint64_t)generation {
-    // The synthetic DNS request shares the data queues. Confirm a timeout
-    // once before tearing down active connections under load.
-    for (int attempt = 0; attempt < 2; attempt++) {
-        int rc = [engine runHealthProbeWithTimeoutMs:kIOSHealthProbeTimeoutMs];
-        @synchronized (self) {
-            if (_stopping || !_tunnelEstablished || engine != _engine ||
-                _pathUnsatisfied || generation != _pathGeneration) return NO;
-        }
-        if (rc == 0) return YES;
-        if (rc == -2 && attempt == 0) {
-            DingoIOSProviderEmitTrace(NO,
-                                      @"provider.lifecycle.path",
-                                      0, 0, [self currentSharedSessionEpoch], [self currentLifecycleGeneration],
-                                      nil, nil, kDingoIOSTimeoutHealthProbe, DingoIOSErrorKindNetwork,
-                                      @"timeout", engine.revision, rc);
-            os_log(DingoIOSProviderLog(), "In-TUN probe timed out, confirming");
-            continue;
-        }
-        DingoIOSProviderEmitTrace(YES,
-                                  @"provider.lifecycle.path",
-                                  0, 0, [self currentSharedSessionEpoch], [self currentLifecycleGeneration],
-                                  nil, DingoStateConnecting, (rc == -2) ? kDingoIOSTimeoutHealthProbe : DingoIOSTimeoutKindNone, (rc == -2) ? DingoIOSErrorKindNetwork : DingoIOSErrorKindEngine,
-                                  (rc == -2) ? @"timeout" : @"failed", engine.revision, rc);
-        os_log_error(DingoIOSProviderLog(), "In-TUN probe failed (rc=%d), restarting engine", rc);
-        break;
+- (void)executeRecoveryActionOnControlQueue:(DingoProviderRecoveryAction)action
+                                     engine:(DingoTunnelEngine *)engine {
+    if (action.update_network_kind) {
+        [engine updateNetworkKind:action.network_kind];
     }
-    [self updateReassertingIfEstablished:YES];
-    NSError *restartErr = nil;
-    if ([engine restartCurrentConfigWithError:&restartErr]) {
-        @synchronized (self) {
-            return !_stopping && !_pathUnsatisfied && generation == _pathGeneration;
-        }
+    if (action.evaluate_expiry) {
+        [engine evaluateExpiryIfNeeded];
+    }
+    if (action.notify_wake) {
+        [self notifyControlWake];
     }
 
-    NSString *msg = @"Tunnel recovery failed after network change.";
-    @synchronized (self) {
-        if (self->_engine == engine) {
-            self->_engine = nil;
-            self->_osIPv6Enabled = NO;
+    long lastProbeRC = 0;
+    NSError *lastRestartErr = nil;
+
+    while (true) {
+        if (action.emit_trace) {
+            DingoIOSProviderEmitTrace(action.trace_is_error,
+                                      @"provider.lifecycle.path",
+                                      0, 0, [self currentSharedSessionEpoch], action.lifecycle_generation,
+                                      nil, action.trace_to_connecting ? DingoStateConnecting : nil,
+                                      DingoIOSTimeoutKindString(action.trace_timeout_kind),
+                                      DingoIOSErrorKindStringFromCode(action.trace_error_kind),
+                                      DingoIOSTraceOutcomeString(action.trace_outcome),
+                                      engine.revision, lastProbeRC);
         }
-        self->_tunnelEstablished = NO;
-        self->_stopping = YES;
-        self->_lastError = msg;
+        if (action.set_reasserting) {
+            [self updateReassertingIfEstablished:YES];
+        }
+
+        switch ((DingoProviderRecoveryActionKind)action.kind) {
+            case DINGO_PROVIDER_RECOVERY_IGNORE:
+                return;
+
+            case DINGO_PROVIDER_RECOVERY_PATH_UNAVAILABLE:
+                os_log_info(DingoIOSProviderLog(), "Underlying network path unavailable");
+                if (action.release_memory) {
+                    malloc_zone_pressure_relief(NULL, 0);
+                }
+                return;
+
+            case DINGO_PROVIDER_RECOVERY_RUN_PROBE: {
+                int rc = [engine runHealthProbeWithTimeoutMs:action.probe_timeout_ms];
+                lastProbeRC = rc;
+                DingoTunnelEngine *currentEngine = nil;
+                @synchronized (self) {
+                    currentEngine = _engine;
+                }
+                if (currentEngine != engine) {
+                    return;
+                }
+                action = dingo_provider_policy_on_health_probe_result(
+                    _policy, action.lifecycle_generation, action.path_generation, rc);
+                if (action.kind == DINGO_PROVIDER_RECOVERY_RUN_PROBE) {
+                    os_log(DingoIOSProviderLog(), "In-TUN probe timed out, confirming");
+                } else if (action.kind == DINGO_PROVIDER_RECOVERY_RESTART_ENGINE) {
+                    os_log_error(DingoIOSProviderLog(), "In-TUN probe failed (rc=%d), restarting engine", rc);
+                }
+                continue;
+            }
+
+            case DINGO_PROVIDER_RECOVERY_RESTART_ENGINE: {
+                NSError *restartErr = nil;
+                BOOL restarted = [engine restartCurrentConfigWithError:&restartErr];
+                lastRestartErr = restartErr;
+                lastProbeRC = 0;
+                action = dingo_provider_policy_on_recovery_restart_result(
+                    _policy, action.lifecycle_generation, action.path_generation, restarted);
+                continue;
+            }
+
+            case DINGO_PROVIDER_RECOVERY_HEALTHY:
+                if (action.clear_reasserting) {
+                    [self updateReassertingIfEstablished:NO];
+                }
+                if (action.evaluate_expiry) {
+                    [engine evaluateExpiryIfNeeded];
+                }
+                if (action.notify_wake) {
+                    [self notifyControlWake];
+                }
+                return;
+
+            case DINGO_PROVIDER_RECOVERY_CANCEL_TUNNEL: {
+                NSString *msg = @"Tunnel recovery failed after network change.";
+                @synchronized (self) {
+                    if (self->_engine == engine) {
+                        self->_engine = nil;
+                    }
+                    self->_lastError = msg;
+                }
+                [self stopDefaultPathObserver];
+                [self stopMemoryPressureMonitor];
+                if (action.clear_reasserting && self.reasserting) {
+                    self.reasserting = NO;
+                }
+                [self stopAndDestroyControlOnControlQueue];
+                NSInteger code = action.cancel_error_code > 0 ? action.cancel_error_code : 3020;
+                NSError *cancelErr = lastRestartErr ?: DingoIOSTunnelError(code, msg);
+                [self cancelTunnelWithError:cancelErr];
+                return;
+            }
+        }
     }
-    [self stopDefaultPathObserver];
-    [self stopMemoryPressureMonitor];
-    if (self.reasserting) {
-        self.reasserting = NO;
+}
+
+- (void)handleDefaultPathChange:(nullable NWPath *)newPath {
+    if (!newPath || !_policy) return;
+    BOOL satisfied = newPath.status == NWPathStatusSatisfied;
+    uint64_t lifecycleGen = 0;
+    uint64_t pathGen = 0;
+    @synchronized (self) {
+        if (!_engine) return;
+        BOOL sameAsLast = satisfied && [_lastDefaultPath isEqualToPath:newPath];
+        if (!dingo_provider_policy_observe_default_path(
+                _policy, satisfied, sameAsLast, &lifecycleGen, &pathGen)) {
+            return;
+        }
+        _lastDefaultPath = newPath;
     }
-    [self stopAndDestroyControlOnControlQueue];
-    NSError *cancelErr = restartErr ?: DingoIOSTunnelError(3020, msg);
-    [self cancelTunnelWithError:cancelErr];
-    return NO;
+
+    __weak __typeof__(self) weak = self;
+    dispatch_async(_controlQueue, ^{
+        __strong __typeof__(weak) self = weak;
+        if (!self || !self->_policy) return;
+
+        DingoTunnelEngine *engine = nil;
+        @synchronized (self) {
+            engine = self->_engine;
+        }
+        if (!engine) return;
+        DingoProviderRecoveryAction action = dingo_provider_policy_begin_path_change(
+            self->_policy, lifecycleGen, pathGen, satisfied, engine.isStarted);
+        [self executeRecoveryActionOnControlQueue:action engine:engine];
+    });
+}
+
+- (void)handlePhysicalNetworkKindTransitionSatisfied:(BOOL)satisfied kind:(int)kind {
+    if (!_policy) return;
+    DingoTunnelEngine *engine = nil;
+    @synchronized (self) {
+        engine = _engine;
+    }
+    if (!engine) return;
+
+    DingoProviderPhysicalPathDecision dec =
+        dingo_provider_policy_on_physical_network(_policy, satisfied, kind);
+    if (!dec.update_network_kind) {
+        return;
+    }
+    [engine updateNetworkKind:dec.effective_network_kind];
+    if (dec.close_all_tcp_flows) {
+        int aborted = [engine closeAllTCPFlows];
+        os_log(DingoIOSProviderLog(), "Physical interface handoff, abortedTcp=%d", aborted);
+    }
+    if (dec.notify_wake) {
+        [self notifyControlWake];
+    }
 }
 
 #pragma mark - Shared Reload Implementation (IPC & Rust Control)
@@ -943,60 +1018,80 @@ static void DingoIOSControlTerminateCB(void *ctx,
     }
 
     DingoTunnelEngine *engine = nil;
-    BOOL oldOSIPv6 = NO;
-    BOOL active = NO;
     @synchronized (self) {
-        active = !_stopping;
         engine = _engine;
-        oldOSIPv6 = _osIPv6Enabled;
     }
-    if (!active || !engine || !engine.isStarted) {
+
+    BOOL newIPv6 = [DingoTunnelSettings configYAMLRequestsIPv6:yaml];
+    DingoProviderReloadConfigInput input;
+    memset(&input, 0, sizeof(input));
+    input.has_yaml = (yaml.length > 0);
+    input.engine_started = (engine != nil && engine.isStarted);
+    input.check_runtime_ready = true;
+    input.revision = revision;
+    input.expires_at_secs = expiresAt;
+    input.now_secs = (int64_t)time(NULL);
+    input.requested_ipv6 = newIPv6;
+    input.requested_diagnostics = false;
+
+    DingoProviderReloadConfigDecision plan =
+        dingo_provider_policy_plan_reload_config(_policy, &input);
+    if (!plan.allowed) {
         if (errorOut) {
-            *errorOut = DingoIOSTunnelError(3005, @"Tunnel engine is not running");
+            switch ((DingoConfigDecisionReason)plan.reason) {
+                case DINGO_CONFIG_DECISION_EXPIRED:
+                    *errorOut = DingoIOSTunnelError(
+                        plan.error_code > 0 ? plan.error_code : 3010,
+                        @"VPN configuration has expired. Please sync to renew.");
+                    break;
+                case DINGO_CONFIG_DECISION_MISSING_YAML:
+                    *errorOut = DingoIOSTunnelError(3001, @"Reload requires a non-empty YAML configuration");
+                    break;
+                case DINGO_CONFIG_DECISION_INVALID_REVISION:
+                    *errorOut = DingoIOSTunnelError(3001, @"Reload requires a positive integer revision");
+                    break;
+                default:
+                    *errorOut = DingoIOSTunnelError(
+                        plan.error_code > 0 ? plan.error_code : 3005,
+                        @"Tunnel engine is not running");
+                    break;
+            }
         }
         return NO;
     }
 
-    BOOL newIPv6 = [DingoTunnelSettings configYAMLRequestsIPv6:yaml];
-    // When turning IPv6 ON, keep tun2socks AAAA disabled until OS IPv6 routes succeed.
-    // When turning IPv6 OFF, disable tun2socks AAAA first before removing OS IPv6 routes.
-    BOOL engineTargetIPv6 = (newIPv6 && !oldOSIPv6) ? NO : newIPv6;
     BOOL restarted = NO;
     NSError *reloadErr = nil;
-
-    [self updateReassertingIfEstablished:YES];
+    if (plan.set_reasserting) {
+        [self updateReassertingIfEstablished:YES];
+    }
 
     BOOL ok = [engine reloadWithYAML:yaml
                             revision:revision
-                         ipv6Enabled:engineTargetIPv6
-                  diagnosticsEnabled:NO
+                         ipv6Enabled:plan.engine_initial_ipv6
+                  diagnosticsEnabled:plan.diagnostics_enabled
                            expiresAt:expiresAt
                         restartedOut:&restarted
                                error:&reloadErr];
+    DingoProviderReloadEngineOutcome engineOutcome =
+        dingo_provider_policy_finish_reload_engine(
+            _policy, ok, engine.isStarted, plan.update_os_settings);
     if (!ok) {
-        BOOL stillRunning = engine.isStarted;
-        if (!stillRunning) {
+        if (engineOutcome.cancel_tunnel) {
             NSString *errMsg = reloadErr.localizedDescription ?: @"Reload failed";
             @synchronized (self) {
                 self->_engine = nil;
-                self->_osIPv6Enabled = NO;
-                self->_tunnelEstablished = NO;
-                self->_stopping = YES;
                 self->_lastError = errMsg;
             }
             [self stopDefaultPathObserver];
             [self stopMemoryPressureMonitor];
-            if (self.reasserting) {
+            if (engineOutcome.clear_reasserting && self.reasserting) {
                 self.reasserting = NO;
             }
             [self stopAndDestroyControlOnControlQueue];
             [self cancelTunnelWithError:reloadErr];
-        } else {
-            BOOL unsatisfied = NO;
-            @synchronized (self) { unsatisfied = self->_pathUnsatisfied; }
-            if (!unsatisfied) {
-                [self updateReassertingIfEstablished:NO];
-            }
+        } else if (engineOutcome.clear_reasserting) {
+            [self updateReassertingIfEstablished:NO];
         }
         if (errorOut) {
             *errorOut = reloadErr;
@@ -1004,13 +1099,13 @@ static void DingoIOSControlTerminateCB(void *ctx,
         return NO;
     }
 
-    if (newIPv6 != oldOSIPv6) {
+    if (engineOutcome.continue_to_os_settings) {
         os_log_info(DingoIOSProviderLog(),
-                    "IPv6 mode changed on reload (%d -> %d); updating tunnel network settings",
-                    oldOSIPv6 ? 1 : 0, newIPv6 ? 1 : 0);
+                    "IPv6 mode changed on reload (-> %d); updating tunnel network settings",
+                    plan.target_os_ipv6 ? 1 : 0);
         NEPacketTunnelNetworkSettings *updatedSettings =
             [DingoTunnelSettings settingsWithRemoteAddress:self.protocolConfiguration.serverAddress
-                                               ipv6Enabled:newIPv6];
+                                               ipv6Enabled:plan.target_os_ipv6];
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         NSMutableDictionary *resultBox = [NSMutableDictionary dictionary];
         [self setTunnelNetworkSettings:updatedSettings completionHandler:^(NSError *e) {
@@ -1027,31 +1122,30 @@ static void DingoIOSControlTerminateCB(void *ctx,
         @synchronized (resultBox) {
             netErr = resultBox[@"error"];
         }
-        if (waitRC != 0 || netErr) {
+
+        DingoProviderReloadSettingsOutcome settingsOutcome =
+            dingo_provider_policy_finish_reload_settings(
+                _policy, (waitRC == 0 && netErr == nil), (waitRC != 0), plan.target_os_ipv6);
+        if (settingsOutcome.emit_error_trace) {
             DingoIOSProviderEmitTrace(YES,
                                       @"provider.reload.settings",
                                       0, 0, [self currentSharedSessionEpoch], [self currentLifecycleGeneration],
-                                      nil, nil, (waitRC != 0) ? kDingoIOSTimeoutSettingsUpdate : DingoIOSTimeoutKindNone, (waitRC != 0) ? DingoIOSErrorKindNetwork : DingoIOSErrorKindEngine,
-                                      (waitRC != 0) ? @"timeout" : @"failed", revision, (long)netErr.code);
+                                      nil, nil,
+                                      DingoIOSTimeoutKindString(settingsOutcome.trace_timeout_kind),
+                                      DingoIOSErrorKindStringFromCode(settingsOutcome.trace_error_kind),
+                                      DingoIOSTraceOutcomeString(settingsOutcome.trace_outcome),
+                                      revision, (long)netErr.code);
             os_log_error(DingoIOSProviderLog(),
                          "Failed updating IPv6 tunnel settings after reload (timeout=%d, code=%ld)",
                          waitRC != 0 ? 1 : 0, (long)netErr.code);
-            if (newIPv6) {
-                [engine applyIPv6Enabled:NO];
-            }
-        } else {
-            @synchronized (self) {
-                self->_osIPv6Enabled = newIPv6;
-            }
-            if (newIPv6) {
-                [engine applyIPv6Enabled:YES];
-            }
         }
-    }
-
-    BOOL unsatisfied = NO;
-    @synchronized (self) { unsatisfied = self->_pathUnsatisfied; }
-    if (!unsatisfied) {
+        if (settingsOutcome.apply_engine_ipv6) {
+            [engine applyIPv6Enabled:settingsOutcome.engine_ipv6_value];
+        }
+        if (settingsOutcome.clear_reasserting) {
+            [self updateReassertingIfEstablished:NO];
+        }
+    } else if (engineOutcome.clear_reasserting) {
         [self updateReassertingIfEstablished:NO];
     }
 
@@ -1068,13 +1162,12 @@ static void DingoIOSControlTerminateCB(void *ctx,
     // Called by Rust worker threads (possibly from inside `dingo_tunnel_control_status`):
     // one short lock, no file or queue access.
     DingoTunnelEngine *engine = nil;
-    BOOL stopping = NO;
-    BOOL established = NO;
+    DingoProviderStateSnapshot policySnap = [self policySnapshot];
+    BOOL stopping = policySnap.stopping;
+    BOOL established = policySnap.tunnel_established;
     uint64_t sessionEpoch = 0;
     @synchronized (self) {
         engine = _engine;
-        stopping = _stopping;
-        established = _tunnelEstablished;
         sessionEpoch = _tunnelSessionEpoch;
     }
     if (!engine) {
@@ -1175,15 +1268,12 @@ static void DingoIOSControlTerminateCB(void *ctx,
         if (!self) return;
 
         DingoTunnelEngine *engine = nil;
-        BOOL alreadyStopping = NO;
+        DingoProviderLifecycleResult term = dingo_provider_policy_lifecycle(
+            self->_policy, DINGO_PROVIDER_LIFECYCLE_MARK_TERMINATING, 0, false);
         @synchronized (self) {
-            alreadyStopping = self->_stopping;
-            self->_stopping = YES;
-            self->_tunnelEstablished = NO;
             self->_lastError = message;
             engine = self->_engine;
             self->_engine = nil;
-            self->_osIPv6Enabled = NO;
         }
         [self stopDefaultPathObserver];
         [self stopMemoryPressureMonitor];
@@ -1199,7 +1289,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
         // even if the OS skips or delays stopTunnelWithReason:.
         [self stopAndDestroyControlOnControlQueue];
 
-        if (!alreadyStopping) {
+        if (term.should_cancel_tunnel) {
             NSError *err = DingoIOSTunnelError(DingoIOSErrorCodeForTerminationReason(reasonCode), message);
             [self cancelTunnelWithError:err];
         }
@@ -1261,11 +1351,9 @@ static void DingoIOSControlTerminateCB(void *ctx,
         return;
     }
 
-    uint64_t startGeneration;
-    @synchronized (self) {
-        startGeneration = ++_lifecycleGeneration;
-        _stopping = NO;
-    }
+    BOOL inlineDiagnostics = DingoIOSExtractOptionalJSONBool(options[DingoTunnelOptionDiagnosticsKey], NO);
+    uint64_t startGeneration = dingo_provider_policy_lifecycle(
+        _policy, DINGO_PROVIDER_LIFECYCLE_BEGIN_START, 0, false).lifecycle_generation;
 
     DingoIOSProviderEmitTrace(NO,
                               startSource,
@@ -1287,10 +1375,8 @@ static void DingoIOSControlTerminateCB(void *ctx,
             return;
         }
 
-        BOOL cancelledBeforeQueue = NO;
-        @synchronized (self) {
-            cancelledBeforeQueue = self->_lifecycleGeneration != startGeneration || self->_stopping;
-        }
+        DingoProviderStateSnapshot queueSnap = [self policySnapshot];
+        BOOL cancelledBeforeQueue = queueSnap.lifecycle_generation != startGeneration || queueSnap.stopping;
         if (cancelledBeforeQueue) {
             NSError *cancelErr = DingoIOSTunnelError(3009, @"Tunnel startup was cancelled.");
             completionHandler(cancelErr);
@@ -1313,12 +1399,12 @@ static void DingoIOSControlTerminateCB(void *ctx,
         [self stopDefaultPathObserver];
         [self stopMemoryPressureMonitor];
         [self stopAndDestroyControlOnControlQueue];
+        dingo_provider_policy_lifecycle(
+            self->_policy, DINGO_PROVIDER_LIFECYCLE_CLEAR_STALE_RUNTIME, 0, false);
         DingoTunnelEngine *staleEngine = nil;
         @synchronized (self) {
             staleEngine = self->_engine;
             self->_engine = nil;
-            self->_osIPv6Enabled = NO;
-            self->_tunnelEstablished = NO;
         }
         if (staleEngine) {
             [staleEngine stop];
@@ -1327,8 +1413,9 @@ static void DingoIOSControlTerminateCB(void *ctx,
         DingoIOSControlHandle *ctrlHandle = [self createControlHandle];
 
         NSString *yaml = inlineYAML;
-        int64_t revision = inlineRevision > 0 ? inlineRevision : 1;
+        int64_t revision = inlineRevision;
         int64_t expiresAt = inlineExpiresAt;
+        BOOL requestedDiagnostics = inlineDiagnostics;
 
         // Both launch paths need the control worker to observe logout and revocation.
         if (!ctrlHandle.rawHandle) {
@@ -1370,31 +1457,43 @@ static void DingoIOSControlTerminateCB(void *ctx,
             }
             revision = (startCfg->revision > 0 && startCfg->revision <= (uint64_t)INT64_MAX)
                 ? (int64_t)startCfg->revision
-                : 1;
+                : 0;
             expiresAt = (startCfg->expires_at_secs <= (uint64_t)INT64_MAX)
                 ? (int64_t)startCfg->expires_at_secs
                 : INT64_MAX;
+            requestedDiagnostics = startCfg->diagnostics ? YES : NO;
             dingo_tunnel_control_free_start_config(startCfg);
-
-            if (yaml.length == 0) {
-                [ctrlHandle stop];
-                NSError *err = DingoIOSTunnelError(3001, @"No Dingo configuration available. Please connect from the Dingo app.");
-                @synchronized (self) { self->_lastError = err.localizedDescription; }
-                completionHandler(err);
-                return;
-            }
         }
 
-        if (expiresAt > 0 && expiresAt <= (int64_t)time(NULL)) {
+        DingoProviderStartConfigInput startInput;
+        memset(&startInput, 0, sizeof(startInput));
+        startInput.has_yaml = (yaml.length > 0);
+        startInput.revision = revision;
+        startInput.expires_at_secs = expiresAt;
+        startInput.now_secs = (int64_t)time(NULL);
+        startInput.requested_ipv6 = yaml.length > 0 ? [DingoTunnelSettings configYAMLRequestsIPv6:yaml] : NO;
+        startInput.requested_diagnostics = requestedDiagnostics ? true : false;
+
+        DingoProviderStartConfigDecision startDecision =
+            dingo_provider_policy_plan_start_config(&startInput);
+        if (!startDecision.allowed) {
             [ctrlHandle stop];
-            NSError *err = DingoIOSTunnelError(3010, @"VPN configuration has expired. Please reconnect to renew.");
+            NSError *err = (startDecision.reason == DINGO_CONFIG_DECISION_EXPIRED)
+                ? DingoIOSTunnelError(startDecision.error_code > 0 ? startDecision.error_code : 3010,
+                                      @"VPN configuration has expired. Please reconnect to renew.")
+                : DingoIOSTunnelError(startDecision.error_code > 0 ? startDecision.error_code : 3001,
+                                      @"No Dingo configuration available. Please connect from the Dingo app.");
             @synchronized (self) { self->_lastError = err.localizedDescription; }
-            os_log_error(DingoIOSProviderLog(), "startTunnel failed: configuration already expired (expiresAt=%lld)", expiresAt);
+            if (startDecision.reason == DINGO_CONFIG_DECISION_EXPIRED) {
+                os_log_error(DingoIOSProviderLog(), "startTunnel failed: configuration already expired (expiresAt=%lld)", expiresAt);
+            }
             completionHandler(err);
             return;
         }
 
-        BOOL ipv6Enabled = [DingoTunnelSettings configYAMLRequestsIPv6:yaml];
+        revision = startDecision.effective_revision;
+        expiresAt = startDecision.effective_expires_at_secs;
+        BOOL ipv6Enabled = startDecision.os_ipv6_enabled ? YES : NO;
         NSString *remoteAddr = self.protocolConfiguration.serverAddress;
         NEPacketTunnelNetworkSettings *settings =
             [DingoTunnelSettings settingsWithRemoteAddress:remoteAddr ipv6Enabled:ipv6Enabled];
@@ -1412,11 +1511,9 @@ static void DingoIOSControlTerminateCB(void *ctx,
                     completionHandler(settingsErr);
                     return;
                 }
-                BOOL cancelledWhileStarting = NO;
-                @synchronized (strongSelf) {
-                    cancelledWhileStarting = strongSelf->_stopping ||
-                        strongSelf->_lifecycleGeneration != startGeneration;
-                }
+                DingoProviderStateSnapshot startSnap = [strongSelf policySnapshot];
+                BOOL cancelledWhileStarting = startSnap.stopping ||
+                    startSnap.lifecycle_generation != startGeneration;
                 if (cancelledWhileStarting) {
                     [ctrlHandle stop];
                     NSError *cancelErr = DingoIOSTunnelError(3009, @"Tunnel startup was cancelled.");
@@ -1465,14 +1562,11 @@ static void DingoIOSControlTerminateCB(void *ctx,
                         return;
                     }
                     NSString *msg = @"VPN configuration expired. Please reconnect to renew.";
-                    BOOL alreadyStopping = NO;
+                    DingoProviderLifecycleResult term = dingo_provider_policy_lifecycle(
+                        provider->_policy, DINGO_PROVIDER_LIFECYCLE_MARK_TERMINATING, 0, false);
                     @synchronized (provider) {
-                        alreadyStopping = provider->_stopping;
-                        provider->_stopping = YES;
-                        provider->_tunnelEstablished = NO;
                         if (provider->_engine == strongEngine) {
                             provider->_engine = nil;
-                            provider->_osIPv6Enabled = NO;
                         }
                         provider->_lastError = msg;
                     }
@@ -1485,7 +1579,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
                     os_log_info(DingoIOSProviderLog(),
                                 "Configuration expired (revision=%lld, expiresAt=%lld); cancelling tunnel",
                                 expiredRev, expiredAt);
-                    if (!alreadyStopping) {
+                    if (term.should_cancel_tunnel) {
                         NSError *expiryErr = DingoIOSTunnelError(3010, msg);
                         [provider cancelTunnelWithError:expiryErr];
                     }
@@ -1501,15 +1595,15 @@ static void DingoIOSControlTerminateCB(void *ctx,
                 NSError *startErr = nil;
                 if (![engine startWithYAML:yaml
                                   revision:revision
-                               ipv6Enabled:ipv6Enabled
-                        diagnosticsEnabled:NO
+                               ipv6Enabled:startDecision.engine_ipv6_enabled
+                        diagnosticsEnabled:startDecision.diagnostics_enabled
                                  expiresAt:expiresAt
                                      error:&startErr]) {
                     [ctrlHandle stop];
+                    dingo_provider_policy_lifecycle(
+                        strongSelf->_policy, DINGO_PROVIDER_LIFECYCLE_CLEAR_STALE_RUNTIME, 0, false);
                     NSString *msg = startErr.localizedDescription ?: @"Engine start failed";
                     @synchronized (strongSelf) {
-                        strongSelf->_osIPv6Enabled = NO;
-                        strongSelf->_tunnelEstablished = NO;
                         strongSelf->_lastError = msg;
                     }
                     os_log_error(DingoIOSProviderLog(),
@@ -1521,15 +1615,28 @@ static void DingoIOSControlTerminateCB(void *ctx,
                     return;
                 }
 
+                DingoProviderLifecycleResult est = dingo_provider_policy_lifecycle(
+                    strongSelf->_policy,
+                    DINGO_PROVIDER_LIFECYCLE_MARK_ESTABLISHED,
+                    startGeneration,
+                    startDecision.os_ipv6_enabled);
+                if (!est.accepted) {
+                    [ctrlHandle stop];
+                    [engine stop];
+                    NSError *cancelErr = DingoIOSTunnelError(3009, @"Tunnel startup was cancelled.");
+                    [strongSelf setTunnelNetworkSettings:nil completionHandler:^(NSError *clearErr) {
+                        (void)clearErr;
+                        completionHandler(cancelErr);
+                    }];
+                    return;
+                }
+
                 // Rust records the epoch inside `dingo_tunnel_control_start`; the same
                 // value is what this tunnel reports as the session it runs under.
                 uint64_t epochBeforeControl = DingoIOSReadSessionEpoch([strongSelf appGroupDirectory]);
                 @synchronized (strongSelf) {
                     strongSelf->_engine = engine;
                     strongSelf->_controlHandle = ctrlHandle;
-                    strongSelf->_osIPv6Enabled = ipv6Enabled;
-                    strongSelf->_tunnelEstablished = YES;
-                    strongSelf->_stopping = NO;
                     strongSelf->_lastError = nil;
                     strongSelf->_tunnelSessionEpoch = epochBeforeControl > 0 ? epochBeforeControl : inlineSessionEpoch;
                 }
@@ -1589,22 +1696,17 @@ static void DingoIOSControlTerminateCB(void *ctx,
 - (void)abortStartupWithError:(NSError *)error
                    generation:(uint64_t)generation
                    completion:(void (^)(NSError *_Nullable))completion {
-    DingoTunnelEngine *engine = nil;
-    BOOL superseded = NO;
-    @synchronized (self) {
-        superseded = _lifecycleGeneration != generation;
-        if (!superseded) {
-            engine = _engine;
-            _engine = nil;
-            _osIPv6Enabled = NO;
-            _tunnelEstablished = NO;
-            _stopping = YES;
-            _lastError = error.localizedDescription;
-        }
-    }
-    if (superseded) {
+    DingoProviderLifecycleResult term = dingo_provider_policy_lifecycle(
+        _policy, DINGO_PROVIDER_LIFECYCLE_MARK_TERMINATING, generation, false);
+    if (!term.should_teardown) {
         completion(error);
         return;
+    }
+    DingoTunnelEngine *engine = nil;
+    @synchronized (self) {
+        engine = _engine;
+        _engine = nil;
+        _lastError = error.localizedDescription;
     }
     [self stopDefaultPathObserver];
     [self stopMemoryPressureMonitor];
@@ -1624,12 +1726,8 @@ static void DingoIOSControlTerminateCB(void *ctx,
     os_log_info(DingoIOSProviderLog(), "stopTunnelWithReason=%ld", (long)reason);
     meow_core_log(2, "Dingo: stopTunnel requested");
 
-    uint64_t stopGeneration;
-    @synchronized (self) {
-        stopGeneration = ++_lifecycleGeneration;
-        _stopping = YES;
-        _tunnelEstablished = NO;
-    }
+    uint64_t stopGeneration = dingo_provider_policy_lifecycle(
+        _policy, DINGO_PROVIDER_LIFECYCLE_BEGIN_STOP, 0, false).lifecycle_generation;
     uint64_t stopEpoch = [self currentSharedSessionEpoch];
     DingoIOSProviderEmitTrace(NO,
                               @"provider.lifecycle.stop",
@@ -1664,7 +1762,6 @@ static void DingoIOSControlTerminateCB(void *ctx,
         @synchronized (self) {
             engine = self->_engine;
             self->_engine = nil;
-            self->_osIPv6Enabled = NO;
         }
         if (engine) {
             [engine stop];
@@ -1697,33 +1794,18 @@ static void DingoIOSControlTerminateCB(void *ctx,
     __weak __typeof__(self) weak = self;
     dispatch_async(_controlQueue, ^{
         __strong __typeof__(weak) self = weak;
-        if (!self) return;
+        if (!self || !self->_policy) return;
 
         DingoTunnelEngine *engine = nil;
-        DingoIOSControlHandle *ctrlHandle = nil;
-        BOOL active = NO;
         @synchronized (self) {
-            active = (self->_tunnelEstablished && !self->_stopping);
             engine = self->_engine;
-            ctrlHandle = self->_controlHandle;
         }
-        if (!active || !engine || !engine.isStarted) {
+        if (!engine) {
             return;
         }
-
-        [engine evaluateExpiryIfNeeded];
-        if (ctrlHandle.rawHandle) {
-            dingo_tunnel_control_notify_wake(ctrlHandle.rawHandle);
-        }
-
-        uint64_t generation;
-        @synchronized (self) {
-            if (self->_pathUnsatisfied) return;
-            generation = self->_pathGeneration;
-        }
-        if ([self verifyOrRecoverEngineOnControlQueue:engine generation:generation]) {
-            [self updateReassertingIfEstablished:NO];
-        }
+        DingoProviderRecoveryAction action =
+            dingo_provider_policy_begin_wake(self->_policy, engine.isStarted);
+        [self executeRecoveryActionOnControlQueue:action engine:engine];
     });
 }
 
@@ -1853,13 +1935,12 @@ static void DingoIOSControlTerminateCB(void *ctx,
 
         DingoTunnelEngine *engine = nil;
         NSString *lastErr = nil;
-        BOOL established = NO;
-        BOOL stopping = NO;
+        DingoProviderStateSnapshot policySnap = [self policySnapshot];
+        BOOL established = policySnap.tunnel_established;
+        BOOL stopping = policySnap.stopping;
         @synchronized (self) {
             engine = _engine;
             lastErr = _lastError;
-            established = _tunnelEstablished;
-            stopping = _stopping;
         }
 
         if (engine && reqExpiresAt > 0 && reqRevision > 0) {
@@ -1963,9 +2044,9 @@ static void DingoIOSControlTerminateCB(void *ctx,
             }
 
             DingoIOSControlHandle *ctrlHandle = nil;
-            BOOL active = NO;
+            DingoProviderStateSnapshot syncSnap = [self policySnapshot];
+            BOOL active = (syncSnap.tunnel_established && !syncSnap.stopping);
             @synchronized (self) {
-                active = (self->_tunnelEstablished && !self->_stopping);
                 ctrlHandle = self->_controlHandle;
             }
             // Local failures share one exit: trace + `ok:false` reply with a structural kind.
@@ -2061,12 +2142,24 @@ static void DingoIOSControlTerminateCB(void *ctx,
 
         int64_t expiresAt = 0;
         DingoIOSExtractPositiveInt64(msg[DingoIPCFieldExpiresAt], &expiresAt);
-        if (expiresAt > 0 && expiresAt <= (int64_t)time(NULL)) {
+        DingoProviderReloadConfigInput preInput;
+        memset(&preInput, 0, sizeof(preInput));
+        preInput.has_yaml = (yaml.length > 0);
+        preInput.engine_started = true;
+        preInput.check_runtime_ready = false;
+        preInput.revision = revision;
+        preInput.expires_at_secs = expiresAt;
+        preInput.now_secs = (int64_t)time(NULL);
+        preInput.requested_ipv6 = false;
+        preInput.requested_diagnostics = false;
+        DingoProviderReloadConfigDecision preDecision =
+            dingo_provider_policy_plan_reload_config(_policy, &preInput);
+        if (!preDecision.allowed && preDecision.reason == DINGO_CONFIG_DECISION_EXPIRED) {
             DingoIOSProviderEmitTrace(YES,
                                       @"provider.ipc.reload",
                                       requestID, requestedEpoch, baseEpoch, [self currentLifecycleGeneration],
                                       nil, DingoStateConnected, DingoIOSTimeoutKindNone, DingoIOSErrorKindExpired,
-                                      @"rejected", revision, 3010);
+                                      @"rejected", revision, preDecision.error_code > 0 ? preDecision.error_code : 3010);
             completionHandler(DingoIOSEncodeJSONResponseWithContext(@{
                 DingoIPCFieldOK: @NO,
                 DingoIPCFieldState: DingoStateConnected,

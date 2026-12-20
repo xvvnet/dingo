@@ -103,7 +103,7 @@ def affected(path):
         return {"engine", "ios"}
     if path.startswith(("platform/macos/DingoHost.", "platform/macos/DingoIPC.h")):
         return MAC
-    if path == "scripts/test-ios-provider.sh":
+    if path == "scripts/test-ios-provider.sh" or path.startswith("crates/dingo-provider-policy-test-lib/"):
         return {"engine", "ios"}
     if path.startswith("platform/macos/") or path in (
         "scripts/admin.command", "scripts/build-macos-extension.sh",

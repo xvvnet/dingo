@@ -279,6 +279,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dingo-provider-policy-test-lib"
+version = "0.1.0"
+dependencies = [
+ "dingo-core",
+]
+
+[[package]]
 name = "dingo-tunnel-control"
 version = "0.1.0"
 dependencies = [
