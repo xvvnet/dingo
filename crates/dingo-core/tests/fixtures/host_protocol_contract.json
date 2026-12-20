@@ -1,0 +1,219 @@
+{
+  "actions": [
+    "status",
+    "connect",
+    "disconnect",
+    "reload"
+  ],
+  "invalidActions": [
+    "",
+    "ping",
+    "Status",
+    "CONNECT",
+    "set_server",
+    "sync"
+  ],
+  "states": [
+    "disconnected",
+    "connecting",
+    "connected",
+    "disconnecting",
+    "error"
+  ],
+  "errorKinds": [
+    { "cCode": 1, "wire": "invalidRequest", "sampleMessage": "Invalid request payload" },
+    { "cCode": 2, "wire": "unconfigured", "sampleMessage": "Server URL is not configured" },
+    { "cCode": 3, "wire": "unauthorized", "sampleMessage": "Unauthorized credentials" },
+    { "cCode": 4, "wire": "revoked", "sampleMessage": "Device session was revoked" },
+    { "cCode": 5, "wire": "expired", "sampleMessage": "VPN configuration has expired" },
+    { "cCode": 6, "wire": "staleSession", "sampleMessage": "Stale session. Tunnel control state changed." },
+    { "cCode": 7, "wire": "cancelled", "sampleMessage": "Request cancelled while stopping" },
+    { "cCode": 8, "wire": "network", "sampleMessage": "Network request timed out" },
+    { "cCode": 9, "wire": "server", "sampleMessage": "Server rejected configuration (HTTP 502)" },
+    { "cCode": 10, "wire": "engine", "sampleMessage": "Tunnel reload failed in engine" },
+    { "cCode": 11, "wire": "internal", "sampleMessage": "Unexpected host bridge failure" }
+  ],
+  "requests": {
+    "statusLegacy": {
+      "action": "status",
+      "diagnostics": false
+    },
+    "statusRenewalLegacy": {
+      "action": "status",
+      "revision": 7,
+      "diagnostics": true,
+      "expiresAt": 4102444800
+    },
+    "connectLegacy": {
+      "action": "connect",
+      "yaml": "mixed-port: 7890",
+      "revision": 3,
+      "diagnostics": false,
+      "expiresAt": 4102444800
+    },
+    "reloadLegacy": {
+      "action": "reload",
+      "yaml": "mixed-port: 7891",
+      "revision": 4,
+      "diagnostics": true,
+      "expiresAt": 4102444800
+    },
+    "disconnectLegacy": {
+      "action": "disconnect"
+    },
+    "statusCorrelated": {
+      "requestId": 101,
+      "sessionEpoch": 7,
+      "action": "status",
+      "diagnostics": false
+    },
+    "connectCorrelated": {
+      "requestId": 102,
+      "sessionEpoch": 7,
+      "action": "connect",
+      "yaml": "mixed-port: 7890",
+      "revision": 5,
+      "diagnostics": false,
+      "expiresAt": 4102444800
+    },
+    "reloadCorrelated": {
+      "requestId": 103,
+      "sessionEpoch": 7,
+      "action": "reload",
+      "yaml": "mixed-port: 7892",
+      "revision": 6,
+      "diagnostics": true,
+      "expiresAt": 4102444800
+    },
+    "disconnectCorrelated": {
+      "requestId": 104,
+      "sessionEpoch": 7,
+      "action": "disconnect"
+    }
+  },
+  "responses": {
+    "legacyMinimalDisconnected": {
+      "state": "disconnected"
+    },
+    "legacyAppleNonStatusConnected": {
+      "state": "connected",
+      "uploaded": 1024,
+      "downloaded": 4096,
+      "connectedAt": 1700000000000,
+      "error": null,
+      "revision": 5
+    },
+    "legacyAppleErrorWithoutMetadata": {
+      "state": "error",
+      "uploaded": 0,
+      "downloaded": 0,
+      "connectedAt": null,
+      "error": "Network connection timed out",
+      "revision": 0
+    },
+    "correlatedStatusConnected": {
+      "requestId": 101,
+      "sessionEpoch": 7,
+      "state": "connected",
+      "uploaded": 2048,
+      "downloaded": 8192,
+      "connectedAt": 1700000123456,
+      "error": null,
+      "revision": 5,
+      "connections": [
+        {
+          "id": "550e8400-e29b-41d4-a716-446655440000",
+          "startedAt": 1700000100000,
+          "endedAt": 1700000110000,
+          "domain": "example.com",
+          "uploaded": 512,
+          "downloaded": 1024,
+          "route": ["PROXY", "edge-hk"],
+          "rule": "MATCH",
+          "policy": "PROXY",
+          "outbound": "edge-hk",
+          "network": "tcp",
+          "status": "closed",
+          "latencyMs": 42
+        },
+        {
+          "id": "not-a-uuid",
+          "startedAt": 1700000100000,
+          "endedAt": 1700000110000,
+          "domain": "127.0.0.1",
+          "uploaded": 1,
+          "downloaded": 2
+        }
+      ],
+      "activeTcp": 3,
+      "flows": [
+        {
+          "id": "flow-1",
+          "startedAt": 1700000100000,
+          "endedAt": 0,
+          "domain": "api.example.com",
+          "rule": "DOMAIN-SUFFIX",
+          "policy": "PROXY",
+          "outbound": "edge-hk",
+          "uploaded": 100,
+          "downloaded": 200,
+          "count": 1,
+          "network": "tcp",
+          "status": "active",
+          "latencyMs": 18
+        },
+        {
+          "id": "",
+          "domain": "dropped.example.com"
+        }
+      ],
+      "partial": true
+    },
+    "correlatedStaleSessionError": {
+      "requestId": 102,
+      "sessionEpoch": 8,
+      "state": "error",
+      "uploaded": 0,
+      "downloaded": 0,
+      "connectedAt": null,
+      "error": "Stale session. Tunnel control state changed.",
+      "errorKind": "staleSession",
+      "revision": 0
+    },
+    "correlatedRevokedError": {
+      "requestId": 104,
+      "sessionEpoch": 9,
+      "state": "error",
+      "uploaded": 0,
+      "downloaded": 0,
+      "connectedAt": null,
+      "error": "Session was revoked.",
+      "errorKind": "revoked",
+      "revision": 0
+    }
+  },
+  "controlPlaneStatuses": {
+    "correlatedConnected": {
+      "requestId": 201,
+      "sessionEpoch": 11,
+      "state": "connected",
+      "uploaded": 4096,
+      "downloaded": 16384,
+      "connectedAt": 1700000500000,
+      "revision": 9,
+      "expiresAt": 4102444800,
+      "error": null
+    },
+    "correlatedStaleError": {
+      "requestId": 202,
+      "sessionEpoch": 12,
+      "state": "error",
+      "uploaded": 0,
+      "downloaded": 0,
+      "connectedAt": null,
+      "revision": 0,
+      "error": "Stale session. Tunnel control state changed.",
+      "errorKind": "staleSession"
+    }
+  }
+}

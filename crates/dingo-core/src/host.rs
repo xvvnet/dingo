@@ -170,6 +170,7 @@ mod windows_bridge {
     use zeroize::Zeroize;
 
     use super::{HostRequest, HostResponse, MAX_PIPE_FRAME_BYTES};
+    use crate::types::HostAction;
 
     const CONNECT_RELOAD_TIMEOUT: Duration = Duration::from_secs(20);
     const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -274,11 +275,11 @@ mod windows_bridge {
         }
     }
 
-    pub(super) fn timeout_for_action(action: &str) -> Duration {
+    pub(super) fn timeout_for_action(action: HostAction) -> Duration {
         match action {
-            "connect" | "reload" => CONNECT_RELOAD_TIMEOUT,
-            "disconnect" => DISCONNECT_TIMEOUT,
-            _ => STATUS_TIMEOUT,
+            HostAction::Connect | HostAction::Reload => CONNECT_RELOAD_TIMEOUT,
+            HostAction::Disconnect => DISCONNECT_TIMEOUT,
+            HostAction::Status => STATUS_TIMEOUT,
         }
     }
 
@@ -380,7 +381,7 @@ mod windows_bridge {
                 Err(err) => return HostResponse::error(err.message()),
             };
 
-            let deadline = Instant::now() + timeout_for_action(req.action.as_str());
+            let deadline = Instant::now() + timeout_for_action(req.action);
             let round_trip_res = self.transport.round_trip(&frame, deadline);
             frame.zeroize();
 
@@ -392,8 +393,8 @@ mod windows_bridge {
                     }
                     Err(err) => HostResponse::error(err.message()),
                 },
-                Err(err) => match req.action.as_str() {
-                    "disconnect" => {
+                Err(err) => match req.action {
+                    HostAction::Disconnect => {
                         self.set_last_error(None);
                         if err.is_unavailable() {
                             HostResponse::default()
@@ -401,7 +402,7 @@ mod windows_bridge {
                             HostResponse::error(err.message())
                         }
                     }
-                    "status" => {
+                    HostAction::Status => {
                         if err.is_unavailable() {
                             if let Some(prev) = self.get_last_error() {
                                 HostResponse::error(prev)
@@ -412,7 +413,7 @@ mod windows_bridge {
                             HostResponse::error(err.message())
                         }
                     }
-                    _ => {
+                    HostAction::Connect | HostAction::Reload => {
                         let msg = err.message();
                         if err.is_unavailable() {
                             self.set_last_error(Some(msg.clone()));
@@ -786,9 +787,13 @@ pub struct UnsupportedPlatformHostBridge;
 )))]
 impl HostBridge for UnsupportedPlatformHostBridge {
     fn request(&self, req: &HostRequest) -> HostResponse {
-        match req.action.as_str() {
-            "status" | "disconnect" => HostResponse::default(),
-            _ => HostResponse::error("Dingo tunnel is only supported on macOS and Windows."),
+        use crate::types::HostAction;
+
+        match req.action {
+            HostAction::Status | HostAction::Disconnect => HostResponse::default(),
+            HostAction::Connect | HostAction::Reload => {
+                HostResponse::error("Dingo tunnel is only supported on macOS and Windows.")
+            }
         }
     }
 }
@@ -829,7 +834,7 @@ mod tests {
     };
     use super::*;
     use crate::i18n::{Locale, localize_error};
-    use crate::types::TunnelState;
+    use crate::types::{HostAction, TunnelState};
 
     type PipeHandler = dyn FnMut(&[u8], Instant) -> Result<Vec<u8>, PipeError> + Send;
 
@@ -929,9 +934,10 @@ mod tests {
         assert_eq!(d0.error, None);
         assert_eq!(bridge.request(&HostRequest::status(false)).error, None);
 
-        assert_eq!(timeout_for_action("connect"), Duration::from_secs(20));
-        assert_eq!(timeout_for_action("disconnect"), Duration::from_secs(10));
-        assert_eq!(timeout_for_action("status"), Duration::from_secs(5));
+        assert_eq!(timeout_for_action(HostAction::Connect), Duration::from_secs(20));
+        assert_eq!(timeout_for_action(HostAction::Reload), Duration::from_secs(20));
+        assert_eq!(timeout_for_action(HostAction::Disconnect), Duration::from_secs(10));
+        assert_eq!(timeout_for_action(HostAction::Status), Duration::from_secs(5));
         assert!(remaining_ms(Instant::now() + Duration::from_millis(50)).is_some());
         assert!(remaining_ms(Instant::now()).is_none());
     }

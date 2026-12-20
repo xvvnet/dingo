@@ -603,15 +603,75 @@ fn sanitize_diagnostic_route(raw: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Restricted action enum for [`HostRequest`], matching the camelCase wire contract shared
+/// across Apple (`dingo_host_request`) and Windows (`\\.\pipe\Dingo.Host.v1`) host bridges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostAction {
+    Status,
+    Connect,
+    Disconnect,
+    Reload,
+}
+
+impl HostAction {
+    pub const ALL: [Self; 4] = [Self::Status, Self::Connect, Self::Disconnect, Self::Reload];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Connect => "connect",
+            Self::Disconnect => "disconnect",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+impl std::fmt::Display for HostAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for HostAction {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for HostAction {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for HostAction {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<HostAction> for str {
+    fn eq(&self, other: &HostAction) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<HostAction> for &str {
+    fn eq(&self, other: &HostAction) -> bool {
+        *self == other.as_str()
+    }
+}
+
 /// Request sent to `dingo_host_request` (ObjC/Swift host bridge or Windows named pipe).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<ControlRequestId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_epoch: Option<u64>,
-    pub action: String,
+    pub action: HostAction,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yaml: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -627,7 +687,7 @@ impl HostRequest {
         Self {
             request_id: None,
             session_epoch: None,
-            action: "status".to_owned(),
+            action: HostAction::Status,
             yaml: None,
             revision: None,
             diagnostics: Some(diagnostics),
@@ -647,7 +707,7 @@ impl HostRequest {
         Self {
             request_id: None,
             session_epoch: None,
-            action: "status".to_owned(),
+            action: HostAction::Status,
             yaml: None,
             revision: rev,
             diagnostics: Some(diagnostics),
@@ -659,7 +719,7 @@ impl HostRequest {
         Self {
             request_id: None,
             session_epoch: None,
-            action: "connect".to_owned(),
+            action: HostAction::Connect,
             yaml: Some(yaml),
             revision: Some(revision),
             diagnostics: Some(diagnostics),
@@ -671,7 +731,7 @@ impl HostRequest {
         Self {
             request_id: None,
             session_epoch: None,
-            action: "disconnect".to_owned(),
+            action: HostAction::Disconnect,
             yaml: None,
             revision: None,
             diagnostics: None,
@@ -683,7 +743,7 @@ impl HostRequest {
         Self {
             request_id: None,
             session_epoch: None,
-            action: "reload".to_owned(),
+            action: HostAction::Reload,
             yaml: Some(yaml),
             revision: Some(revision),
             diagnostics: Some(diagnostics),

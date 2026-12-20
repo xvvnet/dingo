@@ -17,7 +17,8 @@ use dingo_core::service::realtime::RealtimeConfig;
 use dingo_core::service::{Clock, DingoService, ServicePlatformPolicy};
 use dingo_core::storage::{MemorySecretStore, MemoryStateStore, PersistedState};
 use dingo_core::types::{
-    ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostRequest, HostResponse,
+    ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostAction, HostRequest,
+    HostResponse,
     LoginApiResponse, TrafficReport, TunnelState,
 };
 use ed25519_dalek::{Signer, SigningKey};
@@ -125,20 +126,20 @@ impl HostBridge for FakeHostBridge {
     fn request(&self, req: &HostRequest) -> HostResponse {
         self.seen_requests.lock().unwrap().push(req.clone());
         let mut st = self.state.lock().unwrap();
-        match req.action.as_str() {
-            "connect" => {
+        match req.action {
+            HostAction::Connect => {
                 st.state = TunnelState::Connected;
                 st.connected_at = Some(1_700_000_000_000);
                 st.revision = req.revision.unwrap_or(0);
                 st.error = None;
             }
-            "reload" => {
+            HostAction::Reload => {
                 if st.state == TunnelState::Connected {
                     st.revision = req.revision.unwrap_or(st.revision);
                     st.error = None;
                 }
             }
-            "disconnect" => {
+            HostAction::Disconnect => {
                 st.state = TunnelState::Disconnected;
                 st.connected_at = None;
                 st.uploaded = 0;
@@ -149,7 +150,7 @@ impl HostBridge for FakeHostBridge {
                 st.flows.clear();
                 st.partial = false;
             }
-            "status" => {
+            HostAction::Status => {
                 self.status_calls.fetch_add(1, Ordering::SeqCst);
                 let mut out = st.clone();
                 if req.diagnostics == Some(true) {
@@ -159,10 +160,6 @@ impl HostBridge for FakeHostBridge {
                     out.connections.clear();
                 }
                 return out;
-            }
-            _ => {
-                st.state = TunnelState::Error;
-                st.error = Some("unknown host action".to_owned());
             }
         }
         st.clone()
