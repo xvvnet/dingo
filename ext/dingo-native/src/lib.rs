@@ -29,21 +29,39 @@ use crate::types::{ClientRequest, ControlErrorKind, FlowRow, Hour, Snapshot, Tun
 static MANAGER: OnceLock<OperatorManager> = OnceLock::new();
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-fn control_error_kind_name(kind: ControlErrorKind) -> String {
-    match kind {
-        ControlErrorKind::InvalidRequest => "invalidRequest",
-        ControlErrorKind::Unconfigured => "unconfigured",
-        ControlErrorKind::Unauthorized => "unauthorized",
-        ControlErrorKind::Revoked => "revoked",
-        ControlErrorKind::Expired => "expired",
-        ControlErrorKind::StaleSession => "staleSession",
-        ControlErrorKind::Cancelled => "cancelled",
-        ControlErrorKind::Network => "network",
-        ControlErrorKind::Server => "server",
-        ControlErrorKind::Engine => "engine",
-        ControlErrorKind::Internal => "internal",
+/// Wire names match the shared control contract, including multiword error kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeControlErrorKind {
+    InvalidRequest,
+    Unconfigured,
+    Unauthorized,
+    Revoked,
+    Expired,
+    StaleSession,
+    Cancelled,
+    Network,
+    Server,
+    Engine,
+    Internal,
+}
+
+impl From<ControlErrorKind> for NativeControlErrorKind {
+    fn from(kind: ControlErrorKind) -> Self {
+        match kind {
+            ControlErrorKind::InvalidRequest => Self::InvalidRequest,
+            ControlErrorKind::Unconfigured => Self::Unconfigured,
+            ControlErrorKind::Unauthorized => Self::Unauthorized,
+            ControlErrorKind::Revoked => Self::Revoked,
+            ControlErrorKind::Expired => Self::Expired,
+            ControlErrorKind::StaleSession => Self::StaleSession,
+            ControlErrorKind::Cancelled => Self::Cancelled,
+            ControlErrorKind::Network => Self::Network,
+            ControlErrorKind::Server => Self::Server,
+            ControlErrorKind::Engine => Self::Engine,
+            ControlErrorKind::Internal => Self::Internal,
+        }
     }
-    .to_owned()
 }
 
 fn next_request_id() -> u64 {
@@ -266,7 +284,7 @@ pub struct NativeSnapshot {
     diagnostics: bool,
     error: Option<String>,
     #[serde(default)]
-    error_kind: Option<String>,
+    error_kind: Option<NativeControlErrorKind>,
     active_tcp: u64,
     hours: Vec<NativeHour>,
     flows: Vec<NativeFlowRow>,
@@ -288,7 +306,7 @@ pub enum Response {
     Error {
         error: String,
         request_id: u64,
-        error_kind: Option<String>,
+        error_kind: Option<NativeControlErrorKind>,
     },
 }
 
@@ -313,7 +331,7 @@ impl From<Snapshot> for NativeSnapshot {
             reporting: snapshot.reporting,
             diagnostics: snapshot.diagnostics,
             error: snapshot.error,
-            error_kind: snapshot.error_kind.map(control_error_kind_name),
+            error_kind: snapshot.error_kind.map(Into::into),
             active_tcp: snapshot.active_tcp,
             hours: snapshot.hours.into_iter().map(Into::into).collect(),
             flows: snapshot.flows.into_iter().map(Into::into).collect(),
@@ -431,7 +449,7 @@ impl From<OperatorResponse> for Response {
             } => Self::Error {
                 error,
                 request_id,
-                error_kind: Some(control_error_kind_name(error_kind)),
+                error_kind: Some(error_kind.into()),
             },
         }
     }
@@ -445,7 +463,7 @@ fn worker_failure(ctx: RequestContext, utility: bool) -> Response {
         return Response::Error {
             error,
             request_id: ctx.request_id,
-            error_kind: Some(control_error_kind_name(ControlErrorKind::Internal)),
+            error_kind: Some(NativeControlErrorKind::Internal),
         };
     }
     let server = MANAGER
@@ -558,7 +576,7 @@ mod contract_tests {
         assert!(!snapshot.is_custom_server);
         assert_eq!(snapshot.request_id, 7);
         assert_eq!(snapshot.session_epoch, 9);
-        assert_eq!(snapshot.error_kind.as_deref(), Some("staleSession"));
+        assert_eq!(snapshot.error_kind, Some(NativeControlErrorKind::StaleSession));
         assert_eq!(snapshot.hours[0].downloaded, 3);
         assert_eq!(snapshot.flows[0].domain, "example.test");
     }
@@ -574,7 +592,7 @@ mod contract_tests {
             panic!("expected snapshot")
         };
         assert_eq!(snapshot.request_id, 37);
-        assert_eq!(snapshot.error_kind.as_deref(), Some("internal"));
+        assert_eq!(snapshot.error_kind, Some(NativeControlErrorKind::Internal));
         assert_eq!(
             snapshot.error.as_deref(),
             Some("Dingo 后台工作任务意外终止。")
