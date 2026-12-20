@@ -162,15 +162,15 @@ describe("validate", () => {
   });
 
   it("validates IP-ASN classical entries: one line, decimal 1..4294967295, optional no-resolve", () => {
-    const ok = ["IP-ASN,13335", "IP-ASN,13335,no-resolve", "ip-asn, 1 , NO-RESOLVE", "IP-ASN,4294967295"];
+    const ok = ["IP-ASN,013335", "IP-ASN,13335", "IP-ASN,13335,no-resolve", "ip-asn, 1 , NO-RESOLVE", "IP-ASN,4294967295"];
     for (const line of ok) expect(payloadLineError("classical", line, en), line).toBe("");
-    const bad = ["IP-ASN", "IP-ASN,", "IP-ASN,0", "IP-ASN,4294967296", "IP-ASN,AS13335", "IP-ASN,-1", "IP-ASN,+1", "IP-ASN,1.5", "IP-ASN,0x10", "IP-ASN,013335", "IP-ASN,1e3", "IP-ASN,１２３", "IP-ASN,13335,resolve", "IP-ASN,13335,no-resolve,x", "IP-ASN,1 2"];
+    const bad = ["IP-ASN", "IP-ASN,", "IP-ASN,0", "IP-ASN,4294967296", "IP-ASN,AS13335", "IP-ASN,-1", "IP-ASN,+1", "IP-ASN,1.5", "IP-ASN,0x10", "IP-ASN,000", "IP-ASN,1e3", "IP-ASN,１２３", "IP-ASN,13335,resolve", "IP-ASN,13335,no-resolve,x", "IP-ASN,1 2"];
     for (const line of bad) expect(payloadLineError("classical", line, en), line).not.toBe("");
     expect(payloadLineError("classical", "IP-ASN,4294967296", en)).toContain("4294967295");
     expect(payloadLineError("classical", "IP-ASN,0", zh)).toContain("AS 号");
     expect(payloadLineError("classical", "IP-ASN,x", en)).not.toBe(payloadLineError("classical", "IP-ASN,x", zh));
     expect(isAsn("13335")).toBe(true);
-    expect(isAsn("04")).toBe(false);
+    expect(isAsn("04")).toBe(true);
     /* 域名 / IP 段行为里它仍然不是合法内容 */
     expect(payloadLineError("domain", "IP-ASN,13335", en)).not.toBe("");
     expect(payloadLineError("ipcidr", "IP-ASN,13335", en)).not.toBe("");

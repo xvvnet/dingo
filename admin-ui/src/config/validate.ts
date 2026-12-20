@@ -122,9 +122,10 @@ const GEOIP_RE = /^([A-Za-z]{2}|lan|private)$/i;
 /* eslint-disable-next-line no-control-regex */
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
-/* AS 号:纯十进制数字(不带 AS 前缀、符号、前导零),1..4294967295 */
+/* AS 号:纯十进制数字(不带 AS 前缀、符号),1..4294967295 */
 export function isAsn(s: string): boolean {
-  return /^[1-9]\d{0,9}$/.test(s) && Number(s) <= ASN_MAX;
+  const value = Number(s);
+  return /^[0-9]+$/.test(s) && value >= 1 && value <= ASN_MAX;
 }
 
 /* 返回错误文案(按 t 的语言),合法则返回 "" */
