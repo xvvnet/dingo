@@ -889,6 +889,64 @@ describe("floating tab bar", () => {
     // And JS did only what a layout change asks (a handful of reads of the new size per step), no mounting.
     expect(app.workCounts().ops - before).toBeLessThan(widths.length * 40);
   });
+
+  test("a window crossing the overview's one- and two-column breakpoint keeps its range, place and bar", async () => {
+    const { app } = await signedIn({}, { ...ZH, width: 1024, height: 360 });
+    const selected = () => app.accessibility("id:wave-range-5m")?.selected;
+    const top = app.layout("id:live-card")!.y;
+    // Expose the range control, choose 5 minutes, then step back to partway up the page (neither top nor end).
+    await app.scroll("id:mobile-overview", 5000);
+    await app.press("id:wave-range-5m");
+    expect(selected()).toBe(true);
+    await app.scroll("id:mobile-overview", -74);
+    const maxOffset = (barHeight: number) => top + app.layout("id:overview-columns")!.height + SPACE.section + barHeight - 360;
+    const offset = () => top - app.layout("id:live-card")!.y;
+    expect(offset()).toBeGreaterThan(20);
+    expect(offset()).toBeLessThan(maxOffset(app.layout("id:tab-bar")!.height) - 10);
+    const tab = () => app.nativeProps("id:tab-bar")?.props as { items: { title: string }[]; selectedIndex: number };
+    const items = JSON.stringify(tab().items);
+    expect(tab().selectedIndex).toBe(0);
+    // 711/712 puts the overview's actual content width (the window less its 16pt side insets) just below/at 680.
+    const widths = [1024, 711, 712, 320, 744, 711, 712, 320];
+    let stacked = false;
+    let sideBySide = false;
+    for (const width of widths) {
+      await app.setViewport(width, 360);
+      const bar = app.layout("id:tab-bar")!;
+      expect(app.shows("id:tab-bar")).toBe(true);
+      expect(bar.width).toBe(width);
+      expect(bar.y + bar.height).toBe(360);
+      expect(app.layout("id:tab-bar-layer")!.height).toBe(bar.height);
+      expect(JSON.stringify(tab().items)).toBe(items);
+      expect(tab().selectedIndex).toBe(0);
+      expect(selected()).toBe(true);
+      const live = app.layout("id:live-card")!;
+      const traffic = app.layout("id:overview-traffic")!;
+      if (Math.min(980, width - 2 * SPACE.page) >= 680) {
+        expect(traffic.x).toBeGreaterThanOrEqual(live.x + live.width - 0.5);
+        sideBySide = true;
+      } else {
+        expect(traffic.y).toBeGreaterThanOrEqual(live.y + live.height - 0.5);
+        stacked = true;
+      }
+      // Still partway down the page: not snapped to the top, nor to the end of the content.
+      expect(offset()).toBeGreaterThan(20);
+      expect(offset()).toBeLessThan(maxOffset(bar.height) - 10);
+    }
+    expect(stacked).toBe(true);
+    expect(sideBySide).toBe(true);
+    // At the narrow end the last row scrolls clear of the floating bar.
+    expect(widths[widths.length - 1]).toBe(320);
+    await app.scroll("id:mobile-overview", 5000);
+    const bar = app.layout("id:tab-bar")!;
+    const last = app.layout("id:traffic-month")!;
+    expect(app.shows("id:traffic-month")).toBe(true);
+    expect(last.y + last.height).toBeLessThanOrEqual(bar.y);
+    expect(Math.abs(bar.y - (last.y + last.height) - SPACE.section)).toBeLessThan(1);
+    expect(selected()).toBe(true);
+    expect(JSON.stringify(tab().items)).toBe(items);
+    expect(tab().selectedIndex).toBe(0);
+  });
 });
 
 describe("the live card follows the appearance", () => {
