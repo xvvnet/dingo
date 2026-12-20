@@ -800,11 +800,7 @@ impl DingoService {
         request.session_epoch = Some(epoch);
         let reply = self.host.request(&request);
         // Legacy hosts omit correlation. Never apply a mismatched reply, even its counters.
-        if (reply.request_id != 0 && reply.request_id != id)
-            || (epoch != 0 && reply.session_epoch != 0 && reply.session_epoch != epoch)
-            || reply.error_kind == Some(ControlErrorKind::StaleSession)
-            || self.session_superseded()
-        {
+        if !reply.answers(id, epoch) || self.session_superseded() {
             return None;
         }
         Some(reply)

@@ -373,6 +373,69 @@ static void TestFixtureProviderReplies(void) {
     }
 }
 
+/// `errorKindNormalization` vectors: the app normalizer and the provider reply type must keep
+/// exactly the kinds Rust `ControlErrorKind::from_wire` accepts and drop everything else.
+static void TestFixtureErrorKindNormalization(void) {
+    NSArray<NSDictionary *> *cases = gFixture[@"errorKindNormalization"];
+    CHECK(cases.count == 7);
+    for (NSDictionary *c in cases) {
+        NSString *name = c[@"name"];
+        id kind = c[@"kind"];
+        NSString *expected = [kind isKindOfClass:[NSString class]] ? kind : nil;
+        NSString *actual = DingoIOSNormalizeErrorKind(c[@"raw"]);
+        CHECK_CASE(expected ? [actual isEqualToString:expected] : actual == nil, name);
+        DingoHostProviderReply *r = [DingoHostProviderReply
+            statusReplyFromDictionary:@{@"state": @"error", @"errorKind": c[@"raw"]}
+                fallbackConnectedAtMs:0
+                  includeStatusFields:NO];
+        CHECK_CASE(expected ? [r.errorKind isEqualToString:expected] : r.errorKind == nil, name);
+    }
+}
+
+/// `flowBounds` vectors: generated rows must be capped (and flagged partial) exactly like the
+/// Rust `HostResponse::bound_flows`.
+static void TestFixtureFlowBounds(void) {
+    NSDictionary *bounds = gFixture[@"flowBounds"];
+    CHECK((NSUInteger)LL(bounds[@"maxRows"]) == kMaxStatusFlowRows);
+    for (NSDictionary *c in bounds[@"cases"]) {
+        NSString *name = c[@"name"];
+        NSMutableArray *rows = [NSMutableArray array];
+        for (long long i = 0; i < LL(c[@"count"]); i++) {
+            [rows addObject:@{@"id": [NSString stringWithFormat:@"flow-%lld", i],
+                              @"domain": [NSString stringWithFormat:@"host%lld.example.com", i],
+                              @"startedAt": @1700000000000LL, @"uploaded": @1, @"downloaded": @2}];
+        }
+        DingoHostProviderReply *r = [DingoHostProviderReply
+            statusReplyFromDictionary:@{@"state": @"connected", @"flows": rows, @"partial": c[@"replyPartial"]}
+                fallbackConnectedAtMs:0
+                  includeStatusFields:YES];
+        CHECK_CASE((long long)r.flows.count == LL(c[@"keep"]), name);
+        CHECK_CASE(r.partial == [c[@"partial"] boolValue], name);
+        CHECK_CASE(r.flows.count > 0 && [r.flows[0][@"id"] isEqualToString:@"flow-0"], name);
+    }
+}
+
+/// `providerCorrelation` vectors: the app's reply guard must accept/reject exactly like the
+/// Rust `HostResponse::answers`.
+static void TestFixtureProviderCorrelation(void) {
+    NSArray<NSDictionary *> *cases = gFixture[@"providerCorrelation"];
+    CHECK(cases.count == 7);
+    for (NSDictionary *c in cases) {
+        NSString *name = c[@"name"];
+        NSMutableDictionary *reply = [c[@"reply"] mutableCopy];
+        reply[@"state"] = @"connected";
+        DingoHostProviderReply *r = [DingoHostProviderReply statusReplyFromDictionary:reply
+                                                                fallbackConnectedAtMs:0
+                                                                  includeStatusFields:NO];
+        uint64_t epoch = (uint64_t)LL(c[@"expect"][@"sessionEpoch"]);
+        NSString *reason = nil;
+        CHECK_CASE([r matchesExpectedRequestId:(uint64_t)LL(c[@"expect"][@"requestId"])
+                          expectedSessionEpoch:epoch
+                           currentSessionEpoch:epoch
+                           mismatchDescription:&reason] == [c[@"accepted"] boolValue], name);
+    }
+}
+
 static void TestProviderIPCAndStartOptions(void) {
     NSDictionary *startOpts = [DingoHostTunnelCoordinator startOptionsWithYAML:@"proxies: []"
                                                                       revision:11
@@ -665,6 +728,9 @@ int main(int argc, char **argv) {
         TestCodecAndSharedEpochFile();
         TestFixtureProviderCommands();
         TestFixtureProviderReplies();
+        TestFixtureErrorKindNormalization();
+        TestFixtureFlowBounds();
+        TestFixtureProviderCorrelation();
         TestProviderIPCAndStartOptions();
         TestProviderReplyAndCorrelation();
         TestSharedStructuralErrorKindAndTraceFormat();

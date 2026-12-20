@@ -364,5 +364,32 @@
     { "name": "iosExpiredReload", "kind": "reload", "accepted": true,
       "reply": { "ok": false, "requestId": 81, "sessionEpoch": 9, "state": "connected", "error": "VPN configuration has expired. Please sync to renew.", "errorKind": "expired" },
       "expect": { "requestId": 81, "sessionEpoch": 9, "state": "connected", "uploaded": 0, "downloaded": 0, "connectedAt": null, "revision": 0, "error": "VPN configuration has expired. Please sync to renew.", "errorKind": "expired" } }
+  ],
+  "errorKindNormalization": [
+    { "name": "canonical", "raw": "staleSession", "kind": "staleSession" },
+    { "name": "wrongCase", "raw": "StaleSession", "kind": null },
+    { "name": "snakeCase", "raw": "stale_session", "kind": null },
+    { "name": "unknownKind", "raw": "quotaExceeded", "kind": null },
+    { "name": "empty", "raw": "", "kind": null },
+    { "name": "number", "raw": 3, "kind": null },
+    { "name": "null", "raw": null, "kind": null }
+  ],
+  "flowBounds": {
+    "maxRows": 128,
+    "cases": [
+      { "name": "underCap", "count": 3, "keep": 3, "replyPartial": false, "partial": false },
+      { "name": "atCap", "count": 128, "keep": 128, "replyPartial": false, "partial": false },
+      { "name": "overCapDropsTail", "count": 130, "keep": 128, "replyPartial": false, "partial": true },
+      { "name": "keepsReplyPartial", "count": 2, "keep": 2, "replyPartial": true, "partial": true }
+    ]
+  },
+  "providerCorrelation": [
+    { "name": "matching", "reply": { "requestId": 7, "sessionEpoch": 3 }, "expect": { "requestId": 7, "sessionEpoch": 3 }, "accepted": true },
+    { "name": "legacyOmitsIds", "reply": {}, "expect": { "requestId": 7, "sessionEpoch": 3 }, "accepted": true },
+    { "name": "requestIdMismatch", "reply": { "requestId": 8, "sessionEpoch": 3 }, "expect": { "requestId": 7, "sessionEpoch": 3 }, "accepted": false },
+    { "name": "sessionEpochMismatch", "reply": { "requestId": 7, "sessionEpoch": 4 }, "expect": { "requestId": 7, "sessionEpoch": 3 }, "accepted": false },
+    { "name": "unknownExpectedEpoch", "reply": { "requestId": 7, "sessionEpoch": 4 }, "expect": { "requestId": 7, "sessionEpoch": 0 }, "accepted": true },
+    { "name": "providerSignalsStale", "reply": { "requestId": 7, "sessionEpoch": 3, "errorKind": "staleSession" }, "expect": { "requestId": 7, "sessionEpoch": 3 }, "accepted": false },
+    { "name": "unknownKindIsNotStale", "reply": { "requestId": 7, "sessionEpoch": 3, "errorKind": "futureKind" }, "expect": { "requestId": 7, "sessionEpoch": 3 }, "accepted": true }
   ]
 }

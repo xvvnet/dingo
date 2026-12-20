@@ -63,7 +63,7 @@ impl HostBridge for AppleHostBridge {
             s
         };
 
-        serde_json::from_str::<HostResponse>(&response_str).unwrap_or_else(|e| {
+        HostResponse::from_json(&response_str).unwrap_or_else(|e| {
             HostResponse::error(format!(
                 "macOS host bridge returned invalid JSON response: {e}"
             ))
@@ -124,7 +124,7 @@ impl HostBridge for IosHostBridge {
             Err(e) => return HostResponse::error(e),
         };
 
-        serde_json::from_str::<HostResponse>(&response_str).unwrap_or_else(|e| {
+        HostResponse::from_ios_json(&response_str).unwrap_or_else(|e| {
             HostResponse::error(format!(
                 "iOS host bridge returned invalid JSON response: {e}"
             ))
@@ -317,8 +317,7 @@ mod windows_bridge {
 
     pub(super) fn decode_response_payload(bytes: &[u8]) -> Result<HostResponse, PipeError> {
         let text = std::str::from_utf8(bytes).map_err(|_| PipeError::InvalidUtf8)?;
-        serde_json::from_str::<HostResponse>(text)
-            .map_err(|e| PipeError::InvalidJson(e.to_string()))
+        HostResponse::from_json(text).map_err(|e| PipeError::InvalidJson(e.to_string()))
     }
 
     pub(super) fn verify_server_pid(

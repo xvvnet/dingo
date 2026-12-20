@@ -35,9 +35,63 @@ pub enum ControlErrorKind {
 }
 
 impl ControlErrorKind {
+    /// Every kind in `DingoTunnelErrorKind` C-code order (code = index + 1).
+    pub const ALL: [Self; 11] = [
+        Self::InvalidRequest,
+        Self::Unconfigured,
+        Self::Unauthorized,
+        Self::Revoked,
+        Self::Expired,
+        Self::StaleSession,
+        Self::Cancelled,
+        Self::Network,
+        Self::Server,
+        Self::Engine,
+        Self::Internal,
+    ];
+
     pub fn retryable(self) -> bool {
         matches!(self, Self::Network | Self::Server | Self::Engine)
     }
+
+    /// Canonical camelCase wire spelling (identical to the serde representation).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalidRequest",
+            Self::Unconfigured => "unconfigured",
+            Self::Unauthorized => "unauthorized",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+            Self::StaleSession => "staleSession",
+            Self::Cancelled => "cancelled",
+            Self::Network => "network",
+            Self::Server => "server",
+            Self::Engine => "engine",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// Normalizes a provider/host supplied `errorKind`: only exact canonical spellings are
+    /// accepted. Anything else (unknown, differently cased, empty) yields `None` so callers fall
+    /// back to [`classify_control_error`] instead of failing the whole reply.
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == raw)
+    }
+}
+
+/// Lenient `errorKind` reader for replies from the Apple/Windows hosts and Packet Tunnel
+/// providers: unknown or mistyped values (including kinds from newer peers) are dropped.
+fn deserialize_lenient_error_kind<'de, D>(
+    deserializer: D,
+) -> Result<Option<ControlErrorKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(ControlErrorKind::from_wire))
 }
 
 /// Classify a user-facing control-plane error without requiring each platform bridge to maintain
@@ -775,7 +829,11 @@ pub struct HostResponse {
     pub connected_at: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_error_kind"
+    )]
     pub error_kind: Option<ControlErrorKind>,
     #[serde(default)]
     pub revision: u64,
@@ -809,7 +867,52 @@ impl Default for HostResponse {
     }
 }
 
+/// Maximum sanitized live flow rows accepted from one host/provider `status` reply.
+pub const MAX_STATUS_FLOW_ROWS: usize = 128;
+/// Maximum serialized JSON bytes of the `flows` array accepted from one reply (192 KiB).
+pub const MAX_STATUS_FLOW_BYTES: usize = 192 * 1024;
+
 impl HostResponse {
+    /// Desktop hosts supply local history under their own transport limits.
+    pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    /// Keeps at most [`MAX_STATUS_FLOW_ROWS`] rows / [`MAX_STATUS_FLOW_BYTES`] of serialized
+    /// flows, marking the reply `partial` when rows were dropped.
+    pub fn from_ios_json(raw: &str) -> Result<Self, serde_json::Error> {
+        let mut response = Self::from_json(raw)?;
+        let mut used = 2usize; // "[]"
+        let mut keep = 0usize;
+        for row in response.flows.iter().take(MAX_STATUS_FLOW_ROWS) {
+            let Ok(row_bytes) = serde_json::to_vec(row).map(|v| v.len()) else {
+                break;
+            };
+            let added = row_bytes + usize::from(keep > 0);
+            if used + added > MAX_STATUS_FLOW_BYTES {
+                break;
+            }
+            used += added;
+            keep += 1;
+        }
+        if keep < response.flows.len() {
+            response.flows.truncate(keep);
+            response.partial = true;
+        }
+        Ok(response)
+    }
+
+    /// Whether this reply answers the request sent with `request_id` / `session_epoch`.
+    /// Legacy hosts omit correlation (0) and are accepted; a mismatched id or epoch, or a
+    /// provider-signalled stale session, must never be applied (not even its counters).
+    pub fn answers(&self, request_id: ControlRequestId, session_epoch: u64) -> bool {
+        !((self.request_id != 0 && self.request_id != request_id)
+            || (session_epoch != 0
+                && self.session_epoch != 0
+                && self.session_epoch != session_epoch)
+            || self.error_kind == Some(ControlErrorKind::StaleSession))
+    }
+
     pub fn error(message: impl Into<String>) -> Self {
         let message = message.into();
         Self {

@@ -127,3 +127,113 @@ fn provider_replies_match_host_response_and_control_plane_status() {
         );
     }
 }
+
+fn flow_row(i: usize) -> Value {
+    serde_json::json!({
+        "id": format!("flow-{i}"),
+        "domain": format!("host{i}.example.com"),
+        "startedAt": 1_700_000_000_000u64,
+        "uploaded": 1,
+        "downloaded": 2,
+    })
+}
+
+#[test]
+fn error_kind_normalization_matches_wire_vocabulary() {
+    let fixture = fixture();
+    for case in fixture["errorKinds"].as_array().expect("errorKinds") {
+        let wire = case["wire"].as_str().unwrap();
+        let code = case["cCode"].as_u64().unwrap() as usize;
+        let kind = ControlErrorKind::from_wire(wire).expect(wire);
+        assert_eq!(
+            ControlErrorKind::ALL[code - 1],
+            kind,
+            "[{wire}] C code order"
+        );
+        assert_eq!(kind.as_str(), wire);
+        assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+    }
+    assert_eq!(
+        ControlErrorKind::ALL.len(),
+        fixture["errorKinds"].as_array().unwrap().len()
+    );
+
+    for case in fixture["errorKindNormalization"]
+        .as_array()
+        .expect("errorKindNormalization")
+    {
+        let name = case["name"].as_str().unwrap();
+        let expected = case["kind"].as_str().and_then(ControlErrorKind::from_wire);
+        assert_eq!(expected.is_some(), case["kind"].is_string(), "[{name}]");
+        // An unknown or mistyped kind must never reject the whole reply.
+        let reply = serde_json::json!({ "state": "error", "errorKind": case["raw"] });
+        let response = HostResponse::from_json(&reply.to_string()).expect(name);
+        assert_eq!(response.error_kind, expected, "[{name}]");
+    }
+}
+
+#[test]
+fn flow_bounds_match_the_apple_host_filter() {
+    let fixture = fixture();
+    let bounds = &fixture["flowBounds"];
+    assert_eq!(
+        bounds["maxRows"].as_u64().unwrap() as usize,
+        dingo_core::types::MAX_STATUS_FLOW_ROWS
+    );
+    for case in bounds["cases"].as_array().expect("flowBounds.cases") {
+        let name = case["name"].as_str().unwrap();
+        let count = case["count"].as_u64().unwrap() as usize;
+        let reply = serde_json::json!({
+            "state": "connected",
+            "flows": (0..count).map(flow_row).collect::<Vec<_>>(),
+            "partial": case["replyPartial"],
+        });
+        let response = HostResponse::from_ios_json(&reply.to_string()).expect(name);
+        assert_eq!(
+            response.flows.len(),
+            case["keep"].as_u64().unwrap() as usize,
+            "[{name}] kept rows"
+        );
+        assert_eq!(
+            response.partial,
+            case["partial"].as_bool().unwrap(),
+            "[{name}] partial"
+        );
+        // The head is kept in order; only the tail is dropped.
+        assert_eq!(response.flows[0].id, "flow-0", "[{name}]");
+    }
+}
+
+#[test]
+fn desktop_status_preserves_the_windows_service_capacity() {
+    let reply = serde_json::json!({
+        "state": "connected",
+        "flows": (0..256).map(flow_row).collect::<Vec<_>>(),
+    });
+    let response = HostResponse::from_json(&reply.to_string()).unwrap();
+    assert_eq!(response.flows.len(), 256);
+    assert!(!response.partial);
+}
+
+#[test]
+fn provider_correlation_matches_the_host_reply_guard() {
+    let fixture = fixture();
+    for case in fixture["providerCorrelation"]
+        .as_array()
+        .expect("providerCorrelation")
+    {
+        let name = case["name"].as_str().unwrap();
+        let mut reply = case["reply"].clone();
+        reply["state"] = "connected".into();
+        let response = HostResponse::from_json(&reply.to_string()).expect(name);
+        let expect = &case["expect"];
+        assert_eq!(
+            response.answers(
+                u64_arg(expect, "requestId"),
+                u64_arg(expect, "sessionEpoch")
+            ),
+            case["accepted"].as_bool().unwrap(),
+            "[{name}]"
+        );
+    }
+}

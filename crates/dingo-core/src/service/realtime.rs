@@ -41,9 +41,9 @@ use crate::service::DingoService;
 use crate::types::{DeviceInfo, FlowRow, TunnelState};
 
 /// Maximum active flow rows included in one `connections` WebSocket message.
-pub const MAX_LIVE_CONNECTIONS_ROWS: usize = 128;
+pub const MAX_LIVE_CONNECTIONS_ROWS: usize = crate::types::MAX_STATUS_FLOW_ROWS;
 /// Maximum serialized JSON byte size for one `connections` WebSocket message (192 KiB).
-pub const MAX_LIVE_CONNECTIONS_BYTES: usize = 192 * 1024;
+pub const MAX_LIVE_CONNECTIONS_BYTES: usize = crate::types::MAX_STATUS_FLOW_BYTES;
 /// Maximum accepted incoming WebSocket control message/frame size (64 KiB).
 pub const MAX_INCOMING_WS_MESSAGE_BYTES: usize = 64 * 1024;
 
