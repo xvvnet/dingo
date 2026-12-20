@@ -56,6 +56,8 @@ jobs:
         run: |
           env -u CARGO_TARGET_DIR IOS_SDK=iphoneos IPHONEOS_DEPLOYMENT_TARGET=17.0 \
             ./scripts/build-ios-engine.sh --sdk iphoneos
+      - name: Verify iOS tunnel provider tests and dual-SDK compile
+        run: ./scripts/test-ios-provider.sh --require-ios-sdks target/ios/engine/iphoneos
       - name: Check iOS extension Rust control crate
         run: |
           cargo test --locked --manifest-path crates/dingo-tunnel-control/Cargo.toml

@@ -78,6 +78,12 @@ class ChangesTests(unittest.TestCase):
             self.changes.affected("platform/macos/TunnelExtension/DingoPacketTunnelProvider.m"),
             {"engine"},
         )
+        self.assertEqual(self.changes.affected("scripts/test-macos.sh"), {"engine"})
+        self.assertEqual(self.changes.affected("scripts/test-ios-provider.sh"), {"engine", "ios"})
+        self.assertEqual(
+            self.changes.affected("platform/ios/TunnelExtension/Tests/DingoIOSProviderTests.m"),
+            {"ios"},
+        )
         self.assertEqual(self.changes.affected(".github/workflows/apple.yml"), {"apple", "engine", "unsigned"})
 
     def test_engine_routing(self):

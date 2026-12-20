@@ -151,6 +151,8 @@ jobs:
         run: |
           env -u CARGO_TARGET_DIR IOS_SDK=iphoneos IPHONEOS_DEPLOYMENT_TARGET=17.0 \
             ./scripts/build-ios-engine.sh --sdk iphoneos
+      - name: Verify iOS tunnel provider tests and dual-SDK compile
+        run: ./scripts/test-ios-provider.sh --require-ios-sdks target/ios/engine/iphoneos
       - id: upload
         name: Archive, verify, export signed IPA and upload to App Store Connect
         env:

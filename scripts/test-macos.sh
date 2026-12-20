@@ -99,6 +99,7 @@ plutil -lint "$REPO_ROOT/platform/macos/Resources/zh-Hans.lproj/InfoPlist.string
 bash -n "$REPO_ROOT/scripts/build-macos-extension.sh"
 bash -n "$REPO_ROOT/scripts/build-ios-engine.sh"
 bash -n "$REPO_ROOT/scripts/package-macos.sh"
+bash -n "$REPO_ROOT/scripts/test-ios-provider.sh"
 bash -n "$REPO_ROOT/scripts/test-macos.sh"
 zsh -f -n "$REPO_ROOT/scripts/admin.command"
 
@@ -141,58 +142,9 @@ if [[ "$PACKAGING_ONLY" -eq 0 ]]; then
         "$WORK_DIR/$suite"
     done
 
-    # Run iOS PacketTunnelProvider & mobile-mode unit tests on host macOS against shared Apple tunnel code.
+    # Run iOS PacketTunnelProvider & mobile-mode unit tests + dual-SDK strict checks via shared script.
     if [[ -f "$REPO_ROOT/platform/ios/TunnelExtension/Tests/DingoIOSProviderTests.m" ]]; then
-        IOS_CTRL_INCLUDE_ARGS=()
-        if [[ -d "$REPO_ROOT/crates/dingo-tunnel-control/include" ]]; then
-            IOS_CTRL_INCLUDE_ARGS=(-I"$REPO_ROOT/crates/dingo-tunnel-control/include")
-        fi
-        "$CLANG" -arch "$ARCH" -isysroot "$SDK_PATH" -mmacosx-version-min=14.0 \
-            -fobjc-arc -fblocks -Wall -Wextra -Werror \
-            -I"$HEADER_DIR" \
-            -I"$REPO_ROOT/platform/apple" \
-            -I"$REPO_ROOT/platform/apple/Tunnel" \
-            -I"$REPO_ROOT/platform/ios/TunnelExtension" \
-            ${IOS_CTRL_INCLUDE_ARGS[@]+"${IOS_CTRL_INCLUDE_ARGS[@]}"} \
-            "$REPO_ROOT/platform/apple/Tunnel/DingoPacketWriter.m" \
-            "$REPO_ROOT/platform/apple/Tunnel/DingoTunnelSettings.m" \
-            "$REPO_ROOT/platform/apple/Tunnel/DingoTunnelEngine.m" \
-            "$REPO_ROOT/platform/ios/TunnelExtension/DingoPacketTunnelProvider.m" \
-            "$REPO_ROOT/platform/ios/TunnelExtension/Tests/DingoIOSProviderTests.m" \
-            -framework Foundation -framework NetworkExtension -framework Network \
-            -o "$WORK_DIR/DingoIOSProviderTests"
-        "$WORK_DIR/DingoIOSProviderTests"
-
-        # Strict iOS SDK -Werror compile check when Xcode iOS SDKs are installed.
-        for ios_sdk in iphoneos iphonesimulator; do
-            if IOS_SDK_PATH="$(xcrun --sdk "$ios_sdk" --show-sdk-path 2>/dev/null)"; then
-                IOS_CLANG="$(xcrun --sdk "$ios_sdk" --find clang)"
-                if [[ "$ios_sdk" == "iphoneos" ]]; then
-                    IOS_TARGET="arm64-apple-ios17.0"
-                else
-                    IOS_TARGET="arm64-apple-ios17.0-simulator"
-                fi
-                for ios_src in \
-                    "$REPO_ROOT/platform/apple/Tunnel/DingoPacketWriter.m" \
-                    "$REPO_ROOT/platform/apple/Tunnel/DingoTunnelSettings.m" \
-                    "$REPO_ROOT/platform/apple/Tunnel/DingoTunnelEngine.m" \
-                    "$REPO_ROOT/platform/ios/TunnelExtension/DingoPacketTunnelProvider.m"; do
-                    ios_base="$(basename "$ios_src" .m)"
-                    "$IOS_CLANG" -c \
-                        -target "$IOS_TARGET" \
-                        -isysroot "$IOS_SDK_PATH" \
-                        -fobjc-arc -fblocks \
-                        -Wall -Wextra -Werror \
-                        -I"$HEADER_DIR" \
-                        -I"$REPO_ROOT/platform/apple" \
-                        -I"$REPO_ROOT/platform/apple/Tunnel" \
-                        -I"$REPO_ROOT/platform/ios/TunnelExtension" \
-                        ${IOS_CTRL_INCLUDE_ARGS[@]+"${IOS_CTRL_INCLUDE_ARGS[@]}"} \
-                        "$ios_src" \
-                        -o "$WORK_DIR/ios-${ios_sdk}-${ios_base}.o"
-                done
-            fi
-        done
+        "$REPO_ROOT/scripts/test-ios-provider.sh" "$HEADER_DIR"
     fi
 fi
 

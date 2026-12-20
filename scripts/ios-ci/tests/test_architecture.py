@@ -382,6 +382,32 @@ class ArchitectureGuardTests(unittest.TestCase):
         ios = (REPO_ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
         self.assertLess(ios.index("Test iOS CI tooling"), ios.index("Build static iOS engine (iphoneos)"))
 
+    def test_workflows_and_macos_tests_run_shared_ios_provider_suite_before_packaging(self):
+        expected_cmd = "./scripts/test-ios-provider.sh --require-ios-sdks target/ios/engine/iphoneos"
+        workflow_packaging_markers = (
+            (".github/workflows/ios.yml", "./scripts/build-ios.sh build"),
+            (".github/workflows/testflight.yml", "./scripts/ios-ci/sign-and-upload.sh"),
+        )
+        for rel, packaging_marker in workflow_packaging_markers:
+            with self.subTest(workflow=rel):
+                text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+                self.assertIn(expected_cmd, text)
+                engine_build_pos = text.index("Build static iOS engine (iphoneos)")
+                provider_step_marker = "- name: Verify iOS tunnel provider tests and dual-SDK compile"
+                provider_pos = text.index(provider_step_marker)
+                packaging_pos = text.index(packaging_marker)
+                self.assertLess(engine_build_pos, provider_pos)
+                self.assertLess(provider_pos, packaging_pos)
+                # Step must be unconditional so both cache hits and cold engine builds run it.
+                step_tail = text[provider_pos:]
+                next_step = step_tail.find("\n      - ", 1)
+                step_block = step_tail if next_step == -1 else step_tail[:next_step]
+                self.assertNotIn("\n        if:", step_block)
+                self.assertIn(expected_cmd, step_block)
+
+        macos_script = (REPO_ROOT / "scripts/test-macos.sh").read_text(encoding="utf-8")
+        self.assertIn('"$REPO_ROOT/scripts/test-ios-provider.sh" "$HEADER_DIR"', macos_script)
+
 
 if __name__ == "__main__":
     unittest.main()
