@@ -110,6 +110,7 @@ const ALLOWED_RULE_TYPES: &[&str] = &[
     "IP-CIDR",
     "IP-CIDR6",
     "IP-SUFFIX",
+    "IP-ASN",
     "GEOIP",
     "DST-PORT",
     "SRC-PORT",
@@ -475,14 +476,22 @@ fn sanitize_rule_providers(
                         "total inline rule-provider entries exceed maximum ({MAX_TOTAL_INLINE_PAYLOAD})"
                     ));
                 }
-                for item in &payload {
+                let mut sanitized_payload = Vec::with_capacity(payload.len());
+                for item in payload {
                     if item.len() > MAX_FIELD_BYTES || item.chars().any(char::is_control) {
                         return Err(format!(
                             "rule-provider '{name}' contains invalid payload entry"
                         ));
                     }
                     if behavior == "classical" {
-                        validate_rule_line(item, &format!("rule-provider '{name}'"))?;
+                        let normalized = validate_and_normalize_rule_line(
+                            item.trim(),
+                            RulePosition::ClassicalInline,
+                            &format!("rule-provider '{name}'"),
+                        )?;
+                        sanitized_payload.push(normalized);
+                    } else {
+                        sanitized_payload.push(item);
                     }
                 }
                 RawRuleProvider {
@@ -494,7 +503,7 @@ fn sanitize_rule_providers(
                     interval: None,
                     proxy: None,
                     header: None,
-                    payload: Some(payload),
+                    payload: Some(sanitized_payload),
                 }
             }
             "http" => {
@@ -632,21 +641,36 @@ fn sanitize_rules(
         if trimmed.len() > MAX_FIELD_BYTES || trimmed.chars().any(char::is_control) {
             return Err(format!("rules[{idx}] exceeds limit or contains control chars"));
         }
-        validate_rule_line(trimmed, &format!("rules[{idx}]"))?;
+        let normalized = validate_and_normalize_rule_line(
+            trimmed,
+            RulePosition::TopLevel,
+            &format!("rules[{idx}]"),
+        )?;
 
-        // Ensure RULE-SET references an inline/http provider declared in this config.
-        let mut parts = trimmed.split(',');
-        if let (Some(rtype), Some(payload)) = (parts.next(), parts.next())
-            && rtype.trim().eq_ignore_ascii_case("RULE-SET")
+        // Ensure RULE-SET references an inline/http provider declared in this config,
+        // and never enables the `,src` source-axis flag (which would turn IP-ASN /
+        // GEOIP / IP-CIDR sets into SRC-* matchers).
+        let parts: Vec<&str> = normalized.split(',').map(str::trim).collect();
+        if let (Some(rtype), Some(payload)) = (parts.first(), parts.get(1))
+            && rtype.eq_ignore_ascii_case("RULE-SET")
         {
-            let set_name = payload.trim();
+            let set_name = *payload;
             if !provider_names.contains(set_name) {
                 return Err(format!(
                     "rules[{idx}] references undeclared RULE-SET '{set_name}'"
                 ));
             }
+            if parts
+                .iter()
+                .skip(3)
+                .any(|flag| flag.eq_ignore_ascii_case("src"))
+            {
+                return Err(format!(
+                    "rules[{idx}]: RULE-SET 'src' flag is not permitted"
+                ));
+            }
         }
-        out.push(trimmed.to_string());
+        out.push(normalized);
     }
 
     if out.is_empty() {
@@ -655,7 +679,17 @@ fn sanitize_rules(
     Ok(out)
 }
 
-fn validate_rule_line(line: &str, ctx: &str) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RulePosition {
+    TopLevel,
+    ClassicalInline,
+}
+
+fn validate_and_normalize_rule_line(
+    line: &str,
+    position: RulePosition,
+    ctx: &str,
+) -> Result<String, String> {
     let rule_type = line
         .split(',')
         .next()
@@ -664,6 +698,9 @@ fn validate_rule_line(line: &str, ctx: &str) -> Result<(), String> {
         .to_ascii_uppercase();
     if !ALLOWED_RULE_TYPES.contains(&rule_type.as_str()) {
         return Err(format!("{ctx}: rule type '{rule_type}' is not permitted"));
+    }
+    if rule_type == "IP-ASN" {
+        return validate_ip_asn_rule(line, position, ctx);
     }
     // For compound rules (AND/OR/NOT), reject embedded forbidden rule types
     // such as PROCESS-NAME, PROCESS-PATH, UID, SUB-RULE, GEOSITE, IP-ASN.
@@ -675,8 +712,8 @@ fn validate_rule_line(line: &str, ctx: &str) -> Result<(), String> {
             "UID,",
             "SUB-RULE",
             "GEOSITE",
-            "IP-ASN",
             "SRC-IP-ASN",
+            "IP-ASN",
             "SRC-GEOIP",
             "IN-USER",
             "IN-NAME",
@@ -689,7 +726,76 @@ fn validate_rule_line(line: &str, ctx: &str) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(line.to_string())
+}
+
+fn parse_positive_asn(raw: &str, ctx: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{ctx}: IP-ASN value must be a positive integer"));
+    }
+    let asn: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("{ctx}: IP-ASN value is out of range"))?;
+    if asn == 0 {
+        return Err(format!("{ctx}: IP-ASN value must be greater than 0"));
+    }
+    Ok(asn)
+}
+
+fn parse_ip_asn_flags(flags: &[&str], ctx: &str) -> Result<bool, String> {
+    if flags.iter().any(|f| f.eq_ignore_ascii_case("src")) {
+        return Err(format!(
+            "{ctx}: IP-ASN 'src' flag (SRC-IP-ASN) is not permitted"
+        ));
+    }
+    match flags {
+        [] => Ok(false),
+        [flag] if flag.eq_ignore_ascii_case("no-resolve") => Ok(true),
+        _ => Err(format!(
+            "{ctx}: IP-ASN only permits the 'no-resolve' flag"
+        )),
+    }
+}
+
+fn validate_ip_asn_rule(
+    line: &str,
+    position: RulePosition,
+    ctx: &str,
+) -> Result<String, String> {
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    match position {
+        RulePosition::TopLevel => {
+            if parts.len() < 3 {
+                return Err(format!(
+                    "{ctx}: IP-ASN rule requires format IP-ASN,<asn>,<target>[,no-resolve]"
+                ));
+            }
+            let asn = parse_positive_asn(parts[1], ctx)?;
+            let target = parts[2];
+            validate_identifier(target, &format!("{ctx}.target"))?;
+            let no_resolve = parse_ip_asn_flags(&parts[3..], ctx)?;
+            if no_resolve {
+                Ok(format!("IP-ASN,{asn},{target},no-resolve"))
+            } else {
+                Ok(format!("IP-ASN,{asn},{target}"))
+            }
+        }
+        RulePosition::ClassicalInline => {
+            if parts.len() < 2 {
+                return Err(format!(
+                    "{ctx}: classical IP-ASN entry requires format IP-ASN,<asn>[,no-resolve]"
+                ));
+            }
+            let asn = parse_positive_asn(parts[1], ctx)?;
+            let no_resolve = parse_ip_asn_flags(&parts[2..], ctx)?;
+            if no_resolve {
+                Ok(format!("IP-ASN,{asn},no-resolve"))
+            } else {
+                Ok(format!("IP-ASN,{asn}"))
+            }
+        }
+    }
 }
 
 fn sanitize_hosts(raw: Option<RawHosts>) -> Result<Option<RawHosts>, String> {
@@ -1283,9 +1389,15 @@ rules:
             // External UI / archive download
             ("external-ui: C:\\Windows\nproxies: []\n", "external-ui"),
             ("external-ui-url: https://evil.example/ui.zip\n", "external-ui"),
-            // Arbitrary geodata paths / URLs
+            // Arbitrary geodata paths / URLs (including ASN overrides)
             ("geodata:\n  mmdb-path: \\\\evil\\share\\a.mmdb\n", "geodata"),
+            ("geodata:\n  asn-path: \\\\evil\\share\\ASN.mmdb\n", "geodata"),
+            (
+                "geodata:\n  url:\n    asn: https://evil.example/GeoLite2-ASN.mmdb\n",
+                "geodata",
+            ),
             ("geox-url:\n  mmdb: https://evil.example/a.mmdb\n", "geodata"),
+            ("geox-url:\n  asn: https://evil.example/ASN.mmdb\n", "geodata"),
             // Custom listeners & tproxy
             ("tproxy-port: 7893\n", "tproxy-port"),
             (
@@ -1409,5 +1521,127 @@ rules:
             cfg.raw.proxy_groups.as_ref().unwrap()[0].interval,
             Some(MIN_GROUP_INTERVAL_SECS)
         );
+    }
+
+    #[test]
+    fn accepts_ip_asn_inline_classical_and_single_rules_with_no_resolve() {
+        let yaml = r#"
+mode: rule
+proxies:
+  - name: exit
+    type: direct
+rule-providers:
+  cf-asn:
+    type: inline
+    behavior: classical
+    payload:
+      - "IP-ASN,13335"
+      - "IP-ASN,15169,no-resolve"
+      - "ip-asn, 16509 , NO-RESOLVE"
+rules:
+  - RULE-SET,cf-asn,exit
+  - RULE-SET,cf-asn,exit,no-resolve
+  - IP-ASN,13335,exit
+  - IP-ASN,13335,DIRECT,no-resolve
+  - ip-asn, 15169 , exit , NO-RESOLVE
+  - MATCH,DIRECT
+"#;
+        let cfg = sanitize_dingo_yaml(yaml).expect("valid IP-ASN config");
+        assert!(cfg.raw.geodata.is_none());
+        assert!(cfg.raw.geox_url.is_none());
+
+        let providers = cfg.raw.rule_providers.as_ref().expect("providers");
+        let payload = providers["cf-asn"].payload.as_ref().expect("payload");
+        assert_eq!(
+            payload,
+            &vec![
+                "IP-ASN,13335".to_string(),
+                "IP-ASN,15169,no-resolve".to_string(),
+                "IP-ASN,16509,no-resolve".to_string(),
+            ]
+        );
+
+        let rules = cfg.raw.rules.as_ref().expect("rules");
+        assert_eq!(
+            rules,
+            &vec![
+                "RULE-SET,cf-asn,exit".to_string(),
+                "RULE-SET,cf-asn,exit,no-resolve".to_string(),
+                "IP-ASN,13335,exit".to_string(),
+                "IP-ASN,13335,DIRECT,no-resolve".to_string(),
+                "IP-ASN,15169,exit,no-resolve".to_string(),
+                "MATCH,DIRECT".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_src_ip_asn_and_invalid_ip_asn_forms() {
+        let cases = [
+            // Direct SRC-IP-ASN in rules, classical inline, and compound rules
+            ("rules:\n  - SRC-IP-ASN,13335,DIRECT\n", "SRC-IP-ASN"),
+            (
+                "rule-providers:\n  cf:\n    type: inline\n    behavior: classical\n    payload:\n      - SRC-IP-ASN,13335\nrules:\n  - RULE-SET,cf,DIRECT\n",
+                "SRC-IP-ASN",
+            ),
+            (
+                "rules:\n  - AND,((SRC-IP-ASN,13335),(DST-PORT,443)),DIRECT\n",
+                "SRC-IP-ASN",
+            ),
+            // Implicit SRC-IP-ASN via `,src` flag on IP-ASN (top-level, classical, compound)
+            ("rules:\n  - IP-ASN,13335,DIRECT,src\n", "SRC-IP-ASN"),
+            ("rules:\n  - IP-ASN,13335,DIRECT,no-resolve,src\n", "SRC-IP-ASN"),
+            ("rules:\n  - IP-ASN,13335,DIRECT,SRC,no-resolve\n", "SRC-IP-ASN"),
+            (
+                "rule-providers:\n  cf:\n    type: inline\n    behavior: classical\n    payload:\n      - IP-ASN,13335,src\nrules:\n  - RULE-SET,cf,DIRECT\n",
+                "SRC-IP-ASN",
+            ),
+            (
+                "rule-providers:\n  cf:\n    type: inline\n    behavior: classical\n    payload:\n      - IP-ASN,13335,no-resolve,src\nrules:\n  - RULE-SET,cf,DIRECT\n",
+                "SRC-IP-ASN",
+            ),
+            (
+                "rules:\n  - AND,((IP-ASN,13335,src),(DST-PORT,443)),DIRECT\n",
+                "IP-ASN",
+            ),
+            (
+                "rules:\n  - NOT,((IP-ASN,13335,no-resolve,src)),DIRECT\n",
+                "IP-ASN",
+            ),
+            // Source-axis swap via RULE-SET,...,src
+            (
+                "rule-providers:\n  cf:\n    type: inline\n    behavior: classical\n    payload:\n      - IP-ASN,13335\nrules:\n  - RULE-SET,cf,DIRECT,src\n",
+                "src",
+            ),
+            (
+                "rule-providers:\n  cf:\n    type: inline\n    behavior: classical\n    payload:\n      - IP-ASN,13335\nrules:\n  - RULE-SET,cf,DIRECT,no-resolve,src\n",
+                "src",
+            ),
+            // Invalid ASN payloads and malformed shapes
+            ("rules:\n  - IP-ASN,0,DIRECT\n", "greater than 0"),
+            ("rules:\n  - IP-ASN,AS13335,DIRECT\n", "positive integer"),
+            ("rules:\n  - IP-ASN,-1,DIRECT\n", "positive integer"),
+            ("rules:\n  - IP-ASN,4294967296,DIRECT\n", "out of range"),
+            ("rules:\n  - IP-ASN,13335\n", "requires format"),
+            ("rules:\n  - IP-ASN,13335,DIRECT,unknown-flag\n", "no-resolve"),
+            (
+                "rule-providers:\n  cf:\n    type: inline\n    behavior: classical\n    payload:\n      - IP-ASN,13335,DIRECT\nrules:\n  - RULE-SET,cf,DIRECT\n",
+                "no-resolve",
+            ),
+            (
+                "rule-providers:\n  cf:\n    type: inline\n    behavior: classical\n    payload:\n      - IP-ASN,0\nrules:\n  - RULE-SET,cf,DIRECT\n",
+                "greater than 0",
+            ),
+        ];
+
+        for (yaml, expected_substr) in cases {
+            let err = sanitize_dingo_yaml(yaml).expect_err(&format!(
+                "expected rejection for IP-ASN case containing '{expected_substr}':\n{yaml}"
+            ));
+            assert!(
+                err.contains(expected_substr),
+                "case '{expected_substr}' got unexpected error: {err}"
+            );
+        }
     }
 }

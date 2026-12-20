@@ -368,6 +368,12 @@ impl Engine {
             .as_mut()
             .ok_or_else(|| "engine is stopped".to_string())?;
 
+        // Re-verify the protected engine home directory before reload so any
+        // on-demand geodata download (e.g. GeoLite2-ASN.mmdb for IP-ASN rules)
+        // targets a non-reparse SYSTEM/Administrators-protected directory.
+        win_net::ensure_engine_home_dir()
+            .map_err(|e| format!("failed to verify protected engine home directory: {e}"))?;
+
         // Re-check physical uplink in case the host switched Ethernet <-> Wi-Fi.
         let mut candidate_binding = None;
         if let Ok(detected) = win_net::detect_physical_default_interface()
@@ -585,8 +591,12 @@ rules:
         assert!(good.unwrap_err().contains("only supported on Windows"));
     }
 
+    // Both real engine tests replace meow's process-wide resolver.
+    static ENGINE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_meow_core_builds_answers_fakeip_reloads_and_reports_contract_status() {
+        let _guard = ENGINE_TEST_LOCK.lock().await;
         let s1 = sanitize_dingo_yaml(TEST_YAML_V1).expect("sanitize v1");
         let mut core = EngineCore::build_and_start(s1, false)
             .await
@@ -663,5 +673,345 @@ rules:
         drop(g1);
         let g2 = ActiveEngineGuard::acquire().expect("re-acquire after drop succeeds");
         drop(g2);
+    }
+
+    /// Minimal MaxMind DB v2 IPv4 ASN writer for deterministic offline tests.
+    /// Produces a real `GeoLite2-ASN` MMDB readable by `maxminddb::Reader::open_mmap`
+    /// and `meow_rules::asn_index::AsnIndex::build`.
+    fn build_test_asn_mmdb(entries: &[(ipnet::Ipv4Net, u32)]) -> Vec<u8> {
+        #[derive(Clone, Copy)]
+        enum Edge {
+            Empty,
+            Node(usize),
+            Data(usize),
+        }
+
+        fn encode_type_len(buf: &mut Vec<u8>, ty: u8, len: usize) {
+            assert!(len < 29, "test MMDB helper supports lengths < 29");
+            if ty <= 7 {
+                buf.push((ty << 5) | (len as u8));
+            } else {
+                buf.push(len as u8);
+                buf.push(ty - 7);
+            }
+        }
+
+        fn encode_str(buf: &mut Vec<u8>, s: &str) {
+            encode_type_len(buf, 2, s.len());
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        fn encode_uint(buf: &mut Vec<u8>, ty: u8, val: u64) {
+            let be = val.to_be_bytes();
+            let first_nonzero = be.iter().position(|&b| b != 0).unwrap_or(be.len());
+            let slice = &be[first_nonzero..];
+            encode_type_len(buf, ty, slice.len());
+            buf.extend_from_slice(slice);
+        }
+
+        let mut data = Vec::new();
+        let mut nodes: Vec<[Edge; 2]> = vec![[Edge::Empty, Edge::Empty]];
+
+        for &(net, asn) in entries {
+            let data_offset = data.len();
+            // Map(1): { "autonomous_system_number": uint32(asn) }
+            encode_type_len(&mut data, 7, 1);
+            encode_str(&mut data, "autonomous_system_number");
+            encode_uint(&mut data, 6, u64::from(asn));
+
+            let addr_bits = u32::from(net.network());
+            let prefix = net.prefix_len() as usize;
+            let mut cur = 0usize;
+            for bit_idx in 0..prefix {
+                let bit = ((addr_bits >> (31 - bit_idx)) & 1) as usize;
+                if bit_idx + 1 == prefix {
+                    nodes[cur][bit] = Edge::Data(data_offset);
+                } else {
+                    let next = match nodes[cur][bit] {
+                        Edge::Node(idx) => idx,
+                        _ => {
+                            let idx = nodes.len();
+                            nodes.push([Edge::Empty, Edge::Empty]);
+                            nodes[cur][bit] = Edge::Node(idx);
+                            idx
+                        }
+                    };
+                    cur = next;
+                }
+            }
+        }
+
+        let node_count = nodes.len();
+        let mut out = Vec::with_capacity(node_count * 6 + 16 + data.len() + 256);
+        for [left, right] in nodes {
+            for edge in [left, right] {
+                let raw: u32 = match edge {
+                    Edge::Empty => node_count as u32,
+                    Edge::Node(idx) => idx as u32,
+                    Edge::Data(off) => (node_count + 16 + off) as u32,
+                };
+                out.push(((raw >> 16) & 0xff) as u8);
+                out.push(((raw >> 8) & 0xff) as u8);
+                out.push((raw & 0xff) as u8);
+            }
+        }
+
+        // 16-byte data section separator
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&data);
+
+        // Metadata marker + map(9)
+        out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        encode_type_len(&mut out, 7, 9);
+        encode_str(&mut out, "binary_format_major_version");
+        encode_uint(&mut out, 5, 2);
+        encode_str(&mut out, "binary_format_minor_version");
+        encode_uint(&mut out, 5, 0);
+        encode_str(&mut out, "build_epoch");
+        encode_uint(&mut out, 9, 1_700_000_000);
+        encode_str(&mut out, "database_type");
+        encode_str(&mut out, "GeoLite2-ASN");
+        encode_str(&mut out, "description");
+        encode_type_len(&mut out, 7, 1);
+        encode_str(&mut out, "en");
+        encode_str(&mut out, "Dingo offline test ASN DB");
+        encode_str(&mut out, "ip_version");
+        encode_uint(&mut out, 5, 4);
+        encode_str(&mut out, "languages");
+        encode_type_len(&mut out, 11, 1);
+        encode_str(&mut out, "en");
+        encode_str(&mut out, "node_count");
+        encode_uint(&mut out, 6, node_count as u64);
+        encode_str(&mut out, "record_size");
+        encode_uint(&mut out, 5, 24);
+
+        out
+    }
+
+    struct TempHomeGuard(std::path::PathBuf);
+
+    impl Drop for TempHomeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ip_asn_cold_start_and_hot_reload_use_native_asn_cache_and_preserve_boundaries() {
+        let _guard = ENGINE_TEST_LOCK.lock().await;
+        let home = std::env::temp_dir().join(format!("dingo-engine-asn-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).expect("create temp meow home");
+        let _cleanup = TempHomeGuard(home.clone());
+        meow_common::set_home_dir(home.clone());
+        let resolved_home = meow_common::resolved_home_dir();
+        assert_eq!(resolved_home, home, "meow home_dir must point to isolated test dir");
+
+        // 1. Cold start WITHOUT IP-ASN rules succeeds with no GeoLite2-ASN.mmdb on disk.
+        let s_no_asn = sanitize_dingo_yaml(TEST_YAML_V1).expect("sanitize v1");
+        let mut core = EngineCore::build_and_start(s_no_asn, false)
+            .await
+            .expect("cold start without IP-ASN");
+        assert!(
+            !meow_config::default_asn_path().exists(),
+            "unused ASN DB must not be created when no IP-ASN rules exist"
+        );
+
+        // Allocate a Fake-IP before reload so we can verify preservation across
+        // both failed and successful ASN hot reloads.
+        let mut q = Message::new(0x1337, MessageType::Query, OpCode::Query);
+        q.metadata.recursion_desired = true;
+        q.add_query(Query::query(
+            Name::from_str("asn-check.allowed.example.").unwrap(),
+            RecordType::A,
+        ));
+        let resp_bytes =
+            meow_dns::DnsServer::handle_query(&q.to_vec().unwrap(), &core.tunnel.resolver())
+                .await
+                .expect("DNS answer");
+        let resp = Message::from_vec(&resp_bytes).unwrap();
+        let fake_ip = match &resp.answers[0].data {
+            RData::A(ip) => IpAddr::V4(Ipv4Addr::from(*ip)),
+            other => panic!("expected A record, got {other:?}"),
+        };
+
+        // 2. Hot reload introducing IP-ASN when GeoLite2-ASN.mmdb is absent and
+        // download egress is REJECT (zero network wait): must fail closed and
+        // leave the running V1 tunnel + Fake-IP pool untouched.
+        let yaml_with_asn = r#"
+mode: rule
+ipv6: false
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 28.0.0.0/8
+  nameserver:
+    - 119.29.29.29
+proxies:
+  - name: p-inline
+    type: direct
+  - name: p-inline-nr
+    type: direct
+  - name: p-single
+    type: direct
+  - name: p-single-nr
+    type: direct
+rule-providers:
+  cf-classical:
+    type: inline
+    behavior: classical
+    payload:
+      - "IP-ASN,13335"
+  google-classical-nr:
+    type: inline
+    behavior: classical
+    payload:
+      - "IP-ASN,15169,no-resolve"
+rules:
+  - RULE-SET,cf-classical,p-inline
+  - RULE-SET,google-classical-nr,p-inline-nr
+  - IP-ASN,13335,p-single
+  - IP-ASN,15169,p-single-nr,no-resolve
+  - MATCH,REJECT
+"#;
+        let s_asn_missing = sanitize_dingo_yaml(yaml_with_asn).expect("sanitize ASN config");
+        let err = core
+            .reload(s_asn_missing, false)
+            .await
+            .expect_err("missing ASN DB with unfetchable egress must fail reload closed");
+        assert!(
+            err.contains("GeoLite2-ASN"),
+            "reload error should name GeoLite2-ASN: {err}"
+        );
+        // V1 Fake-IP and rules must remain completely intact after failed reload.
+        assert_eq!(
+            core.tunnel.resolver().reverse_lookup(fake_ip).as_deref(),
+            Some("asn-check.allowed.example")
+        );
+
+        // 3. Populate native meow-config cache path (`<home>/GeoLite2-ASN.mmdb`)
+        // with a real synthetic MaxMind DB v2 mapping:
+        //   1.1.1.0/24 -> AS13335 (Cloudflare)
+        //   8.8.8.0/24 -> AS15169 (Google)
+        let mmdb_bytes = build_test_asn_mmdb(&[
+            ("1.1.1.0/24".parse().unwrap(), 13335),
+            ("8.8.8.0/24".parse().unwrap(), 15169),
+        ]);
+        let asn_cache_path = meow_config::default_asn_path();
+        assert_eq!(asn_cache_path, home.join("GeoLite2-ASN.mmdb"));
+        std::fs::write(&asn_cache_path, &mmdb_bytes).expect("write cached GeoLite2-ASN.mmdb");
+
+        // 4. Hot reload now succeeds purely from the native on-disk cache
+        // (even though MATCH is REJECT, proving zero network fetch is needed).
+        let s_asn_reload = sanitize_dingo_yaml(yaml_with_asn).expect("sanitize ASN config");
+        core.reload(s_asn_reload, true)
+            .await
+            .expect("hot reload with cached GeoLite2-ASN.mmdb must succeed");
+        assert_eq!(
+            core.tunnel.resolver().reverse_lookup(fake_ip).as_deref(),
+            Some("asn-check.allowed.example"),
+            "fake-IP pool must survive hot reload into IP-ASN rules"
+        );
+
+        // Verify rule semantics (classical inline, single-entry, no-resolve, dst-only)
+        let route = core.tunnel.route_snapshot();
+        assert_eq!(route.rules.len(), 5);
+        // rules[0]: RULE-SET,cf-classical,p-inline (contains IP-ASN,13335 without no-resolve)
+        assert!(route.rules[0].should_resolve_ip());
+        // rules[1]: RULE-SET,google-classical-nr,p-inline-nr (only IP-ASN,15169,no-resolve)
+        assert!(!route.rules[1].should_resolve_ip());
+        // rules[2]: IP-ASN,13335,p-single (without no-resolve)
+        assert!(route.rules[2].should_resolve_ip());
+        // rules[3]: IP-ASN,15169,p-single-nr,no-resolve
+        assert!(!route.rules[3].should_resolve_ip());
+
+        let allow_all = |_: &str| true;
+        let cf_dst = meow_common::Metadata {
+            dst_ip: Some("1.1.1.1".parse().unwrap()),
+            src_ip: Some("198.18.0.1".parse().unwrap()),
+            ..Default::default()
+        };
+        let m_cf = route
+            .compiled_rules
+            .match_rules(&cf_dst, &route.rules, &allow_all)
+            .expect("AS13335 destination must match");
+        assert_eq!(m_cf.adapter_name, "p-inline");
+
+        let google_dst = meow_common::Metadata {
+            dst_ip: Some("8.8.8.8".parse().unwrap()),
+            src_ip: Some("198.18.0.1".parse().unwrap()),
+            ..Default::default()
+        };
+        let m_google = route
+            .compiled_rules
+            .match_rules(&google_dst, &route.rules, &allow_all)
+            .expect("AS15169 destination must match");
+        assert_eq!(m_google.adapter_name, "p-inline-nr");
+
+        // Destination-only verification: src_ip in AS13335 with unrelated dst_ip
+        // must NOT match IP-ASN (SRC-IP-ASN is never active).
+        let swapped_src_only = meow_common::Metadata {
+            src_ip: Some("1.1.1.1".parse().unwrap()),
+            dst_ip: Some("9.9.9.9".parse().unwrap()),
+            ..Default::default()
+        };
+        let m_swapped = route
+            .compiled_rules
+            .match_rules(&swapped_src_only, &route.rules, &allow_all)
+            .expect("unmatched dst falls through to MATCH");
+        assert_eq!(m_swapped.adapter_name, "REJECT");
+
+        core.begin_shutdown();
+        drop(core);
+
+        // 5. Cold start WITH cached GeoLite2-ASN.mmdb and single-entry IP-ASN rules
+        // (including no-resolve) + classical inline RULE-SET,no-resolve.
+        let yaml_cold_asn = r#"
+mode: rule
+ipv6: false
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 28.0.0.0/8
+  nameserver:
+    - 119.29.29.29
+proxies:
+  - name: p-cf
+    type: direct
+  - name: p-google-set
+    type: direct
+rule-providers:
+  google-classical:
+    type: inline
+    behavior: classical
+    payload:
+      - "IP-ASN,15169"
+rules:
+  - IP-ASN,13335,p-cf,no-resolve
+  - RULE-SET,google-classical,p-google-set,no-resolve
+  - MATCH,REJECT
+"#;
+        let s_cold = sanitize_dingo_yaml(yaml_cold_asn).expect("sanitize cold ASN config");
+        let cold_core = EngineCore::build_and_start(s_cold, false)
+            .await
+            .expect("cold start with cached GeoLite2-ASN.mmdb must succeed");
+        let cold_route = cold_core.tunnel.route_snapshot();
+        assert!(!cold_route.rules[0].should_resolve_ip());
+        assert!(!cold_route.rules[1].should_resolve_ip());
+
+        let m_cold_cf = cold_route
+            .compiled_rules
+            .match_rules(&cf_dst, &cold_route.rules, &allow_all)
+            .expect("cold start single-entry IP-ASN,13335 must match");
+        assert_eq!(m_cold_cf.adapter_name, "p-cf");
+        assert_eq!(m_cold_cf.rule_type, meow_common::RuleType::IpAsn);
+
+        let m_cold_google = cold_route
+            .compiled_rules
+            .match_rules(&google_dst, &cold_route.rules, &allow_all)
+            .expect("cold start classical inline RULE-SET IP-ASN,15169 must match");
+        assert_eq!(m_cold_google.adapter_name, "p-google-set");
+
+        cold_core.begin_shutdown();
+        meow_common::clear_host_resolver();
     }
 }
