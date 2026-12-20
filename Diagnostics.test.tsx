@@ -19,12 +19,11 @@ function fakeNative(initial: Record<string, unknown> = {}) {
     ...initial,
   };
   const log: Record<string, unknown>[] = [];
-  const request = (json: string): string => {
-    const req = JSON.parse(json) as Record<string, unknown>;
+  const request = (req: Record<string, unknown>) => {
     log.push(req);
     if (req.action === "login") wire.account = String(req.email);
     if (req.action === "logout") wire.account = null;
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
   return { wire, log, modules: { "dingo-native": { "Dingo.request": request } } };
 }

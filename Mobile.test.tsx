@@ -69,14 +69,18 @@ function fakeNative(initial: Partial<Wire> = {}) {
   };
   const log: Record<string, unknown>[] = [];
   let discover: (url: string) => Record<string, unknown> = () => ({ ok: false, error: "offline" });
-  const request = (json: string): string => {
-    const req = JSON.parse(json) as Record<string, unknown>;
+  const request = (req: Record<string, unknown>) => {
     log.push(req);
     switch (req.action) {
       case "discoverServer":
-        return JSON.stringify(discover(String(req.url)));
+        {
+          const answer = discover(String(req.url));
+          return answer.ok === true
+            ? { kind: "discovery", url: String(answer.url), key: String(answer.key) }
+            : { kind: "error", error: String(answer.error ?? "") };
+        }
       case "productInfo":
-        return JSON.stringify({ ok: true, version: "1.6.1", build: "42" });
+        return { kind: "productInfo", version: "1.6.1", build: "42" };
     }
     wire.error = null;
     switch (req.action) {
@@ -112,7 +116,7 @@ function fakeNative(initial: Partial<Wire> = {}) {
         wire.state = "disconnected";
         break;
     }
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
   return {
     wire,

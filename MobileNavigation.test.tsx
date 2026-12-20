@@ -1,5 +1,5 @@
 // `nsh test`: the iPhone client's tabs and its error notices (src/mobile/App.tsx, parts.tsx, notices.tsx).
-// A small fake native module answers `Dingo.request`; every address, account and key here is synthetic.
+// A small fake native module answers typed `Dingo.request` props; every address, account and key here is synthetic.
 // What matters: an error shows over the page without moving it, never as a blocking dialog, can be closed,
 // shows once however many pages say it, and switching tabs leaves every tab's page where it was.
 
@@ -25,12 +25,11 @@ function fakeNative(initial: Record<string, unknown> = {}) {
     isCustomServer: false,
     ...initial,
   };
-  const request = (json: string): string => {
-    const req = JSON.parse(json) as Record<string, unknown>;
-    if (req.action === "productInfo") return JSON.stringify({ ok: true, version: "1.6.1", build: "42" });
-    if (req.action === "discoverServer") return JSON.stringify({ ok: false, error: "offline" });
+  const request = (req: Record<string, unknown>) => {
+    if (req.action === "productInfo") return { kind: "productInfo", version: "1.6.1", build: "42" };
+    if (req.action === "discoverServer") return { kind: "error", error: "offline" };
     if (req.action !== "status") wire.error = null;
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
   return { wire, modules: { "dingo-native": { "Dingo.request": request } } };
 }

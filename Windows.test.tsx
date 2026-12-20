@@ -1,7 +1,7 @@
 // `nsh test` for the Windows client's GUI, opened headless as Windows (`platform: "windows"`): the app's own
 // caption buttons, closing to the tray, quitting (which disconnects first), the startup switches, and the
 // tray's placement over a bottom taskbar, icons, tooltip and menu. `Dingo.request` is a stand-in that speaks
-// the Snapshot JSON; `Tray.set` and the launch-at-login calls are recorded, never sent to the system.
+// typed snapshot props; `Tray.set` and the launch-at-login calls are recorded, never sent to the system.
 
 import { describe, expect, open, test } from "nsh/test";
 import { shortcutLabel } from "./src/platform";
@@ -121,8 +121,7 @@ function fakeSystem(initial: Partial<Wire> = {}, opts: { atLogin?: boolean; logi
   const trays: Record<string, unknown>[] = [];
   let atLogin = opts.atLogin ?? false;
   const loginCalls: boolean[] = [];
-  const request = (json: string): string => {
-    const req = JSON.parse(json) as { action: string };
+  const request = (req: { action: string }) => {
     if (req.action !== "status") log.push(req.action);
     if (req.action === "connect") {
       wire.state = "connected";
@@ -132,7 +131,7 @@ function fakeSystem(initial: Partial<Wire> = {}, opts: { atLogin?: boolean; logi
       wire.state = "disconnected";
       wire.connectedAt = null;
     }
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
   return {
     wire,

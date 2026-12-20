@@ -6,7 +6,7 @@
 
 import { signal, untracked } from "nsh";
 import { t } from "nsh/i18n";
-import { Dingo } from "dingo-native";
+import { Dingo, type Request as NativeRequest, type Response as NativeResponse } from "dingo-native";
 import { currentLanguage } from "./language";
 import type { TunnelState } from "./format";
 import { flowDetail, record, type FlowRow, type Hour, type Sample } from "./telemetry";
@@ -192,17 +192,9 @@ function claim(message: Message): string {
 }
 
 /** Validates what native returned. Anything unrecognizable becomes an error, never a fake state. */
-function parse(raw: string): Parsed {
-  let data: unknown;
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    return invalid({ key: "err.invalid" });
-  }
-  if (typeof data !== "object" || data === null) {
-    return invalid({ key: "err.invalid" });
-  }
-  const d = data as Record<string, unknown>;
+function parse(response: NativeResponse): Parsed {
+  if (response.kind !== "snapshot") return invalid({ key: "err.invalid" });
+  const d = response.snapshot;
   const state = STATES.includes(d.state as TunnelState) ? (d.state as TunnelState) : null;
   if (state === null) {
     return invalid({ key: "err.invalidState" });
@@ -239,11 +231,13 @@ function failure(error: unknown): Snapshot & ServerInfo {
   return { ...untracked(current), error: claim(message.trim() !== "" ? { key: "err.bridge", message } : { key: "err.bridgeNoDetail" }) };
 }
 
-async function send(action: string, fields: Record<string, unknown> = {}): Promise<Parsed> {
+type ControlRequest = Exclude<NativeRequest, { action: "discoverServer" | "productInfo" | "scanSetupLink" }>;
+
+async function send(request: NativeRequest): Promise<Parsed> {
   try {
     // `locale` tells native which language to write its own messages in.
     const locale = untracked(currentLanguage);
-    return parse(await Dingo.request(JSON.stringify({ action, ...fields, locale })));
+    return parse(await Dingo.request({ ...request, locale }));
   } catch (error) {
     return { snapshot: failure(error), extras: null };
   }
@@ -295,7 +289,7 @@ export function refresh(): Promise<void> {
   if (polling) return polling;
   const started = epoch;
   const run = (async () => {
-    const parsed = await send("status");
+    const parsed = await send({ action: "status" });
     let next = parsed.snapshot;
     // Between pressing connect and the tunnel coming up NetworkExtension may still say
     // disconnected, or a status poll may carry the previous attempt's error. The active
@@ -317,8 +311,8 @@ export function refresh(): Promise<void> {
  * Runs one user action at a time; later presses while one runs are ignored.
  * The one exception is cancelling a connect that is still running. The old error clears first.
  */
-async function act(action: string, fields: Record<string, unknown> = {}): Promise<boolean> {
-  const cancel = action === "disconnect" && connecting;
+async function act(request: ControlRequest): Promise<boolean> {
+  const cancel = request.action === "disconnect" && connecting;
   if (cancel ? cancelling : untracked(busy)) return false;
   const mine = ++newest;
   epoch += 1;
@@ -326,17 +320,17 @@ async function act(action: string, fields: Record<string, unknown> = {}): Promis
   release();
   const before = untracked(current);
   // The user asked to connect: say so until native answers, instead of showing a dead switch.
-  current.set({ ...before, error: null, state: action === "connect" && before.state !== "connected" ? "connecting" : before.state });
-  if (action === "connect") connecting = true;
+  current.set({ ...before, error: null, state: request.action === "connect" && before.state !== "connected" ? "connecting" : before.state });
+  if (request.action === "connect") connecting = true;
   if (cancel) cancelling = true;
   try {
-    const next = await send(action, fields);
+    const next = await send(request);
     if (mine !== newest) return false;
     apply(next, false);
     return next.extras !== null && next.snapshot.error === null;
   } finally {
     epoch += 1;
-    if (action === "connect") connecting = false;
+    if (request.action === "connect") connecting = false;
     if (cancel) cancelling = false;
     running.update((n) => n - 1);
   }
@@ -349,14 +343,14 @@ export async function login(email: string, password: string): Promise<void> {
     show({ key: "err.credentials" });
     return;
   }
-  await act("login", { email: trimmed, password });
+  await act({ action: "login", email: trimmed, password });
 }
 
 /** Connects when idle or failed; disconnects (or cancels a connect in progress) when connecting or connected. */
 export async function toggle(): Promise<void> {
   const state = untracked(current).state;
   if (state === "disconnecting") return;
-  await act(state === "connected" || state === "connecting" ? "disconnect" : "connect");
+  await act({ action: state === "connected" || state === "connecting" ? "disconnect" : "connect" });
 }
 
 /**
@@ -374,7 +368,7 @@ export async function disconnectForQuit(timeoutMs = 8_000): Promise<void> {
     timer = setTimeout(resolve, timeoutMs);
   });
   try {
-    await Promise.race([send("disconnect").then((next) => apply(next, false)), late]);
+    await Promise.race([send({ action: "disconnect" }).then((next) => apply(next, false)), late]);
   } finally {
     clearTimeout(timer);
   }
@@ -382,22 +376,22 @@ export async function disconnectForQuit(timeoutMs = 8_000): Promise<void> {
 
 /** Signs out, revoking the device token and disconnecting. */
 export async function logout(): Promise<void> {
-  await act("logout");
+  await act({ action: "logout" });
 }
 
 /** Fetches the newest signed configuration now. */
 export async function sync(): Promise<void> {
-  await act("sync");
+  await act({ action: "sync" });
 }
 
 /** Opt-in: sends each interval's start and end, its uploaded and downloaded bytes and the config revision. Off by default. */
 export async function setReporting(enabled: boolean): Promise<void> {
-  await act("reporting", { enabled });
+  await act({ action: "reporting", enabled });
 }
 
 /** Opt-in, independent of `setReporting`: sends finished TCP connections' time, domain, bytes and route. Off by default. */
 export async function setDiagnostics(enabled: boolean): Promise<void> {
-  await act("diagnostics", { enabled });
+  await act({ action: "diagnostics", enabled });
 }
 
 /**
@@ -413,12 +407,12 @@ export type ServerSource = "manual" | "link" | "discovered";
  * key was obtained are sent exactly as before, and an unknown value counts as manual.
  */
 export async function setServer(url: string, publicKey: string, source: ServerSource = "manual"): Promise<boolean> {
-  return act("setServer", source === "link" || source === "discovered" ? { url, publicKey, source } : { url, publicKey });
+  return act(source === "link" || source === "discovered" ? { action: "setServer", url, publicKey, source } : { action: "setServer", url, publicKey });
 }
 
 /** Drops the user's service for the build's own, after the user confirmed. True when native took it. */
 export async function resetServer(): Promise<boolean> {
-  return act("resetServer");
+  return act({ action: "resetServer" });
 }
 
 /** Clears the shown error locally. */

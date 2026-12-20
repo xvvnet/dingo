@@ -1,7 +1,7 @@
 //! Dingo NSH native module (`dingo-native`).
 //!
-//! Thin NSH wrapper over the NSH-free `dingo-core` crate, exporting `Dingo.request(json)` and
-//! `Dingo.windows_update(action)` to TSX while re-exporting all core modules for desktop and
+//! Thin NSH wrapper over the NSH-free `dingo-core` crate, exporting typed Dingo request/response
+//! props and `Dingo.windows_update(action)` to TSX while re-exporting all core modules for desktop and
 //! integration test backwards compatibility.
 
 pub mod windows_update;
@@ -18,9 +18,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use nsh_core::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::operator::{OperatorManager, attach_server_meta};
-use crate::types::Snapshot;
+use crate::types::{FlowRow, Hour, Snapshot, TunnelState};
 
 static MANAGER: OnceLock<OperatorManager> = OnceLock::new();
 
@@ -69,6 +70,377 @@ fn native(registry: &mut Registry) {
 #[module]
 pub struct Dingo;
 
+/// Typed request props exposed to TSX. The serde representation stays compatible with the
+/// existing `dingo-core` JSON adapter so older internal callers can continue to share it.
+#[derive(Debug, Clone, JsObject, Serialize)]
+#[prop(tag = "action", exact)]
+#[serde(tag = "action")]
+pub enum Request {
+    #[prop(rename = "status")]
+    #[serde(rename = "status")]
+    Status {
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "login")]
+    #[serde(rename = "login")]
+    Login {
+        email: String,
+        password: String,
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "connect")]
+    #[serde(rename = "connect")]
+    Connect {
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "disconnect")]
+    #[serde(rename = "disconnect")]
+    Disconnect {
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "sync")]
+    #[serde(rename = "sync")]
+    Sync {
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "logout")]
+    #[serde(rename = "logout")]
+    Logout {
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "reporting")]
+    #[serde(rename = "reporting")]
+    Reporting {
+        enabled: bool,
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "diagnostics")]
+    #[serde(rename = "diagnostics")]
+    Diagnostics {
+        enabled: bool,
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "setServer")]
+    #[serde(rename = "setServer")]
+    SetServer {
+        url: String,
+        #[prop(rename = "publicKey")]
+        #[serde(rename = "publicKey")]
+        public_key: String,
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "resetServer")]
+    #[serde(rename = "resetServer")]
+    ResetServer {
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "discoverServer")]
+    #[serde(rename = "discoverServer")]
+    DiscoverServer {
+        url: String,
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "productInfo")]
+    #[serde(rename = "productInfo")]
+    ProductInfo {
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+    #[prop(rename = "scanSetupLink")]
+    #[serde(rename = "scanSetupLink")]
+    ScanSetupLink {
+        #[prop(skip_none)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeTunnelState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Disconnecting,
+    Error,
+}
+
+#[derive(Debug, Clone, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeHour {
+    at: u64,
+    uploaded: u64,
+    downloaded: u64,
+}
+
+#[derive(Debug, Clone, JsObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeFlowRow {
+    id: String,
+    started_at: u64,
+    ended_at: u64,
+    domain: String,
+    rule: String,
+    policy: String,
+    outbound: String,
+    uploaded: u64,
+    downloaded: u64,
+    count: u64,
+    network: Option<String>,
+    status: Option<String>,
+    latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, JsObject, Serialize, Deserialize)]
+#[prop(exact)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSnapshot {
+    configured: bool,
+    account: Option<String>,
+    state: NativeTunnelState,
+    uploaded: u64,
+    downloaded: u64,
+    connected_at: Option<u64>,
+    revision: u64,
+    reporting: bool,
+    diagnostics: bool,
+    error: Option<String>,
+    active_tcp: u64,
+    hours: Vec<NativeHour>,
+    flows: Vec<NativeFlowRow>,
+    partial: bool,
+    server_url: String,
+    server_key: String,
+    has_default_server: bool,
+    is_custom_server: bool,
+}
+
+/// Typed response props exposed to TSX. The `kind` tag makes utility responses and control-plane
+/// snapshots safely distinguishable without asking the caller to parse JSON.
+#[derive(Debug, Clone, JsObject)]
+#[prop(tag = "kind", exact)]
+pub enum Response {
+    Snapshot { snapshot: NativeSnapshot },
+    Discovery { url: String, key: String },
+    ProductInfo { version: String, build: String },
+    Error { error: String },
+}
+
+impl From<Snapshot> for NativeSnapshot {
+    fn from(snapshot: Snapshot) -> Self {
+        Self {
+            configured: snapshot.configured,
+            account: snapshot.account,
+            state: match snapshot.state {
+                TunnelState::Disconnected => NativeTunnelState::Disconnected,
+                TunnelState::Connecting => NativeTunnelState::Connecting,
+                TunnelState::Connected => NativeTunnelState::Connected,
+                TunnelState::Disconnecting => NativeTunnelState::Disconnecting,
+                TunnelState::Error => NativeTunnelState::Error,
+            },
+            uploaded: snapshot.uploaded,
+            downloaded: snapshot.downloaded,
+            connected_at: snapshot.connected_at,
+            revision: snapshot.revision,
+            reporting: snapshot.reporting,
+            diagnostics: snapshot.diagnostics,
+            error: snapshot.error,
+            active_tcp: snapshot.active_tcp,
+            hours: snapshot.hours.into_iter().map(Into::into).collect(),
+            flows: snapshot.flows.into_iter().map(Into::into).collect(),
+            partial: snapshot.partial,
+            server_url: String::new(),
+            server_key: String::new(),
+            has_default_server: false,
+            is_custom_server: false,
+        }
+    }
+}
+
+impl From<Hour> for NativeHour {
+    fn from(hour: Hour) -> Self {
+        Self {
+            at: hour.at,
+            uploaded: hour.uploaded,
+            downloaded: hour.downloaded,
+        }
+    }
+}
+
+impl From<FlowRow> for NativeFlowRow {
+    fn from(flow: FlowRow) -> Self {
+        Self {
+            id: flow.id,
+            started_at: flow.started_at,
+            ended_at: flow.ended_at,
+            domain: flow.domain,
+            rule: flow.rule,
+            policy: flow.policy,
+            outbound: flow.outbound,
+            uploaded: flow.uploaded,
+            downloaded: flow.downloaded,
+            count: flow.count,
+            network: flow.network,
+            status: flow.status,
+            latency_ms: flow.latency_ms,
+        }
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn typed_request_keeps_the_core_json_shape() {
+        let request = Request::SetServer {
+            url: "https://dingo.example.com".to_owned(),
+            public_key: "key".to_owned(),
+            source: Some("discovered".to_owned()),
+            locale: Some("zh".to_owned()),
+        };
+        let value = serde_json::to_value(request).expect("typed request should serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "action": "setServer",
+                "url": "https://dingo.example.com",
+                "publicKey": "key",
+                "source": "discovered",
+                "locale": "zh",
+            })
+        );
+    }
+
+    #[test]
+    fn typed_response_converts_utility_and_snapshot_replies() {
+        let discovery = response_from_json(
+            &Request::DiscoverServer {
+                url: "https://dingo.example.com".to_owned(),
+                locale: None,
+            },
+            r#"{"ok":true,"url":"https://dingo.example.com","key":"key"}"#,
+        );
+        assert!(matches!(
+            discovery,
+            Response::Discovery { url, key } if url == "https://dingo.example.com" && key == "key"
+        ));
+
+        let snapshot = response_from_json(
+            &Request::Status { locale: None },
+            r#"{
+                "configured":true,
+                "account":null,
+                "state":"connected",
+                "uploaded":1,
+                "downloaded":2,
+                "connectedAt":3,
+                "revision":4,
+                "reporting":false,
+                "diagnostics":false,
+                "error":null,
+                "activeTcp":0,
+                "hours":[],
+                "flows":[],
+                "partial":false,
+                "serverUrl":"https://dingo.example.com",
+                "serverKey":"key",
+                "hasDefaultServer":true,
+                "isCustomServer":false
+            }"#,
+        );
+        assert!(matches!(
+            snapshot,
+            Response::Snapshot { snapshot }
+                if snapshot.state == NativeTunnelState::Connected
+                    && snapshot.server_url == "https://dingo.example.com"
+        ));
+    }
+}
+
+fn response_from_json(request: &Request, raw: &str) -> Response {
+    match request {
+        Request::DiscoverServer { .. } | Request::ScanSetupLink { .. } => {
+            #[derive(Deserialize)]
+            struct Reply {
+                ok: bool,
+                url: Option<String>,
+                key: Option<String>,
+                error: Option<String>,
+            }
+            match serde_json::from_str::<Reply>(raw) {
+                Ok(reply) if reply.ok => match (reply.url, reply.key) {
+                    (Some(url), Some(key)) => Response::Discovery { url, key },
+                    _ => Response::Error {
+                        error: String::new(),
+                    },
+                },
+                Ok(reply) => Response::Error {
+                    error: reply.error.unwrap_or_default(),
+                },
+                Err(_) => Response::Error {
+                    error: String::new(),
+                },
+            }
+        }
+        Request::ProductInfo { .. } => {
+            #[derive(Deserialize)]
+            struct Reply {
+                ok: bool,
+                version: Option<String>,
+                build: Option<String>,
+                error: Option<String>,
+            }
+            match serde_json::from_str::<Reply>(raw) {
+                Ok(reply) if reply.ok => match (reply.version, reply.build) {
+                    (Some(version), Some(build)) => Response::ProductInfo { version, build },
+                    _ => Response::Error {
+                        error: String::new(),
+                    },
+                },
+                Ok(reply) => Response::Error {
+                    error: reply.error.unwrap_or_default(),
+                },
+                Err(_) => Response::Error {
+                    error: String::new(),
+                },
+            }
+        }
+        _ => match serde_json::from_str::<NativeSnapshot>(raw) {
+            Ok(snapshot) => Response::Snapshot { snapshot },
+            Err(_) => Response::Error {
+                error: String::new(),
+            },
+        },
+    }
+}
+
 #[module]
 impl Dingo {
     /// Download a verified update, request its installation after confirmation, or clean up what
@@ -83,11 +455,13 @@ impl Dingo {
                 let server = global_manager_on_worker(nsh_data_dir).update_server();
                 let feed = server.clone().and_then(|server| match server {
                     None => Ok(None),
-                    Some(server) => update_proxy::manifest_url(&server)
-                        .map(Some)
-                        .ok_or_else(|| {
-                            "The configured Dingo server cannot serve updates.".to_owned()
-                        }),
+                    Some(server) => {
+                        update_proxy::manifest_url(&server)
+                            .map(Some)
+                            .ok_or_else(|| {
+                                "The configured Dingo server cannot serve updates.".to_owned()
+                            })
+                    }
                 });
                 let fetch = move |url: &str, from: u64, sink: windows_update::FetchSink<'_>| {
                     let server = server.clone()?;
@@ -105,30 +479,33 @@ impl Dingo {
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             let _ = action;
-            r#"{"ok":false,"error":"Desktop updates are not supported on this platform."}"#.to_owned()
+            r#"{"ok":false,"error":"Desktop updates are not supported on this platform."}"#
+                .to_owned()
         }
     }
 
-    /// Execute a JSON request (`{"action": ...}`) and resolve with a JSON response.
+    /// Execute a typed request prop and resolve with a typed response prop. The worker converts the
+    /// props at this native boundary to the existing `dingo-core` JSON adapter.
     ///
     /// Captures `nsh_core::data_dir()` cheaply on the engine thread and defers service
     /// construction (Keychain + disk I/O), network requests, and platform NetworkExtension/service
     /// bridge calls onto a blocking worker thread. Never exposes tokens, passwords, raw YAML
     /// configurations, or raw diagnostic connection records to JavaScript.
-    pub async fn request(payload: String) -> String {
+    pub async fn request(payload: Request) -> Response {
+        let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
         // Only resolve NSH's data_dir handle on the engine thread (no disk or Keychain I/O here).
         let nsh_data_dir = nsh_core::data_dir();
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let locale = crate::i18n::Locale::from_request_json(&payload);
+            let locale = crate::i18n::Locale::from_request_json(&payload_json);
             match blocking(move || {
                 let manager = global_manager_on_worker(nsh_data_dir);
-                manager.handle_request_json(&payload)
+                manager.handle_request_json(&payload_json)
             })
             .await
             {
-                Ok(json) => json,
+                Ok(json) => response_from_json(&payload, &json),
                 Err(_) => {
                     let meta = MANAGER
                         .get()
@@ -138,7 +515,8 @@ impl Dingo {
                         !meta.server_url.is_empty(),
                         "Dingo background worker task terminated unexpectedly.",
                     );
-                    attach_server_meta(&snap.to_json_string(), &meta, locale)
+                    let raw = attach_server_meta(&snap.to_json_string(), &meta, locale);
+                    response_from_json(&payload, &raw)
                 }
             }
         }
@@ -146,7 +524,7 @@ impl Dingo {
         #[cfg(target_arch = "wasm32")]
         {
             let manager = global_manager_on_worker(nsh_data_dir);
-            manager.handle_request_json(&payload)
+            response_from_json(&payload, &manager.handle_request_json(&payload_json))
         }
     }
 }

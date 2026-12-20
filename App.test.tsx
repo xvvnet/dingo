@@ -1,7 +1,7 @@
 // `nsh test`: headless UI tests of the whole app against a fake native module.
 //
 // `Dingo.request` is replaced (`open`'s `modules`) by `fakeNative`, a small
-// state machine that speaks the same JSON as ext/dingo-native and records every
+// state machine that speaks the same typed props as ext/dingo-native and records every
 // request. Nothing here touches the network, the Keychain or the VPN.
 
 import { setLocale } from "nsh/i18n";
@@ -56,7 +56,7 @@ interface Wire {
 
 const PASSWORD = "correct-horse";
 
-/** A stand-in for `Dingo.request`: JSON in, the Snapshot JSON out. */
+/** A stand-in for `Dingo.request`: typed request props in, a typed snapshot response out. */
 function fakeNative(initial: Partial<Wire> = {}, opts: { slowConnect?: boolean } = {}) {
   const wire: Wire = {
     configured: true,
@@ -74,14 +74,13 @@ function fakeNative(initial: Partial<Wire> = {}, opts: { slowConnect?: boolean }
   let broken = false;
   /** Like native, an error is reported once: the poll after it reads null. */
   let pending: string | null = null;
-  const respond = (): string => {
+  const respond = () => {
     wire.error = pending;
     pending = null;
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
-  const request = (json: string): string => {
+  const request = (req: Record<string, unknown>) => {
     if (broken) throw new Error("bridge down");
-    const req = JSON.parse(json) as Record<string, unknown>;
     log.push(req);
     if (req.action !== "status") wire.error = null;
     switch (req.action) {
@@ -123,7 +122,7 @@ function fakeNative(initial: Partial<Wire> = {}, opts: { slowConnect?: boolean }
         wire.revision = 0;
         break;
     }
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
   return {
     wire,

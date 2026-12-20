@@ -30,7 +30,7 @@ function modules() {
     flows: [],
     hours: [],
   };
-  return { "dingo-native": { "Dingo.request": () => JSON.stringify(wire) } };
+  return { "dingo-native": { "Dingo.request": () => ({ kind: "snapshot", snapshot: wire }) } };
 }
 
 async function settings(colorScheme: (typeof SCHEMES)[number]) {
@@ -86,7 +86,7 @@ describe("the pages read the theme", () => {
   test("a notice is a card in the theme's colors, its mark the destructive one", async () => {
     for (const scheme of SCHEMES) {
       const wire = { configured: false, account: null, state: "disconnected", uploaded: 0, downloaded: 0, revision: 0, error: "Could not sign in", hours: [], flows: [] };
-      const app = await open("./App.tsx", { platform: "ios", width: 390, height: 844, locale: "en-US", colorScheme: scheme, modules: { "dingo-native": { "Dingo.request": () => JSON.stringify(wire) } } });
+      const app = await open("./App.tsx", { platform: "ios", width: 390, height: 844, locale: "en-US", colorScheme: scheme, modules: { "dingo-native": { "Dingo.request": () => ({ kind: "snapshot", snapshot: wire }) } } });
       await app.waitFor("id:notices");
       const seen = SEEN[scheme];
       expect(app.viewStyle("id:login-error")?.backgroundColor).toBe(seen.card);

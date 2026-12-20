@@ -14,7 +14,7 @@ const DESKTOP = { platform: "macos", width: 410, height: 540, locale: "zh-CN" } 
 const WAVE = "id:rate-wave";
 const MB = 1024 * 1024;
 
-/** A stand-in for `Dingo.request`: the snapshot JSON, with the byte counters the test moves. */
+/** A stand-in for `Dingo.request`: the typed snapshot, with byte counters the test moves. */
 function fakeNative() {
   const wire: Record<string, unknown> = {
     configured: true,
@@ -31,13 +31,12 @@ function fakeNative() {
     hasDefaultServer: true,
     isCustomServer: false,
   };
-  const request = (json: string): string => {
-    const req = JSON.parse(json) as Record<string, unknown>;
+  const request = (req: Record<string, unknown>) => {
     if (req.action === "connect") {
       wire.state = "connected";
       wire.connectedAt = Date.now();
     }
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
   return { wire, modules: { "dingo-native": { "Dingo.request": request } } };
 }

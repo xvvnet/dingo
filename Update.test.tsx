@@ -25,7 +25,7 @@ async function windowsApp(windowsUpdate: (action: string) => string, offered: Re
     ...WINDOW,
     modules: {
       "dingo-native": {
-        "Dingo.request": () => JSON.stringify(wire),
+        "Dingo.request": () => ({ kind: "snapshot", snapshot: wire }),
         "Dingo.windowsUpdate": (action: string) => {
           calls.push(action);
           return windowsUpdate(action);
@@ -110,7 +110,7 @@ describe("update source", () => {
       ...window,
       modules: {
         "dingo-native": {
-          "Dingo.request": () => JSON.stringify(wire),
+          "Dingo.request": () => ({ kind: "snapshot", snapshot: wire }),
           "Dingo.windowsUpdate": (action: string) => {
             steps.push(action);
             return JSON.stringify({ ok: true });

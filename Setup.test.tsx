@@ -48,7 +48,7 @@ interface Wire extends Record<string, unknown> {
 
 const DEFAULT = { url: "https://dingo.example.com", key: KEY_A };
 
-/** Speaks native's JSON: setServer and resetServer sign out when the service actually changes. */
+/** Speaks native's typed props: setServer and resetServer sign out when the service actually changes. */
 function fakeNative(initial: Partial<Wire> = {}) {
   const wire: Wire = {
     configured: true,
@@ -76,11 +76,13 @@ function fakeNative(initial: Partial<Wire> = {}) {
     }
     Object.assign(wire, { serverUrl: url, serverKey: key, configured: true, isCustomServer: custom });
   };
-  const request = (json: string): string => {
-    const req = JSON.parse(json) as Record<string, unknown>;
+  const request = (req: Record<string, unknown>) => {
     log.push(req);
     if (req.action === "discoverServer") {
-      return JSON.stringify(discover ? discover(String(req.url)) : { ok: false, error: "no service" });
+      const answer = discover ? discover(String(req.url)) : { ok: false, error: "no service" };
+      return answer.ok === true
+        ? { kind: "discovery", url: String(answer.url), key: String(answer.key) }
+        : { kind: "error", error: String(answer.error ?? "") };
     }
     wire.error = null;
     if (req.action === "setServer") {
@@ -89,7 +91,7 @@ function fakeNative(initial: Partial<Wire> = {}) {
     }
     if (req.action === "resetServer") use(DEFAULT.url, DEFAULT.key, false);
     if (req.action === "login") wire.account = String(req.email);
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
   return {
     wire,

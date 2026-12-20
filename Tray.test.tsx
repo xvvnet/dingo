@@ -1,6 +1,6 @@
 // `nsh test` for the menu bar item: rate and calendar maths, the menu bar title, and the panel
 // (opened through `TrayHarness.tsx`, which composes `setupTray` and `<TrayPanel/>` as App.tsx does).
-// `Dingo.request` is replaced by a stand-in that speaks the Snapshot JSON; nothing touches the network or the VPN.
+// `Dingo.request` is replaced by a stand-in that speaks typed snapshot props; nothing touches the network or the VPN.
 // Text comes from locales/tray.yml: the Chinese checks name `zh-CN` (pure functions take it as their last argument,
 // the app is opened in it), the English ones `en`, and one test switches the language of an open app.
 
@@ -371,8 +371,7 @@ function native(initial: Partial<Wire> = {}, step = { up: 2000, down: 10000 }) {
     ...initial,
   };
   const log: string[] = [];
-  const request = (json: string): string => {
-    const req = JSON.parse(json) as { action: string };
+  const request = (req: { action: string }) => {
     log.push(req.action);
     switch (req.action) {
       case "status":
@@ -390,7 +389,7 @@ function native(initial: Partial<Wire> = {}, step = { up: 2000, down: 10000 }) {
         wire.connectedAt = null;
         break;
     }
-    return JSON.stringify(wire);
+    return { kind: "snapshot", snapshot: wire };
   };
   return { wire, log, modules: { "dingo-native": { "Dingo.request": request } } };
 }

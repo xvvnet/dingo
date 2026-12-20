@@ -49,10 +49,9 @@ function modules() {
     flows: ROWS,
     hours: HOURS,
   };
-  const request = (json: string): string => {
-    const req = JSON.parse(json) as Record<string, unknown>;
-    if (req.action === "productInfo") return JSON.stringify({ ok: true, version: "1.6.1", build: "42" });
-    return JSON.stringify(wire);
+  const request = (req: Record<string, unknown>) => {
+    if (req.action === "productInfo") return { kind: "productInfo", version: "1.6.1", build: "42" };
+    return { kind: "snapshot", snapshot: wire };
   };
   return { "dingo-native": { "Dingo.request": request } };
 }
@@ -60,7 +59,7 @@ function modules() {
 /** The native side with no account: the sign-in page, with an error to show if one is given. */
 function signedOut(error: string | null = null) {
   const wire = { configured: false, account: null, state: "disconnected", uploaded: 0, downloaded: 0, revision: 0, error, hours: [], flows: [] };
-  return { "dingo-native": { "Dingo.request": () => JSON.stringify(wire) } };
+  return { "dingo-native": { "Dingo.request": () => ({ kind: "snapshot", snapshot: wire }) } };
 }
 
 async function launch(width: number, locale: string, options: Record<string, unknown> = {}) {

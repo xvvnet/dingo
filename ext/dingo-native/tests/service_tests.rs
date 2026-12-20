@@ -1169,8 +1169,12 @@ fn native_module_registry_exports_dingo_without_badge_demo() {
     );
     if !set.declarations.is_empty() {
         assert!(
-            set.declarations.contains("Dingo") && set.declarations.contains("request"),
-            "expected generated TypeScript declarations for Dingo.request"
+            set.declarations.contains("Dingo")
+                && set.declarations.contains("request(payload: Request): Promise<Response>")
+                && set.declarations.contains("action: \"status\"")
+                && set.declarations.contains("kind: \"snapshot\"")
+                && set.declarations.contains("NativeSnapshot"),
+            "expected generated typed TypeScript declarations for Dingo.request"
         );
     }
 
@@ -1188,7 +1192,7 @@ fn native_module_registry_exports_dingo_without_badge_demo() {
     assert_eq!(
         req_fn.params.len(),
         1,
-        "Dingo.request takes one JSON string parameter"
+        "Dingo.request takes one typed request parameter"
     );
 
     assert!(
