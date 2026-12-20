@@ -230,6 +230,9 @@ def collect_notices(component, target, roots):
         lines.append("\n" + "=" * 72)
         lines.append(", ".join(labels) + "\n")
         lines.append(notice)
+    if component == "server":
+        lines.append("\nEmbedded Dingo Admin dependencies\n")
+        lines.append((REPO_ROOT / "admin-ui/dist/admin-notices.md").read_text(encoding="utf-8"))
     return "\n".join(lines) + "\n"
 
 

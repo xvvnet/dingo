@@ -1,56 +1,85 @@
+import type { Language } from "../shared";
+
 export const TOKEN_KEY = "dingo.admin.token";
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(message: string, readonly status?: number, readonly data?: unknown) {
     super(message);
     this.name = "ApiError";
   }
 }
 
+// Each login owns its requests. Closing it also invalidates responses already being decoded.
 export class AdminApi {
+  private readonly session = new AbortController();
+
   constructor(
-    private readonly token: () => string,
+    private readonly token: string,
+    private readonly lang: () => Language,
     private readonly onUnauthorized: () => void,
   ) {}
 
-  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const response = await fetch(`/admin/api${path}`, {
-      method,
-      cache: "no-store",
-      credentials: "same-origin",
-      redirect: "error",
-      headers: {
-        Accept: "application/json",
-        "Accept-Language": navigator.language,
-        Authorization: `Bearer ${this.token()}`,
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-
-    const text = await response.text();
-    let data: unknown = {};
-    if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = {};
-      }
-    }
-    if (response.status === 401) {
-      this.onUnauthorized();
-      throw new ApiError("Session expired", response.status);
-    }
-    if (!response.ok) {
-      const message = typeof data === "object" && data && "error" in data && typeof data.error === "string"
-        ? data.error
-        : `Request failed (${response.status})`;
-      throw new ApiError(message, response.status);
-    }
-    return data as T;
+  close() {
+    this.session.abort();
   }
 
-  get<T>(path: string): Promise<T> {
-    return this.request<T>("GET", path);
+  get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    return this.request<T>("GET", path, undefined, signal);
+  }
+
+  async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    const lifetime = this.session.signal;
+    const pending = signal ? AbortSignal.any([lifetime, signal]) : lifetime;
+    pending.throwIfAborted();
+    const zh = this.lang() === "zh";
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(`/admin/api${path}`, {
+        method,
+        signal: pending,
+        cache: "no-store",
+        credentials: "same-origin",
+        redirect: "error",
+        headers: {
+          Accept: "application/json",
+          "Accept-Language": zh ? "zh-CN" : "en",
+          Authorization: `Bearer ${this.token}`,
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      text = await response.text();
+    } catch {
+      pending.throwIfAborted();
+      throw new ApiError(zh ? "无法连接到服务器" : "Could not reach the server");
+    }
+    pending.throwIfAborted();
+    const { status } = response;
+    if (status === 401) {
+      this.close();
+      this.onUnauthorized();
+      throw new ApiError(zh ? "管理令牌无效或已失效" : "Invalid or expired admin token", status);
+    }
+
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (response.ok) throw new ApiError(zh ? "服务器响应格式错误" : "Invalid server response", status);
+    }
+    if (!response.ok) {
+      const message = data && typeof data === "object" && "error" in data && typeof data.error === "string"
+        ? data.error
+        : "";
+      const fallback = status === 404
+        ? (zh ? "管理接口未启用" : "Admin API is not enabled")
+        : (zh ? `请求失败（${status}）` : `Request failed (${status})`);
+      throw new ApiError(message || fallback, status, data);
+    }
+    if (!data || typeof data !== "object") {
+      throw new ApiError(zh ? "服务器响应格式错误" : "Invalid server response", status);
+    }
+    return data as T;
   }
 }

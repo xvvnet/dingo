@@ -1,99 +1,82 @@
+import type { Language } from "../shared";
+import { LANG_KEY } from "../shell/storage";
+
+export type { Language };
+
 const messages = {
-  en: {
-    title: "Dingo Admin",
-    overview: "Overview",
-    users: "Users",
-    connections: "Connections",
-    config: "Configuration",
-    login: "Admin token",
-    signIn: "Sign in",
-    logout: "Sign out",
-    invalidToken: "The admin token was rejected.",
-    loading: "Loading…",
-    retry: "Retry",
-    refresh: "Refresh",
-    totalTraffic: "Total traffic",
-    uploaded: "Uploaded",
-    downloaded: "Downloaded",
-    reports: "Reports",
-    activeDevices: "Active devices",
-    created: "Created",
-    revision: "Revision",
-    disabled: "Disabled",
-    active: "Active",
-    devices: "Devices",
-    deviceId: "Device ID",
-    lastSeen: "Last seen",
-    status: "Status",
-    revoked: "Revoked",
-    valid: "Valid",
-    noDevices: "No devices for this user.",
-    searchUsers: "Search users",
-    noUsers: "No users found.",
-    selectUser: "Select a user to inspect devices and usage.",
-    connectionDomain: "Domain",
-    route: "Route",
-    started: "Started",
-    duration: "Duration",
-    noConnections: "No connections found.",
-    previous: "Previous",
-    next: "Next",
-    legacyEditor: "Open compatibility editor",
-    legacyHelp: "The existing editor remains available for drafts, YAML validation, previews, publishing, and version conflicts.",
-    fallback: "Compatibility editor",
-  },
   zh: {
     title: "Dingo 管理",
-    overview: "统计",
-    users: "用户",
+    navMain: "主导航",
+    overview: "概览",
+    live: "实时",
     connections: "连接",
+    users: "用户",
     config: "配置",
-    login: "管理令牌",
+    service: "服务",
+    signOut: "退出",
+    switchTo: "切换到 {name}",
+    token: "管理令牌",
     signIn: "登录",
-    logout: "退出",
-    invalidToken: "管理令牌无效。",
-    loading: "加载中…",
+    tokenEmpty: "请输入管理令牌",
+    sessionExpired: "登录已失效，请重新输入管理令牌",
+    invalidResponse: "服务器响应格式错误",
+    loading: "加载中",
     retry: "重试",
-    refresh: "刷新",
-    totalTraffic: "总流量",
-    uploaded: "上传",
-    downloaded: "下载",
-    reports: "报告",
-    activeDevices: "活跃设备",
-    created: "创建时间",
-    revision: "版本",
-    disabled: "已停用",
-    active: "正常",
-    devices: "设备",
-    deviceId: "设备 ID",
-    lastSeen: "最近活动",
-    status: "状态",
-    revoked: "已撤销",
-    valid: "有效",
-    noDevices: "该用户没有设备。",
-    searchUsers: "搜索用户",
-    noUsers: "没有用户。",
-    selectUser: "选择用户查看设备和用量。",
-    connectionDomain: "域名",
-    route: "路由",
-    started: "开始时间",
-    duration: "时长",
-    noConnections: "没有连接记录。",
-    previous: "上一页",
-    next: "下一页",
-    legacyEditor: "打开兼容编辑器",
-    legacyHelp: "现有编辑器继续负责草稿、YAML 校验、预览、发布和版本冲突处理。",
-    fallback: "兼容编辑器",
+    reload: "重新加载",
+    failed: "出了点问题",
+    dismiss: "关闭",
+    notifications: "通知",
+  },
+  en: {
+    title: "Dingo Admin",
+    navMain: "Main navigation",
+    overview: "Overview",
+    live: "Live",
+    connections: "Connections",
+    users: "Users",
+    config: "Config",
+    service: "Service",
+    signOut: "Sign out",
+    switchTo: "Switch to {name}",
+    token: "Admin token",
+    signIn: "Sign in",
+    tokenEmpty: "Enter the admin token",
+    sessionExpired: "Session expired. Enter the admin token again.",
+    invalidResponse: "Invalid server response",
+    loading: "Loading",
+    retry: "Retry",
+    reload: "Reload",
+    failed: "Something went wrong",
+    dismiss: "Dismiss",
+    notifications: "Notifications",
   },
 } as const;
 
-export type Language = keyof typeof messages;
 export type MessageKey = keyof typeof messages.en;
+export type Translator = (key: MessageKey, params?: Record<string, string | number>) => string;
 
-export function detectLanguage(): Language {
-  return navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+export const LANGUAGE_NAMES: Record<Language, string> = { zh: "中文", en: "English" };
+export const LANGUAGE_TAGS: Record<Language, string> = { zh: "zh-CN", en: "en" };
+
+export function isLanguage(value: unknown): value is Language {
+  return value === "zh" || value === "en";
 }
 
-export function createTranslator(language: () => Language) {
-  return (key: MessageKey): string => messages[language()][key];
+// A saved choice wins; otherwise follow the browser's first language.
+export function detectLanguage(): Language {
+  try {
+    const saved = localStorage.getItem(LANG_KEY);
+    if (isLanguage(saved)) return saved;
+  } catch {
+    // Storage can be blocked; fall through to the browser language.
+  }
+  const first = (typeof navigator === "undefined" ? "" : navigator.languages?.[0] ?? navigator.language ?? "");
+  return /^zh(?![a-z])/i.test(first) ? "zh" : "en";
+}
+
+export function createTranslator(language: () => Language): Translator {
+  return (key, params) => {
+    const text: string = messages[language()][key];
+    return params ? text.replace(/\{(\w+)\}/g, (whole, name: string) => String(params[name] ?? whole)) : text;
+  };
 }

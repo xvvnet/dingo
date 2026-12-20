@@ -2,17 +2,60 @@
 
 import argparse
 from contextlib import contextmanager
+from html.parser import HTMLParser
 import json
 import os
-from pathlib import Path
+import re
 import secrets
 import subprocess
 import time
 from urllib.error import HTTPError
-from urllib.request import build_opener, ProxyHandler, Request
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-ROOT = Path(__file__).resolve().parents[1]
 HTTP = build_opener(ProxyHandler({}))
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+NO_REDIRECT = build_opener(ProxyHandler({}), _NoRedirect())
+
+
+class AdminIndex(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.assets = []
+
+    def handle_starttag(self, tag, attrs):
+        assert tag != "style", "Inline style in Admin entrypoint"
+        if tag in ("link", "script"):
+            url = dict(attrs).get("src" if tag == "script" else "href") or ""
+            assert re.fullmatch(r"/admin/assets/[\w.-]+-[\w-]{8}\.\w+", url), url
+            self.assets.append(url)
+
+
+def parse_admin_index(html):
+    assert '<div id="root"></div>' in html, "Expected an empty Admin mount point"
+    parser = AdminIndex()
+    parser.feed(html)
+    parser.close()
+    for ext in (".js", ".css"):
+        assert any(url.endswith(ext) for url in parser.assets), f"Missing Admin {ext} asset"
+    return parser.assets
+
+
+def fetch(opener, target, timeout=5):
+    try:
+        with opener.open(target, timeout=timeout) as response:
+            return response.status, response.headers, response.read()
+    except HTTPError as err:
+        try:
+            body = err.read()
+        finally:
+            err.close()
+        return err.code, err.headers, body
 
 
 def docker(*args, **env):
@@ -56,23 +99,50 @@ def check(image):
     settings = dict(DINGO_ADMIN_TOKEN=token, DINGO_PUBLIC_URL=public_url)
     try:
         with running(image, volume) as (url, expected_key):
-            try:
-                HTTP.open(url + "/admin/", timeout=3).close()
-            except HTTPError as err:
-                assert err.code == 404
-            else:
-                raise AssertionError("Admin enabled without a token")
+            for disabled_path in ("/admin/", "/admin/legacy/", "/admin/editor.js", "/admin/api/service"):
+                status, _, _ = fetch(HTTP, url + disabled_path, timeout=3)
+                assert status == 404, f"Admin path {disabled_path} enabled without token (got {status})"
         with running(image, volume, **settings) as (url, key):
             assert key == expected_key
-            for path, asset in [
-                ("/admin/", "admin-ui/dist/index.html"),
-                ("/admin/assets/admin.js", "admin-ui/dist/assets/admin.js"),
-                ("/admin/assets/admin.css", "admin-ui/dist/assets/admin.css"),
-                ("/admin/legacy/", "admin/index.html"),
-                ("/admin/editor.js", "admin/editor.js"),
-            ]:
-                with HTTP.open(url + path, timeout=5) as response:
-                    assert response.read() == (ROOT / asset).read_bytes()
+
+            for source in ("/admin", "/admin/legacy", "/admin/legacy/"):
+                status, resp_headers, _ = fetch(NO_REDIRECT, url + source)
+                assert status in (301, 302, 307, 308), f"{source} returned {status}"
+                assert resp_headers.get("Location") == "/admin/"
+                assert resp_headers.get("Cache-Control") == "no-store"
+
+            for missing_path in ("/admin/editor.js", "/admin/assets/nonexistent-00000000.js"):
+                status, _, _ = fetch(HTTP, url + missing_path)
+                assert status == 404, f"Expected 404 for {missing_path}, got {status}"
+
+            status, resp_headers, html_bytes = fetch(HTTP, url + "/admin/")
+            assert status == 200, f"Expected 200 for /admin/, got {status}"
+            assert (resp_headers.get("Content-Type") or "").lower().startswith("text/html")
+            assert resp_headers.get("Cache-Control") == "no-store"
+            assert resp_headers.get("X-Content-Type-Options") == "nosniff"
+            assert resp_headers.get("X-Frame-Options") == "DENY"
+            assert resp_headers.get("Referrer-Policy") == "no-referrer"
+            assert resp_headers.get("Access-Control-Allow-Origin") is None
+            csp = resp_headers.get("Content-Security-Policy") or ""
+            assert "default-src 'self'" in csp
+            assert "script-src 'self'" in csp
+            assert "style-src 'self'" in csp
+            assert "frame-ancestors 'none'" in csp
+            assert "unsafe-inline" not in csp
+
+            assets = parse_admin_index(html_bytes.decode("utf-8"))
+            for asset_path in assets:
+                status, resp_headers, body = fetch(HTTP, url + asset_path)
+                assert status == 200, f"Expected 200 for {asset_path}, got {status}"
+                assert body, f"Empty asset body for {asset_path}"
+                assert resp_headers.get("X-Content-Type-Options") == "nosniff"
+                assert resp_headers.get("Access-Control-Allow-Origin") is None
+                content_type = (resp_headers.get("Content-Type") or "").lower()
+                assert "immutable" in resp_headers.get("Cache-Control", "")
+                for ext, mime in ((".js", "javascript"), (".css", "text/css"), (".svg", "image/svg+xml")):
+                    if asset_path.endswith(ext):
+                        assert mime in content_type, f"Unexpected Content-Type {content_type!r} for {asset_path}"
+
             with HTTP.open(Request(url + "/admin/api/service", headers=headers), timeout=5) as response:
                 info = json.load(response)
                 assert info["publicKey"] == key and info["publicUrl"] == public_url
@@ -93,4 +163,3 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
     check(parser.parse_args().image)
-

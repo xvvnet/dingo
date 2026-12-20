@@ -62,14 +62,51 @@ jobs:
           docker run --rm -v "$PWD:/src:ro" ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
             dir --config=/src/.gitleaks.toml --redact --no-banner /src
 
-  server:
+  admin:
     needs: scope
+    if: >-
+      needs.scope.outputs.server == 'true' ||
+      needs.scope.outputs.client == 'true' ||
+      (needs.scope.outputs.unsigned == 'true' &&
+       vars.DINGO_SIGN_MACOS == 'true' &&
+       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')))
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: admin-ui/package.json
+          cache: true
+          cache_dependency_path: admin-ui/pnpm-lock.yaml
+      - name: Install, check, test and build admin UI
+        working-directory: admin-ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm test
+          pnpm build
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: admin-ui-dist
+          path: admin-ui/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  server:
+    needs: [scope, admin]
     if: needs.scope.outputs.server == 'true'
     runs-on: ubuntu-24.04
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      DINGO_ADMIN_PREBUILT: "1"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -78,12 +115,28 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           kind: server
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: admin-ui-dist
+          path: admin-ui/dist
       - run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path server/Cargo.toml
-      - run: node --check admin/editor.js
-      - run: node --check admin-ui/dist/assets/admin.js
-      - run: test -s admin-ui/dist/index.html
-      - run: test -s admin-ui/dist/assets/admin.css
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: admin-ui/package.json
+          cache: true
+          cache_dependency_path: admin-ui/pnpm-lock.yaml
+      - name: Exercise the embedded Admin in Chromium
+        working-directory: admin-ui
+        run: |
+          cargo build --locked --manifest-path ../server/Cargo.toml --bin dingo-server
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --only-shell chromium
+          pnpm smoke ../server/target/debug/dingo-server
       - run: DINGO_ADMIN_TOKEN="$(openssl rand -hex 32)" docker compose config -q
       - name: Check container and embedded admin
         # Push builds run the same check on both native Linux architectures.
@@ -93,7 +146,7 @@ jobs:
           python3 scripts/check-container.py dingo-ci
 
   client:
-    needs: scope
+    needs: [scope, admin]
     if: needs.scope.outputs.client == 'true'
     runs-on: ${{ needs.scope.outputs.client_runner }}
     timeout-minutes: 90
@@ -114,6 +167,10 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           kind: tests
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: admin-ui-dist
+          path: admin-ui/dist
       - name: Check the mobile entry point and NSH host boundaries
         run: python3 scripts/ios-ci/verify-architecture.py --repo-check
       - run: nsh check
@@ -132,7 +189,9 @@ jobs:
                 if (seen[message] > 1)
                   print seen[message] " occurrences: " substr(message, 1, index(message, ":") - 1)
             }'
-      - run: python3 scripts/local.py --test
+      - env:
+          DINGO_ADMIN_PREBUILT: "1"
+        run: python3 scripts/local.py --test
       - name: Test and lint the shared client core
         working-directory: crates
         run: |
@@ -185,10 +244,12 @@ jobs:
           docker push "$IMAGE:sha-$GITHUB_SHA-$ARCH"
 
   apple:
-    needs: scope
+    needs: [scope, admin]
     if: >-
-      needs.scope.outputs.apple == 'true' || needs.scope.outputs.engine == 'true' ||
-      (needs.scope.outputs.unsigned == 'true' && github.event_name != 'pull_request')
+      !cancelled() && needs.scope.result == 'success' &&
+      needs.admin.result != 'failure' && needs.admin.result != 'cancelled' &&
+      (needs.scope.outputs.apple == 'true' || needs.scope.outputs.engine == 'true' ||
+      (needs.scope.outputs.unsigned == 'true' && github.event_name != 'pull_request'))
     uses: ./.github/workflows/apple.yml
     # GitHub requires inheritance to resolve the signing job's environment secrets.
     secrets: inherit

@@ -2,18 +2,23 @@
 # local data, and host secrets are excluded from the build context.
 *
 
-# Rust server manifest, lockfile, and source tree
+# Rust server manifest, lockfile, build script, and source tree
 !server/Cargo.toml
 !server/Cargo.lock
+!server/build.rs
 !server/src/
 !server/src/**
 
-# Embedded admin UI assets referenced by server/src/admin.rs via include_str!
-!admin/index.html
-!admin/editor.js
+# Admin UI sources (built from source inside Docker; exclude host dependencies and build outputs)
 !admin-ui/
-!admin-ui/dist/
-!admin-ui/dist/**
+!admin-ui/**
+admin-ui/node_modules
+admin-ui/node_modules/**
+admin-ui/dist
+admin-ui/dist/**
+admin-ui/.vite
+admin-ui/.vite/**
+
 !LICENSE
 !scripts/notices.py
 

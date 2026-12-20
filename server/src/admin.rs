@@ -1,8 +1,7 @@
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -19,7 +18,7 @@ use crate::api::{parse_bearer_token, validate_public_url, ApiError, AppState};
 use crate::config_compiler::{
     sanitize_draft_structure, validate_and_compile, ConfigError, ManagedConfig,
 };
-use crate::crypto::{hash_password, sha256_base64};
+use crate::crypto::hash_password;
 use crate::i18n::ApiMessage;
 use crate::realtime::LiveDeviceDto;
 use crate::store::{
@@ -32,101 +31,36 @@ const MAX_PASSWORD_BYTES: usize = 1024;
 const DEFAULT_STATS_BUCKET_MS: i64 = 3_600_000;
 const DEFAULT_CONNECTIONS_LIMIT: usize = 50;
 const MAX_CONNECTIONS_LIMIT: usize = 500;
+const NO_STORE_CACHE_CONTROL: &str = "no-store";
+const IMMUTABLE_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
-const ADMIN_INDEX_HTML: &str = include_str!("../../admin-ui/dist/index.html");
-const ADMIN_LEGACY_INDEX_HTML: &str = include_str!("../../admin/index.html");
-const ADMIN_UI_JS: &str = include_str!("../../admin-ui/dist/assets/admin.js");
-const ADMIN_UI_CSS: &str = include_str!("../../admin-ui/dist/assets/admin.css");
-const ADMIN_EDITOR_JS: &str = include_str!("../../admin/editor.js");
-
-static ADMIN_INDEX_CSP: OnceLock<HeaderValue> = OnceLock::new();
-static ADMIN_LEGACY_CSP: OnceLock<HeaderValue> = OnceLock::new();
-
-fn build_csp_for_html(html: &str) -> String {
-    let hashes = extract_inline_script_sha256_hashes(html);
-    let script_src = if hashes.is_empty() {
-        "'self'".to_string()
-    } else {
-        let mut parts = Vec::with_capacity(hashes.len() + 1);
-        parts.push("'self'".to_string());
-        for h in hashes {
-            parts.push(format!("'sha256-{h}'"));
-        }
-        parts.join(" ")
-    };
-    let style_src = if html.to_ascii_lowercase().contains("<style") {
-        "'self' 'unsafe-inline'"
-    } else {
-        "'self'"
-    };
-    format!(
-        "default-src 'self'; script-src {script_src}; style-src {style_src}; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
-    )
+pub struct EmbeddedAdminAsset {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub bytes: &'static [u8],
 }
 
-/// Extract base64 SHA-256 digests of every inline `<script>...</script>` block in `html`
-/// (normalizing `\r\n` to `\n` per HTML/CSP3 spec).
-fn extract_inline_script_sha256_hashes(html: &str) -> Vec<String> {
-    let normalized = html.replace("\r\n", "\n");
-    let lower = normalized.to_ascii_lowercase();
-    let mut hashes = Vec::new();
-    let mut pos = 0usize;
+const ADMIN_INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/admin-dist/index.html"));
+const ADMIN_ASSETS: &[EmbeddedAdminAsset] = include!(concat!(env!("OUT_DIR"), "/admin_assets.rs"));
 
-    while let Some(rel_start) = lower[pos..].find("<script") {
-        let tag_start = pos + rel_start;
-        let after_keyword = tag_start + "<script".len();
-        if let Some(next_ch) = normalized[after_keyword..].chars().next() {
-            if !next_ch.is_ascii_whitespace() && next_ch != '>' && next_ch != '/' {
-                pos = after_keyword;
-                continue;
-            }
-        }
-        let Some(rel_gt) = normalized[after_keyword..].find('>') else {
-            break;
-        };
-        let open_end = after_keyword + rel_gt;
-        let open_tag_attrs = &lower[after_keyword..open_end];
-        let content_start = open_end + 1;
+const ADMIN_INDEX_CSP: &str = concat!(
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; ",
+    "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+);
 
-        let Some(rel_close) = lower[content_start..].find("</script>") else {
-            break;
-        };
-        let content_end = content_start + rel_close;
-
-        let has_src = open_tag_attrs
-            .split_whitespace()
-            .any(|tok| tok == "src" || tok.starts_with("src="))
-            || open_tag_attrs.contains(" src=");
-
-        if !has_src {
-            let content = &normalized[content_start..content_end];
-            if !content.is_empty() {
-                hashes.push(sha256_base64(content.as_bytes()));
-            }
-        }
-
-        pos = content_end + "</script>".len();
-    }
-
-    hashes
+pub fn embedded_admin_index_html() -> &'static str {
+    ADMIN_INDEX_HTML
 }
 
-fn admin_index_csp() -> HeaderValue {
-    ADMIN_INDEX_CSP
-        .get_or_init(|| {
-            let policy = build_csp_for_html(ADMIN_INDEX_HTML);
-            HeaderValue::from_str(&policy).expect("valid CSP header value")
-        })
-        .clone()
+pub fn embedded_admin_assets() -> &'static [EmbeddedAdminAsset] {
+    ADMIN_ASSETS
 }
 
-fn admin_legacy_csp() -> HeaderValue {
-    ADMIN_LEGACY_CSP
-        .get_or_init(|| {
-            let policy = build_csp_for_html(ADMIN_LEGACY_INDEX_HTML);
-            HeaderValue::from_str(&policy).expect("valid legacy CSP header value")
-        })
-        .clone()
+fn lookup_embedded_admin_asset(rel_path: &str) -> Option<&'static EmbeddedAdminAsset> {
+    ADMIN_ASSETS
+        .binary_search_by_key(&rel_path, |asset| asset.path)
+        .ok()
+        .map(|idx| &ADMIN_ASSETS[idx])
 }
 
 struct AdminAuth;
@@ -239,24 +173,58 @@ pub fn build_admin_router() -> Router<AppState> {
     Router::new()
         .route("/admin", get(redirect_admin_root))
         .route("/admin/", get(serve_admin_index))
-        .route("/admin/legacy", get(redirect_admin_legacy_root))
-        .route("/admin/legacy/", get(serve_admin_legacy_index))
-        .route("/admin/assets/admin.js", get(serve_admin_ui_js))
-        .route("/admin/assets/admin.css", get(serve_admin_ui_css))
-        .route("/admin/editor.js", get(serve_admin_editor_js))
+        .route("/admin/legacy", get(redirect_admin_root))
+        .route("/admin/legacy/", get(redirect_admin_root))
+        .route("/admin/{*path}", get(serve_admin_static_file))
         .nest("/admin/api", api_routes)
 }
 
-fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+fn apply_base_security_headers(headers: &mut axum::http::HeaderMap) {
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
 }
 
+fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+    );
+    apply_base_security_headers(headers);
+}
+
 fn json_no_store<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     let mut resp = (status, Json(payload)).into_response();
     apply_security_headers(resp.headers_mut());
+    resp
+}
+
+fn not_found_no_store() -> Response {
+    let mut resp = StatusCode::NOT_FOUND.into_response();
+    apply_security_headers(resp.headers_mut());
+    resp
+}
+
+fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') {
+        return false;
+    }
+    if rel.bytes().any(|b| b == b'\\' || b.is_ascii_control()) {
+        return false;
+    }
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn build_asset_response(asset: &'static EmbeddedAdminAsset) -> Response {
+    let mut resp = (StatusCode::OK, asset.bytes).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
+    apply_base_security_headers(headers);
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(IMMUTABLE_ASSET_CACHE_CONTROL),
+    );
     resp
 }
 
@@ -275,59 +243,22 @@ async fn serve_admin_index() -> Response {
         CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    headers.insert(CONTENT_SECURITY_POLICY, admin_index_csp());
-    apply_security_headers(headers);
-    resp
-}
-
-async fn redirect_admin_legacy_root() -> Response {
-    let mut resp = StatusCode::FOUND.into_response();
-    let headers = resp.headers_mut();
-    headers.insert(LOCATION, HeaderValue::from_static("/admin/legacy/"));
-    apply_security_headers(headers);
-    resp
-}
-
-async fn serve_admin_legacy_index() -> Response {
-    let mut resp = (StatusCode::OK, ADMIN_LEGACY_INDEX_HTML).into_response();
-    let headers = resp.headers_mut();
     headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    headers.insert(CONTENT_SECURITY_POLICY, admin_legacy_csp());
-    apply_security_headers(headers);
-    resp
-}
-
-async fn serve_admin_ui_js() -> Response {
-    let mut resp = (StatusCode::OK, ADMIN_UI_JS).into_response();
-    let headers = resp.headers_mut();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/javascript; charset=utf-8"),
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(ADMIN_INDEX_CSP),
     );
     apply_security_headers(headers);
     resp
 }
 
-async fn serve_admin_ui_css() -> Response {
-    let mut resp = (StatusCode::OK, ADMIN_UI_CSS).into_response();
-    let headers = resp.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8"));
-    apply_security_headers(headers);
-    resp
-}
-
-async fn serve_admin_editor_js() -> Response {
-    let mut resp = (StatusCode::OK, ADMIN_EDITOR_JS).into_response();
-    let headers = resp.headers_mut();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/javascript; charset=utf-8"),
-    );
-    apply_security_headers(headers);
-    resp
+async fn serve_admin_static_file(Path(path): Path<String>) -> Response {
+    if !is_safe_rel_path(&path) || path == "api" || path.starts_with("api/") {
+        return not_found_no_store();
+    }
+    match lookup_embedded_admin_asset(&path) {
+        Some(asset) => build_asset_response(asset),
+        None => not_found_no_store(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,27 +1185,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn csp_keeps_new_bundle_external_and_hashes_legacy_inline_scripts() {
-        let hashes = extract_inline_script_sha256_hashes(ADMIN_INDEX_HTML);
-        assert!(hashes.is_empty(), "new admin bundle should not contain inline scripts");
-        let csp = build_csp_for_html(ADMIN_INDEX_HTML);
+    fn csp_keeps_vite_bundle_strict_without_unsafe_inline() {
+        assert!(!ADMIN_INDEX_HTML.contains("<style"));
+        for script in ADMIN_INDEX_HTML.split("<script").skip(1) {
+            assert!(script
+                .split('>')
+                .next()
+                .unwrap()
+                .contains(" src=\"/admin/assets/"));
+        }
+        let csp = ADMIN_INDEX_CSP;
         assert_eq!(csp.matches("unsafe-inline").count(), 0);
+        assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("script-src 'self'"));
         assert!(csp.contains("style-src 'self'"));
         assert!(csp.contains("frame-ancestors 'none'"));
-
-        let legacy_hashes = extract_inline_script_sha256_hashes(ADMIN_LEGACY_INDEX_HTML);
-        assert!(!legacy_hashes.is_empty());
-        let legacy_csp = build_csp_for_html(ADMIN_LEGACY_INDEX_HTML);
-        assert!(legacy_csp.contains("script-src 'self' 'sha256-"));
-        assert!(legacy_csp.contains("style-src 'self' 'unsafe-inline'"));
     }
 
     #[test]
-    fn embedded_admin_index_references_every_static_bundle() {
-        assert!(ADMIN_INDEX_HTML.contains("/admin/assets/admin.js"));
-        assert!(ADMIN_INDEX_HTML.contains("/admin/assets/admin.css"));
-        assert!(!ADMIN_UI_JS.is_empty());
-        assert!(!ADMIN_UI_CSS.is_empty());
+    fn embedded_admin_assets_are_sorted_non_empty_and_lookupable() {
+        assert!(!ADMIN_INDEX_HTML.is_empty());
+        assert!(
+            ADMIN_ASSETS.iter().any(|a| a.path.starts_with("assets/")),
+            "embedded admin assets must include at least one file under assets/"
+        );
+        for window in ADMIN_ASSETS.windows(2) {
+            assert!(
+                window[0].path < window[1].path,
+                "ADMIN_ASSETS must stay strictly sorted for binary_search"
+            );
+        }
+        for asset in ADMIN_ASSETS {
+            assert!(
+                !asset.bytes.is_empty(),
+                "asset {} must not be empty",
+                asset.path
+            );
+            assert!(
+                lookup_embedded_admin_asset(asset.path).is_some(),
+                "lookup must find embedded asset {}",
+                asset.path
+            );
+        }
+        assert!(lookup_embedded_admin_asset("editor.js").is_none());
+        assert!(lookup_embedded_admin_asset("../index.html").is_none());
+    }
+
+    #[test]
+    fn safe_rel_path_rejects_traversal_and_malformed_segments() {
+        assert!(is_safe_rel_path("index-AbC12345.js"));
+        assert!(is_safe_rel_path("chunks/nested/vendor-9f8e7d6c.js"));
+        assert!(!is_safe_rel_path(""));
+        assert!(!is_safe_rel_path("/index.js"));
+        assert!(!is_safe_rel_path("chunks/"));
+        assert!(!is_safe_rel_path("chunks//file.js"));
+        assert!(!is_safe_rel_path("../secret"));
+        assert!(!is_safe_rel_path("chunks/../secret"));
+        assert!(!is_safe_rel_path("./file.js"));
+        assert!(!is_safe_rel_path("chunks\\file.js"));
+    }
+
+    #[test]
+    fn build_asset_response_applies_mime_cache_and_security_headers() {
+        static IMMUTABLE_CHUNK: EmbeddedAdminAsset = EmbeddedAdminAsset {
+            path: "assets/chunks/lazy-Ab12Cd34.js",
+            content_type: "application/javascript; charset=utf-8",
+            bytes: b"export const ok = true;\n",
+        };
+        let resp = build_asset_response(&IMMUTABLE_CHUNK);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).unwrap(),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            resp.headers().get(CACHE_CONTROL).unwrap(),
+            IMMUTABLE_ASSET_CACHE_CONTROL
+        );
+        assert_eq!(
+            resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(resp.headers().get(X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(resp.headers().get(REFERRER_POLICY).unwrap(), "no-referrer");
     }
 }

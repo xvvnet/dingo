@@ -104,9 +104,13 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           kind: release
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: admin-ui-dist
+          path: admin-ui/dist
       - name: Build unsigned application and control service
         run: |
-          cargo build --locked --release --manifest-path server/Cargo.toml --target-dir server/target
+          DINGO_ADMIN_PREBUILT=1 cargo build --locked --release --manifest-path server/Cargo.toml --target-dir server/target
           nsh package --target macos
           python3 scripts/notices.py client > client-notices.txt
           python3 scripts/notices.py server > server-notices.txt

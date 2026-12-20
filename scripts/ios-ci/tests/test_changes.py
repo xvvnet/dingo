@@ -163,6 +163,10 @@ class ChangesTests(unittest.TestCase):
 
     def test_server_and_windows_paths_do_not_trigger_ios(self):
         self.assertEqual(self.changes.affected("server/src/api.rs"), {"server"})
+        self.assertEqual(self.changes.affected("server/build.rs"), {"server"})
+        self.assertEqual(self.changes.affected("admin-ui/package.json"), {"server"})
+        self.assertEqual(self.changes.affected("admin-ui/pnpm-lock.yaml"), {"server"})
+        self.assertEqual(self.changes.affected("admin-ui/src/main.tsx"), {"server"})
         self.assertEqual(self.changes.affected("admin/editor.js"), {"server"})
         self.assertEqual(self.changes.affected("platform/windows/src/main.rs"), {"win_service"})
         self.assertEqual(self.changes.affected("platform/windows/installer/dingo.iss"), {"installer"})
@@ -191,6 +195,14 @@ class ChangesTests(unittest.TestCase):
             "    # comment\n    uses: ./.github/workflows/ios.yml",
         )
         self.assertEqual(self.changes.workflow_scope(before, after), {"ios"})
+
+    def test_workflow_scope_isolates_admin_job_edits(self):
+        before = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        after = before.replace(
+            "          pnpm install --frozen-lockfile",
+            "          # comment\n          pnpm install --frozen-lockfile",
+        )
+        self.assertEqual(self.changes.workflow_scope(before, after), {"server", "client", "unsigned"})
 
     def test_ios_runner_fallback_and_trust_boundaries(self):
         base_trusted = {

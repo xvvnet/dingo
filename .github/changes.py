@@ -47,6 +47,7 @@ def workflow_scope(before, after):
     if old_header != new_header or old.keys() != new.keys():
         return ALL
     checks = {
+        "admin": {"server", "client", "unsigned"},
         "server": {"server"}, "linux": {"server"}, "client": {"client"},
         "windows": WINDOWS, "apple": MAC, "ios": IOS,
     }

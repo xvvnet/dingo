@@ -80,6 +80,9 @@ if [[ ! -x "$server" ]]; then
     exit 1
   fi
   export PATH="$HOME/.cargo/bin:$PATH"
+  for extra_bin in "$HOME/Library/pnpm" "$HOME/.local/share/pnpm" /opt/homebrew/bin /usr/local/bin; do
+    [[ -d "$extra_bin" && ":$PATH:" != *":$extra_bin:"* ]] && PATH="$PATH:$extra_bin"
+  done
   unset LIBRARY_PATH CPATH
   cargo build --locked --release --manifest-path "$manifest" --target-dir "$here/../server/target"
   server="$here/../server/target/release/dingo-server"

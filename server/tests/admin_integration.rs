@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use dingo_server::admin::{embedded_admin_assets, embedded_admin_index_html};
 use dingo_server::api::{build_router, AppState, ConfigResponse, LoginResponse};
 use dingo_server::crypto::{
     hash_password, verify_config_signature, AdminTokenVerifier, ProfileSigner,
@@ -182,6 +183,7 @@ async fn admin_disabled_when_token_absent_returns_404_and_preserves_client_api()
         (Method::GET, "/admin/legacy/"),
         (Method::GET, "/admin/assets/admin.js"),
         (Method::GET, "/admin/assets/admin.css"),
+        (Method::GET, "/admin/assets/nested/chunk-AbCd1234.js"),
         (Method::GET, "/admin/editor.js"),
         (Method::GET, "/admin/api/service"),
         (Method::GET, "/admin/api/live"),
@@ -281,49 +283,155 @@ async fn admin_web_assets_headers_csp_and_auth_isolation() {
     assert!(resp.headers().get("access-control-allow-origin").is_none());
     let html_bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let html_text = std::str::from_utf8(&html_bytes).unwrap();
+    assert_eq!(html_text, embedded_admin_index_html());
     assert!(html_text.contains("<!doctype html>") || html_text.contains("<!DOCTYPE html>"));
-    assert!(html_text.contains("/admin/assets/admin.js"));
-    assert!(html_text.contains("/admin/assets/admin.css"));
+    assert!(html_text.contains("/admin/assets/"));
 
-    // The legacy page remains available for the configuration editor fallback.
-    let resp = send_req(&app, Method::GET, "/admin/legacy/", None, None).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let legacy_csp = resp
-        .headers()
-        .get(header::CONTENT_SECURITY_POLICY)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(legacy_csp.contains("script-src 'self' 'sha256-"));
-    assert!(legacy_csp.contains("style-src 'self' 'unsafe-inline'"));
-    let legacy_html = resp.into_body().collect().await.unwrap().to_bytes();
-    assert!(std::str::from_utf8(&legacy_html).unwrap().contains("mountEditor"));
-
-    for (path, content_type, marker) in [
-        ("/admin/assets/admin.js", "application/javascript; charset=utf-8", "/admin/api"),
-        ("/admin/assets/admin.css", "text/css; charset=utf-8", "--accent"),
-    ] {
-        let resp = send_req(&app, Method::GET, path, None, None).await;
-        assert_eq!(resp.status(), StatusCode::OK, "asset {path}");
-        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), content_type);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        assert!(std::str::from_utf8(&bytes).unwrap().contains(marker), "asset {path}");
+    // Legacy bookmarks (/admin/legacy and /admin/legacy/) redirect cleanly to /admin/
+    for legacy_path in ["/admin/legacy", "/admin/legacy/"] {
+        let resp = send_req(&app, Method::GET, legacy_path, None, None).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "redirect {legacy_path}");
+        assert_eq!(
+            resp.headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "/admin/",
+            "location for {legacy_path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "DENY"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::REFERRER_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-referrer"
+        );
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
     }
 
-    // /admin/editor.js serves embedded JS with no-store & no CORS
-    let resp = send_req(&app, Method::GET, "/admin/editor.js", None, None).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
-        "application/javascript; charset=utf-8"
+    // Legacy editor.js, missing assets, and path traversal attempts must return 404 with no-store
+    for missing_path in [
+        "/admin/editor.js",
+        "/admin/assets/nonexistent-00000000.js",
+        "/admin/assets/nested/missing-AbCd1234.js",
+        "/admin/assets/%2e%2e/index.html",
+        "/admin/nonexistent.txt",
+    ] {
+        let resp = send_req(&app, Method::GET, missing_path, None, None).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "missing path {missing_path} must return 404"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+    }
+
+    // Every embedded Vite asset is served with its expected bytes, MIME type, cache policy, and security headers
+    let embedded = embedded_admin_assets();
+    assert!(
+        embedded
+            .iter()
+            .any(|a| a.path.starts_with("assets/") && a.path.ends_with(".js")),
+        "embedded assets must include at least one JS bundle under assets/"
     );
-    assert_eq!(
-        resp.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
-        "no-store"
+    assert!(
+        embedded
+            .iter()
+            .any(|a| a.path.starts_with("assets/") && a.path.ends_with(".css")),
+        "embedded assets must include at least one CSS bundle under assets/"
     );
-    assert!(resp.headers().get("access-control-allow-origin").is_none());
-    let js_bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    assert!(std::str::from_utf8(&js_bytes).unwrap().contains("mountEditor"));
+    for asset in embedded {
+        let url_path = format!("/admin/{}", asset.path);
+        let resp = send_req(&app, Method::GET, &url_path, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "asset {url_path}");
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            asset.content_type,
+            "content-type for {url_path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "public, max-age=31536000, immutable",
+            "cache-control for {url_path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "DENY"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::REFERRER_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-referrer"
+        );
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), asset.bytes, "body mismatch for {url_path}");
+    }
 
     // Auth isolation:
     // 1. Missing token -> 401
@@ -1176,7 +1284,8 @@ impl AdminServerGuard {
     fn spawn(data_dir: &Path, admin_token: Option<&str>) -> Self {
         let bin = env!("CARGO_BIN_EXE_dingo-server");
         let mut cmd = Command::new(bin);
-        cmd.arg("--data-dir")
+        cmd.current_dir(data_dir.parent().expect("temporary test directory"))
+            .arg("--data-dir")
             .arg(data_dir)
             .arg("serve")
             .arg("--bind")
@@ -1295,6 +1404,55 @@ async fn cli_serve_admin_token_validation_secret_hygiene_and_restart_persistence
         .unwrap();
     assert_eq!(html_resp.status(), StatusCode::OK);
     assert!(html_resp.headers().get("content-security-policy").is_some());
+    assert_eq!(
+        html_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let live_html = html_resp.text().await.unwrap();
+    assert_eq!(live_html, embedded_admin_index_html());
+
+    // Live binary (running from temp data_dir, independent of repo files) serves embedded assets,
+    // redirects legacy paths, and returns 404 for removed /admin/editor.js.
+    for legacy_path in ["/admin/legacy", "/admin/legacy/"] {
+        let legacy_resp = client
+            .get(format!("{}{legacy_path}", srv1.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            legacy_resp.headers().get(header::LOCATION).unwrap(),
+            "/admin/"
+        );
+    }
+    assert_eq!(
+        client
+            .get(format!("{}/admin/editor.js", srv1.base_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for asset in embedded_admin_assets() {
+        let asset_resp = client
+            .get(format!("{}/admin/{}", srv1.base_url, asset.path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            asset_resp.status(),
+            StatusCode::OK,
+            "live asset {}",
+            asset.path
+        );
+        assert_eq!(
+            asset_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            asset.content_type
+        );
+        let body = asset_resp.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), asset.bytes);
+    }
 
     // Save draft version 1 over live HTTP
     let save_resp: Value = client
