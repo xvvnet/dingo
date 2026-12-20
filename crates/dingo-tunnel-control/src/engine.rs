@@ -53,8 +53,7 @@ use dingo_core::storage::{
 };
 use dingo_core::telemetry::{HourlyTracker, TrafficDeltaTracker};
 use dingo_core::types::{
-    ControlErrorKind, ControlPlaneStatus, ControlRequestId, TrafficReport, TunnelState,
-    VerifiedConfig,
+    ControlPlaneStatus, ControlRequestId, TrafficReport, TunnelState, VerifiedConfig,
 };
 
 /// Termination reason code: session revoked by server (HTTP 401 or WS `session.revoked`).
@@ -223,6 +222,12 @@ struct SessionRuntime {
     has_observed_stats: bool,
 }
 
+impl SessionRuntime {
+    fn owns_epoch(&self, epoch: u64) -> bool {
+        self.initial_epoch.as_ref().map_or(0, |ep| ep.epoch) == epoch
+    }
+}
+
 struct WorkerCompletion {
     done: Mutex<bool>,
     condvar: Condvar,
@@ -308,6 +313,8 @@ pub struct TunnelControlEngine {
     shutdown: AtomicBool,
     terminated: AtomicBool,
 }
+
+const STALE_SESSION: &str = "Stale session epoch. Tunnel control state changed.";
 
 impl TunnelControlEngine {
     /// Construct a production engine for the iOS Packet Tunnel Extension.
@@ -411,10 +418,23 @@ impl TunnelControlEngine {
     /// `startTunnelWithOptions:` — essential for iOS Settings / On-Demand starts where `options`
     /// has no inline YAML.
     pub fn prepare_start_config(&self, force_refresh: bool) -> Result<VerifiedConfig, String> {
+        self.prepare_for_epoch(force_refresh, 0)
+    }
+
+    fn prepare_for_epoch(
+        &self,
+        force_refresh: bool,
+        expected: u64,
+    ) -> Result<VerifiedConfig, String> {
         let Ok(_op) = self.op_lock.lock() else {
             return Err("Dingo tunnel control lock failed.".to_owned());
         };
 
+        let initial = self.coordination.read_session_epoch();
+        let epoch = initial.as_ref().map_or(0, |ep| ep.epoch);
+        if expected != 0 && expected != epoch {
+            return Err(STALE_SESSION.to_owned());
+        }
         let ctx = self.resolve_context()?;
         let mut persisted = ctx.state_store.load()?;
         let token = ctx
@@ -425,6 +445,11 @@ impl TunnelControlEngine {
             return Err("Not signed in. Please open the Dingo app to sign in.".to_owned());
         }
 
+        if initial.is_some_and(|ep| {
+            !ep.signed_in || ep.scope_fingerprint != ctx.scope_fp || ep.account != persisted.account
+        }) {
+            return Err(STALE_SESSION.to_owned());
+        }
         let now_secs = self.clock.now_secs();
         let cached = ctx.secret_store.get_config().ok().flatten();
         let valid_cached = cached.and_then(|cfg| {
@@ -454,7 +479,12 @@ impl TunnelControlEngine {
             .min_revision
             .max(valid_cached.as_ref().map_or(0, |c| c.revision));
 
-        match self.api.get_config(&ctx.operator.api_url, &token) {
+        let result = self.api.get_config(&ctx.operator.api_url, &token);
+        // A delayed success or 401 from a previous login must not touch the new Keychain items.
+        if self.current_session_epoch() != epoch {
+            return Err(STALE_SESSION.to_owned());
+        }
+        match result {
             Ok(raw) => {
                 let now_after = self.clock.now_secs();
                 let verified = validate_config_response(
@@ -532,6 +562,7 @@ impl TunnelControlEngine {
             return Err("Tunnel control worker is already running.".to_owned());
         }
 
+        let initial_epoch = self.coordination.read_session_epoch();
         let ctx = self.resolve_context()?;
         let mut persisted = ctx.state_store.load()?;
         let token = ctx
@@ -543,6 +574,14 @@ impl TunnelControlEngine {
             .clone()
             .ok_or_else(|| "Missing signed-in account. Cannot start tunnel control.".to_owned())?;
 
+        if initial_epoch.as_ref().is_some_and(|ep| {
+            !ep.signed_in
+                || ep.scope_fingerprint != ctx.scope_fp
+                || ep.account.as_ref() != Some(&account)
+        }) || self.coordination.read_session_epoch() != initial_epoch
+        {
+            return Err(STALE_SESSION.to_owned());
+        }
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
 
@@ -576,14 +615,6 @@ impl TunnelControlEngine {
         let mut hourly_tracker = HourlyTracker::new();
         if let Ok(saved_hours) = ctx.state_store.load_hours(&account) {
             hourly_tracker.load_from(saved_hours, now_ms);
-        }
-
-        let initial_epoch = self.coordination.read_session_epoch();
-        // If epoch already proves signed out / revoked for this scope before start, refuse!
-        if let Some(ep) = initial_epoch.as_ref()
-            && (!ep.signed_in || ep.scope_fingerprint != ctx.scope_fp)
-        {
-            return Err("Session is no longer active for this server.".to_owned());
         }
 
         let session_id = Uuid::new_v4().to_string();
@@ -689,6 +720,10 @@ impl TunnelControlEngine {
 
     /// Perform an explicit synchronous config sync & reload/renewal (invoked from App IPC `sync`).
     pub fn sync_now(&self) -> Result<(u64, u64), String> {
+        self.sync_for_epoch(0)
+    }
+
+    fn sync_for_epoch(&self, expected: u64) -> Result<(u64, u64), String> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err("Tunnel control is stopping.".to_owned());
         }
@@ -697,11 +732,11 @@ impl TunnelControlEngine {
         // Keychain, anti-rollback, and WS heartbeats stay completely consistent.
         let has_session = self.session.lock().ok().is_some_and(|g| g.is_some());
         if !has_session {
-            let cfg = self.prepare_start_config(true)?;
+            let cfg = self.prepare_for_epoch(true, expected)?;
             return Ok((cfg.revision, cfg.expires_at));
         }
 
-        match self.perform_session_sync(None) {
+        match self.perform_session_sync_for_epoch(None, expected) {
             ConfigSyncResult::Applied {
                 revision,
                 expires_at_secs,
@@ -722,14 +757,27 @@ impl TunnelControlEngine {
     pub fn status(&self, request_id: ControlRequestId) -> ControlPlaneStatus {
         let epoch = self.current_session_epoch();
         let stats = self.provider.get_stats().unwrap_or_default();
+        let stale_worker = self
+            .session
+            .lock()
+            .is_ok_and(|guard| guard.as_ref().is_some_and(|rt| !rt.owns_epoch(epoch)));
+        if stale_worker || (stats.session_epoch != 0 && epoch != 0 && stats.session_epoch != epoch)
+        {
+            return ControlPlaneStatus::error(request_id, epoch, STALE_SESSION);
+        }
         ControlPlaneStatus {
             request_id,
-            session_epoch: epoch.max(stats.session_epoch),
+            session_epoch: if epoch == 0 {
+                stats.session_epoch
+            } else {
+                epoch
+            },
             state: stats.state,
             uploaded: stats.uploaded,
             downloaded: stats.downloaded,
             connected_at: (stats.connected_at_ms > 0).then_some(stats.connected_at_ms),
             revision: stats.revision,
+            expires_at: None,
             error: None,
             error_kind: None,
         }
@@ -742,23 +790,26 @@ impl TunnelControlEngine {
         expected_epoch: u64,
     ) -> ControlPlaneStatus {
         let current_epoch = self.current_session_epoch();
-        if expected_epoch > 0 && current_epoch > 0 && expected_epoch != current_epoch {
-            let mut status = ControlPlaneStatus::error(
-                request_id,
-                current_epoch,
-                "Stale session epoch. Tunnel control state changed.",
-            );
-            status.error_kind = Some(ControlErrorKind::StaleSession);
-            return status;
+        if expected_epoch != 0 && expected_epoch != current_epoch {
+            return ControlPlaneStatus::error(request_id, current_epoch, STALE_SESSION);
         }
-
-        match self.sync_now() {
-            Ok((revision, _expires_at)) => {
+        match self.sync_for_epoch(current_epoch) {
+            Ok((revision, expires_at)) => {
                 let mut status = self.status(request_id);
+                if status.session_epoch != current_epoch || status.error.is_some() {
+                    return ControlPlaneStatus::error(
+                        request_id,
+                        status.session_epoch,
+                        STALE_SESSION,
+                    );
+                }
                 status.revision = revision;
+                status.expires_at = Some(expires_at);
                 status
             }
-            Err(error) => ControlPlaneStatus::error(request_id, current_epoch, error),
+            Err(error) => {
+                ControlPlaneStatus::error(request_id, self.current_session_epoch(), error)
+            }
         }
     }
 
@@ -795,7 +846,12 @@ impl TunnelControlEngine {
             let _ = self
                 .coordination
                 .release_extension_ws_lease(&running.session_id);
-            if finished && let Ok(mut guard) = self.session.lock() {
+            if finished
+                && let Ok(mut guard) = self.session.lock()
+                && guard
+                    .as_ref()
+                    .is_some_and(|rt| rt.session_id == running.session_id)
+            {
                 *guard = None;
             }
         }
@@ -815,7 +871,15 @@ impl TunnelControlEngine {
     }
 
     fn trigger_terminate_once(&self, reason_code: u32, reason: &str, session_id: &str) {
-        self.shutdown.store(true, Ordering::Release);
+        {
+            let Ok(guard) = self.session.lock() else {
+                return;
+            };
+            if guard.as_ref().is_none_or(|rt| rt.session_id != session_id) {
+                return;
+            }
+            self.shutdown.store(true, Ordering::Release);
+        }
         let _ = self.coordination.release_extension_ws_lease(session_id);
         if !self.terminated.swap(true, Ordering::AcqRel) {
             self.provider.terminate_tunnel(reason_code, reason);
@@ -880,7 +944,8 @@ impl TunnelControlEngine {
         }
 
         // 2. Capture aggregate stats into 35-day local HourlyTracker and opt-in report intervals.
-        let (should_sync, should_flush, expired_unrenewed) = self.observe_stats_and_schedule();
+        let (should_sync, should_flush, expired_unrenewed) =
+            self.observe_stats_and_schedule(session_id);
 
         // 3. Flush queued opt-in aggregate traffic reports (`POST /v1/reports`).
         if should_flush {
@@ -905,7 +970,7 @@ impl TunnelControlEngine {
 
         // 5. Hard expiry enforcement: if still expired after renewal attempt, terminate immediately.
         if self.is_active_config_expired() {
-            self.purge_expired_config();
+            self.purge_expired_config(session_id);
             self.trigger_terminate_once(
                 REASON_EXPIRED,
                 "Configuration expired and could not be renewed. Tunnel disconnected.",
@@ -942,9 +1007,7 @@ impl TunnelControlEngine {
         }
 
         // B. Cross-process SessionEpoch check (App logout / account switch / revocation).
-        if let Some(ep) = self.coordination.read_session_epoch()
-            && ep.epoch >= initial_epoch_num
-        {
+        if let Some(ep) = self.coordination.read_session_epoch() {
             if ep.scope_fingerprint != scope_fp {
                 return Some((
                     REASON_LOGGED_OUT_OR_SWITCHED,
@@ -964,10 +1027,10 @@ impl TunnelControlEngine {
                     "Signed out in the Dingo app. Tunnel disconnected.".to_owned(),
                 ));
             }
-            if ep.account.as_deref() != Some(account.as_str()) {
+            if ep.epoch != initial_epoch_num || ep.account.as_deref() != Some(account.as_str()) {
                 return Some((
                     REASON_LOGGED_OUT_OR_SWITCHED,
-                    "Account changed in the Dingo app. Tunnel disconnected.".to_owned(),
+                    "Session changed in the Dingo app. Tunnel disconnected.".to_owned(),
                 ));
             }
         }
@@ -995,7 +1058,7 @@ impl TunnelControlEngine {
         None
     }
 
-    fn observe_stats_and_schedule(&self) -> (bool, bool, bool) {
+    fn observe_stats_and_schedule(&self, session_id: &str) -> (bool, bool, bool) {
         let stats = self.provider.get_stats();
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
@@ -1006,6 +1069,12 @@ impl TunnelControlEngine {
         let Some(rt) = guard.as_mut() else {
             return (false, false, false);
         };
+
+        if rt.session_id != session_id
+            || stats.is_some_and(|s| s.session_epoch != 0 && !rt.owns_epoch(s.session_epoch))
+        {
+            return (false, false, false);
+        }
 
         if let Some(s) = stats {
             if s.revision > 0 && s.revision > rt.active_revision {
@@ -1164,10 +1233,14 @@ impl TunnelControlEngine {
     fn finalize_and_flush_on_shutdown(&self, session_id: &str) {
         let now_ms = self.clock.now_ms();
         let stats = self.provider.get_stats();
+        let epoch = self.current_session_epoch();
         if let Ok(mut guard) = self.session.lock()
             && let Some(rt) = guard.as_mut()
+            && rt.session_id == session_id
+            && rt.owns_epoch(epoch)
         {
             if let Some(s) = stats
+                && (s.session_epoch == 0 || rt.owns_epoch(s.session_epoch))
                 && matches!(s.state, TunnelState::Connected | TunnelState::Disconnecting)
             {
                 let conn_at = if s.connected_at_ms > 0 {
@@ -1201,6 +1274,7 @@ impl TunnelControlEngine {
     }
 
     fn flush_pending_reports(&self, is_shutdown: bool, session_id: &str) {
+        let epoch = self.current_session_epoch();
         let (api_url, token, reports) = {
             let Ok(mut guard) = self.session.lock() else {
                 return;
@@ -1208,7 +1282,11 @@ impl TunnelControlEngine {
             let Some(rt) = guard.as_mut() else {
                 return;
             };
-            if !rt.persisted.reporting || rt.persisted.pending_reports.is_empty() {
+            if rt.session_id != session_id
+                || !rt.owns_epoch(epoch)
+                || !rt.persisted.reporting
+                || rt.persisted.pending_reports.is_empty()
+            {
                 return;
             }
             rt.last_report_flush_ms = Some(self.clock.now_ms());
@@ -1261,8 +1339,10 @@ impl TunnelControlEngine {
         }
 
         if !sent_ids.is_empty()
+            && self.current_session_epoch() == epoch
             && let Ok(mut guard) = self.session.lock()
             && let Some(rt) = guard.as_mut()
+            && rt.session_id == session_id
         {
             rt.persisted
                 .pending_reports
@@ -1283,9 +1363,12 @@ impl TunnelControlEngine {
             .is_some_and(|exp| exp > 0 && now_secs >= exp)
     }
 
-    fn purge_expired_config(&self) {
+    fn purge_expired_config(&self, session_id: &str) {
+        let epoch = self.current_session_epoch();
         if let Ok(mut guard) = self.session.lock()
             && let Some(rt) = guard.as_mut()
+            && rt.session_id == session_id
+            && rt.owns_epoch(epoch)
         {
             rt.cached_config = None;
             let _ = rt.secret_store.delete_config();
@@ -1293,9 +1376,16 @@ impl TunnelControlEngine {
     }
 
     fn handle_revocation(&self, session_id: &str) {
-        if let Ok(mut guard) = self.session.lock()
-            && let Some(rt) = guard.as_mut()
+        // A delayed WS close or report rejection can arrive after a new login.
+        let epoch = self.current_session_epoch();
         {
+            let Ok(mut guard) = self.session.lock() else {
+                return;
+            };
+            let Some(rt) = guard.as_mut() else { return };
+            if rt.session_id != session_id || !rt.owns_epoch(epoch) {
+                return;
+            }
             let _ = rt.secret_store.delete_token();
             let _ = rt.secret_store.delete_config();
             rt.cached_config = None;
@@ -1323,6 +1413,14 @@ impl TunnelControlEngine {
     }
 
     fn perform_session_sync(&self, pushed_revision: Option<u64>) -> ConfigSyncResult {
+        self.perform_session_sync_for_epoch(pushed_revision, 0)
+    }
+
+    fn perform_session_sync_for_epoch(
+        &self,
+        pushed_revision: Option<u64>,
+        expected: u64,
+    ) -> ConfigSyncResult {
         if self.shutdown.load(Ordering::Acquire) {
             return ConfigSyncResult::Shutdown;
         }
@@ -1336,6 +1434,14 @@ impl TunnelControlEngine {
             return ConfigSyncResult::Shutdown;
         }
 
+        let epoch = self.current_session_epoch();
+        let stale = || ConfigSyncResult::Failed {
+            revision: pushed_revision.unwrap_or(0),
+            message: STALE_SESSION.to_owned(),
+        };
+        if expected != 0 && expected != epoch {
+            return stale();
+        }
         let (
             session_id,
             operator,
@@ -1355,6 +1461,9 @@ impl TunnelControlEngine {
             let Some(rt) = guard.as_mut() else {
                 return ConfigSyncResult::Shutdown;
             };
+            if !rt.owns_epoch(epoch) {
+                return stale();
+            }
             rt.last_sync_attempt_ms = Some(self.clock.now_ms());
             let min_rev = rt
                 .persisted
@@ -1373,7 +1482,14 @@ impl TunnelControlEngine {
             )
         };
 
-        let raw_config = match self.api.get_config(&operator.api_url, &token) {
+        let result = self.api.get_config(&operator.api_url, &token);
+        if self.shutdown.load(Ordering::Acquire) {
+            return ConfigSyncResult::Shutdown;
+        }
+        if self.current_session_epoch() != epoch {
+            return stale();
+        }
+        let raw_config = match result {
             Ok(cfg) => cfg,
             Err(ApiError::Unauthorized(_)) => {
                 self.handle_revocation(&session_id);
@@ -1437,6 +1553,9 @@ impl TunnelControlEngine {
         let rev_changed = verified.revision != active_rev || verified.revision != prev_rev;
         let need_reload = rev_changed || yaml_changed;
 
+        if self.current_session_epoch() != epoch {
+            return stale();
+        }
         if need_reload {
             if self.shutdown.load(Ordering::Acquire) {
                 return ConfigSyncResult::Shutdown;
@@ -1456,9 +1575,16 @@ impl TunnelControlEngine {
                 .renew_expiry(verified.revision, verified.expires_at);
         }
 
-        if let Ok(mut guard) = self.session.lock()
-            && let Some(rt) = guard.as_mut()
+        if self.current_session_epoch() != epoch {
+            return stale();
+        }
         {
+            let Ok(mut guard) = self.session.lock() else {
+                return ConfigSyncResult::Shutdown;
+            };
+            let Some(rt) = guard.as_mut().filter(|rt| rt.session_id == session_id) else {
+                return stale();
+            };
             let _ = rt.secret_store.set_config(&verified);
             rt.persisted.min_revision = rt.persisted.min_revision.max(verified.revision);
             rt.cached_config = Some(verified.clone());

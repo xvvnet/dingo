@@ -41,7 +41,7 @@ use dingo_tunnel_control::{
     dingo_tunnel_control_free_start_config, dingo_tunnel_control_free_string,
     dingo_tunnel_control_notify_wake, dingo_tunnel_control_prepare_start_config,
     dingo_tunnel_control_start, dingo_tunnel_control_status, dingo_tunnel_control_stop,
-    dingo_tunnel_control_sync_now,
+    dingo_tunnel_control_sync_now, dingo_tunnel_control_sync_now_with_context,
 };
 
 struct TempDir(PathBuf);
@@ -245,6 +245,7 @@ impl TunnelProviderAdapter for FakeProvider {
 }
 
 struct MockApi {
+    on_fetch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     config_queue: Mutex<VecDeque<Result<ConfigApiResponse, ApiError>>>,
     default_config: Mutex<Result<ConfigApiResponse, ApiError>>,
     reports: Mutex<Vec<TrafficReport>>,
@@ -256,6 +257,7 @@ struct MockApi {
 impl MockApi {
     fn new(default_cfg: Result<ConfigApiResponse, ApiError>) -> Self {
         Self {
+            on_fetch: Mutex::new(None),
             config_queue: Mutex::new(VecDeque::new()),
             default_config: Mutex::new(default_cfg),
             reports: Mutex::new(Vec::new()),
@@ -310,6 +312,9 @@ impl ControlApi for MockApi {
     }
 
     fn get_config(&self, _api_url: &str, _token: &str) -> Result<ConfigApiResponse, ApiError> {
+        if let Some(hook) = self.on_fetch.lock().unwrap().take() {
+            hook();
+        }
         if let Some(next) = self.config_queue.lock().unwrap().pop_front() {
             return next;
         }
@@ -653,7 +658,7 @@ fn prepare_start_config_handles_fresh_offline_expired_tampered_and_revoked() {
             default_server_key: None,
             product_version: Some("1.6.1".to_owned()),
         },
-        provider,
+        Arc::clone(&provider) as Arc<dyn TunnelProviderAdapter>,
         Arc::clone(&api) as Arc<dyn ControlApi>,
         Arc::clone(&api) as Arc<dyn ControlApi>,
         Arc::new(SharedKeychainFactory {
@@ -669,6 +674,33 @@ fn prepare_start_config_handles_fresh_offline_expired_tampered_and_revoked() {
     assert_eq!(cfg.yaml, "port: 7892\n");
     assert_eq!(env.secret_store.get_config().unwrap().unwrap().revision, 2);
     assert_eq!(env.state_store.load().unwrap().min_revision, 2);
+
+    let epoch = env.coord.read_session_epoch().unwrap().epoch;
+    let stale = eng.sync_now_with_context(10, epoch + 1);
+    assert_eq!(stale.request_id, 10);
+    assert_eq!(stale.session_epoch, epoch);
+    assert_eq!(
+        stale.error_kind,
+        Some(dingo_core::types::ControlErrorKind::StaleSession)
+    );
+    let synced = eng.sync_now_with_context(11, epoch);
+    assert_eq!(synced.request_id, 11);
+    assert_eq!(synced.session_epoch, epoch);
+    assert_eq!(synced.revision, 2);
+    assert_eq!(synced.expires_at, Some(now_secs + 7200));
+
+    provider.set_stats(EngineStats {
+        session_epoch: epoch + 1,
+        downloaded: 65536,
+        ..EngineStats::default()
+    });
+    let wrong_epoch = eng.status(12);
+    assert_eq!(
+        wrong_epoch.error_kind,
+        Some(dingo_core::types::ControlErrorKind::StaleSession)
+    );
+    assert_eq!(wrong_epoch.session_epoch, epoch);
+    assert_eq!(wrong_epoch.downloaded, 0);
 
     // 2. Offline fallback re-verifies valid cached rev 2 config when server is unreachable.
     api.set_default_config(Err(ApiError::Network("offline".to_owned())));
@@ -700,6 +732,65 @@ fn prepare_start_config_handles_fresh_offline_expired_tampered_and_revoked() {
     let ep = env.coord.read_session_epoch().unwrap();
     assert!(!ep.signed_in);
     assert!(ep.revoked);
+}
+
+#[test]
+fn session_change_during_fetch_discards_late_success_and_unauthorized() {
+    let now = 1_700_000_000u64;
+    let env = seed_shared_ios_session(
+        "late",
+        "https://vpn.example",
+        42,
+        now * 1000,
+        Some((1, now + 3600, "port: 7890\n")),
+    );
+    let revision = sign_config(&env.signing, &env.device_id, 2, now + 7200, "port: 7892\n");
+    let api = Arc::new(MockApi::new(Ok(revision)));
+    let eng = TunnelControlEngine::new_with_deps(
+        TunnelControlConfigInput {
+            data_dir: env.data_dir.clone(),
+            app_bundle_id: "net.xvv.dingo.ios.tunnel".to_owned(),
+            default_server_url: None,
+            default_server_key: None,
+            product_version: None,
+        },
+        Arc::new(FakeProvider::default()),
+        Arc::clone(&api) as Arc<dyn ControlApi>,
+        Arc::clone(&api) as Arc<dyn ControlApi>,
+        Arc::new(SharedKeychainFactory {
+            backend: env.keychain.clone(),
+        }),
+        Arc::new(FakeClock::new(now * 1000)),
+        fast_timing(),
+    );
+    let original_token = env.secret_store.get_token().unwrap();
+    for id in [51, 52] {
+        let coord = env.coord.clone();
+        let ep = coord.read_session_epoch().unwrap();
+        let expected = ep.epoch;
+        *api.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            coord
+                .publish_session_epoch(
+                    &ep.scope_fingerprint,
+                    ep.account.as_deref(),
+                    true,
+                    false,
+                    now * 1000 + id,
+                )
+                .unwrap();
+        }));
+        let result = eng.sync_now_with_context(id, expected);
+        assert_eq!(result.request_id, id);
+        assert_eq!(result.session_epoch, expected + 1);
+        assert_eq!(
+            result.error_kind,
+            Some(dingo_core::types::ControlErrorKind::StaleSession)
+        );
+        assert_eq!(env.secret_store.get_config().unwrap().unwrap().revision, 1);
+        assert_eq!(env.secret_store.get_token().unwrap(), original_token);
+        assert_eq!(env.state_store.load().unwrap().min_revision, 1);
+        api.set_default_config(Err(ApiError::Unauthorized("old login".to_owned())));
+    }
 }
 
 #[test]
@@ -862,8 +953,8 @@ fn ws_401_upgrade_rejection_wipes_keychain_and_terminates_tunnel() {
 
 #[test]
 fn cross_process_logout_and_server_switch_terminate_active_tunnel_promptly() {
-    // Subcase A: App logs out via SessionEpoch.
-    {
+    // Subcase A: explicit logout or a new session with the same account and token.
+    for replacement in [None, Some("ios@example.com")] {
         let ws = TestWsServer::start(false);
         let now_secs = 1_700_000_000u64;
         let now_ms = now_secs * 1000;
@@ -901,12 +992,12 @@ fn cross_process_logout_and_server_switch_terminate_active_tunnel_promptly() {
             ws.active_conns.load(Ordering::SeqCst) == 1
         }));
 
-        // App signs out in shared App Group metadata.
+        // A second login to the same account also supersedes the old tunnel.
         env.coord
             .publish_session_epoch(
                 &env.op_cfg.scope_fingerprint(),
-                None,
-                false,
+                replacement,
+                replacement.is_some(),
                 false,
                 now_ms + 500,
             )
@@ -916,6 +1007,11 @@ fn cross_process_logout_and_server_switch_terminate_active_tunnel_promptly() {
         }));
         assert_eq!(provider.terminations()[0].0, REASON_LOGGED_OUT_OR_SWITCHED);
         eng.stop();
+        assert_eq!(env.coord.read_session_epoch().unwrap().epoch, 2);
+        assert_eq!(
+            env.secret_store.get_token().unwrap().as_deref(),
+            Some("tok-shared")
+        );
     }
 
     // Subcase B: App switches server via operator override file.
@@ -1330,6 +1426,16 @@ fn c_abi_symbols_handle_nulls_prepare_start_sync_wake_stop_and_destroy_safely() 
             serde_json::from_str(CStr::from_ptr(sync_res).to_str().unwrap()).unwrap();
         assert_eq!(sync_json["ok"], false);
         dingo_tunnel_control_free_string(sync_res);
+
+        let correlated = dingo_tunnel_control_sync_now_with_context(handle, 41, 99);
+        assert!(!correlated.is_null());
+        let reply: Value =
+            serde_json::from_str(CStr::from_ptr(correlated).to_str().unwrap()).unwrap();
+        dingo_tunnel_control_free_string(correlated);
+        assert_eq!(reply["requestId"], 41);
+        assert_eq!(reply["sessionEpoch"], 0);
+        assert_eq!(reply["errorKind"], "staleSession");
+        assert_eq!(reply["ok"], false);
 
         let status_res = dingo_tunnel_control_status(handle, 42);
         assert!(!status_res.is_null());

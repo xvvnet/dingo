@@ -337,48 +337,14 @@ pub unsafe extern "C" fn dingo_tunnel_control_notify_wake(handle: *mut DingoTunn
 pub unsafe extern "C" fn dingo_tunnel_control_sync_now(
     handle: *mut DingoTunnelControl,
 ) -> *mut c_char {
-    let payload = if handle.is_null() {
-        json!({
-            "ok": false,
-            "requestId": 0,
-            "sessionEpoch": 0,
-            "error": "Invalid tunnel control handle.",
-            "errorKind": "internal"
-        })
-        .to_string()
-    } else {
-        let ctrl = unsafe { &*handle };
-        match ctrl.engine.sync_now() {
-            Ok((revision, expires_at)) => json!({
-                "ok": true,
-                "requestId": 0,
-                "sessionEpoch": ctrl
-                    .engine
-                    .coordination()
-                    .read_session_epoch()
-                    .map_or(0, |epoch| epoch.epoch),
-                "revision": revision,
-                "expiresAt": expires_at,
-            })
-            .to_string(),
-            Err(error) => {
-                let kind = dingo_core::types::classify_control_error(&error);
-                json!({
-                    "ok": false,
-                    "requestId": 0,
-                    "sessionEpoch": ctrl
-                        .engine
-                        .coordination()
-                        .read_session_epoch()
-                        .map_or(0, |epoch| epoch.epoch),
-                    "error": error,
-                    "errorKind": kind,
-                })
-                .to_string()
-            }
-        }
-    };
-    alloc_c_string(&payload)
+    // SAFETY: the legacy entry has identical ownership and handle requirements.
+    unsafe { dingo_tunnel_control_sync_now_with_context(handle, 0, 0) }
+}
+
+fn control_reply(status: dingo_core::types::ControlPlaneStatus) -> String {
+    let mut reply = json!(&status);
+    reply["ok"] = json!(status.error.is_none());
+    reply.to_string()
 }
 
 /// Perform an explicit synchronous sync with request correlation and session-epoch validation.
@@ -408,22 +374,7 @@ pub unsafe extern "C" fn dingo_tunnel_control_sync_now_with_context(
         let status = ctrl
             .engine
             .sync_now_with_context(request_id, session_epoch);
-        let mut payload = json!({
-            "ok": status.error.is_none(),
-            "requestId": status.request_id,
-            "sessionEpoch": status.session_epoch,
-            "state": status.state,
-            "uploaded": status.uploaded,
-            "downloaded": status.downloaded,
-            "connectedAt": status.connected_at,
-            "revision": status.revision,
-            "error": status.error,
-            "errorKind": status.error_kind,
-        });
-        if let Some(exp) = ctrl.engine.coordination().read_session_epoch() {
-            payload["sessionEpoch"] = json!(exp.epoch);
-        }
-        payload.to_string()
+        control_reply(status)
     };
     alloc_c_string(&payload)
 }
@@ -452,19 +403,7 @@ pub unsafe extern "C" fn dingo_tunnel_control_status(
     } else {
         let ctrl = unsafe { &*handle };
         let status = ctrl.engine.status(request_id);
-        json!({
-            "ok": true,
-            "requestId": status.request_id,
-            "sessionEpoch": status.session_epoch,
-            "state": status.state,
-            "uploaded": status.uploaded,
-            "downloaded": status.downloaded,
-            "connectedAt": status.connected_at,
-            "revision": status.revision,
-            "error": status.error,
-            "errorKind": status.error_kind,
-        })
-        .to_string()
+        control_reply(status)
     };
     alloc_c_string(&payload)
 }

@@ -667,7 +667,11 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
         session_epoch: 0,
         error_kind: None,
     });
-    let status_snap = svc.handle_request(ClientRequest::Status);
+    // An old host may omit both ids. The current caller must still receive its own id.
+    let status_snap = svc.handle_request_with_context(ClientRequest::Status, 103);
+    assert_eq!(status_snap.request_id, 103);
+    let shared_epoch = coord.read_session_epoch().unwrap().epoch;
+    assert_eq!(status_snap.session_epoch, shared_epoch);
     assert_eq!(status_snap.state, TunnelState::Connected);
     assert_eq!(status_snap.active_tcp, 2);
     assert!(status_snap.partial, "local partial flag must flow through to iOS UI");
@@ -679,7 +683,14 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     // Remote privacy checks: ZERO POST /v1/diagnostics, ZERO HostRequest.diagnostics==true,
     // ZERO WS `connections` frames, AND App yielded WS when tunnel became Connected!
     assert_eq!(api.diagnostics_calls.load(Ordering::SeqCst), 0);
-    for req in host.take_requests() {
+    let requests = host.take_requests();
+    assert!(
+        requests
+            .iter()
+            .any(|req| { req.request_id == Some(103) && req.session_epoch == Some(shared_epoch) })
+    );
+    for req in requests {
+        assert!(req.request_id.is_some_and(|id| id > 0));
         assert_ne!(req.diagnostics, Some(true), "iOS must never enable remote diagnostics");
     }
     assert_eq!(
@@ -700,6 +711,39 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
         ws_active_count.load(Ordering::SeqCst),
         0,
         "App WS must close when yielded to Extension"
+    );
+
+    let current_host = host.state.lock().unwrap().clone();
+    for (reply_id, reply_epoch) in [(103, shared_epoch), (104, shared_epoch + 1)] {
+        host.set_response(HostResponse {
+            request_id: reply_id,
+            session_epoch: reply_epoch,
+            downloaded: 77777,
+            revision: 99,
+            ..HostResponse::default()
+        });
+        let stale = svc.handle_request_with_context(ClientRequest::Status, 104);
+        assert_eq!(stale.request_id, 104);
+        assert_eq!(
+            stale.error_kind,
+            Some(dingo_core::types::ControlErrorKind::StaleSession)
+        );
+        assert_eq!(stale.state, TunnelState::Connected);
+        assert_eq!(stale.downloaded, status_snap.downloaded);
+        assert_eq!(stale.revision, status_snap.revision);
+        assert_eq!(stale.flows, status_snap.flows);
+        assert!(svc.is_ws_yielded());
+    }
+    host.set_response(current_host);
+    let json = svc.handle_request_json(r#"{"action":"status","requestId":105}"#);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["requestId"],
+        105
+    );
+    assert!(
+        host.take_requests()
+            .iter()
+            .any(|req| req.request_id == Some(105))
     );
 
     // 4. Simulate Extension updating shared 35-day `hours` + refreshed rev 2 config in Keychain.

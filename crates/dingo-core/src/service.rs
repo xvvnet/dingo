@@ -1,6 +1,6 @@
 pub mod realtime;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,8 +19,8 @@ use crate::service::realtime::{
 use crate::storage::{PersistedState, SecretStore, StateStore};
 use crate::telemetry::{FlowTracker, HourlyTracker, TrafficDeltaTracker};
 use crate::types::{
-    ClientRequest, DeviceInfo, DiagnosticConnection, FlowRow, HostRequest, HostResponse, Snapshot,
-    TrafficReport, TunnelState, VerifiedConfig,
+    ClientRequest, ControlErrorKind, DeviceInfo, DiagnosticConnection, FlowRow, HostRequest,
+    HostResponse, Snapshot, TrafficReport, TunnelState, VerifiedConfig,
 };
 
 /// Background sync interval while signed in (5 minutes).
@@ -469,6 +469,9 @@ impl DingoService {
                         // Extension revoked session or another instance signed out.
                         self.begin_auth_transition(&mut st);
                         st.token = None;
+                        st.last_host = HostResponse::default();
+                        st.last_host_observed_at = None;
+                        st.has_observed_host = false;
                         st.cached_config = None;
                         st.active_session = None;
                         st.traffic_tracker = None;
@@ -580,36 +583,51 @@ impl DingoService {
         }
     }
 
-    /// Dispatch a raw JSON request string from JS (`Dingo.request`) and always return a JSON `Snapshot`.
+    /// Compatibility entry point for JSON callers.
     pub fn handle_request_json(&self, raw: &str) -> String {
-        let locale = Locale::from_request_json(raw);
-        let request_id = serde_json::from_str::<serde_json::Value>(raw)
-            .ok()
-            .and_then(|value| value.get("requestId").and_then(serde_json::Value::as_u64))
-            .unwrap_or(0);
         let mut snap = self.handle_payload(raw);
-        snap.request_id = request_id;
-        snap.localize_error(locale);
+        snap.localize_error(Locale::from_request_json(raw));
         snap.to_json_string()
     }
 
-    /// Keep the snapshot in its canonical language while it is shared by the operator.
     pub(crate) fn handle_payload(&self, raw: &str) -> Snapshot {
-        match serde_json::from_str::<ClientRequest>(raw) {
-            Ok(request) => self.handle_request(request),
+        #[derive(serde::Deserialize)]
+        struct Payload {
+            #[serde(default, rename = "requestId")]
+            request_id: u64,
+            #[serde(flatten)]
+            request: ClientRequest,
+        }
+        match serde_json::from_str::<Payload>(raw) {
+            Ok(payload) => self.handle_request_with_context(payload.request, payload.request_id),
             Err(error) => {
                 let mut snap = self.current_snapshot();
+                snap.request_id = serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|value| value.get("requestId").and_then(serde_json::Value::as_u64))
+                    .unwrap_or_default();
                 snap.error = Some(format!("Invalid request payload: {error}"));
+                snap.error_kind = Some(ControlErrorKind::InvalidRequest);
                 snap
             }
         }
     }
 
-    /// Execute one typed client request and return the resulting `Snapshot`.
     pub fn handle_request(&self, req: ClientRequest) -> Snapshot {
+        self.handle_request_with_context(req, 0)
+    }
+
+    /// Keep correlation local to the request, including reads served while another call is busy.
+    pub fn handle_request_with_context(&self, req: ClientRequest, request_id: u64) -> Snapshot {
+        let mut snapshot = self.dispatch(req, request_id);
+        snapshot.request_id = request_id;
+        snapshot
+    }
+
+    fn dispatch(&self, req: ClientRequest, request_id: u64) -> Snapshot {
         if matches!(req, ClientRequest::Status) {
             return match self.op_lock.try_lock() {
-                Ok(_guard) => self.handle_status_locked(),
+                Ok(_guard) => self.handle_status_locked(request_id),
                 Err(TryLockError::WouldBlock) => self.current_snapshot(),
                 Err(TryLockError::Poisoned(_)) => Snapshot::error_snapshot(
                     self.operator.is_configured(),
@@ -626,15 +644,74 @@ impl DingoService {
         };
 
         match req {
-            ClientRequest::Status => self.handle_status_locked(),
-            ClientRequest::Login { email, password } => self.handle_login_locked(&email, &password),
-            ClientRequest::Connect => self.handle_connect_locked(),
-            ClientRequest::Disconnect => self.handle_disconnect_locked(),
-            ClientRequest::Sync => self.handle_sync_locked(true),
-            ClientRequest::Logout => self.handle_logout_locked(),
-            ClientRequest::Reporting { enabled } => self.handle_set_reporting_locked(enabled),
-            ClientRequest::Diagnostics { enabled } => self.handle_set_diagnostics_locked(enabled),
+            ClientRequest::Status => self.handle_status_locked(request_id),
+            ClientRequest::Login { email, password } => {
+                self.handle_login_locked(request_id, &email, &password)
+            }
+            ClientRequest::Connect => self.handle_connect_locked(request_id),
+            ClientRequest::Disconnect => self.handle_disconnect_locked(request_id),
+            ClientRequest::Sync => self.handle_sync_locked(request_id, true),
+            ClientRequest::Logout => self.handle_logout_locked(request_id),
+            ClientRequest::Reporting { enabled } => {
+                self.handle_set_reporting_locked(request_id, enabled)
+            }
+            ClientRequest::Diagnostics { enabled } => {
+                self.handle_set_diagnostics_locked(request_id, enabled)
+            }
         }
+    }
+
+    // The extension can revoke a session while the app is waiting on the network or NE.
+    fn session_superseded(&self) -> bool {
+        let Some(epoch) = self
+            .coordination
+            .as_ref()
+            .and_then(SharedCoordinationStore::read_session_epoch)
+        else {
+            return false;
+        };
+        self.state
+            .lock()
+            .is_ok_and(|st| epoch.epoch > st.last_seen_epoch)
+    }
+
+    fn request_host(&self, request_id: u64, mut request: HostRequest) -> Option<HostResponse> {
+        if self.coordination.is_none() {
+            return Some(self.host.request(&request));
+        }
+        if request.action != "status" && self.session_superseded() {
+            return None;
+        }
+        // Reserve a separate range of exact JS integers for background IPC without a UI parent.
+        static BACKGROUND_ID: AtomicU64 = AtomicU64::new(1 << 52);
+        let id = if request_id == 0 {
+            BACKGROUND_ID.fetch_add(1, Ordering::Relaxed)
+        } else {
+            request_id
+        };
+        let epoch = self.state.lock().ok()?.last_seen_epoch;
+        request.request_id = Some(id);
+        request.session_epoch = Some(epoch);
+        let reply = self.host.request(&request);
+        // Legacy hosts omit correlation. Never apply a mismatched reply, even its counters.
+        if (reply.request_id != 0 && reply.request_id != id)
+            || (epoch != 0 && reply.session_epoch != 0 && reply.session_epoch != epoch)
+            || reply.error_kind == Some(ControlErrorKind::StaleSession)
+            || self.session_superseded()
+        {
+            return None;
+        }
+        Some(reply)
+    }
+
+    fn stale_snapshot(&self) -> Snapshot {
+        self.reconcile_external_shared_state_locked();
+        let mut snapshot = self.current_snapshot();
+        if snapshot.error_kind != Some(ControlErrorKind::Revoked) {
+            snapshot.error_kind = Some(ControlErrorKind::StaleSession);
+            snapshot.error = Some("Stale session. Tunnel control state changed.".to_owned());
+        }
+        snapshot
     }
 
     fn try_recover_storage_locked(&self) {
@@ -850,11 +927,14 @@ impl DingoService {
             .last_error
             .clone()
             .or_else(|| st.last_host.error.clone());
-        let error_kind = st
-            .last_error
-            .as_deref()
-            .map(crate::types::classify_control_error)
-            .or(st.last_host.error_kind);
+        let error_kind = error.as_deref().map(|message| {
+            if st.last_host.error.as_deref() == Some(message)
+                && let Some(kind) = st.last_host.error_kind
+            {
+                return kind;
+            }
+            crate::types::classify_control_error(message)
+        });
 
         let authenticated =
             st.persisted.account.is_some() && st.token.is_some() && !st.state_load_failed;
@@ -887,7 +967,7 @@ impl DingoService {
         };
 
         Snapshot {
-            request_id: st.last_host.request_id,
+            request_id: 0,
             session_epoch: st.last_seen_epoch,
             configured: self.operator.is_configured(),
             account: st.persisted.account.clone(),
@@ -936,7 +1016,7 @@ impl DingoService {
         Some((cfg.revision, cfg.expires_at))
     }
 
-    fn handle_status_locked(&self) -> Snapshot {
+    fn handle_status_locked(&self, request_id: u64) -> Snapshot {
         self.try_recover_storage_locked();
         self.reconcile_external_shared_state_locked();
 
@@ -961,11 +1041,12 @@ impl DingoService {
             (diag, rev, exp)
         };
 
-        let mut host_resp = self.host.request(&HostRequest::status_with_renewal(
-            diag_requested,
-            renewal_rev,
-            renewal_exp,
-        ));
+        let Some(mut host_resp) = self.request_host(
+            request_id,
+            HostRequest::status_with_renewal(diag_requested, renewal_rev, renewal_exp),
+        ) else {
+            return self.stale_snapshot();
+        };
         let diagnostic_batch = if diag_requested {
             std::mem::take(&mut host_resp.connections)
         } else {
@@ -1073,19 +1154,24 @@ impl DingoService {
         }
 
         if let Some((token, batch)) = diag_to_send {
-            self.send_diagnostics_best_effort_locked(&token, &batch);
+            self.send_diagnostics_best_effort_locked(request_id, &token, &batch);
         }
 
-        if should_sync {
-            let _ = self.perform_sync_locked(false);
+        if should_sync
+            && matches!(
+                self.perform_sync_locked(request_id, false),
+                Err(SyncFailure::StaleSession)
+            )
+        {
+            return self.stale_snapshot();
         }
 
         if check_expiry || should_sync {
-            self.enforce_config_expiry_locked();
+            self.enforce_config_expiry_locked(request_id);
         }
 
         if should_flush_reports {
-            self.flush_pending_reports_locked();
+            self.flush_pending_reports_locked(request_id);
         }
 
         self.current_snapshot()
@@ -1116,7 +1202,7 @@ impl DingoService {
         true
     }
 
-    fn enforce_config_expiry_locked(&self) {
+    fn enforce_config_expiry_locked(&self, request_id: u64) {
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
 
@@ -1158,7 +1244,9 @@ impl DingoService {
         }
 
         if need_disconnect {
-            let disc_resp = self.host.request(&HostRequest::disconnect());
+            let Some(disc_resp) = self.request_host(request_id, HostRequest::disconnect()) else {
+                return;
+            };
             let after_ms = self.clock.now_ms();
             let yielded = self.sync_ws_yield_state(disc_resp.state, after_ms);
             if let Ok(mut st) = self.state.lock() {
@@ -1184,11 +1272,11 @@ impl DingoService {
                 };
                 st.last_error = Some(msg);
             }
-            self.flush_pending_reports_locked();
+            self.flush_pending_reports_locked(request_id);
         }
     }
 
-    fn handle_login_locked(&self, email: &str, password: &str) -> Snapshot {
+    fn handle_login_locked(&self, request_id: u64, email: &str, password: &str) -> Snapshot {
         self.try_recover_storage_locked();
 
         let trimmed_email = email.trim();
@@ -1241,7 +1329,7 @@ impl DingoService {
 
         let switching_account = prev_account.as_deref() != Some(login_resp.account.as_str());
         let disconnect_resp = if switching_account && was_active {
-            Some(self.host.request(&HostRequest::disconnect()))
+            self.request_host(request_id, HostRequest::disconnect())
         } else {
             None
         };
@@ -1300,7 +1388,15 @@ impl DingoService {
             self.publish_shared_epoch(&mut st, true, false);
         }
 
-        let _ = self.perform_sync_locked(true);
+        if matches!(
+            self.perform_sync_locked(request_id, true),
+            Err(SyncFailure::StaleSession)
+        ) {
+            if let Ok(mut st) = self.state.lock() {
+                self.finish_auth_transition(&mut st);
+            }
+            return self.stale_snapshot();
+        }
 
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1000;
@@ -1310,11 +1406,15 @@ impl DingoService {
             .ok()
             .and_then(|st| self.valid_renewal_deadline(&st, now_secs))
             .map_or((None, None), |(r, e)| (Some(r), Some(e)));
-        let host_resp = self.host.request(&HostRequest::status_with_renewal(
-            false,
-            renewal_rev,
-            renewal_exp,
-        ));
+        let Some(host_resp) = self.request_host(
+            request_id,
+            HostRequest::status_with_renewal(false, renewal_rev, renewal_exp),
+        ) else {
+            if let Ok(mut st) = self.state.lock() {
+                self.finish_auth_transition(&mut st);
+            }
+            return self.stale_snapshot();
+        };
         let yielded = self.sync_ws_yield_state(host_resp.state, now_ms);
         let Ok(mut st) = self.state.lock() else {
             return Snapshot::error_snapshot(true, "Dingo internal state lock failed.");
@@ -1333,7 +1433,7 @@ impl DingoService {
         self.build_snapshot(&st)
     }
 
-    fn handle_connect_locked(&self) -> Snapshot {
+    fn handle_connect_locked(&self, request_id: u64) -> Snapshot {
         self.try_recover_storage_locked();
         self.reconcile_external_shared_state_locked();
 
@@ -1388,8 +1488,9 @@ impl DingoService {
             return self.fail_and_snapshot("Please sign in before connecting.");
         };
 
-        let config_to_apply = match self.perform_sync_locked(true) {
+        let config_to_apply = match self.perform_sync_locked(request_id, true) {
             Ok(fresh) => fresh,
+            Err(SyncFailure::StaleSession) => return self.stale_snapshot(),
             Err(SyncFailure::Revoked) => {
                 return self.current_snapshot();
             }
@@ -1415,14 +1516,14 @@ impl DingoService {
                         }
                         cached
                     } else {
-                        self.enforce_config_expiry_locked();
+                        self.enforce_config_expiry_locked(request_id);
                         return self.fail_and_snapshot(format!(
                             "Cached configuration has expired and server is unreachable: {net_msg}"
                         ));
                     }
                 } else {
                     if had_expired_cache {
-                        self.enforce_config_expiry_locked();
+                        self.enforce_config_expiry_locked(request_id);
                         return self.fail_and_snapshot(format!(
                             "Cached configuration has expired and server is unreachable: {net_msg}"
                         ));
@@ -1431,7 +1532,7 @@ impl DingoService {
                 }
             }
             Err(SyncFailure::Rejected { message: msg, .. }) => {
-                self.enforce_config_expiry_locked();
+                self.enforce_config_expiry_locked(request_id);
                 return self.fail_and_snapshot(msg);
             }
         };
@@ -1448,12 +1549,18 @@ impl DingoService {
                 .lock()
                 .ok()
                 .is_some_and(|st| st.diagnostics || st.persisted.diagnostics_auto);
-        let host_resp = self.host.request(&HostRequest::connect(
-            config_to_apply.yaml,
-            config_to_apply.revision,
-            diag_enabled,
-            config_to_apply.expires_at,
-        ));
+        let Some(host_resp) = self.request_host(
+            request_id,
+            HostRequest::connect(
+                config_to_apply.yaml,
+                config_to_apply.revision,
+                diag_enabled,
+                config_to_apply.expires_at,
+            ),
+        ) else {
+            self.sync_ws_yield_state(self.current_snapshot().state, self.clock.now_ms());
+            return self.stale_snapshot();
+        };
 
         let now_ms = self.clock.now_ms();
         let yielded = self.sync_ws_yield_state(host_resp.state, now_ms);
@@ -1481,11 +1588,13 @@ impl DingoService {
         self.build_snapshot(&st)
     }
 
-    fn handle_disconnect_locked(&self) -> Snapshot {
+    fn handle_disconnect_locked(&self, request_id: u64) -> Snapshot {
         self.try_recover_storage_locked();
         let now_ms = self.clock.now_ms();
 
-        let pre_status = self.host.request(&HostRequest::status(false));
+        let Some(pre_status) = self.request_host(request_id, HostRequest::status(false)) else {
+            return self.stale_snapshot();
+        };
         let pre_yielded = self.sync_ws_yield_state(pre_status.state, now_ms);
         if let Ok(mut st) = self.state.lock() {
             st.last_error = None;
@@ -1509,7 +1618,9 @@ impl DingoService {
             }
         }
 
-        let host_resp = self.host.request(&HostRequest::disconnect());
+        let Some(host_resp) = self.request_host(request_id, HostRequest::disconnect()) else {
+            return self.stale_snapshot();
+        };
         let after_ms = self.clock.now_ms();
         let post_yielded = self.sync_ws_yield_state(host_resp.state, after_ms);
 
@@ -1534,11 +1645,11 @@ impl DingoService {
         }
 
         self.reconcile_external_shared_state_locked();
-        self.flush_pending_reports_locked();
+        self.flush_pending_reports_locked(request_id);
         self.current_snapshot()
     }
 
-    fn handle_sync_locked(&self, user_initiated: bool) -> Snapshot {
+    fn handle_sync_locked(&self, request_id: u64, user_initiated: bool) -> Snapshot {
         self.try_recover_storage_locked();
         self.reconcile_external_shared_state_locked();
 
@@ -1565,13 +1676,18 @@ impl DingoService {
             }
         }
 
-        let _ = self.perform_sync_locked(user_initiated);
-        self.enforce_config_expiry_locked();
-        self.flush_pending_reports_locked();
+        if matches!(
+            self.perform_sync_locked(request_id, user_initiated),
+            Err(SyncFailure::StaleSession)
+        ) {
+            return self.stale_snapshot();
+        }
+        self.enforce_config_expiry_locked(request_id);
+        self.flush_pending_reports_locked(request_id);
         self.current_snapshot()
     }
 
-    fn handle_logout_locked(&self) -> Snapshot {
+    fn handle_logout_locked(&self, request_id: u64) -> Snapshot {
         self.try_recover_storage_locked();
         let now_ms = self.clock.now_ms();
 
@@ -1583,7 +1699,9 @@ impl DingoService {
         }
 
         // 2. Capture final traffic counters and disconnect tunnel.
-        let pre_status = self.host.request(&HostRequest::status(false));
+        let pre_status = self
+            .request_host(request_id, HostRequest::status(false))
+            .unwrap_or_default();
         let pre_yielded = self.sync_ws_yield_state(pre_status.state, now_ms);
         let (token_opt, reporting_enabled) = {
             let Ok(mut st) = self.state.lock() else {
@@ -1612,13 +1730,15 @@ impl DingoService {
             (st.token.clone(), st.persisted.reporting)
         };
 
-        let disconnect_resp = self.host.request(&HostRequest::disconnect());
+        let disconnect_resp = self
+            .request_host(request_id, HostRequest::disconnect())
+            .unwrap_or_default();
         let after_ms = self.clock.now_ms();
         let _ = self.sync_ws_yield_state(disconnect_resp.state, after_ms);
 
         // Best-effort flush of opt-in report before revoking server token.
         if reporting_enabled && token_opt.is_some() {
-            self.flush_pending_reports_locked();
+            self.flush_pending_reports_locked(request_id);
         }
 
         // Best-effort server-side revocation (`POST /v1/logout`). Always wipe local/shared credentials.
@@ -1673,7 +1793,7 @@ impl DingoService {
         self.build_snapshot(&st)
     }
 
-    fn handle_set_reporting_locked(&self, enabled: bool) -> Snapshot {
+    fn handle_set_reporting_locked(&self, request_id: u64, enabled: bool) -> Snapshot {
         self.try_recover_storage_locked();
         let now_ms = self.clock.now_ms();
         let should_flush = {
@@ -1737,12 +1857,12 @@ impl DingoService {
         };
 
         if should_flush {
-            self.flush_pending_reports_locked();
+            self.flush_pending_reports_locked(request_id);
         }
         self.current_snapshot()
     }
 
-    fn handle_set_diagnostics_locked(&self, enabled: bool) -> Snapshot {
+    fn handle_set_diagnostics_locked(&self, request_id: u64, enabled: bool) -> Snapshot {
         self.try_recover_storage_locked();
 
         if enabled {
@@ -1786,11 +1906,12 @@ impl DingoService {
             }
         };
 
-        let mut host_resp = self.host.request(&HostRequest::status_with_renewal(
-            effective_enabled,
-            renewal_rev,
-            renewal_exp,
-        ));
+        let Some(mut host_resp) = self.request_host(
+            request_id,
+            HostRequest::status_with_renewal(effective_enabled, renewal_rev, renewal_exp),
+        ) else {
+            return self.stale_snapshot();
+        };
         host_resp.connections.clear();
         let yielded = self.sync_ws_yield_state(host_resp.state, now_ms);
 
@@ -1816,6 +1937,7 @@ impl DingoService {
 
     fn send_diagnostics_best_effort_locked(
         &self,
+        request_id: u64,
         token: &str,
         connections: &[DiagnosticConnection],
     ) {
@@ -1842,6 +1964,7 @@ impl DingoService {
                 Ok(()) => {}
                 Err(ApiError::Unauthorized(_)) => {
                     self.handle_revocation_locked(
+                        request_id,
                         "Session expired or was revoked. Tunnel disconnected; please sign in again.",
                     );
                     return;
@@ -1853,7 +1976,11 @@ impl DingoService {
         }
     }
 
-    fn perform_sync_locked(&self, record_error: bool) -> Result<VerifiedConfig, SyncFailure> {
+    fn perform_sync_locked(
+        &self,
+        request_id: u64,
+        record_error: bool,
+    ) -> Result<VerifiedConfig, SyncFailure> {
         let op = match self.require_operator() {
             Ok(op) => op,
             Err(msg) => {
@@ -1911,10 +2038,15 @@ impl DingoService {
             )
         };
 
-        let raw_config = match self.api.get_config(&op.api_url, &token) {
+        let result = self.api.get_config(&op.api_url, &token);
+        if self.session_superseded() {
+            return Err(SyncFailure::StaleSession);
+        }
+        let raw_config = match result {
             Ok(cfg) => cfg,
             Err(ApiError::Unauthorized(_)) => {
                 self.handle_revocation_locked(
+                    request_id,
                     "Session expired or was revoked. Tunnel disconnected; please sign in again.",
                 );
                 return Err(SyncFailure::Revoked);
@@ -1968,12 +2100,17 @@ impl DingoService {
         let need_reload = is_connected && (content_changed || live_rev_differs);
 
         if need_reload {
-            let reload_resp = self.host.request(&HostRequest::reload(
-                verified.yaml.clone(),
-                verified.revision,
-                diag_enabled,
-                verified.expires_at,
-            ));
+            let reload_resp = self
+                .request_host(
+                    request_id,
+                    HostRequest::reload(
+                        verified.yaml.clone(),
+                        verified.revision,
+                        diag_enabled,
+                        verified.expires_at,
+                    ),
+                )
+                .ok_or(SyncFailure::StaleSession)?;
             let now_ms = self.clock.now_ms();
             let yielded = self.sync_ws_yield_state(reload_resp.state, now_ms);
             let reload_ok = reload_resp.error.is_none()
@@ -2091,11 +2228,16 @@ impl DingoService {
         }
 
         if is_connected && verified.expires_at > prev_expires_at {
-            let mut renew_resp = self.host.request(&HostRequest::status_with_renewal(
-                diag_enabled,
-                Some(verified.revision),
-                Some(verified.expires_at),
-            ));
+            let mut renew_resp = self
+                .request_host(
+                    request_id,
+                    HostRequest::status_with_renewal(
+                        diag_enabled,
+                        Some(verified.revision),
+                        Some(verified.expires_at),
+                    ),
+                )
+                .ok_or(SyncFailure::StaleSession)?;
             let batch = if diag_enabled {
                 std::mem::take(&mut renew_resp.connections)
             } else {
@@ -2134,18 +2276,24 @@ impl DingoService {
                 false
             };
             if send_diag {
-                self.send_diagnostics_best_effort_locked(&token, &batch);
+                self.send_diagnostics_best_effort_locked(request_id, &token, &batch);
             }
         }
 
         Ok(verified)
     }
 
-    fn handle_revocation_locked(&self, reason: &str) {
+    fn handle_revocation_locked(&self, request_id: u64, reason: &str) {
+        if self.session_superseded() {
+            self.reconcile_external_shared_state_locked();
+            return;
+        }
         if let Ok(mut st) = self.state.lock() {
             self.begin_auth_transition(&mut st);
         }
-        let disconnect_resp = self.host.request(&HostRequest::disconnect());
+        let disconnect_resp = self
+            .request_host(request_id, HostRequest::disconnect())
+            .unwrap_or_default();
         let after_ms = self.clock.now_ms();
         let _ = self.sync_ws_yield_state(disconnect_resp.state, after_ms);
         let _ = self.secret_store.delete_token();
@@ -2431,10 +2579,10 @@ impl DingoService {
         let Ok(_guard) = self.op_lock.lock() else {
             return;
         };
-        self.flush_pending_reports_locked();
+        self.flush_pending_reports_locked(0);
     }
 
-    fn flush_pending_reports_locked(&self) {
+    fn flush_pending_reports_locked(&self, request_id: u64) {
         let Some(op) = self.operator.as_configured() else {
             return;
         };
@@ -2477,8 +2625,13 @@ impl DingoService {
             }
         }
 
+        if self.session_superseded() {
+            self.reconcile_external_shared_state_locked();
+            return;
+        }
         if revoked {
             self.handle_revocation_locked(
+                request_id,
                 "Session expired or was revoked. Tunnel disconnected; please sign in again.",
             );
             return;
@@ -2683,7 +2836,7 @@ impl DingoService {
         if !valid {
             return;
         }
-        let _ = self.handle_status_locked();
+        let _ = self.handle_status_locked(0);
     }
 
     pub(crate) fn handle_realtime_session_revoked(&self, expected_gen: u64) {
@@ -2697,6 +2850,7 @@ impl DingoService {
             return;
         }
         self.handle_revocation_locked(
+            0,
             "Session expired or was revoked. Tunnel disconnected; please sign in again.",
         );
     }
@@ -2730,8 +2884,10 @@ impl DingoService {
             )
         };
 
-        let sync_res = self.perform_sync_locked(false);
-        self.enforce_config_expiry_locked();
+        let sync_res = self.perform_sync_locked(0, false);
+        if !matches!(sync_res, Err(SyncFailure::StaleSession)) {
+            self.enforce_config_expiry_locked(0);
+        }
 
         match sync_res {
             Ok(verified) => {
@@ -2784,6 +2940,7 @@ impl DingoService {
                     }
                 }
             }
+            Err(SyncFailure::StaleSession) => ConfigSyncOutcome::StaleSession,
             Err(SyncFailure::Revoked) => ConfigSyncOutcome::Revoked,
             Err(SyncFailure::Network(_)) => match pushed_revision {
                 Some(target) => ConfigSyncOutcome::Failed { revision: target },
@@ -2853,6 +3010,7 @@ fn build_diagnostic_batches(raw: &[DiagnosticConnection]) -> Vec<Vec<DiagnosticC
 }
 
 enum SyncFailure {
+    StaleSession,
     Revoked,
     Network(String),
     Rejected {

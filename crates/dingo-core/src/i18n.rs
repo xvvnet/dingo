@@ -93,6 +93,7 @@ fn match_exact_zh(msg: &str) -> Option<&'static str> {
         "Please sign in before syncing configuration." => "请先登录后再同步配置。",
         "Please sign in before enabling usage reporting." => "请先登录后再开启用量上报。",
         "Please sign in before enabling connection diagnostics." => "请先登录后再开启连接诊断。",
+        "Stale session. Tunnel control state changed." => "会话已更新，请重试。",
         "Session expired or was revoked. Tunnel disconnected; please sign in again." => {
             "登录会话已过期或被吊销，隧道已断开，请重新登录。"
         }

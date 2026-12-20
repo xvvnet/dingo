@@ -86,6 +86,8 @@ pub struct ControlPlaneStatus {
     pub downloaded: u64,
     pub connected_at: Option<u64>,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<ControlErrorKind>,
@@ -106,6 +108,7 @@ impl ControlPlaneStatus {
             downloaded: 0,
             connected_at: None,
             revision: 0,
+            expires_at: None,
             error_kind: Some(classify_control_error(&message)),
             error: Some(message),
         }
@@ -604,6 +607,10 @@ fn sanitize_diagnostic_route(raw: &[String]) -> Option<Vec<String>> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<ControlRequestId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_epoch: Option<u64>,
     pub action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yaml: Option<String>,
@@ -618,6 +625,8 @@ pub struct HostRequest {
 impl HostRequest {
     pub fn status(diagnostics: bool) -> Self {
         Self {
+            request_id: None,
+            session_epoch: None,
             action: "status".to_owned(),
             yaml: None,
             revision: None,
@@ -636,6 +645,8 @@ impl HostRequest {
             _ => (None, None),
         };
         Self {
+            request_id: None,
+            session_epoch: None,
             action: "status".to_owned(),
             yaml: None,
             revision: rev,
@@ -646,6 +657,8 @@ impl HostRequest {
 
     pub fn connect(yaml: String, revision: u64, diagnostics: bool, expires_at: u64) -> Self {
         Self {
+            request_id: None,
+            session_epoch: None,
             action: "connect".to_owned(),
             yaml: Some(yaml),
             revision: Some(revision),
@@ -656,6 +669,8 @@ impl HostRequest {
 
     pub fn disconnect() -> Self {
         Self {
+            request_id: None,
+            session_epoch: None,
             action: "disconnect".to_owned(),
             yaml: None,
             revision: None,
@@ -666,6 +681,8 @@ impl HostRequest {
 
     pub fn reload(yaml: String, revision: u64, diagnostics: bool, expires_at: u64) -> Self {
         Self {
+            request_id: None,
+            session_epoch: None,
             action: "reload".to_owned(),
             yaml: Some(yaml),
             revision: Some(revision),
