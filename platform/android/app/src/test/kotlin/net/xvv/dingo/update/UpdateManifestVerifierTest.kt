@@ -110,27 +110,26 @@ class UpdateManifestVerifierTest {
               }
             }
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
-        assertNull(
-            UpdateManifestVerifier.verifySignedManifest(
-                publicKeyBase64 = pubB64,
-                expectedAppId = "net.xvv.dingo",
-                installedVersionName = "1.6.5",
-                sourcePolicy = UpdateSourcePolicy.Direct,
-                manifestBytes = sameVersionManifest,
-                signatureBytes = UpdateSignatureVerifierTest.signManifest(seed, sameVersionManifest),
-            ),
+        val signature = UpdateSignatureVerifierTest.signManifest(seed, sameVersionManifest)
+        val installations = listOf(
+            "net.xvv.dingo" to "1.6.5",
+            "net.xvv.dingo.debug" to "1.6.5-debug",
+            "net.xvv.dingo" to "1.6.5-ci-unsigned",
+            "net.xvv.dingo" to "1.6.12",
         )
-        // Debug build 1.6.5-debug is treated as 1.6.5, not older than 1.6.5.
-        assertNull(
-            UpdateManifestVerifier.verifySignedManifest(
-                publicKeyBase64 = pubB64,
-                expectedAppId = "net.xvv.dingo.debug",
-                installedVersionName = "1.6.5-debug",
-                sourcePolicy = UpdateSourcePolicy.Direct,
-                manifestBytes = sameVersionManifest,
-                signatureBytes = UpdateSignatureVerifierTest.signManifest(seed, sameVersionManifest),
-            ),
-        )
+        for ((packageName, versionName) in installations) {
+            assertNull(
+                "Installed $versionName should not be offered 1.6.5",
+                UpdateManifestVerifier.verifySignedManifest(
+                    publicKeyBase64 = pubB64,
+                    expectedAppId = packageName,
+                    installedVersionName = versionName,
+                    sourcePolicy = UpdateSourcePolicy.Direct,
+                    manifestBytes = sameVersionManifest,
+                    signatureBytes = signature,
+                ),
+            )
+        }
 
         // Newer version without android platform entry.
         val desktopOnly = """

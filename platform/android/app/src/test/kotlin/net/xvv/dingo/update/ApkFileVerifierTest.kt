@@ -95,6 +95,17 @@ class ApkFileVerifierTest {
     }
 
     @Test
+    fun higherVersionCodeCannotOverrideAnEqualOrOlderRelease() {
+        for (version in listOf(installed.versionName, "1.6.4")) {
+            val candidate = installed.copy(versionName = version, versionCode = installed.versionCode + 1)
+            val release = releaseFor("apk".toByteArray(), version)
+            assertThrows("Expected rejection for $version", UpdateException::class.java) {
+                ApkFileVerifier.verifyPackageMetadata(installed, candidate, release)
+            }
+        }
+    }
+
+    @Test
     fun rejectsMismatchedPackageVersionDowngradeOrSigningCert() {
         val bytes = "fake-apk-payload-1.7.0".toByteArray()
         val apk = tempFolder.newFile("candidate.apk").apply { writeBytes(bytes) }

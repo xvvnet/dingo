@@ -19,7 +19,7 @@ object Native {
      *   the single process-global `OperatorManager`.
      */
     @JvmStatic
-    external fun init(application: Application, vpnProcess: Boolean)
+    external fun init(application: Application, vpnProcess: Boolean, versionName: String, versionCode: Int)
 
     /**
      * Dispatch one serialized UTF-8 JSON control-plane request in the `:vpn` process.

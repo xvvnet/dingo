@@ -21,7 +21,7 @@ mod android {
     use dingo_core::types::{HostRequest, HostResponse};
     use jni::JNIEnv;
     use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-    use jni::sys::{jboolean, jobject};
+    use jni::sys::{jboolean, jint, jobject};
 
     use crate::tunnel::{AndroidTunnelManager, RealAndroidEngineFactory, SystemClock, VpnHostOps};
 
@@ -241,7 +241,14 @@ mod android {
         mut env: JNIEnv<'_>,
         application: JObject<'_>,
         vpn_process: bool,
+        version_name: JString<'_>,
+        version_code: jint,
     ) -> Result<(), String> {
+        // Set the version before any client can cache the process-wide User-Agent.
+        let version_name = env.get_string(&version_name).map_err(|e| e.to_string())?;
+        dingo_core::set_runtime_product_version(&version_name.to_string_lossy());
+        dingo_core::set_runtime_product_build(&version_code.to_string());
+
         let vm = env.get_java_vm().map_err(|e| e.to_string())?;
         let _ = JVM.set(vm);
         let app = env
@@ -424,8 +431,16 @@ mod android {
         _class: JClass,
         application: JObject<'_>,
         vpn_process: jboolean,
+        version_name: JString<'_>,
+        version_code: jint,
     ) {
-        if let Err(error) = init(env, application, vpn_process != 0) {
+        if let Err(error) = init(
+            env,
+            application,
+            vpn_process != 0,
+            version_name,
+            version_code,
+        ) {
             log::error!("Android native initialization failed: {error}");
         }
     }

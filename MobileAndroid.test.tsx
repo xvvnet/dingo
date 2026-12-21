@@ -166,6 +166,7 @@ describe("updates", () => {
     await toSettings(app);
     await app.press("id:update-check");
     await app.waitFor("id:update-download");
+    expect(app.texts()).toContain("1.6.5 (17)");
     expect(app.texts()).toContain("Version 1.7.0 available");
 
     // No: nothing is downloaded.
@@ -241,6 +242,7 @@ describe("updates", () => {
     native.update.now = { state: "available", version: "1.7.0", notes: "更快的重连" };
     await toSettings(app);
     await app.waitFor("id:update-download");
+    expect(app.texts()).toContain("1.6.5（17）");
     expect(app.texts()).toContain("发现新版本 1.7.0");
     app.onDialog(() => "取消");
     await app.press("id:update-download");

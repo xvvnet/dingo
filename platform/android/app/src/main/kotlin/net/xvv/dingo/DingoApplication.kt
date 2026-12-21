@@ -25,7 +25,8 @@ class DingoApplication : Application() {
         } else {
             ApkUpdates.init(this)
         }
-        Native.init(this, vpnProcess)
+        // Each process has its own Rust globals. The :vpn process answers productInfo for Settings.
+        Native.init(this, vpnProcess, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
     }
 
     private companion object {
