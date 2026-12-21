@@ -396,6 +396,37 @@ class UpdateEngineTest {
     }
 
     @Test
+    fun signedDowngradeIsObsoleteAtInstall() {
+        val installer = FakeInstaller(canInstall = true)
+        val engine = makeEngine(installer = installer)
+        assertEquals(UpdateState.AVAILABLE, engine.request("check", serverBaseUrl).state)
+        assertEquals(UpdateState.READY, engine.request("download", serverBaseUrl).state)
+        setSignedRelease("1.6.4")
+        store.manifestFile.writeBytes(manifestRouteBytes)
+        store.signatureFile.writeBytes(sigRouteBytes)
+
+        val result = engine.request("install", serverBaseUrl)
+        assertEquals(UpdateErrorCode.STAGED_OBSOLETE, result.code)
+        assertTrue(installer.startedSessions.isEmpty())
+        assertFalse(store.apkFile.exists())
+    }
+
+    @Test
+    fun invalidStagedSignatureHasManifestCodeAndClearsStaging() {
+        val installer = FakeInstaller(canInstall = true)
+        val engine = makeEngine(installer = installer)
+        assertEquals(UpdateState.AVAILABLE, engine.request("check", serverBaseUrl).state)
+        assertEquals(UpdateState.READY, engine.request("download", serverBaseUrl).state)
+        store.signatureFile.writeText("invalid")
+
+        val result = engine.request("install", serverBaseUrl)
+        assertEquals(UpdateState.ERROR, result.state)
+        assertEquals(UpdateErrorCode.MANIFEST_INVALID, result.code)
+        assertTrue(installer.startedSessions.isEmpty())
+        assertFalse(store.apkFile.exists())
+    }
+
+    @Test
     fun offlineTamperingBeforeInstallIsRejectedAndCleared() {
         val installer = FakeInstaller(canInstall = true)
         val engine = makeEngine(installer = installer)
@@ -410,6 +441,7 @@ class UpdateEngineTest {
 
         val installSnap = engine.request("install", serverBaseUrl)
         assertEquals(UpdateState.ERROR, installSnap.state)
+        assertFalse(installSnap.code == UpdateErrorCode.MANIFEST_INVALID)
         assertTrue(installer.startedSessions.isEmpty())
         assertFalse(store.apkFile.exists())
     }
@@ -469,6 +501,8 @@ class UpdateEngineTest {
         val badSig = engine.request("check", serverBaseUrl)
         assertEquals(UpdateState.ERROR, badSig.state)
         assertNotNull(badSig.error)
+        assertEquals(UpdateErrorCode.MANIFEST_INVALID, badSig.code)
+        assertTrue(badSig.toJson().contains("\"code\":\"manifestInvalid\""))
 
         // 2. Hostile redirect off /v1/updates/ is refused.
         setSignedRelease("1.7.0")

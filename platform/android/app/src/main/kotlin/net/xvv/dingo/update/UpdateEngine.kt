@@ -223,6 +223,26 @@ class UpdateEngine(
         return synchronized(lock) { snapshot }
     }
 
+    private fun verifyManifest(
+        publicKey: String,
+        installed: ApkMetadata,
+        policy: UpdateSourcePolicy,
+        manifestBytes: ByteArray,
+        signatureBytes: ByteArray,
+    ): VerifiedRelease? = try {
+        UpdateManifestVerifier.verifySignedManifest(
+            publicKeyBase64 = publicKey,
+            expectedAppId = installed.packageName,
+            installedVersionName = installed.versionName,
+            sourcePolicy = policy,
+            manifestBytes = manifestBytes,
+            signatureBytes = signatureBytes,
+        )
+    } catch (e: UpdateException) {
+        if (e.code != null) throw e
+        throw UpdateException(e.message ?: "Signed update manifest verification failed.", e, UpdateErrorCode.MANIFEST_INVALID)
+    }
+
     private fun runCheckWorker(
         opId: Long,
         publicKey: String,
@@ -243,14 +263,7 @@ class UpdateEngine(
                 maxBytes = UpdateManifestVerifier.MAX_SIGNATURE_BYTES,
                 cancellation = cancellation,
             )
-            val release = UpdateManifestVerifier.verifySignedManifest(
-                publicKeyBase64 = publicKey,
-                expectedAppId = installed.packageName,
-                installedVersionName = installed.versionName,
-                sourcePolicy = policy,
-                manifestBytes = manifestBytes,
-                signatureBytes = signatureBytes,
-            )
+            val release = verifyManifest(publicKey, installed, policy, manifestBytes, signatureBytes)
 
             if (release == null) {
                 try {
@@ -372,27 +385,12 @@ class UpdateEngine(
 
             // Re-verify the manifest against the current serverUrl policy before starting the
             // download, so a server switch never downloads from the wrong source.
-            val installed = try {
-                inspector.inspectInstalledApp()
+            val installed: ApkMetadata
+            val verifiedRelease = try {
+                installed = inspector.inspectInstalledApp()
+                verifyManifest(publicKey, installed, policy, manifestBytes, signatureBytes)
             } catch (e: Exception) {
                 snapshot = e.toErrorSnapshot()
-                return snapshot
-            }
-            val verifiedRelease = try {
-                UpdateManifestVerifier.verifySignedManifest(
-                    publicKeyBase64 = publicKey,
-                    expectedAppId = installed.packageName,
-                    installedVersionName = installed.versionName,
-                    sourcePolicy = policy,
-                    manifestBytes = manifestBytes,
-                    signatureBytes = signatureBytes,
-                )
-            } catch (e: Exception) {
-                snapshot = UpdateSnapshot(
-                    state = UpdateState.ERROR,
-                    error = e.message ?: "Signed update manifest verification failed.",
-                    code = UpdateErrorCode.MANIFEST_INVALID,
-                )
                 return snapshot
             }
             if (verifiedRelease == null) {
@@ -601,14 +599,8 @@ class UpdateEngine(
                 ?: throw UpdateException("No downloaded update is ready to install.", code = UpdateErrorCode.STAGED_MISSING)
             val stagedSig = store.readStagedBytes(store.signatureFile, UpdateManifestVerifier.MAX_SIGNATURE_BYTES)
                 ?: throw UpdateException("Staged update signature is missing.", code = UpdateErrorCode.STAGED_MISSING)
-            val release = UpdateManifestVerifier.verifySignedManifest(
-                publicKeyBase64 = publicKey,
-                expectedAppId = installed.packageName,
-                installedVersionName = installed.versionName,
-                sourcePolicy = policy,
-                manifestBytes = stagedManifest,
-                signatureBytes = stagedSig,
-            ) ?: throw UpdateException("Staged update is no longer newer than the installed app.", code = UpdateErrorCode.STAGED_OBSOLETE)
+            val release = verifyManifest(publicKey, installed, policy, stagedManifest, stagedSig)
+                ?: throw UpdateException("Staged update is no longer newer than the installed app.", code = UpdateErrorCode.STAGED_OBSOLETE)
 
             ApkFileVerifier.verifyDownloadedApk(store.apkFile, release, inspector)
             verifiedRelease = release
