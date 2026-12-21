@@ -5,6 +5,7 @@
 // elsewhere. `Dingo.request` is a stand-in; nothing here touches the network or the VPN.
 
 import { describe, expect, open, test } from "nsh/test";
+import nsh from "./nsh.json";
 import { LIVE_WASH } from "./src/ui/heat";
 import { value } from "./src/ui/palette";
 import type { TokenName } from "./src/ui/palette";
@@ -32,7 +33,7 @@ function fakeNative(initial: Record<string, unknown> = {}) {
     ...initial,
   };
   const request = (req: Record<string, unknown>) => {
-    if (req.action === "productInfo") return { kind: "productInfo", version: "1.6.6", build: "18" };
+    if (req.action === "productInfo") return { kind: "productInfo", version: nsh.version, build: String(nsh.build) };
     if (req.action === "connect") Object.assign(wire, { state: "connected", connectedAt: Date.now() });
     if (req.action === "disconnect") Object.assign(wire, { state: "disconnected", connectedAt: null });
     return { kind: "snapshot", snapshot: wire };
@@ -543,7 +544,7 @@ describe("large text on the desktop settings page", () => {
     await app.press("id:open-settings");
     await app.waitFor("id:update-action");
     const label = app.layout("text:Version");
-    const value = app.layout("text:1.6.6");
+    const value = app.layout(`text:${nsh.version}`);
     const action = app.layout("id:update-action");
     expect(label && value && action).toBeTruthy();
     expect(label!.width > 40 ? "ok" : `label squeezed: ${JSON.stringify(label)}`).toBe("ok");
@@ -554,7 +555,7 @@ describe("large text on the desktop settings page", () => {
     await normal.app.press("id:open-settings");
     await normal.app.waitFor("id:update-action");
     const normalLabel = normal.app.layout("text:Version")!;
-    const normalValue = normal.app.layout("text:1.6.6")!;
+    const normalValue = normal.app.layout(`text:${nsh.version}`)!;
     expect(normalLabel.y + normalLabel.height > normalValue.y + 1 ? "ok" : `normal row stacked: ${JSON.stringify({ normalLabel, normalValue })}`).toBe("ok");
   });
 });
