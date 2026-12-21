@@ -65,10 +65,10 @@ diff --git a/core/rust/meow-ios-ffi/src/engine.rs b/core/rust/meow-ios-ffi/src/e
 +        // the fresh resolver's pool, preserving its new filters and upstreams.
 +        drop(cfg.dns.resolver);
 +        let mut resolver = cfg.dns.resolver_slot.write();
-+        Arc::get_mut(&mut resolver)
++        Arc::get_mut(&mut resolver.resolver)
 +            .context("DNS resolver already shared before engine startup")?
 +            .set_fakeip_v4(Arc::clone(pool));
-+        Arc::clone(&resolver)
++        Arc::clone(&resolver.resolver)
 +    } else {
 +        cfg.dns.resolver
 +    };
