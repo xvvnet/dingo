@@ -1870,3 +1870,33 @@ describe("the header's controls: the time range, the dimension and the metric", 
     expect(chosen(app, "flow-dim", ["policy", "rule", "domain"])).toBe("rule");
   });
 });
+
+describe("the table's columns at a larger type size", () => {
+  // The columns are fixed in points and their text grows with the type size: each is widened by the factor (a clock, `22:40:23`, was
+  // cut to `22:4…` at 1.5 in a 600 wide window), and the rule and duration columns wait for the width that factor asks for.
+  const cases = [
+    { fontScale: 1, width: 800, ended: 76, rule: true, duration: true },
+    { fontScale: 1, width: 650, ended: 62, rule: true, duration: false },
+    { fontScale: 1, width: 600, ended: 62, rule: false, duration: false },
+    { fontScale: 1.5, width: 600, ended: 93, rule: false, duration: false },
+    { fontScale: 1.5, width: 1000, ended: 93, rule: true, duration: false },
+    { fontScale: 1.5, width: 1200, ended: 114, rule: true, duration: true },
+  ];
+  for (const c of cases) {
+    test(`English at ${c.width} wide, text size ${c.fontScale}: the Ended column is ${c.ended}, the Traffic column ${Math.round(72 * c.fontScale)}, the rule ${c.rule ? "shown" : "left out"} and the duration ${c.duration ? "shown" : "left out"}`, async () => {
+      const { app } = await mount([], { locale: "en", width: c.width, height: 580, fontScale: c.fontScale });
+      const head = (word: string) => app.layout(`id:flow-table >> text:${word}`);
+      const ended = head("Ended")!;
+      const domain = head("Domain")!;
+      const traffic = head("Traffic")!;
+      // The gap between two columns is 12; the domain starts where the Ended column and its gap end.
+      expect(domain.x - ended.x).toBe(c.ended + 12);
+      expect(Math.round(traffic.width)).toBe(Math.round(72 * c.fontScale));
+      expect(app.count("id:flow-table >> text:Rule") > 0).toBe(c.rule);
+      expect(app.count("id:flow-table >> text:Duration") > 0).toBe(c.duration);
+      // The last column ends inside the table, and the domain keeps some room.
+      expect(traffic.x + traffic.width <= c.width - 16).toBe(true);
+      expect(head("Exit")!.x - domain.x >= 60).toBe(true);
+    });
+  }
+});

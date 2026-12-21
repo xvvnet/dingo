@@ -5,7 +5,7 @@
 // All text is read through `tr` (locales/flow.yml) where it is shown, so the view follows the language at once;
 // the engine's built-in labels (直连, 默认 ...) are translated for display only, never in the data.
 
-import { Canvas, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { Canvas, cleanup, computed, effect, fontScale, Scroll, signal, Text, untracked, View } from "nsh";
 import type { CanvasRenderingContext2D, MouseEvent, PressEvent } from "nsh";
 import { Button as Pressable } from "nsh/base";
 import { formatBytes, tr } from "../format";
@@ -314,8 +314,13 @@ export function FlowView(props: FlowViewProps) {
     current = null;
   });
 
-  const wide = () => box().width >= 700;
-  const medium = () => box().width >= 620;
+  // The columns are fixed in points while their text grows with the type size, so each is widened by the same factor (never narrowed), and the
+  // optional ones (rule, duration) wait for the width that factor asks for: at the system's size nothing moves, and at a larger one the time
+  // and the sizes read whole while the domain, which takes what is left, is the one that gives.
+  const scale = () => Math.max(1, fontScale());
+  const col = (points: number) => Math.round(points * scale());
+  const wide = () => box().width >= 700 * scale();
+  const medium = () => box().width >= 620 * scale();
   const graphHeight = () => Math.round(Math.max(140, Math.min(340, box().height * 0.44)));
   const dirty = () => path().length > 0 || searching();
 
@@ -404,26 +409,26 @@ export function FlowView(props: FlowViewProps) {
 
       <View testID="flow-table" class="mx-4 mb-3 mt-2.5 flex-1 overflow-hidden rounded-[10px]" style={{ backgroundColor: colors().card, borderWidth: 1, borderColor: paper().line }}>
         <View class="flex-row items-center gap-3 px-3 py-1.5" style={{ borderBottomWidth: 1, borderColor: paper().line }}>
-          <Cell width={wide() ? 76 : 62} color={paper().muted}>
+          <Cell width={col(wide() ? 76 : 62)} color={paper().muted}>
             {tr("flow.col.ended")}
           </Cell>
           <Cell grow color={paper().muted}>
             {tr("flow.col.domain")}
           </Cell>
           <If when={medium()}>
-            <Cell width={110} color={paper().muted}>
+            <Cell width={col(110)} color={paper().muted}>
               {tr("flow.col.rule")}
             </Cell>
           </If>
-          <Cell width={96} color={paper().muted}>
+          <Cell width={col(96)} color={paper().muted}>
             {tr("flow.col.exit")}
           </Cell>
           <If when={wide()}>
-            <Cell width={72} align="right" color={paper().muted}>
+            <Cell width={col(72)} align="right" color={paper().muted}>
               {tr("flow.col.duration")}
             </Cell>
           </If>
-          <Cell width={72} align="right" color={paper().muted}>
+          <Cell width={col(72)} align="right" color={paper().muted}>
             {tr("flow.col.traffic")}
           </Cell>
         </View>
@@ -441,22 +446,22 @@ export function FlowView(props: FlowViewProps) {
             <Each of={table()} key={(r) => r.id}>
               {(row) => (
                 <View testID={`flow-row-${row().id}`} class="flex-row items-center gap-3 px-3 py-1.5" style={{ borderBottomWidth: 0.5, borderColor: paper().line }}>
-                  <Cell width={wide() ? 76 : 62} mono color={row().active ? traffic().live : paper().muted}>
+                  <Cell width={col(wide() ? 76 : 62)} mono color={row().active ? traffic().live : paper().muted}>
                     {row().active ? tr("flow.row.active") : formatClock(row().endedAt, clockNow())}
                   </Cell>
                   <DomainCell item={row()} />
                   <If when={medium()}>
-                    <Cell width={110} color={paper().muted}>
+                    <Cell width={col(110)} color={paper().muted}>
                       {displayLabel("rule", row().rule)}
                     </Cell>
                   </If>
-                  <Cell width={96}>{displayLabel("outbound", row().outbound)}</Cell>
+                  <Cell width={col(96)}>{displayLabel("outbound", row().outbound)}</Cell>
                   <If when={wide()}>
-                    <Cell width={72} align="right" mono color={row().active ? traffic().live : paper().muted}>
+                    <Cell width={col(72)} align="right" mono color={row().active ? traffic().live : paper().muted}>
                       {formatSpan(row(), clockNow())}
                     </Cell>
                   </If>
-                  <Cell width={72} align="right" mono color={row().bytes > 0 ? paper().ink : paper().muted}>
+                  <Cell width={col(72)} align="right" mono color={row().bytes > 0 ? paper().ink : paper().muted}>
                     {row().bytes > 0 ? formatBytes(row().bytes) : "—"}
                   </Cell>
                 </View>
