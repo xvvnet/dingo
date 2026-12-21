@@ -62,7 +62,7 @@ Packages the Dingo macOS .app with its embedded NEPacketTunnelProvider System
 Extension (Contents/Library/SystemExtensions/<ext-bundle-id>.systemextension).
 
 Options:
-  --app <path>                    Existing unsigned .app bundle (skips `nsh package --target macos`)
+  --app <path>                    Existing unsigned .app bundle built from nsh.json (skips `nsh package --target macos`)
   --output <path>                 Destination Dingo*.app path (default: target/macos/Dingo.app)
   --in-place                      Modify --app in place instead of staging to --output
   --bundle-id <id>                Override app CFBundleIdentifier (default: derived from profile or nsh.json)
@@ -70,8 +70,8 @@ Options:
   --team-id <id>                  Apple Team ID (validated against profiles in developer-id mode)
   --app-group <group>             macOS App Group identifier (default: derived from profiles or <team-id>.<bundle-id>)
   --mach-service-name <name>      NetworkExtension NEMachServiceName (default: <app-group>.DingoTunnel)
-  --version <ver>                 CFBundleShortVersionString (default: from nsh.json)
-  --build <num>                   CFBundleVersion (default: from nsh.json)
+  --version <ver>                 Extension CFBundleShortVersionString (default: from nsh.json; the host's comes from nsh.json)
+  --build <num>                   Extension CFBundleVersion (default: from nsh.json; the host's comes from nsh.json)
   --arch <arch>                   Extension target arch (default: current machine arch)
   --min-macos <ver>               Minimum macOS version for extension (default: 14.0; host preserves >= 14.0)
   --engine-dir <dir>              Directory with libmeow_core.a & meow_core.h (default: target/engine)
@@ -733,6 +733,51 @@ print(pl.get("CFBundleIdentifier", ""))
 PY
 )"
 
+# The host's static metadata is declared by nsh.json (macos.infoPlist and
+# macos.infoPlistStrings) and written by `nsh package`; only the bundle IDs and the
+# minimum macOS version below vary per package. Refuse a host that lacks it, so a
+# stale or foreign --app is never signed with a missing System Extension description.
+RES_SRC_DIR="$REPO_ROOT/platform/macos/Resources"
+python3 - "$APP_INPUT" "$RES_SRC_DIR" <<'PY'
+import os, plistlib, subprocess, sys
+
+app_dir, res_src_dir = sys.argv[1:3]
+KEY = "NSSystemExtensionUsageDescription"
+LOCALES = ("en", "zh-Hans")
+
+
+def fail(msg: str) -> None:
+    raise SystemExit(f"error: input app bundle {msg}: {app_dir} (declare it in nsh.json macos and rebuild with nsh)")
+
+
+def load_strings(path: str) -> dict:
+    subprocess.run(["plutil", "-lint", "--", path], check=True, stdout=subprocess.DEVNULL)
+    return plistlib.loads(subprocess.check_output(["plutil", "-convert", "xml1", "-o", "-", "--", path]))
+
+
+with open(os.path.join(app_dir, "Contents", "Info.plist"), "rb") as f:
+    pl = plistlib.load(f)
+
+for key in ("CFBundleDevelopmentRegion", "CFBundleShortVersionString", "CFBundleVersion"):
+    if not pl.get(key):
+        fail(f"has no {key}")
+locs = pl.get("CFBundleLocalizations")
+if not isinstance(locs, list) or not all(loc in locs for loc in LOCALES):
+    fail(f"CFBundleLocalizations lacks {', '.join(LOCALES)} ({locs!r})")
+
+expected = {loc: load_strings(os.path.join(res_src_dir, f"{loc}.lproj", "InfoPlist.strings")).get(KEY) for loc in LOCALES}
+if not all(isinstance(v, str) and v.strip() for v in expected.values()):
+    raise SystemExit(f"error: {res_src_dir} lacks a non-empty {KEY} for each of {', '.join(LOCALES)}")
+if pl.get(KEY) != expected["en"]:
+    fail(f"{KEY} differs from {res_src_dir}/en.lproj")
+for loc in LOCALES:
+    path = os.path.join(app_dir, "Contents", "Resources", f"{loc}.lproj", "InfoPlist.strings")
+    if os.path.islink(path) or not os.path.isfile(path):
+        fail(f"has no {loc}.lproj/InfoPlist.strings")
+    if load_strings(path).get(KEY) != expected[loc]:
+        fail(f"{loc}.lproj/InfoPlist.strings {KEY} differs from {res_src_dir}/{loc}.lproj")
+PY
+
 # Validate output path safety (restrict to expected Dingo app bundle; refuse
 # input, ancestors/descendants, symlinks, or arbitrary existing directories).
 validate_output_path() {
@@ -1027,14 +1072,13 @@ if [[ -n "${DINGO_RUST_NOTICES:-}" ]]; then
     install -m 0644 "$DINGO_RUST_NOTICES" "$DEST_APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 fi
 
-# Step 4: Install/merge localized InfoPlist.strings (before signing), patch host app
-# Info.plist (preserving >= 14.0 NSH host minimum version and existing localizations),
-# and synchronize/verify embedded system extension Info.plist (including NEMachServiceName).
-RES_SRC_DIR="$REPO_ROOT/platform/macos/Resources"
+# Step 4: Patch only the host values that vary per package (bundle IDs and the >= 14.0
+# minimum macOS version; the rest of the host's metadata comes from nsh.json), and
+# install localized InfoPlist.strings into and synchronize the embedded system
+# extension Info.plist (including NEMachServiceName), before signing.
 APP_INFO_PLIST="$DEST_APP/Contents/Info.plist"
 EXT_INFO_PLIST="$EMBEDDED_EXT/Contents/Info.plist"
 python3 - \
-    "$DEST_APP" \
     "$EMBEDDED_EXT" \
     "$RES_SRC_DIR" \
     "$APP_INFO_PLIST" \
@@ -1048,7 +1092,6 @@ python3 - \
 import os, plistlib, re, shutil, subprocess, sys, tempfile
 
 (
-    dest_app,
     embedded_ext,
     res_src_dir,
     app_plist_path,
@@ -1059,7 +1102,7 @@ import os, plistlib, re, shutil, subprocess, sys, tempfile
     build,
     min_macos,
     mach_name,
-) = sys.argv[1:12]
+) = sys.argv[1:11]
 
 REQUIRED_LOCALES = ("en", "zh-Hans")
 USAGE_DESC_KEY = "NSSystemExtensionUsageDescription"
@@ -1181,7 +1224,6 @@ for loc in REQUIRED_LOCALES:
     src_localizations[loc] = (src_path, {USAGE_DESC_KEY: desc})
 
 en_usage_desc = src_localizations["en"][1][USAGE_DESC_KEY]
-install_bundle_localizations(dest_app, src_localizations)
 install_bundle_localizations(embedded_ext, src_localizations)
 
 
@@ -1215,15 +1257,9 @@ with open(app_plist_path, "rb") as f:
 existing_host_min = app_pl.get("LSMinimumSystemVersion")
 effective_host_min = max_ver(existing_host_min or "", "14.0", min_macos)
 
-if not app_pl.get("CFBundleDevelopmentRegion"):
-    app_pl["CFBundleDevelopmentRegion"] = "en"
-merge_localizations(app_pl, REQUIRED_LOCALES, "host")
 app_pl["CFBundleIdentifier"] = bundle_id
 app_pl["DingoTunnelExtensionBundleIdentifier"] = ext_id
-app_pl.setdefault("CFBundleShortVersionString", version)
-app_pl.setdefault("CFBundleVersion", build)
 app_pl["LSMinimumSystemVersion"] = effective_host_min
-app_pl[USAGE_DESC_KEY] = en_usage_desc
 
 with open(app_plist_path, "wb") as f:
     plistlib.dump(app_pl, f, fmt=plistlib.FMT_XML, sort_keys=True)
@@ -1315,9 +1351,9 @@ if [[ "$VERIFY" -eq 1 ]]; then
     plutil -lint "$APP_INFO_PLIST" >/dev/null
     plutil -lint "$EXT_INFO_PLIST" >/dev/null
 
-    python3 - "$DEST_APP" "$EMBEDDED_EXT" "$RES_SRC_DIR" "$APP_INFO_PLIST" "$EXT_INFO_PLIST" "$BUNDLE_ID" "$EXT_BUNDLE_ID" "$NE_MACH_SERVICE_NAME" <<'PY'
+    python3 - "$EMBEDDED_EXT" "$RES_SRC_DIR" "$APP_INFO_PLIST" "$EXT_INFO_PLIST" "$BUNDLE_ID" "$EXT_BUNDLE_ID" "$NE_MACH_SERVICE_NAME" <<'PY'
 import os, plistlib, subprocess, sys
-dest_app, embedded_ext, res_src_dir, app_p, ext_p, bid, ext_id, mach_name = sys.argv[1:9]
+embedded_ext, res_src_dir, app_p, ext_p, bid, ext_id, mach_name = sys.argv[1:8]
 with open(app_p, "rb") as f:
     app_pl = plistlib.load(f)
 with open(ext_p, "rb") as f:
@@ -1353,21 +1389,21 @@ expected = {}
 for loc in ("en", "zh-Hans"):
     expected[loc] = load_strings(os.path.join(res_src_dir, f"{loc}.lproj", "InfoPlist.strings"))["NSSystemExtensionUsageDescription"]
 
-for label, bundle_dir, pl in (("host", dest_app, app_pl), ("extension", embedded_ext, ext_pl)):
-    if not pl.get("CFBundleDevelopmentRegion"):
-        raise SystemExit(f"error: {label} CFBundleDevelopmentRegion missing after packaging")
-    locs = pl.get("CFBundleLocalizations")
-    if not isinstance(locs, list) or "en" not in locs or "zh-Hans" not in locs:
-        raise SystemExit(f"error: {label} CFBundleLocalizations missing en/zh-Hans: {locs!r}")
-    if pl.get("NSSystemExtensionUsageDescription") != expected["en"]:
-        raise SystemExit(f"error: {label} Info.plist NSSystemExtensionUsageDescription mismatch")
-    for loc in ("en", "zh-Hans"):
-        sp = os.path.join(bundle_dir, "Contents", "Resources", f"{loc}.lproj", "InfoPlist.strings")
-        if not os.path.isfile(sp) or os.path.islink(sp):
-            raise SystemExit(f"error: {label} missing localized {sp}")
-        got = load_strings(sp).get("NSSystemExtensionUsageDescription")
-        if got != expected[loc]:
-            raise SystemExit(f"error: {label} {loc} InfoPlist.strings NSSystemExtensionUsageDescription mismatch")
+# The host's own copies were checked against the same sources before packaging.
+if not ext_pl.get("CFBundleDevelopmentRegion"):
+    raise SystemExit("error: extension CFBundleDevelopmentRegion missing after packaging")
+locs = ext_pl.get("CFBundleLocalizations")
+if not isinstance(locs, list) or "en" not in locs or "zh-Hans" not in locs:
+    raise SystemExit(f"error: extension CFBundleLocalizations missing en/zh-Hans: {locs!r}")
+if ext_pl.get("NSSystemExtensionUsageDescription") != expected["en"]:
+    raise SystemExit("error: extension Info.plist NSSystemExtensionUsageDescription mismatch")
+for loc in ("en", "zh-Hans"):
+    sp = os.path.join(embedded_ext, "Contents", "Resources", f"{loc}.lproj", "InfoPlist.strings")
+    if not os.path.isfile(sp) or os.path.islink(sp):
+        raise SystemExit(f"error: extension missing localized {sp}")
+    got = load_strings(sp).get("NSSystemExtensionUsageDescription")
+    if got != expected[loc]:
+        raise SystemExit(f"error: extension {loc} InfoPlist.strings NSSystemExtensionUsageDescription mismatch")
 PY
 
     validate_otool_bundle "$DEST_APP" "$EMBEDDED_EXT/Contents/MacOS/DingoTunnel"

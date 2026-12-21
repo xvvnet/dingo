@@ -129,6 +129,26 @@ assert zh_desc and zh_desc != en_desc, f"unexpected zh-Hans description: {zh_des
 assert any("\u4e00" <= ch <= "\u9fff" for ch in zh_desc), f"zh-Hans description lacks CJK: {zh_desc!r}"
 PY
 
+# The host's static Info.plist metadata is declared in nsh.json "macos" and must stay in sync with the
+# extension's platform/macos/Resources (package-macos.sh refuses a host that differs).
+python3 - "$REPO_ROOT/nsh.json" "$REPO_ROOT/platform/macos/Resources" <<'PY'
+import json, os, plistlib, subprocess, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    macos = json.load(f)["macos"]
+def read_strings(loc: str) -> dict:
+    p = os.path.join(sys.argv[2], f"{loc}.lproj", "InfoPlist.strings")
+    return plistlib.loads(subprocess.check_output(["plutil", "-convert", "xml1", "-o", "-", "--", p]))
+key = "NSSystemExtensionUsageDescription"
+assert macos["infoPlistStrings"] == {loc: {key: read_strings(loc)[key]} for loc in ("en", "zh-Hans")}, \
+    "nsh.json macos.infoPlistStrings differs from platform/macos/Resources"
+assert macos["infoPlist"][key] == read_strings("en")[key], "nsh.json macos.infoPlist differs from en InfoPlist.strings"
+assert tuple(int(x) for x in macos["infoPlist"]["LSMinimumSystemVersion"].split(".")) >= (14, 0)
+# Dynamic values stay with package-macos.sh, and entitlements/profiles with its signing step.
+for dynamic in ("CFBundleIdentifier", "DingoTunnelExtensionBundleIdentifier", "CFBundleLocalizations"):
+    assert dynamic not in macos["infoPlist"], f"nsh.json macos.infoPlist must not pin {dynamic}"
+assert "entitlements" not in macos, "macos entitlements are derived from provisioning profiles by package-macos.sh"
+PY
+
 if [[ "$PACKAGING_ONLY" -eq 0 ]]; then
     echo "[test-macos] 3/5 Build and run Objective-C unit tests..."
     for suite in DingoMacOSTests DingoProviderTests; do
@@ -158,24 +178,38 @@ int main(void) { return 0; }
 EOF
 "$CLANG" -arch "$ARCH" -isysroot "$SDK_PATH" -mmacosx-version-min=14.0 \
     "$WORK_DIR/host_main.c" -o "$SYNTH_APP/Contents/MacOS/Dingo"
-cat > "$SYNTH_APP/Contents/Info.plist" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>Dingo</string>
-    <key>CFBundleIdentifier</key>
-    <string>net.xvv.dingo</string>
-    <key>CFBundleName</key>
-    <string>Dingo</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
-</dict>
-</plist>
-EOF
+# The host as `nsh package` writes it: static metadata from nsh.json (id, version, build, macos.infoPlist,
+# macos.infoPlistStrings, locales); package-macos.sh only adds the bundle IDs and minimum version.
+python3 - "$REPO_ROOT/nsh.json" "$SYNTH_APP" <<'PY'
+import json, os, plistlib, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    app = json.load(f)
+root = sys.argv[2]
+macos = app["macos"]
+langs = ["en", "zh"]
+for lang in macos["infoPlistStrings"]:
+    if lang not in langs:
+        langs.append(lang)
+pl = {
+    "CFBundleDevelopmentRegion": "en",
+    "CFBundleExecutable": "Dingo",
+    "CFBundleIdentifier": app["id"],
+    "CFBundleLocalizations": langs,
+    "CFBundleName": "Dingo",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": app["version"],
+    "CFBundleVersion": str(app["build"]),
+    **macos["infoPlist"],
+}
+with open(os.path.join(root, "Contents", "Info.plist"), "wb") as f:
+    plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=True)
+for lang, strings in macos["infoPlistStrings"].items():
+    lproj = os.path.join(root, "Contents", "Resources", f"{lang}.lproj")
+    os.makedirs(lproj)
+    with open(os.path.join(lproj, "InfoPlist.strings"), "w", encoding="utf-8") as f:
+        for key, value in sorted(strings.items()):
+            f.write(f'"{key}" = "{value}";\n')
+PY
 
 # Determine how to obtain the system extension for packaging tests.
 PKG_EXT_ARGS=()
@@ -555,20 +589,23 @@ expect_fail "incompatible app groups between profiles" \
     --app-profile "$PROF_DIR/app-valid.provisionprofile" \
     --ext-profile "$PROF_DIR/ext-other-group.provisionprofile"
 
-# 4f. Test localization resources, CFBundleLocalizations merge, NSBundle fallback,
-# and non-destructive preservation of custom user --app inputs (including NSH resources).
+# 4f. Test localization resources (host's from nsh.json, extension's from platform/macos/Resources),
+# NSBundle fallback, and non-destructive preservation of custom user --app inputs (including NSH resources).
 CUSTOM_APP="$WORK_DIR/in-custom/Dingo.app"
 mkdir -p "$CUSTOM_APP"
 ditto "$SYNTH_APP" "$CUSTOM_APP"
-python3 - "$CUSTOM_APP" <<'PY'
-import os, plistlib, sys
+python3 - "$CUSTOM_APP" "$REPO_ROOT/platform/macos/Resources" <<'PY'
+import os, plistlib, subprocess, sys
 
-app = sys.argv[1]
+app, res_src = sys.argv[1:3]
+def usage(loc: str) -> str:
+    raw = subprocess.check_output(["plutil", "-convert", "xml1", "-o", "-", "--", os.path.join(res_src, f"{loc}.lproj", "InfoPlist.strings")])
+    return plistlib.loads(raw)["NSSystemExtensionUsageDescription"]
 info_p = os.path.join(app, "Contents", "Info.plist")
 with open(info_p, "rb") as f:
     pl = plistlib.load(f)
 pl["CFBundleDevelopmentRegion"] = "en"
-pl["CFBundleLocalizations"] = ["ja", "en"]
+pl["CFBundleLocalizations"] = ["ja", "en", "zh-Hans"]
 with open(info_p, "wb") as f:
     plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=True)
 
@@ -585,10 +622,10 @@ with open(os.path.join(res, "nsh", "bundle.js"), "w", encoding="utf-8") as f:
 with open(os.path.join(res, "en.lproj", "Extra.strings"), "w", encoding="utf-8") as f:
     f.write('"hello" = "world";\n')
 with open(os.path.join(res, "en.lproj", "InfoPlist.strings"), "w", encoding="utf-8") as f:
-    f.write('"CFBundleDisplayName" = "Custom Dingo";\n"NSHumanReadableCopyright" = "Copyright Test";\n')
-# Encode existing zh-Hans InfoPlist.strings as UTF-16 to verify plutil-based merge handles UTF-16.
+    f.write('"CFBundleDisplayName" = "Custom Dingo";\n"NSHumanReadableCopyright" = "Copyright Test";\n"NSSystemExtensionUsageDescription" = "%s";\n' % usage("en"))
+# Encode zh-Hans InfoPlist.strings as UTF-16 to verify the plutil-based host check handles UTF-16.
 with open(os.path.join(res, "zh-Hans.lproj", "InfoPlist.strings"), "w", encoding="utf-16") as f:
-    f.write('"CFBundleDisplayName" = "自定义 Dingo";\n')
+    f.write('"CFBundleDisplayName" = "自定义 Dingo";\n"NSSystemExtensionUsageDescription" = "%s";\n' % usage("zh-Hans"))
 with open(os.path.join(res, "ja.lproj", "InfoPlist.strings"), "w", encoding="utf-8") as f:
     f.write('"CFBundleDisplayName" = "カスタム Dingo";\n')
 PY
@@ -638,7 +675,7 @@ for dp, dn, fn in os.walk(custom_in):
             after[rel] = hashlib.sha256(f.read()).hexdigest()
 assert before == after, "custom --app input was mutated during packaging!"
 
-# 2. Verify host & extension localizations and preserved custom/NSH resources.
+# 2. Verify host & extension localizations and preserved custom/NSH resources (the host's are kept as given).
 en_expected = read_strings(os.path.join(res_src, "en.lproj", "InfoPlist.strings"))["NSSystemExtensionUsageDescription"]
 zh_expected = read_strings(os.path.join(res_src, "zh-Hans.lproj", "InfoPlist.strings"))["NSSystemExtensionUsageDescription"]
 
@@ -674,6 +711,47 @@ ext_zh = read_strings(os.path.join(ext_app, "Contents", "Resources", "zh-Hans.lp
 assert ext_en["NSSystemExtensionUsageDescription"] == en_expected
 assert ext_zh["NSSystemExtensionUsageDescription"] == zh_expected
 PY
+
+# 4f-2. A host that lacks (or disagrees with) the metadata nsh.json declares is refused before anything is
+# built or signed, and never produces output.
+for broken in no-description no-localizations stale-zh no-strings-file no-version; do
+    BROKEN_APP="$WORK_DIR/in-broken-$broken/Dingo.app"
+    mkdir -p "$WORK_DIR/in-broken-$broken"
+    ditto "$SYNTH_APP" "$BROKEN_APP"
+    python3 - "$BROKEN_APP" "$broken" <<'PY'
+import os, plistlib, sys
+app, case = sys.argv[1:3]
+info_p = os.path.join(app, "Contents", "Info.plist")
+with open(info_p, "rb") as f:
+    pl = plistlib.load(f)
+zh = os.path.join(app, "Contents", "Resources", "zh-Hans.lproj", "InfoPlist.strings")
+if case == "no-description":
+    del pl["NSSystemExtensionUsageDescription"]
+elif case == "no-localizations":
+    pl["CFBundleLocalizations"] = ["en"]
+elif case == "stale-zh":
+    with open(zh, "w", encoding="utf-8") as f:
+        f.write('"NSSystemExtensionUsageDescription" = "stale";\n')
+elif case == "no-strings-file":
+    os.unlink(zh)
+elif case == "no-version":
+    del pl["CFBundleVersion"]
+with open(info_p, "wb") as f:
+    plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=True)
+PY
+    BROKEN_OUT="$WORK_DIR/out/Dingo-broken-$broken.app"
+    if "$REPO_ROOT/scripts/package-macos.sh" --app "$BROKEN_APP" --output "$BROKEN_OUT" \
+        "${PKG_EXT_ARGS[@]}" --unsigned >"$WORK_DIR/broken.out" 2>"$WORK_DIR/broken.err"; then
+        echo "FAIL: host without nsh.json macos metadata ($broken) was packaged" >&2
+        exit 1
+    fi
+    grep -q "declare it in nsh.json macos" "$WORK_DIR/broken.err" || {
+        echo "FAIL: unexpected error for host case $broken:" >&2
+        cat "$WORK_DIR/broken.err" >&2
+        exit 1
+    }
+    test ! -e "$BROKEN_OUT"
+done
 
 # Verify macOS Foundation NSBundle preferredLocalizations resolution (en, zh-Hans, unsupported -> en)
 # on both host and embedded extension of OUT_UNSIGNED (no custom ja.lproj).

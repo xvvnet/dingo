@@ -14,6 +14,20 @@
     "openUrl": { "schemes": ["https"] },
     "statusBar": true
   },
+  "macos": {
+    "infoPlist": {
+      "LSMinimumSystemVersion": "14.0",
+      "NSSystemExtensionUsageDescription": "Dingo uses a network system extension to route network traffic through your configured VPN tunnel."
+    },
+    "infoPlistStrings": {
+      "en": {
+        "NSSystemExtensionUsageDescription": "Dingo uses a network system extension to route network traffic through your configured VPN tunnel."
+      },
+      "zh-Hans": {
+        "NSSystemExtensionUsageDescription": "Dingo 使用网络系统扩展，通过您配置的 VPN 隧道路由网络流量。"
+      }
+    }
+  },
   "dependencies": {
     "dingo-native": {
       "path": "ext/dingo-native"
