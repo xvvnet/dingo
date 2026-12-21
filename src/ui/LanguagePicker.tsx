@@ -24,17 +24,17 @@ const OPTIONS = LANGUAGE_PREFERENCES.map((id: LanguagePreference) => ({
  * the default is a compact control for the login and unconfigured pages. Each choice's test id is `language-picker-<id>`.
  */
 export function LanguagePicker(props: { wide?: boolean }) {
-  return (
-    <View class={props.wide ? "" : "items-center mt-3"}>
-      <Segmented
-        testID="language-picker"
-        label={t("lang.label")}
-        surface="glass"
-        fit={!props.wide}
-        options={OPTIONS}
-        value={languagePreference()}
-        onChange={(pref) => void setLanguagePreference(pref)}
-      />
-    </View>
+  const picker = (
+    <Segmented
+      testID="language-picker"
+      label={t("lang.label")}
+      surface="glass"
+      fit={!props.wide}
+      options={OPTIONS}
+      value={languagePreference()}
+      onChange={(pref) => void setLanguagePreference(pref)}
+    />
   );
+  // Wide, it fills the row it is given and needs no view of its own; the compact one is centered under the form.
+  return props.wide ? picker : <View class="items-center mt-3">{picker}</View>;
 }
