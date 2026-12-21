@@ -126,6 +126,10 @@ export interface IconButtonProps {
   icon: string;
   /** What it does: screen readers read it and a desktop shows it as the tooltip. An icon has no text of its own, so it is required. */
   label: string;
+  /** What the pointer shows when it is more than the name (the name may add the shortcut). */
+  tooltip?: string;
+  /** Read after the name, such as the keyboard shortcut. */
+  accessibilityHint?: string;
   onPress: () => void;
   testID?: string;
   /** `filled` is a capsule on the surface's well, `plain` the glyph alone (default `filled`). */
@@ -149,7 +153,8 @@ export function IconButton(props: IconButtonProps) {
       ref={props.ref}
       testID={props.testID}
       accessibilityLabel={props.label}
-      tooltip={props.label}
+      accessibilityHint={props.accessibilityHint}
+      tooltip={props.tooltip ?? props.label}
       disabled={props.disabled}
       busy={props.loading}
       onPress={() => {

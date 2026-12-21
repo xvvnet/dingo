@@ -164,7 +164,7 @@ describe("desktop key interactions via user-semantic selectors", () => {
   test("open settings, switch language and go back", async () => {
     const app = await desktopSignedIn();
     await measure(app, "desktop.open-settings", async () => {
-      await app.press("id:open-settings");
+      await app.press("role:button[Settings]");
       await app.waitFor("role:header[Settings]");
     });
     expect(app.shows("role:tab[简体中文]")).toBe(true);
