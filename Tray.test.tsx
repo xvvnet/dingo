@@ -777,6 +777,131 @@ describe("keyboard", () => {
   });
 });
 
+// The keys, sent to the real grid: a view's `onKeyDown` does not hear hardware keys in `nsh test`, so `HeatHarness.tsx` holds
+// the grid's own handler and sends it the key when a button (no Tab stop, so the focus stays) is pressed. What is read
+// afterwards is the real cells: which one the keyboard focus is on (Return picks it), and where a Tab goes from there (a
+// grid is one Tab stop, and it is where the focus is).
+describe("keyboard focus in the heat map", () => {
+  // Wednesday 18 March 2026, 15:30: the week's running hour is Wed 15:00, and the month's today is the 18th.
+  const NOW = new Date(2026, 2, 18, 15, 30).getTime();
+
+  async function grid(view: "week" | "month") {
+    const app = await open("./HeatHarness.tsx", { platform: "macos", width: 340, height: 560, locale: "en-US", clock: { time: NOW } });
+    app.clock!.pause();
+    await app.waitFor("id:tray-view-month");
+    if (view === "month") await app.press("id:tray-view-month");
+    await app.waitFor(view === "week" ? "id:tray-cell-0-0" : "id:tray-day-10");
+    // The focus starts in the field before the grid; Tab goes to the two view tabs, and to the grid's one stop.
+    await app.type("id:before", "x");
+    for (let i = 0; i < 3; i++) await app.keyboard.press("tab");
+    return app;
+  }
+
+  type App = Awaited<ReturnType<typeof grid>>;
+  /** The key goes to the grid by a menu shortcut (`HeatHarness.tsx` lists them), which leaves the keyboard focus where it is. */
+  const SHORTCUT: Record<string, string> = {
+    ArrowLeft: "mod+1", ArrowRight: "mod+2", ArrowUp: "mod+3", ArrowDown: "mod+4", Home: "mod+5", End: "mod+6", PageDown: "mod+7",
+    "End+control": "mod+8", "ArrowRight+alt": "mod+9", "ArrowRight+platform": "mod+0",
+  };
+  const send = async (app: App, key: string, held?: "control" | "alt" | "platform") => {
+    await app.keyboard.press(SHORTCUT[held ? `${key}+${held}` : key]);
+  };
+
+  const WEEK = (day: number, hour: number) => `tray-cell-${day}-${hour}`;
+  const cellsOf = (view: "week" | "month") => (view === "week" ? [...Array(7).keys()].flatMap((d) => [...Array(24).keys()].map((h) => WEEK(d, h))) : [...Array(42).keys()].map((i) => `tray-day-${i}`));
+
+  /** The cell with the keyboard focus: Return picks it (and Return again lets it go), so the picked one is where the focus is. */
+  async function focused(app: App, view: "week" | "month"): Promise<string | null> {
+    await app.keyboard.press("enter");
+    const hit = cellsOf(view).filter((id) => app.shows(`id:${id}`) && app.accessibility(`id:${id}`)?.selected);
+    for (const id of hit) await app.keyboard.press("enter");
+    return hit.length === 1 ? hit[0] : null;
+  }
+
+  /** Where a Tab goes from the focus now: Return presses what has it, and the button after the grid counts the presses. */
+  async function tabLandsOnAfter(app: App): Promise<boolean> {
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    const pressed = app.texts().includes("after 1");
+    await app.keyboard.press("shift+tab");
+    return pressed;
+  }
+
+  test("the week: Tab stops on the running hour, Home and End go to the row's ends, and the arrows step", async () => {
+    const app = await grid("week");
+    expect(await focused(app, "week")).toBe(WEEK(2, 15));
+    await send(app, "End");
+    expect(await focused(app, "week")).toBe(WEEK(2, 23));
+    await send(app, "Home");
+    expect(await focused(app, "week")).toBe(WEEK(2, 0));
+    await send(app, "ArrowRight");
+    expect(await focused(app, "week")).toBe(WEEK(2, 1));
+    await send(app, "ArrowDown");
+    expect(await focused(app, "week")).toBe(WEEK(3, 1));
+    await send(app, "ArrowLeft");
+    expect(await focused(app, "week")).toBe(WEEK(3, 0));
+    await send(app, "ArrowUp");
+    expect(await focused(app, "week")).toBe(WEEK(2, 0));
+  });
+
+  test("the week: past an edge the focus stays, and a key with a shortcut modifier or another key does not move it", async () => {
+    const app = await grid("week");
+    await send(app, "Home");
+    await send(app, "ArrowLeft");
+    expect(await focused(app, "week")).toBe(WEEK(2, 0));
+    await send(app, "ArrowUp");
+    await send(app, "ArrowUp");
+    expect(await focused(app, "week")).toBe(WEEK(0, 0));
+    await send(app, "ArrowUp");
+    expect(await focused(app, "week")).toBe(WEEK(0, 0));
+    await send(app, "End", "control");
+    await send(app, "ArrowRight", "alt");
+    await send(app, "ArrowRight", "platform");
+    await send(app, "PageDown");
+    expect(await focused(app, "week")).toBe(WEEK(0, 0));
+  });
+
+  test("the week stays one Tab stop wherever the focus moves: the next Tab leaves the grid, and Shift+Tab comes back to the cell", async () => {
+    const app = await grid("week");
+    await send(app, "End");
+    await send(app, "ArrowDown");
+    expect(await focused(app, "week")).toBe(WEEK(3, 23));
+    expect(await tabLandsOnAfter(app)).toBe(true);
+    // Back from the button, the stop is the cell the focus left, not the running hour.
+    expect(await focused(app, "week")).toBe(WEEK(3, 23));
+  });
+
+  test("the month: Tab stops on today, Home and End go to the row's ends, and blank days are passed over", async () => {
+    // March 2026 starts on a Sunday: six blanks lead the first row (Monday first), the 1st is cell 6, the 18th cell 23.
+    const app = await grid("month");
+    expect(await focused(app, "month")).toBe("tray-day-23");
+    await send(app, "End");
+    expect(await focused(app, "month")).toBe("tray-day-27");
+    await send(app, "Home");
+    expect(await focused(app, "month")).toBe("tray-day-21");
+    await send(app, "ArrowUp");
+    await send(app, "ArrowUp");
+    expect(await focused(app, "month")).toBe("tray-day-7");
+    // Up from the 2nd is a blank: the focus stays; left of the 2nd is the 1st's row's Sunday, which is the 2nd's row start.
+    await send(app, "ArrowUp");
+    expect(await focused(app, "month")).toBe("tray-day-7");
+    await send(app, "ArrowLeft");
+    expect(await focused(app, "month")).toBe("tray-day-7");
+    await send(app, "ArrowRight");
+    expect(await focused(app, "month")).toBe("tray-day-8");
+    await send(app, "ArrowDown");
+    expect(await focused(app, "month")).toBe("tray-day-15");
+  });
+
+  test("the month stays one Tab stop too", async () => {
+    const app = await grid("month");
+    await send(app, "End");
+    expect(await focused(app, "month")).toBe("tray-day-27");
+    expect(await tabLandsOnAfter(app)).toBe(true);
+    expect(await focused(app, "month")).toBe("tray-day-27");
+  });
+});
+
 describe("screen readers", () => {
   test("the cells are buttons that say their hour and traffic, and the picked one says so", async () => {
     const app = await openedAs("macos", "light");
