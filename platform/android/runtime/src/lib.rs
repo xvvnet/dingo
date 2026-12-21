@@ -32,6 +32,12 @@ mod android {
 
     static JVM: OnceLock<jni::JavaVM> = OnceLock::new();
     static APP: OnceLock<GlobalRef> = OnceLock::new();
+    // A native worker thread is attached without the application's class loader. Resolve app
+    // classes during JNI initialization on the Java thread and reuse global class references.
+    static VPN_HOST_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+    static VPN_CLIENT_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+    static APK_UPDATES_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+    static KEYSTORE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
     static VPN_RUNTIME: OnceLock<VpnRuntime> = OnceLock::new();
 
     struct VpnRuntime {
@@ -45,8 +51,11 @@ mod android {
     impl JavaVpnHost {
         fn call_bool(name: &str, args: &[JValue<'_, '_>]) -> Result<bool, String> {
             with_env(|env| {
+                let class = VPN_HOST_CLASS
+                    .get()
+                    .ok_or_else(|| "VpnHost class is not initialized.".to_owned())?;
                 let value = env
-                    .call_static_method(VPN_HOST, name, "(I)Z", args)
+                    .call_static_method(class, name, "(I)Z", args)
                     .map_err(|e| format!("VpnHost.{name} failed: {e}"))?;
                 value
                     .z()
@@ -58,8 +67,11 @@ mod android {
     impl VpnHostOps for JavaVpnHost {
         fn establish(&self, ipv6: bool) -> Result<OwnedFd, String> {
             let value = with_env(|env| {
+                let class = VPN_HOST_CLASS
+                    .get()
+                    .ok_or_else(|| "VpnHost class is not initialized.".to_owned())?;
                 let value = env
-                    .call_static_method(VPN_HOST, "establish", "(Z)I", &[JValue::Bool(ipv6 as u8)])
+                    .call_static_method(class, "establish", "(Z)I", &[JValue::Bool(ipv6 as u8)])
                     .map_err(|e| format!("VpnHost.establish failed: {e}"))?;
                 value
                     .i()
@@ -67,8 +79,11 @@ mod android {
             })?;
             if value < 0 {
                 return Err(with_env(|env| {
+                    let class = VPN_HOST_CLASS
+                        .get()
+                        .ok_or_else(|| "VpnHost class is not initialized.".to_owned())?;
                     let value = env
-                        .call_static_method(VPN_HOST, "lastError", "()Ljava/lang/String;", &[])
+                        .call_static_method(class, "lastError", "()Ljava/lang/String;", &[])
                         .map_err(|e| e.to_string())?;
                     let obj = value.l().map_err(|e| e.to_string())?;
                     if obj.is_null() {
@@ -91,7 +106,10 @@ mod android {
 
         fn stop(&self) {
             let _ = with_env(|env| {
-                env.call_static_method(VPN_HOST, "stop", "()V", &[])
+                let class = VPN_HOST_CLASS
+                    .get()
+                    .ok_or_else(|| "VpnHost class is not initialized.".to_owned())?;
+                env.call_static_method(class, "stop", "()V", &[])
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             });
@@ -109,7 +127,9 @@ mod android {
                 let account_obj = JObject::from(account);
                 let value = env
                     .call_static_method(
-                        KEYSTORE,
+                        KEYSTORE_CLASS.get().ok_or_else(|| {
+                            "KeystoreStorage class is not initialized.".to_owned()
+                        })?,
                         "getItem",
                         "(Ljava/lang/String;Ljava/lang/String;)[B",
                         &[JValue::Object(&service_obj), JValue::Object(&account_obj)],
@@ -137,7 +157,9 @@ mod android {
                 let account_obj = JObject::from(account);
                 let bytes_obj = JObject::from(bytes);
                 env.call_static_method(
-                    KEYSTORE,
+                    KEYSTORE_CLASS
+                        .get()
+                        .ok_or_else(|| "KeystoreStorage class is not initialized.".to_owned())?,
                     "setItem",
                     "(Ljava/lang/String;Ljava/lang/String;[B)V",
                     &[
@@ -158,7 +180,9 @@ mod android {
                 let service_obj = JObject::from(service);
                 let account_obj = JObject::from(account);
                 env.call_static_method(
-                    KEYSTORE,
+                    KEYSTORE_CLASS
+                        .get()
+                        .ok_or_else(|| "KeystoreStorage class is not initialized.".to_owned())?,
                     "deleteItem",
                     "(Ljava/lang/String;Ljava/lang/String;)V",
                     &[JValue::Object(&service_obj), JValue::Object(&account_obj)],
@@ -184,7 +208,9 @@ mod android {
                 let server_obj = JObject::from(server);
                 let value = env
                     .call_static_method(
-                        APK_UPDATES,
+                        APK_UPDATES_CLASS
+                            .get()
+                            .ok_or_else(|| "ApkUpdates class is not initialized.".to_owned())?,
                         "request",
                         "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                         &[JValue::Object(&action_obj), JValue::Object(&server_obj)],
@@ -212,7 +238,7 @@ mod android {
     }
 
     pub fn init(
-        env: JNIEnv<'_>,
+        mut env: JNIEnv<'_>,
         application: JObject<'_>,
         vpn_process: bool,
     ) -> Result<(), String> {
@@ -222,6 +248,17 @@ mod android {
             .new_global_ref(&application)
             .map_err(|e| e.to_string())?;
         let _ = APP.set(app);
+        // `find_class` must run on the Java thread that called this JNI entry point. Attached
+        // Rust worker threads do not inherit the app class loader, which would make calls by
+        // string name fail with ClassNotFoundException even though the classes are in the APK.
+        let vpn_host = env.find_class(VPN_HOST).map_err(|e| e.to_string())?;
+        let _ = VPN_HOST_CLASS.set(env.new_global_ref(vpn_host).map_err(|e| e.to_string())?);
+        let vpn_client = env.find_class(VPN_CLIENT).map_err(|e| e.to_string())?;
+        let _ = VPN_CLIENT_CLASS.set(env.new_global_ref(vpn_client).map_err(|e| e.to_string())?);
+        let apk_updates = env.find_class(APK_UPDATES).map_err(|e| e.to_string())?;
+        let _ = APK_UPDATES_CLASS.set(env.new_global_ref(apk_updates).map_err(|e| e.to_string())?);
+        let keystore = env.find_class(KEYSTORE).map_err(|e| e.to_string())?;
+        let _ = KEYSTORE_CLASS.set(env.new_global_ref(keystore).map_err(|e| e.to_string())?);
         init_platform_verifier(&env, application.as_raw());
 
         let package = with_env(|env| {
@@ -350,8 +387,17 @@ mod android {
                 .byte_array_from_slice(bytes)
                 .map_err(|e| e.to_string())?;
             let input_obj = JObject::from(input);
+            let class_ref = match class {
+                VPN_CLIENT => VPN_CLIENT_CLASS
+                    .get()
+                    .ok_or_else(|| "VpnClient class is not initialized.".to_owned())?,
+                APK_UPDATES => APK_UPDATES_CLASS
+                    .get()
+                    .ok_or_else(|| "ApkUpdates class is not initialized.".to_owned())?,
+                _ => return Err(format!("Unsupported Android class: {class}")),
+            };
             let value = env
-                .call_static_method(class, method, sig, &[JValue::Object(&input_obj)])
+                .call_static_method(class_ref, method, sig, &[JValue::Object(&input_obj)])
                 .map_err(|e| format!("{class}.{method} failed: {e}"))?;
             let output = value.l().map_err(|e| e.to_string())?;
             if output.is_null() {
