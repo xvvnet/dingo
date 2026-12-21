@@ -42,7 +42,7 @@ function fakeNative(initial: Record<string, unknown> = {}) {
 
 const DESKTOP = { platform: "macos", width: 380, height: 520, locale: "en-US" } as const;
 
-async function desktop(initial: Record<string, unknown> = {}, options: { colorScheme?: Scheme; platform?: "macos" | "windows"; reducedMotion?: boolean; width?: number; height?: number; fontScale?: number } = {}) {
+async function desktop(initial: Record<string, unknown> = {}, options: { colorScheme?: Scheme; platform?: "macos" | "windows"; reducedMotion?: boolean; width?: number; height?: number; fontScale?: number; clock?: boolean } = {}) {
   const native = fakeNative(initial);
   const app = await open("./App.tsx", {
     ...DESKTOP,
@@ -52,6 +52,7 @@ async function desktop(initial: Record<string, unknown> = {}, options: { colorSc
     colorScheme: options.colorScheme ?? "dark",
     reducedMotion: options.reducedMotion ?? false,
     fontScale: options.fontScale ?? 1,
+    ...(options.clock ? { clock: {} } : {}),
     modules: native.modules,
   });
   await app.waitFor(initial.account === null ? "id:login-email" : "id:connect-toggle");
@@ -187,7 +188,9 @@ describe("the glass follows the system's appearance", () => {
   }
 
   test("a change of the app's language relabels the overview's range segments in place: names follow, the selection and the keyboard's focus stay, none is mounted again", async () => {
-    const { app } = await desktop({ state: "connected", connectedAt: Date.now() }, { colorScheme: "light" });
+    const { app } = await desktop({ state: "connected", connectedAt: Date.now() }, { colorScheme: "light", clock: true });
+    // Hold the clock: the connected chart's pulse redraws every 66ms, and those frames must not count as the language change's mounts.
+    app.clock!.pause();
     expect(app.accessibility("id:wave-range-5m")?.label).toBe("5 min");
     // Tab reaches the selected segment of the range control (End selects the last one from it); then the arrows move on from 1 min to 5 min.
     for (let i = 0; i < 16 && app.accessibility("id:wave-range-session")?.selected !== true; i += 1) {
