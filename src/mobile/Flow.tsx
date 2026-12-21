@@ -652,7 +652,7 @@ export function ConnectionsPage() {
                     maxWidth: "100%",
                   }}
                 >
-                  <Text class="line-clamp-1 text-[13px] shrink" style={{ color: colors().accent }}>
+                  <Text class="line-clamp-1 text-[13px] shrink" style={{ color: colors().ink }}>
                     {`${DIM_LABEL[step().dim]} · ${stepText(step())}`}
                   </Text>
                   <Icon icon={Lucide.X} size={12} strokeWidth={2.4} color={() => colors().accent} />

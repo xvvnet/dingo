@@ -37,9 +37,10 @@ import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, 
 export type Range = "1m" | "5m" | "session";
 
 /**
- * What the chart is drawn in: for the dark glass (the desktop, the phone in the dark) or for a light card. Every
- * color of the chart and of the reading and selection chips over it is here, so an appearance is one table and a
- * canvas never takes a color from the page it sits on by accident.
+ * What the chart is drawn in: for dark glass (the desktop and the phone in the dark) or for a light ground (the
+ * desktop's frosted white and the phone's white card in the light). Every color of the chart and of the reading and
+ * selection chips over it is here, so an appearance is one table and a canvas never takes a color from the page it sits
+ * on by accident.
  */
 export interface Ink {
   grid: string;
@@ -80,9 +81,9 @@ const DOWN_TEXT_ON_LIGHT = "#C73F0B";
 /**
  * The chart's ink on dark glass (`light` false) or on a light card (`light` true), from the theme's tokens: the glass
  * family for the lines and axis text, the paper family for the chips floating over it, the ember stops and the data
- * colors of that appearance for the series. Which table is read follows `light` (the card the chart sits on), not the
- * system's appearance: the desktop's glass is dark in either. Each accessor is a reactive read, so a canvas that calls
- * `ink()` draws again when the card (or the theme) changes.
+ * colors of that appearance for the series. Which table is read follows `light` (the ground the chart sits on): both
+ * surfaces pass the system's appearance, so the chart, its axis and the chips over it turn with the glass. Each accessor
+ * is a reactive read, so a canvas that calls `ink()` draws again when the ground (or the theme) changes.
  */
 export function inkFor(light: boolean): Ink {
   const k = light ? "light" : "dark";
@@ -126,7 +127,11 @@ export function inkFor(light: boolean): Ink {
   };
 }
 
-/** The ranges of the picker. `label` is read where it is shown, so it follows the app's language. */
+/**
+ * The ranges of the picker. `label` is read where it is shown, so it follows the app's language: pass this array itself
+ * as the picker's options (a segmented control keeps a segment while its option object is the same one, so a copy made on
+ * each render would mount every segment again when the language changes).
+ */
 export const RANGES: readonly { id: Range; label: string; ms: number }[] = [
   {
     id: "1m",
@@ -250,7 +255,7 @@ interface Finger {
   prior: { selection: Selection; cursor: CursorState };
 }
 
-export function Wave(props: { range: () => Range; now: () => number; /** Drawn for a light card (default: the dark glass). */ light?: () => boolean }) {
+export function Wave(props: { range: () => Range; now: () => number; /** Drawn for a light ground (default: the dark glass); a page passes the system's appearance. */ light?: () => boolean }) {
   const light = () => props.light?.() === true;
   const ink = computed(() => inkFor(light()));
   const width = signal(0);

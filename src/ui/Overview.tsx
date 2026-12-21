@@ -10,7 +10,7 @@ import { formatRate, rateParts, speakElapsed } from "./format";
 import { Segmented } from "./controls/Segmented";
 import { DingoMark } from "./glyphs";
 import { Icon, Lucide } from "./icons/Icon";
-import { glass } from "./tokens";
+import { glass, isDark } from "./tokens";
 import { RANGES, Wave, type Range } from "./Wave";
 
 export function Overview() {
@@ -77,7 +77,7 @@ export function Overview() {
       </View>
 
       <View class="flex-1 mt-2.5">
-        <Wave range={range} now={now} />
+        <Wave range={range} now={now} light={() => !isDark()} />
       </View>
 
       <View class="flex-row items-center px-[18px] pt-2.5">
@@ -85,7 +85,7 @@ export function Overview() {
           testID="wave-range"
           label={t("overview.timeRange")}
           surface="glass"
-          options={RANGES.map((r) => ({ id: r.id, label: r.label }))}
+          options={RANGES}
           value={range()}
           onChange={(next) => range.set(next)}
         />

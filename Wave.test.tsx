@@ -492,6 +492,33 @@ describe("the chips over the chart follow the card", () => {
   });
 });
 
+describe("the desktop's chips follow the window's glass", () => {
+  test("the reading is paper in the appearance shown and turns over live with the system, its numbers in the ember of that appearance", async () => {
+    const seen = async (colorScheme: "light" | "dark", app?: App) => {
+      app ??= await flowing({ ...DESKTOP, colorScheme }, STEP, 30);
+      await app.hover(WAVE);
+      await app.waitFor("id:wave-tip");
+      const down = app.texts().find((t) => t.startsWith("↓ ") && t.endsWith("/s"))!;
+      return { app, fill: app.viewStyle("id:wave-tip")?.backgroundColor?.toLowerCase(), down: app.spanStyle(`text:${down}`).color.toLowerCase() };
+    };
+    const light = await seen("light");
+    expect(light.fill?.startsWith("#fbfaf8")).toBe(true);
+    expect(light.down).toBe("#c73f0bff");
+    // The same window, the system turns dark: the chip is the dark paper and its numbers the light ember, with no touch.
+    const before = light.app.workCounts().ops;
+    await light.app.setColorScheme("dark");
+    await light.app.waitUntil(() => light.app.viewStyle("id:wave-tip")?.backgroundColor?.toLowerCase().startsWith("#1c1c1e") === true);
+    expect(light.app.workCounts().ops).toBeGreaterThan(before);
+    expect((await seen("dark", light.app)).down).toBe("#ffc25eff");
+    await light.app.setColorScheme("light");
+    await light.app.waitUntil(() => light.app.viewStyle("id:wave-tip")?.backgroundColor?.toLowerCase().startsWith("#fbfaf8") === true);
+    // And a window opened dark starts dark.
+    const dark = await seen("dark");
+    expect(dark.fill?.startsWith("#1c1c1e")).toBe(true);
+    expect(dark.down).toBe("#ffc25eff");
+  });
+});
+
 describe("the chart's colors come from the theme", () => {
   test("the lines, the axis and the chips are the glass and paper families' tokens, not colors of their own", () => {
     for (const light of [false, true]) {
@@ -536,11 +563,21 @@ describe("the chart's colors come from the theme", () => {
       // What the chip writes, on the chip's own fill over the card behind it.
       for (const text of [ink.chip.ink, ink.chip.muted, ink.chip.down, ink.chip.up]) expect(ratio(text, card, ink.chip.fill)).toBeGreaterThanOrEqual(4.5);
     }
-    // The desktop's glass is dark in either appearance, over the window's dark backdrops.
-    const dark = inkFor(false);
-    for (const backdrop of ["#000000", "#1C1C1E", "#48484A"]) {
-      expect(ratio(dark.axis, backdrop, fixed.glassDark().surface)).toBeGreaterThanOrEqual(4.5);
-      expect(ratio(dark.scale, backdrop, fixed.glassDark().surface)).toBeGreaterThanOrEqual(4.5);
+    // The desktop's glass follows the system, so the chart is drawn for the appearance shown: the axis, the scale and the
+    // reading's text are read over what the window's material leaves under the glass (a dark ground in the dark, a
+    // light one in the light: from the darkest to the brightest it has), the chip over the glass, the text over the chip.
+    const GROUNDS = {
+      dark: ["#000000", "#1C1C1E", "#3A3A3C", "#48484A"],
+      light: ["#FFFFFF", "#F2F2F7", "#E5E5EA", "#D1D1D6"],
+    } as const;
+    for (const scheme of ["light", "dark"] as const) {
+      const ink = inkFor(scheme === "light");
+      const glass = (scheme === "light" ? fixed.glassLight : fixed.glassDark)().surface;
+      for (const ground of GROUNDS[scheme]) {
+        expect(ratio(ink.axis, ground, glass)).toBeGreaterThanOrEqual(4.5);
+        expect(ratio(ink.scale, ground, glass)).toBeGreaterThanOrEqual(4.5);
+        for (const text of [ink.chip.ink, ink.chip.muted, ink.chip.down, ink.chip.up]) expect(ratio(text, ground, glass, ink.chip.fill)).toBeGreaterThanOrEqual(4.5);
+      }
     }
   });
 

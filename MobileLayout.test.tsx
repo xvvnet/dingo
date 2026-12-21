@@ -78,6 +78,13 @@ function box(app: App, id: string) {
 
 const corners = (radius: number) => [radius, radius, radius, radius];
 
+/** A color of the theme as a view or a span reports it: `#rrggbbaa`, lower case. */
+function seen(css: string): string {
+  const m = css.startsWith("#") ? [1, 3, 5].map((i) => parseInt(css.slice(i, i + 2), 16)) : css.match(/[\d.]+/g)!.map(Number);
+  const a = css.startsWith("#") ? 1 : (m[3] ?? 1);
+  return "#" + [m[0], m[1], m[2], Math.round(a * 255)].map((n) => Math.round(n).toString(16).padStart(2, "0")).join("");
+}
+
 function inside(app: App, width: number, ids: readonly string[]) {
   for (const id of ids) {
     const b = box(app, id);
@@ -227,6 +234,41 @@ describe("connection flow", () => {
     // The graph's card is a whole card: the large radius of every other card, the page's margin around it.
     expect(dark.viewStyle("id:flow-graph")?.cornerRadii).toEqual(corners(RADIUS.card));
     expect(box(dark, "flow-graph").x).toBe(SPACE.page);
+  });
+
+  test("a step chip of the path writes its label in the page's ink, 4.5:1 on its wash over the page and over a card, in both appearances", async () => {
+    // The accent as text is 4.25:1 on this wash over the page in the light; the ink is far over it, and the cross keeps the accent as a mark.
+    const lin = (v: number) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+    const lum = (c: number[]) => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+    const rgba = (css: string) => {
+      const m = css.startsWith("#") ? [1, 3, 5, 7].map((i) => (css.length > i ? parseInt(css.slice(i, i + 2), 16) : 255)) : css.match(/[\d.]+/g)!.map(Number);
+      return css.startsWith("#") ? [m[0], m[1], m[2], m[3] / 255] : [m[0], m[1], m[2], m[3] ?? 1];
+    };
+    const lay = (top: number[], under: number[]) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3]));
+    for (const colorScheme of ["light", "dark"] as const) {
+      const app = await launch(744, "zh-CN", { colorScheme });
+      await app.keyboard.press("mod+2");
+      await app.press("id:flow-connections");
+      await app.waitFor("id:flow-canvas");
+      // Take the first step of the path: a press on a bar of the graph's left side; the bars' places are the graph's own, so look for one.
+      const canvas = box(app, "flow-canvas");
+      for (let y = 8; y < canvas.height && !app.shows("id:flow-step-0"); y += 12) await app.press("id:flow-canvas", { position: { x: 4, y } });
+      expect(app.shows("id:flow-step-0")).toBe(true);
+      const label = app.texts().find((t) => t.startsWith("策略 · "))!;
+      const chip = app.spanStyle(`id:flow-step-0 >> text:${label}`).color.toLowerCase();
+      expect(chip).toBe(seen(value(colorScheme, "foreground")));
+      expect(app.texts().filter((t) => t === "✕")).toHaveLength(0);
+      const wash = rgba(value(colorScheme, "primary-soft"));
+      for (const ground of ["background", "card"] as const) {
+        const base = lay(rgba(value(colorScheme, ground)), [0, 0, 0]);
+        const under = lay(wash, base);
+        const text = lay(rgba(chip), under);
+        expect((Math.max(lum(text), lum(under)) + 0.05) / (Math.min(lum(text), lum(under)) + 0.05)).toBeGreaterThanOrEqual(4.5);
+        // The cross, the chip's mark, is the accent: 3:1 on the wash.
+        const mark = lay(rgba(value(colorScheme, "primary")), under);
+        expect((Math.max(lum(mark), lum(under)) + 0.05) / (Math.min(lum(mark), lum(under)) + 0.05)).toBeGreaterThanOrEqual(3);
+      }
+    }
   });
 
   test("a connection with no traffic is written in the muted ink, which is 4.5:1, not the faint one", async () => {
