@@ -53,6 +53,26 @@ import { colors, isDark, RADIUS, SPACE, status, traffic } from "../ui/tokens";
 
 type HeatView = "week" | "month";
 
+/**
+ * The heat view's choices, built once. The segmented control keeps a segment for as long as its option object is the
+ * same one, so these must not be made again on each render: a language change would then unmount and mount both
+ * segments. The labels are getters, read where they are painted and named, so they follow the language.
+ */
+const VIEW_OPTIONS: readonly { id: HeatView; readonly label: string }[] = [
+  {
+    id: "week",
+    get label() {
+      return t("mobile.flow.byHour");
+    },
+  },
+  {
+    id: "month",
+    get label() {
+      return t("mobile.flow.byDay");
+    },
+  },
+];
+
 /** The widest the flow pages grow to on an iPad; the column the cards share below that. */
 const PAGE_MAX = 980;
 
@@ -125,10 +145,7 @@ export function FlowHome() {
               <Segmented
                 testID="flow-view"
                 label={t("mobile.flow.view")}
-                options={[
-                  { id: "week" as const, label: t("mobile.flow.byHour") },
-                  { id: "month" as const, label: t("mobile.flow.byDay") },
-                ]}
+                options={VIEW_OPTIONS}
                 value={view()}
                 onChange={(next) => {
                   view.set(next);
