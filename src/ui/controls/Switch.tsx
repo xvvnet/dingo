@@ -51,7 +51,7 @@ export function Switch(props: SwitchProps) {
       onChange={(e) => {
         if (!props.loading) props.onChange(e.checked);
       }}
-      class={RING}
+      class={`focus-visible:rounded-full ${RING}`}
       trackClass={track()}
       thumbClass={`rounded-full bg-white shadow-md ${MOTION.transform} ${THUMB[size()]}`}
     />

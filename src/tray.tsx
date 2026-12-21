@@ -356,6 +356,7 @@ function Head(props: { mode: () => Mode }) {
   // The Mac popover material can be much brighter than the dark popover token.
   const offTrack = IS_WINDOWS ? "bg-faint" : "bg-tray-switch-off";
   const onTrack = IS_WINDOWS ? "bg-brand" : "bg-tray-switch-on";
+  const switchRing = IS_WINDOWS ? RING : "focus-visible:ring-2 focus-visible:ring-tray-switch-ring";
   const thumbInk = IS_WINDOWS ? "bg-white group-checked:bg-primary-foreground" : "bg-primary-foreground";
   return (
     <View class="flex-row items-center gap-2.5 px-4 pb-2.5">
@@ -380,7 +381,7 @@ function Head(props: { mode: () => Mode }) {
           checked={switchOn()}
           disabled={locked()}
           onChange={() => void toggle()}
-          class={`rounded-full ${switchOn() ? onTrack : offTrack} ${locked() ? "opacity-40" : moving() ? "opacity-70" : ""} ${RING}`}
+          class={`rounded-full ${switchOn() ? onTrack : offTrack} ${locked() ? "opacity-40" : moving() ? "opacity-70" : ""} ${switchRing}`}
           trackClass="h-6 w-10 flex-row items-center rounded-full p-0.5"
           thumbClass="group h-5 w-5 rounded-full checked:translate-x-4"
           thumb={<View testID="tray-toggle-thumb" class={`absolute inset-0 rounded-full ${thumbInk}`} />}
