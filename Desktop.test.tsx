@@ -460,9 +460,9 @@ describe("the settings button", () => {
     expect(name()).toBe("Settings");
     same("on the glass", background(app, "open-settings"), token("dark", "glass-well"));
     await app.press("id:tab-flow");
-    await app.waitFor("id:flow-range-1h").catch(() => {});
+    await app.waitFor("id:flow-range-15m");
     expect(name()).toBe("Settings");
-    same("on the paper", background(app, "open-settings"), token("light", "paper-light-well"));
+    same("on the paper", background(app, "open-settings"), token("dark", "paper-well"));
     await app.press("id:tab-overview");
     await app.waitFor("id:connect-toggle");
     same("on the glass again", background(app, "open-settings"), token("dark", "glass-well"));
