@@ -94,14 +94,15 @@ function Form(props: { draft: Draft }) {
     autoFocus = false,
     next?: () => InputRef | null,
     ref?: (r: InputRef) => void,
+    kind: "url" | "key" = "url",
   ) => (
     <TextInput
       testID={testID}
       label={label}
       placeholder={placeholder}
       surface="glass"
-      // An address or a key: nothing is capitalized or corrected.
-      kind="url"
+      // An address or a key: nothing is capitalized or corrected, and a key is typed in a monospaced face.
+      kind={kind}
       autoComplete="off"
       value={value()}
       onChange={(v) => {
@@ -133,7 +134,7 @@ function Form(props: { draft: Draft }) {
       <If when={manual()} else={input("setup-link", t("setup.link"), "dingo://setup?url=…&key=…", link, (v) => link.set(v), true)}>
         <View style={{ gap: SPACE.compact }}>
           {input("setup-url", t("setup.url"), "https://dingo.example.com", url, (v) => url.set(v), true, () => keyInput)}
-          {input("setup-key", t("setup.keyOptional"), t("setup.keyOptionalPlaceholder"), key, (v) => key.set(v), false, undefined, (r) => (keyInput = r))}
+          {input("setup-key", t("setup.keyOptional"), t("setup.keyOptionalPlaceholder"), key, (v) => key.set(v), false, undefined, (r) => (keyInput = r), "key")}
         </View>
       </If>
       <If when={!setupPending()}>

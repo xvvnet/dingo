@@ -65,7 +65,7 @@ export function StatusLight(props: { size?: number; paper?: boolean }) {
  */
 export function ConnectSwitch(props: {
   large?: boolean;
-  /** Kept for the pages that name the surface they sit on: the track's color is a token of the appearance, the same on each. */
+  /** The surface it sits on: off, the track is that surface's well; on, the ember is the same on each. */
   surface?: "glass" | "paper";
 }) {
   const checked = computed(() => tunnel.on() || tunnel.connecting());
