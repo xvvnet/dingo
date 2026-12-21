@@ -7,14 +7,16 @@
 // desktop month (desktop.tsx) on or off; Windows has no desktop month.
 
 import { Canvas, computed, effect, Path2D, signal, Text, token, untracked, View, type Bounds, type Signal, type ViewRef } from "nsh";
-import { Button, Switch } from "nsh/base";
+import { Button as Pressable, Switch, Tab, Tabs } from "nsh/base";
 import { currentWindow, displays, isAvailable, Menu, Tray, Window, type TrayClickEvent } from "nsh/desktop";
 import { busy, snapshot, toggle } from "./client";
 import { formatBytes, formatDuration, formatRate, monthDay, monthName, stateText, tr, trCount, truncate, weekdayCompact, weekdays, weekdayShort } from "./format";
 import { hourly, monthGrid, rates, series, totals, weekGrid, type MonthGrid, type WeekGrid } from "./telemetry";
 import { DesktopCalendar, desktopCalendarOn, loadDesktopCalendar, setDesktopCalendar } from "./desktop";
 import { heat, heatInk, ramp } from "./ui/heat";
-import { colors, EMBER, HAIRLINE, status } from "./ui/tokens";
+import { Button } from "./ui/controls/Button";
+import { RING } from "./ui/controls/base";
+import { colors, concentric, EMBER, FONT_SIZE, HAIRLINE, RADIUS, segment, SPACE, status, TRACK_PADDING } from "./ui/tokens";
 import { buildTrayMenu, trayAction, trayIcon, trayTitle, trayTooltip } from "./trayMenu";
 import { IS_WINDOWS, shortcutLabel } from "./platform";
 
@@ -254,8 +256,8 @@ function PanelContent() {
   return (
     <View
       testID="tray-panel"
-      class="rounded-[14px] overflow-hidden border border-border"
-      style={{ width: PANEL_WIDTH, height: PANEL_HEIGHT[mode()], backgroundColor: IS_WINDOWS ? token("popover") : undefined }}
+      class="overflow-hidden border border-border"
+      style={{ width: PANEL_WIDTH, height: PANEL_HEIGHT[mode()], borderRadius: RADIUS.control, backgroundColor: IS_WINDOWS ? token("popover") : undefined }}
       macos={{ backdrop: { material: "popover", blending: "behindWindow", state: "active" } }}
     >
       <View class="pt-3 pb-1.5">
@@ -268,15 +270,13 @@ function PanelContent() {
           <View class="px-4 pt-1 pb-2">
             <Button
               testID="tray-login"
-              accessibilityLabel={tr("tray.panel.signIn")}
+              label={tr("tray.panel.signIn")}
+              surface="glass"
               onPress={() => {
                 closePanel();
                 actions.showWindow();
               }}
-              class="h-8 rounded-[9px] items-center justify-center bg-brand active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <Text class="text-[13px] font-medium text-primary-foreground">{tr("tray.panel.signIn")}</Text>
-            </Button>
+            />
           </View>
         </If>
         <Actions />
@@ -353,13 +353,13 @@ function Head(props: { mode: () => Mode }) {
     <View class="flex-row items-center gap-2.5 px-4 pb-2.5">
       <Tile size={32} />
       <View class="flex-1 min-w-0">
-        <Text class="text-[13px] font-semibold text-foreground">Dingo</Text>
+        <Text class="font-semibold text-foreground" style={{ fontSize: FONT_SIZE.caption }}>Dingo</Text>
         <View class="flex-row items-center gap-1.5">
           <View testID="tray-dot" class="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: dotColor(s().state, failed()) }} />
           <Text
             testID="tray-state"
-            class={`text-[11px] ${failed() ? "text-destructive" : "text-muted-foreground"} line-clamp-1`}
-            style={{ fontVariant: ["tabular-nums"] }}
+            class={`${failed() ? "text-destructive" : "text-muted-foreground"} line-clamp-1`}
+            style={{ fontSize: FONT_SIZE.micro, fontVariant: ["tabular-nums"] }}
           >
             {elapsed() ? `${line()} · ${elapsed()}` : line()}
           </Text>
@@ -375,7 +375,7 @@ function Head(props: { mode: () => Mode }) {
           // The switch paints its track on itself, by the state it shows: off, the faint ink (3:1 on the panel in light and
           // dark; the table's track is a tint no thumb can be told from), on, the brand's ember. The thumb is the mark inside.
           class={`rounded-full ${switchOn() ? "bg-brand" : "bg-faint"} ${locked() ? "opacity-40" : moving() ? "opacity-70" : ""}`}
-          trackClass="h-6 w-10 flex-row items-center rounded-full p-0.5 focus-visible:ring-2 focus-visible:ring-ring"
+          trackClass={`h-6 w-10 flex-row items-center rounded-full p-0.5 ${RING}`}
           thumbClass="group h-5 w-5 rounded-full checked:translate-x-4"
           thumb={<View testID="tray-toggle-thumb" class="absolute inset-0 rounded-full bg-white group-checked:bg-primary-foreground" />}
         />
@@ -392,7 +392,7 @@ const BAR_SLOTS = 30;
 function Live() {
   const on = computed(() => snapshot().state === "connected");
   return (
-    <View class="flex-row items-end gap-2.5 mx-4 mt-1 px-2.5 pt-2.5 pb-2 rounded-xl bg-foreground/5" style={{ height: 62 }}>
+    <View class="flex-row items-end gap-2.5 mx-4 mt-1 px-2.5 pt-2.5 pb-2 bg-foreground/5" style={{ borderRadius: RADIUS.control, height: 62 }}>
       <Canvas
         testID="tray-bars"
         accessibilityLabel={tr("tray.panel.bars")}
@@ -418,10 +418,10 @@ function Live() {
         }}
       />
       <View class="items-end" style={{ minWidth: 92 }}>
-        <Text testID="tray-down" class="text-[15px] font-semibold text-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+        <Text testID="tray-down" class="font-semibold text-foreground" style={{ fontSize: FONT_SIZE.value, fontVariant: ["tabular-nums"] }}>
           {on() ? formatRate(rates().down) : "—"}
         </Text>
-        <Text testID="tray-up" class="text-[11px] text-muted-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+        <Text testID="tray-up" class="text-muted-foreground" style={{ fontSize: FONT_SIZE.micro, fontVariant: ["tabular-nums"] }}>
           {on() ? `↑ ${formatRate(rates().up)}` : "↑ —"}
         </Text>
       </View>
@@ -521,6 +521,8 @@ function offerKeys(keys: (e: GridKey) => void): void {
   });
 }
 
+const HEAT_VIEWS = ["week", "month"] as const;
+
 export function Heat() {
   const now = signal(Date.now());
   // The running hour fills in, and the grid rolls over at midnight.
@@ -560,19 +562,51 @@ export function Heat() {
 
   return (
     <View>
-      <View class="flex-row items-center gap-1.5 mx-4 mt-3.5 mb-1.5" style={{ height: 20 }}>
-        <Text class="flex-1 text-[12px] font-semibold text-foreground">{view() === "week" ? tr("tray.heat.thisWeek") : monthName(month().month)}</Text>
-        <View role="tablist" accessibilityLabel={tr("tray.heat.view")} class="flex-row p-0.5 rounded-[7px] bg-track">
-          <Segment testID="tray-view-week" label={tr("tray.heat.byHour")} on={() => view() === "week"} onPress={() => choose("week")} />
-          <Segment testID="tray-view-month" label={tr("tray.heat.month")} on={() => view() === "month"} onPress={() => choose("month")} />
-        </View>
+      <View class="flex-row items-center gap-1.5 mx-4 mt-3 mb-1.5">
+        <Text class="flex-1 font-semibold text-foreground" style={{ fontSize: FONT_SIZE.footnote }}>{view() === "week" ? tr("tray.heat.thisWeek") : monthName(month().month)}</Text>
+        {/* Keep the thumb on the selected tab in this compact track. Tabs owns arrow keys and the single Tab stop. */}
+        <Tabs
+          testID="tray-view"
+          accessibilityLabel={tr("tray.heat.view")}
+          orientation="horizontal"
+          class="flex-row"
+          style={{ padding: TRACK_PADDING, borderRadius: RADIUS.compact, backgroundColor: segment().track }}
+        >
+          <Each of={HEAT_VIEWS}>
+            {(option) => {
+              const selected = () => view() === option();
+              const label = () => option() === "week" ? tr("tray.heat.byHour") : tr("tray.heat.month");
+              return (
+                <Tab
+                  testID={`tray-view-${option()}`}
+                  accessibilityLabel={label()}
+                  selected={selected()}
+                  onPress={() => choose(option())}
+                  class={`items-center justify-center ${RING}`}
+                  style={{
+                    paddingLeft: SPACE.control,
+                    paddingRight: SPACE.control,
+                    paddingTop: TRACK_PADDING,
+                    paddingBottom: TRACK_PADDING,
+                    borderRadius: concentric(RADIUS.compact, TRACK_PADDING),
+                    backgroundColor: selected() ? segment().thumb : "transparent",
+                  }}
+                >
+                  <Text class={selected() ? "font-semibold" : ""} style={{ fontSize: FONT_SIZE.micro, color: selected() ? segment().thumbInk : colors().ink }}>
+                    {label()}
+                  </Text>
+                </Tab>
+              );
+            }}
+          </Each>
+        </Tabs>
       </View>
       <View class="mx-4" style={{ height: GRID_HEIGHT }}>
         <If when={view() === "week"} else={<MonthHeat grid={month} />}>
           <WeekHeat grid={week} />
         </If>
       </View>
-      <Text testID="tray-insight" accessibilityLiveRegion="polite" class="mx-4 mt-2 text-[11px] text-muted-foreground line-clamp-1" style={{ height: 15 }}>
+      <Text testID="tray-insight" accessibilityLiveRegion="polite" class="mx-4 mt-2 text-muted-foreground line-clamp-1" style={{ fontSize: FONT_SIZE.micro, height: 15 }}>
         {insight()}
       </Text>
       <View class="flex-row mx-4 mt-3 pt-2.5 border-t border-border" style={{ borderTopWidth: HAIRLINE }}>
@@ -581,21 +615,6 @@ export function Heat() {
         <Stat id="tray-month" label={tr("tray.stat.month")} bytes={() => sums().month} />
       </View>
     </View>
-  );
-}
-
-function Segment(props: { testID: string; label: string; on: () => boolean; onPress: () => void }) {
-  return (
-    <Button
-      testID={props.testID}
-      role="tab"
-      selected={props.on()}
-      accessibilityLabel={props.label}
-      onPress={props.onPress}
-      class={`px-2.5 py-0.5 rounded-[5px] focus-visible:ring-2 focus-visible:ring-ring ${props.on() ? "bg-thumb" : ""}`}
-    >
-      <Text class={`text-[11px] ${props.on() ? "text-thumb-ink font-medium" : "text-muted-foreground"}`}>{props.label}</Text>
-    </Button>
   );
 }
 
@@ -629,11 +648,11 @@ function WeekHeat(props: { grid: () => WeekGrid }) {
       style={{ gap: 2 }}
       onKeyDown={keys}
     >
-      <View class="flex-row" style={{ height: 12, paddingLeft: dayColumn() + 2 }}>
+      <View class="flex-row" style={{ height: 14, paddingLeft: dayColumn() + 2 }}>
         <Each of={HOUR_MARKS}>
           {(mark) => (
             <View style={{ flex: 6 }}>
-              <Text class="text-[9.5px] text-muted-foreground">{mark()}</Text>
+              <Text class="text-muted-foreground" style={{ fontSize: FONT_SIZE.micro }}>{mark()}</Text>
             </View>
           )}
         </Each>
@@ -642,7 +661,7 @@ function WeekHeat(props: { grid: () => WeekGrid }) {
         {(day) => (
           <View class="flex-1 flex-row" style={{ gap: 2 }}>
             <View style={{ width: dayColumn() }} class="justify-center">
-              <Text class="text-[9.5px] text-muted-foreground">{weekdayCompact(day())}</Text>
+              <Text class="text-muted-foreground" style={{ fontSize: FONT_SIZE.micro }}>{weekdayCompact(day())}</Text>
             </View>
             <Each of={HOUR_COLS}>{(hour) => <WeekCellView day={day()} hour={hour()} grid={props.grid} stop={stop} cells={cells} />}</Each>
           </View>
@@ -662,7 +681,7 @@ function WeekCellView(props: { day: number; hour: number; grid: () => WeekGrid; 
     return cell().bytes === null ? colors().line : "transparent";
   });
   return (
-    <Button
+    <Pressable
       testID={`tray-cell-${props.day}-${props.hour}`}
       ref={(r: ViewRef) => (props.cells[index] = r)}
       focusable={props.stop() === index}
@@ -672,8 +691,9 @@ function WeekCellView(props: { day: number; hour: number; grid: () => WeekGrid; 
         hour: props.hour,
         value: cell().bytes === null ? tr("tray.cell.future") : formatBytes(cell().bytes ?? 0),
       })}
-      class="flex-1 rounded-[2.5px] focus-visible:ring-2 focus-visible:ring-ring"
+      class={`flex-1 ${RING}`}
       style={{
+        borderRadius: RADIUS.cell,
         backgroundColor: heat(cell().bytes, props.grid().max),
         borderWidth: cell().bytes === null || cell().now || same(picked(), self) || same(hovered(), self) ? 1 : 0,
         borderColor: edge(),
@@ -705,11 +725,11 @@ function MonthHeat(props: { grid: () => MonthGrid }) {
       style={{ gap: 2 }}
       onKeyDown={keys}
     >
-      <View class="flex-row" style={{ height: 12, gap: 2 }}>
+      <View class="flex-row" style={{ height: 14, gap: 2 }}>
         <Each of={weekdays()}>
           {(name) => (
             <View class="flex-1 items-center">
-              <Text class="text-[9.5px] text-muted-foreground">{name()}</Text>
+              <Text class="text-muted-foreground" style={{ fontSize: FONT_SIZE.micro }}>{name()}</Text>
             </View>
           )}
         </Each>
@@ -742,8 +762,8 @@ function MonthCellView(props: { index: number; grid: () => MonthGrid; stop: () =
     return cell()?.now ? colors().brand : colors().line;
   });
   return (
-    <If when={!blank()} else={<View testID={`tray-day-${props.index}`} class="flex-1 rounded-[3px]" />}>
-      <Button
+    <If when={!blank()} else={<View testID={`tray-day-${props.index}`} class="flex-1" />}>
+      <Pressable
         testID={`tray-day-${props.index}`}
         ref={(r: ViewRef) => (props.cells[props.index] = r)}
         focusable={props.stop() === props.index}
@@ -752,8 +772,9 @@ function MonthCellView(props: { index: number; grid: () => MonthGrid; stop: () =
           date: monthDay(props.grid().month, cell().day),
           value: cell().bytes === null ? tr("tray.cell.future") : formatBytes(cell().bytes ?? 0),
         })}
-        class="flex-1 rounded-[3px] items-center justify-center focus-visible:ring-2 focus-visible:ring-ring"
+        class={`flex-1 items-center justify-center ${RING}`}
         style={{
+          borderRadius: RADIUS.cell,
           backgroundColor: heat(cell().bytes, props.grid().max),
           borderWidth: marked() ? 1 : 0,
           borderColor: edge(),
@@ -767,10 +788,10 @@ function MonthCellView(props: { index: number; grid: () => MonthGrid; stop: () =
         }}
         onFocusOut={() => same(hovered(), self) && hovered.set(null)}
       >
-        <Text class="text-[9.5px]" style={{ color: dayInk() }}>
+        <Text style={{ fontSize: FONT_SIZE.micro, color: dayInk() }}>
           {cell().day}
         </Text>
-      </Button>
+      </Pressable>
     </If>
   );
 }
@@ -784,8 +805,8 @@ function Stat(props: { id: string; label: string; bytes: () => number; first?: b
       class={`flex-1 ${props.first ? "" : "pl-2.5 border-l border-border"}`}
       style={props.first ? undefined : { borderLeftWidth: HAIRLINE }}
     >
-      <Text class="text-[10.5px] text-muted-foreground">{props.label}</Text>
-      <Text class="text-[14px] font-semibold text-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+      <Text class="text-muted-foreground" style={{ fontSize: FONT_SIZE.micro }}>{props.label}</Text>
+      <Text class="font-semibold text-foreground" style={{ fontSize: FONT_SIZE.notice, fontVariant: ["tabular-nums"] }}>
         {formatBytes(props.bytes())}
       </Text>
     </View>
@@ -829,15 +850,15 @@ function Actions() {
 
 function Row(props: { testID: string; label: string; hint?: string; onPress: () => void }) {
   return (
-    <Button
+    <Pressable
       testID={props.testID}
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      class="group flex-row items-center px-2.5 rounded-lg hover:bg-brand focus-visible:ring-2 focus-visible:ring-ring"
-      style={{ height: 26 }}
+      class={`group flex-row items-center px-2.5 hover:bg-brand ${RING}`}
+      style={{ height: 26, borderRadius: RADIUS.compact }}
     >
-      <Text class="flex-1 text-[13px] text-foreground group-hover:text-primary-foreground">{props.label}</Text>
-      <If when={props.hint}>{(hint) => <Text class="text-[12px] text-muted-foreground group-hover:text-primary-foreground">{hint()}</Text>}</If>
-    </Button>
+      <Text class="flex-1 text-foreground group-hover:text-primary-foreground" style={{ fontSize: FONT_SIZE.caption }}>{props.label}</Text>
+      <If when={props.hint}>{(hint) => <Text class="text-muted-foreground group-hover:text-primary-foreground" style={{ fontSize: FONT_SIZE.footnote }}>{hint()}</Text>}</If>
+    </Pressable>
   );
 }

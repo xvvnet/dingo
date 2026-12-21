@@ -677,6 +677,7 @@ describe("panel appearance", () => {
         same(`${at} rate`, app.spanStyle("text:0 B/s >> nth=0").color, seen(scheme, "foreground"));
         same(`${at} caption`, app.spanStyle("text:Connected · 00:00").color, seen(scheme, "muted-foreground"));
         same(`${at} dot`, app.viewStyle("id:tray-dot")?.backgroundColor, seen(scheme, "success"));
+        expect(app.layout("id:tray-quit")).toMatchObject({ height: 26, clipped: false });
         same(`${at} segment`, app.viewStyle("id:tray-view-week")?.backgroundColor, seen(scheme, "thumb"));
         same(`${at} picked cell`, JSON.stringify(app.viewStyle("id:tray-cell-0-0")?.borderColors), fourTimes(seen(scheme, "foreground")));
       }
@@ -719,6 +720,8 @@ describe("panel appearance", () => {
     await app.press("id:tray-day-10");
     for (const scheme of ["dark", "light"] as const) {
       await app.setColorScheme(scheme);
+      expect(app.layout("id:tray-quit")).toMatchObject({ height: 26, clipped: false });
+      same(`month segment ${scheme}`, app.viewStyle("id:tray-view-month")?.backgroundColor, seen(scheme, "thumb"));
       same(`picked ${scheme}`, JSON.stringify(app.viewStyle("id:tray-day-10")?.borderColors), fourTimes(seen(scheme, "foreground")));
     }
   });
@@ -855,9 +858,14 @@ describe("keyboard focus in the heat map", () => {
     await app.waitFor("id:tray-view-month");
     if (view === "month") await app.press("id:tray-view-month");
     await app.waitFor(view === "week" ? "id:tray-cell-0-0" : "id:tray-day-10");
-    // The focus starts in the field before the grid; Tab goes to the two view tabs, and to the grid's one stop.
+    // The selected tab is the only stop in the list. The next Tab enters the grid.
     await app.type("id:before", "x");
-    for (let i = 0; i < 3; i++) await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press(view === "week" ? "right" : "left");
+    expect(app.accessibility(view === "week" ? "id:tray-view-month" : "id:tray-view-week")?.selected).toBe(true);
+    await app.keyboard.press(view === "week" ? "home" : "end");
+    expect(app.accessibility(`id:tray-view-${view}`)?.selected).toBe(true);
+    await app.keyboard.press("tab");
     return app;
   }
 
