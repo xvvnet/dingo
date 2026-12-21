@@ -921,6 +921,31 @@ describe("signed in", () => {
     expect(native.actions()).toContain("logout");
   });
 
+  test("fast traffic reads only run on the active overview", async () => {
+    const native = fakeNative({ account: "me@example.com", state: "connected", connectedAt: 1 });
+    let reads = 0;
+    const traffic = () => {
+      reads++;
+      return null;
+    };
+    const modules = { "dingo-native": { ...native.modules["dingo-native"], "Dingo.traffic": traffic } };
+    const app = await open("./App.tsx", { ...ZH, modules, clock: {} });
+    await app.waitUntil(() => reads > 0);
+    await app.keyboard.press("mod+3");
+    await app.waitFor("id:settings-version");
+    const inSettings = reads;
+    await app.wait(1100);
+    expect(reads).toBe(inSettings);
+    await app.keyboard.press("mod+1");
+    await app.waitUntil(() => reads > inSettings);
+    await app.setLifecycle("background");
+    const stopped = reads;
+    await app.wait(1100);
+    expect(reads).toBe(stopped);
+    await app.setLifecycle("active");
+    await app.waitUntil(() => reads > stopped);
+  });
+
   test("polling stops in the background and reads at once on return", async () => {
     const { app, native } = await signedIn();
     await app.setLifecycle("background");

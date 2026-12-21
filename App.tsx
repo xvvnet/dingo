@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, mount, platform, signal, Text, untracked, View } from "nsh";
 import { Application, currentWindow, Menu, Window, type WindowRef } from "nsh/desktop";
 import { t } from "nsh/i18n";
-import { ready, refresh, snapshot } from "./src/client";
+import { ready, refresh, snapshot, useTraffic } from "./src/client";
 import { Flow } from "./src/flow/Flow";
 import { initLanguage, languageReady } from "./src/language";
 import { quitMenuItem, setupWindowsLifecycle } from "./src/lifecycle";
@@ -94,6 +94,7 @@ function fitter(win: WindowRef) {
 }
 
 function Root() {
+  useTraffic(languageReady);
   // The native side is the truth: read it now, then every two seconds. The first read waits for the saved
   // language, so that native hears the language the window shows from its very first request.
   effect(() => {

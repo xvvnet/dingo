@@ -150,6 +150,7 @@ impl HostBridge for FakeHostBridge {
                 st.flows.clear();
                 st.partial = false;
             }
+            HostAction::Traffic => return HostResponse::default(),
             HostAction::Status => {
                 self.status_calls.fetch_add(1, Ordering::SeqCst);
                 let mut out = st.clone();

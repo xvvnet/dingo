@@ -85,6 +85,7 @@ fn check_protocol_and_framing() -> Result<(), String> {
     }
 
     let resp = HostResponse {
+        sampled_at: None,
         state: TunnelState::Connected,
         uploaded: 10,
         downloaded: 20,
@@ -164,6 +165,15 @@ struct OfflineEngine {
 }
 
 impl EngineHandle for OfflineEngine {
+    fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
+        self.alive.then(|| {
+            dingo_engine::stats::Traffic::new(
+                self.h.up.load(Ordering::SeqCst),
+                self.h.down.load(Ordering::SeqCst),
+            )
+        })
+    }
+
     fn reload(&mut self, yaml: &str, diagnostics: bool) -> Result<(), String> {
         self.h
             .push(format!("reload(len={},diag={diagnostics})", yaml.len()));

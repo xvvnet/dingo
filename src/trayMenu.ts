@@ -4,6 +4,7 @@
 import type { ImageAsset } from "nsh";
 import type { MenuItem, TrayTitleRun } from "nsh/desktop";
 import type { Snapshot } from "./client";
+import type { Point, RateUnit } from "./telemetry";
 import connected from "./assets/tray-on.svg";
 import failed from "./assets/tray-error.svg";
 import idle from "./assets/tray-idle.svg";
@@ -46,8 +47,22 @@ export function trayAction(s: Snapshot, busy: boolean, locale?: string): { label
 
 /** The current transfer rates in bytes per second. */
 export interface TrayRates {
+  upUnit?: RateUnit;
+  downUnit?: RateUnit;
   up: number;
   down: number;
+}
+
+/** Peak download rate in each two-second interval of the last minute. */
+export function trayBars(points: readonly Point[], now: number): number[] {
+  const bars = new Array<number>(30).fill(0);
+  for (let i = points.length - 1; i >= 0; i--) {
+    const age = Math.max(0, now - points[i].at);
+    const slot = bars.length - 1 - Math.floor(age / 2000);
+    if (slot < 0) break;
+    bars[slot] = Math.max(bars[slot], points[i].down);
+  }
+  return bars;
 }
 
 /** Windows cuts a notification area tooltip at 127 characters. */
@@ -59,7 +74,7 @@ export function trayTooltip(s: Snapshot, rates?: TrayRates, locale?: string): st
   const state = stateText(s.state, locale);
   const text =
     rates && s.state === "connected"
-      ? tr("tray.tooltip.rates", { state, down: formatRate(rates.down), up: formatRate(rates.up) }, locale)
+      ? tr("tray.tooltip.rates", { state, down: formatRate(rates.down, rates.downUnit), up: formatRate(rates.up, rates.upUnit) }, locale)
       : tr("tray.status", { state }, locale);
   const chars = Array.from(text);
   return chars.length <= TOOLTIP_MAX ? text : `${chars.slice(0, TOOLTIP_MAX - 1).join("")}…`;
@@ -78,7 +93,7 @@ function column(text: string): string {
  */
 export function trayTitle(s: Snapshot, rates: TrayRates): TrayTitleRun[] {
   if (s.state !== "connected" || !s.account) return [];
-  return [{ text: `↑${column(shortRate(rates.up))} ↓${column(shortRate(rates.down))}` }];
+  return [{ text: `↑${column(shortRate(rates.up, rates.upUnit))} ↓${column(shortRate(rates.down, rates.downUnit))}` }];
 }
 
 /** The menu's items, in the language shown (or `locale`). It is built inside an effect, so it is built again when the language changes. */

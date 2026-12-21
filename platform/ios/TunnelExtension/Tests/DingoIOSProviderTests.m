@@ -876,6 +876,18 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
           "dingo_recent_diagnostics never invoked on iOS");
     CHECK(gFlowsRecentCalls == 1, "dingo_recent_flows invoked once for collect=true");
 
+    NSDictionary *traffic = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandTraffic, @"requestId": @78, @"sessionEpoch": @7,
+    });
+    CHECK([traffic[@"requestId"] isEqual:@78] && [traffic[@"sessionEpoch"] isEqual:@7] &&
+          [traffic[DingoIPCFieldDownloaded] isEqual:@5678] && traffic[DingoIPCFieldSampledAt] &&
+          !traffic[DingoIPCFieldFlows] && gFlowsRecentCalls == 1, "fresh aggregate counters only");
+    NSDictionary *oldTraffic = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandTraffic, @"requestId": @79, @"sessionEpoch": @6,
+    });
+    CHECK(!oldTraffic[DingoIPCFieldSampledAt] && !oldTraffic[DingoIPCFieldDownloaded],
+          "stale epoch cannot read traffic");
+
     // Local IPC status with collect:false skips flow draining.
     NSDictionary *statusNoCollect = SendAppMessageSync(provider, @{
         DingoIPCCommandKey: DingoIPCCommandStatus,

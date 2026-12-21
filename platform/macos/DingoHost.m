@@ -449,6 +449,8 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
 
 @implementation DingoHostController {
     dispatch_queue_t _mutationQueue;
+    // Only the read-only sampler uses this manager. Full status always reloads preferences.
+    NETunnelProviderManager *_trafficManager;
     dispatch_queue_t _sysextQueue;
 
     // Synchronized via @synchronized(self)
@@ -555,6 +557,17 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
         return DingoSerializeSnapshot(DingoStateError, 0, 0, 0,
                                       @"dingo_host_request must be called on a background worker thread, not the main thread",
                                       0);
+    }
+
+    if ([action isEqualToString:DingoIPCCommandTraffic]) {
+        NETunnelProviderSession *session;
+        @synchronized (self) {
+            session = (NETunnelProviderSession *)_trafficManager.connection;
+        }
+        if (session.status != NEVPNStatusConnected) return DingoTrafficReplyJSON(nil);
+        NSDictionary *reply = [self sendProviderJSON:@{DingoIPCCommandKey: DingoIPCCommandTraffic}
+                                          toSession:session timeout:0.45 error:NULL];
+        return DingoTrafficReplyJSON(reply);
     }
 
     if ([action isEqualToString:@"status"]) {
@@ -1152,6 +1165,9 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
         return DingoSerializeSnapshotWithConnections(DingoStateDisconnected, 0, 0, 0, nil, 0, @[]);
     }
 
+    @synchronized (self) {
+        _trafficManager = manager;
+    }
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
     NEVPNStatus status = session.status;
 
@@ -1267,6 +1283,9 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
         return DingoSerializeSnapshot(DingoStateError, 0, 0, 0, msg, 0);
     }
 
+    @synchronized (self) {
+        _trafficManager = manager;
+    }
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
 
     // Re-check in case tunnel reached connected while saving/loading preferences.

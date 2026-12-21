@@ -59,6 +59,7 @@ pub trait VpnHostOps: Send + Sync {
 
 /// Abstract running engine handle matching `dingo_engine::AndroidEngine`.
 pub trait TunnelEngine: Send {
+    fn traffic(&self) -> Option<dingo_engine::stats::Traffic>;
     fn reload(&mut self, yaml: &str) -> Result<(), String>;
     fn status(&mut self) -> Result<serde_json::Value, String>;
     fn network_changed(&mut self);
@@ -85,6 +86,10 @@ pub trait TunnelEngineFactory: Send + Sync {
 pub struct RealAndroidEngine(dingo_engine::AndroidEngine);
 
 impl TunnelEngine for RealAndroidEngine {
+    fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
+        self.0.traffic()
+    }
+
     fn reload(&mut self, yaml: &str) -> Result<(), String> {
         self.0.reload(yaml)
     }
@@ -143,7 +148,7 @@ fn run_off_tokio<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct TrafficAccumulator {
     base_uploaded: u64,
     base_downloaded: u64,
@@ -477,6 +482,30 @@ where
         self.watchdog.wake();
         self.notify_external_teardown();
         true
+    }
+
+    // Sample without draining flows or advancing the status/reload accounting baseline.
+    fn read_traffic(&self) -> Option<HostResponse> {
+        let meta = self.meta.try_lock().ok()?;
+        if meta.state != TunnelState::Connected
+            || meta.reloading
+            || meta
+                .expires_at_secs
+                .is_some_and(|expires| self.clock.now_secs() >= expires)
+        {
+            return None;
+        }
+        let sample = self.engine.try_lock().ok()?.as_ref()?.traffic()?;
+        let mut counters = meta.traffic;
+        let (uploaded, downloaded) = counters.observe(sample.uploaded, sample.downloaded);
+        Some(HostResponse {
+            sampled_at: Some(sample.sampled_at),
+            state: TunnelState::Connected,
+            uploaded,
+            downloaded,
+            connected_at: meta.connected_at_ms,
+            ..HostResponse::default()
+        })
     }
 
     fn query_status(
@@ -1059,6 +1088,7 @@ where
 {
     fn request(&self, req: &HostRequest) -> HostResponse {
         let mut resp = match req.action {
+            HostAction::Traffic => self.read_traffic().unwrap_or_default(),
             HostAction::Status => self.query_status(req.revision, req.expires_at, true),
             HostAction::Connect => {
                 let yaml = Zeroizing::new(req.yaml.clone().unwrap_or_default());
@@ -1207,6 +1237,10 @@ mod tests {
     }
 
     impl TunnelEngine for FakeEngine {
+        fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
+            Some(dingo_engine::stats::Traffic::new(self.up, self.down))
+        }
+
         fn reload(&mut self, _yaml: &str) -> Result<(), String> {
             self.reload_count.fetch_add(1, Ordering::SeqCst);
             if self.fail_reload {
@@ -1331,6 +1365,12 @@ mod tests {
         );
         assert_eq!(st.flows.len(), 1);
 
+        let sample = mgr.request(&HostRequest::traffic());
+        assert_eq!((sample.uploaded, sample.downloaded), (100, 200));
+        assert_eq!(sample.connected_at, conn.connected_at);
+        assert!(sample.sampled_at.is_some());
+        assert!(sample.flows.is_empty() && sample.connections.is_empty());
+
         let notif = mgr.notification_status();
         assert_eq!(notif.state, TunnelState::Connected);
         assert!(
@@ -1366,7 +1406,13 @@ mod tests {
         assert_eq!(rel2.revision, 3);
         assert_eq!(*host.establish_calls.lock().unwrap(), vec![false, true]);
         assert_eq!(stop_count.load(Ordering::SeqCst), 1);
+        let restarted = mgr.request(&HostRequest::traffic());
+        assert_eq!(restarted.uploaded, notif.uploaded);
+        assert_eq!(restarted.downloaded, notif.downloaded);
+        // Only a full poll advances this fake engine's counters.
         let st2 = mgr.request(&HostRequest::status(false));
+        assert_eq!(st2.uploaded, restarted.uploaded + 100);
+        assert_eq!(st2.downloaded, restarted.downloaded + 200);
         assert!(
             st2.uploaded >= 300,
             "counters must remain monotonic across restart"

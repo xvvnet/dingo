@@ -1908,6 +1908,24 @@ static void DingoIOSControlTerminateCB(void *ctx,
     }
     NSString *cmd = (NSString *)cmdObj;
 
+    if ([cmd isEqualToString:DingoIPCCommandTraffic]) {
+        uint64_t resolved = 0;
+        BOOL stale = [self checkRequestedEpoch:requestedEpoch diskEpoch:diskEpoch resolved:&resolved];
+        DingoTunnelEngine *engine = nil;
+        DingoProviderStateSnapshot policy = [self policySnapshot];
+        if (!stale && policy.tunnel_established && !policy.stopping && !self.reasserting) {
+            @synchronized (self) {
+                engine = _engine;
+            }
+        }
+        NSDictionary *sample = [engine trafficSnapshot] ?: @{
+            DingoIPCFieldOK: @NO, DingoIPCFieldState: DingoStateDisconnected,
+        };
+        completionHandler(DingoIOSEncodeJSONResponseWithContext(sample, requestID, resolved,
+            stale ? DingoIOSErrorKindStaleSession : nil));
+        return;
+    }
+
     if ([cmd isEqualToString:DingoIPCCommandStatus]) {
         // Local IPC supports real bounded local flows when collect=true; remote
         // diagnostics are permanently disabled on iOS regardless of caller input.

@@ -4,7 +4,7 @@ import { computed, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
 import { formatBytes } from "../format";
-import { activeTcp, rates } from "../telemetry";
+import { activeTcp, measuredRates, rates } from "../telemetry";
 import { ConnectSwitch, elapsed, elapsedText, StatusLight, tunnel, useClock } from "./connection";
 import { formatRate, rateParts, speakElapsed } from "./format";
 import { Segmented } from "./controls/Segmented";
@@ -24,7 +24,7 @@ export function Overview() {
   });
 
   const big = computed(() => {
-    if (tunnel.on()) return rateParts(rates().down);
+    if (tunnel.on()) return rateParts(rates().down, measuredRates().downUnit);
     // The status above already names the state; with no rate there is only the same placeholder the other figures use.
     return { n: "—", u: "" };
   });
@@ -58,7 +58,7 @@ export function Overview() {
             <Icon icon={Lucide.ArrowDown} size={11} strokeWidth={2.4} color={() => glass().muted} />
             <Text class="text-[11px] text-glass-muted">{t("overview.download")}</Text>
           </View>
-          <View testID="rate-down" class="flex-row items-baseline gap-1.5 min-h-[52px]" accessible accessibilityLabel={t("overview.downloadRate", { value: tunnel.on() ? formatRate(rates().down) : t("overview.none") })}>
+          <View testID="rate-down" class="flex-row items-baseline gap-1.5 min-h-[52px]" accessible accessibilityLabel={t("overview.downloadRate", { value: tunnel.on() ? `${big().n} ${big().u}` : t("overview.none") })}>
             <Text
               class={tunnel.on() ? "text-[46px] font-semibold text-live-rate" : "text-[30px] font-semibold text-live-rate-off"}
               style={{ fontVariant: ["tabular-nums"], letterSpacing: tunnel.on() ? -1.6 : -0.3, lineHeight: tunnel.on() ? 50 : 40 }}
@@ -71,7 +71,7 @@ export function Overview() {
           </View>
         </View>
         <View class="flex-1 items-end gap-[3px] pb-[5px]">
-          <Cap testID="rate-up" icon={Lucide.ArrowUp} label={t("overview.upload")} value={tunnel.on() ? formatRate(rates().up) : "—"} color="info" />
+          <Cap testID="rate-up" icon={Lucide.ArrowUp} label={t("overview.upload")} value={tunnel.on() ? formatRate(rates().up, measuredRates().upUnit) : "—"} color="info" />
           <Cap testID="rate-peak" label={t("overview.peak")} value={rates().peak > 0 && !off() ? formatRate(rates().peak) : "—"} color="live-peak" />
         </View>
       </View>

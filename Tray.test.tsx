@@ -6,12 +6,12 @@
 
 import { beforeEach, describe, expect, open, test } from "nsh/test";
 import { formatBytes, formatDuration, formatRate, monthDay, monthName, shortRate, stateText, weekdayCompact, weekdays, weekdayShort } from "./src/format";
-import { activeTcp, flows, hourly, monthGrid, partial, rates, record, resetTelemetry, series, totals, weekGrid } from "./src/telemetry";
+import { activeTcp, flows, hourly, measuredRates, monthGrid, partial, rates, record, resetTelemetry, series, totals, weekGrid } from "./src/telemetry";
 import { gridMove, placePanel } from "./src/tray";
 import { value } from "./src/ui/palette";
 import type { Scheme, TokenName } from "./src/ui/palette";
 import { calendarSize, placeCalendar } from "./src/desktop";
-import { buildTrayMenu, trayAction, trayTitle, trayTooltip } from "./src/trayMenu";
+import { buildTrayMenu, trayAction, trayBars, trayTitle, trayTooltip } from "./src/trayMenu";
 
 const MB = 1048576;
 
@@ -189,17 +189,16 @@ describe("rates from counters", () => {
     expect(rates(T0)).toEqual({ up: 0, down: 0, peak: 0 });
   });
 
-  test("a waveform point is raw while the display rate transitions to its stable target", () => {
+  test("the waveform and tray get each sample before the overview finishes its transition", () => {
     record(sample(0, 0), T0);
     record(sample(2000, 10000), T0 + 2000);
     expect(series()).toEqual([{ at: T0 + 2000, up: 1000, down: 5000 }]);
     expect(rates(T0 + 2000)).toEqual({ up: 0, down: 0, peak: 5000 });
     record(sample(2000, 12000), T0 + 4000);
     expect(series().map((p) => p.down)).toEqual([5000, 1000]);
-    expect(rates(T0 + 4000).down).toBeGreaterThan(3500);
-    expect(rates(T0 + 4000).down).toBeLessThan(4500);
-    expect(rates(T0 + 6000).down).toBeGreaterThan(1000);
-    expect(rates(T0 + 6000).down).toBeLessThan(2500);
+    expect(measuredRates().down).toBe(1000);
+    expect(rates(T0 + 4000).down).toBe(5000);
+    expect(rates(T0 + 4150).down).toBe(1000);
     expect(rates(T0 + 6000).peak).toBe(5000);
   });
 
@@ -223,6 +222,16 @@ describe("rates from counters", () => {
     expect(series()).toEqual([]);
     record(sample(2000, 2000), T0 + 2000);
     expect(series()[0].down).toBe(1000);
+  });
+
+  test("the tray keeps a minute of peaks with four samples per bar", () => {
+    const points = Array.from({ length: 121 }, (_, i) => ({ at: T0 + i * 500, up: 0, down: i }));
+    points[0].down = 1000;
+    points[118].down = 500;
+    const bars = trayBars(points, T0 + 60000);
+    expect(bars).toHaveLength(30);
+    expect(bars[0]).toBe(4);
+    expect(bars[29]).toBe(500);
   });
 
   test("the series keeps half an hour", () => {

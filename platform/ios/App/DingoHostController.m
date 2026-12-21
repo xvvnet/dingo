@@ -18,6 +18,10 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
 
 @implementation DingoHostController {
     dispatch_queue_t _mutationQueue;
+#if !TARGET_OS_SIMULATOR
+    // Only the read-only sampler uses this manager. Full status always reloads preferences.
+    NETunnelProviderManager *_trafficManager;
+#endif
 
     BOOL _userInitiatedDisconnect;
     BOOL _sawActiveSession;
@@ -268,6 +272,8 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
     }
 
     switch (request.action) {
+        case DingoHostActionTraffic:
+            return [self handleTrafficWithRequest:request];
         case DingoHostActionStatus:
             return [self handleStatusWithRequest:request];
         case DingoHostActionConnect:
@@ -559,6 +565,33 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
 
 #pragma mark - VPN Action Handlers
 
+- (NSString *)handleTrafficWithRequest:(DingoHostRequest *)request {
+    uint64_t epoch = 0;
+    NSString *stale = [self staleResponseIfSupersededRequest:request source:@"host.traffic"
+                                                      epoch:&epoch includeStatusFields:NO];
+    if (stale) return stale;
+#if TARGET_OS_SIMULATOR
+    return DingoTrafficReplyJSON(nil);
+#else
+    NETunnelProviderSession *session;
+    @synchronized (self) {
+        session = (NETunnelProviderSession *)_trafficManager.connection;
+    }
+    if (session.status != NEVPNStatusConnected) return DingoTrafficReplyJSON(nil);
+    NSMutableDictionary *cmd = [@{
+        DingoIPCCommandKey: DingoIPCCommandTraffic,
+        DingoIOSIPCFieldSessionEpoch: @(epoch),
+    } mutableCopy];
+    if (request.requestId) cmd[DingoIOSIPCFieldRequestID] = @(request.requestId);
+    NSDictionary *reply = [DingoHostProviderIPC sendJSON:cmd toSession:session timeout:0.45 error:NULL];
+    if (![reply[DingoIOSIPCFieldRequestID] isEqual:@(request.requestId)] ||
+        ![reply[DingoIOSIPCFieldSessionEpoch] isEqual:@(epoch)]) {
+        return DingoTrafficReplyJSON(nil);
+    }
+    return DingoTrafficReplyJSON(reply);
+#endif
+}
+
 - (NSString *)handleStatusWithRequest:(DingoHostRequest *)request {
     uint64_t currentEpoch = 0;
     NSString *stale = [self staleResponseIfSupersededRequest:request
@@ -625,6 +658,9 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
                                             sessionEpoch:currentEpoch];
     }
 
+    @synchronized (self) {
+        _trafficManager = manager;
+    }
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
     NEVPNStatus status = session.status;
 
@@ -871,6 +907,9 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
         return supersededBeforeStart;
     }
 
+    @synchronized (self) {
+        _trafficManager = manager;
+    }
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
     if (session.status == NEVPNStatusConnected) {
         DingoHostEmitTrace(NO,

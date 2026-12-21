@@ -19,8 +19,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meow_common::conn_notes::ConnNotes;
 use meow_common::{AdapterType, MeowError, Metadata, Network, ProxyAdapter};
@@ -160,6 +160,29 @@ pub struct TelemetryHub {
     diagnostics: Mutex<DiagnosticsCollector>,
 }
 
+/// A pair of cumulative counters and its process-local monotonic sample time.
+pub struct Traffic {
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub sampled_at: u64,
+}
+
+impl Traffic {
+    pub fn new(uploaded: u64, downloaded: u64) -> Self {
+        static START: OnceLock<Instant> = OnceLock::new();
+        Self {
+            uploaded,
+            downloaded,
+            sampled_at: START.get_or_init(Instant::now).elapsed().as_millis() as u64,
+        }
+    }
+
+    pub fn read(tunnel: &Tunnel) -> Self {
+        let (up, down) = tunnel.statistics().snapshot();
+        Self::new(up.max(0) as u64, down.max(0) as u64)
+    }
+}
+
 impl TelemetryHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -239,10 +262,11 @@ impl TelemetryHub {
     pub fn snapshot_status(&self, tunnel: &Tunnel, diagnostics: bool) -> EngineStatusPayload {
         self.set_diagnostics_enabled(diagnostics, tunnel);
 
-        let stats = tunnel.statistics();
-        let (raw_up, raw_down) = stats.snapshot();
-        let uploaded = u64::try_from(raw_up.max(0)).unwrap_or(0);
-        let downloaded = u64::try_from(raw_down.max(0)).unwrap_or(0);
+        let Traffic {
+            uploaded,
+            downloaded,
+            ..
+        } = Traffic::read(tunnel);
 
         let connections = self
             .diagnostics

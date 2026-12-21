@@ -11,13 +11,13 @@ import { Button as Pressable, Switch, Tab, Tabs } from "nsh/base";
 import { currentWindow, displays, isAvailable, Menu, Tray, Window, type TrayClickEvent } from "nsh/desktop";
 import { busy, snapshot, toggle } from "./client";
 import { formatBytes, formatDuration, formatRate, monthDay, monthName, stateText, tr, trCount, truncate, weekdayCompact, weekdays, weekdayShort } from "./format";
-import { hourly, monthGrid, rates, series, totals, weekGrid, type MonthGrid, type WeekGrid } from "./telemetry";
+import { hourly, monthGrid, measuredRates, series, totals, weekGrid, type MonthGrid, type WeekGrid } from "./telemetry";
 import { DesktopCalendar, desktopCalendarOn, loadDesktopCalendar, setDesktopCalendar } from "./desktop";
 import { heat, heatInk, ramp } from "./ui/heat";
 import { Button } from "./ui/controls/Button";
 import { RING } from "./ui/controls/base";
 import { colors, concentric, EMBER, FONT_SIZE, HAIRLINE, RADIUS, segment, SPACE, status, TRACK_PADDING } from "./ui/tokens";
-import { buildTrayMenu, trayAction, trayIcon, trayTitle, trayTooltip } from "./trayMenu";
+import { buildTrayMenu, trayAction, trayBars, trayIcon, trayTitle, trayTooltip } from "./trayMenu";
 import { IS_WINDOWS, shortcutLabel } from "./platform";
 
 // ── Panel geometry ─────────────────────────────────────────────────────────────
@@ -155,18 +155,22 @@ export function setupTray(showWindow: () => void, openSettings: () => void): () 
   // No desktop month on Windows.
   if (!IS_WINDOWS) loadDesktopCalendar();
 
+  // Skip native menu updates when successive measurements have the same visible text.
+  const tooltip = computed(() => trayTooltip(snapshot(), measuredRates()));
+  const title = computed(() => trayTitle(snapshot(), measuredRates()), {
+    equals: (a, b) => a[0]?.text === b[0]?.text,
+  });
   effect(() => {
     if (disposed) return;
     const s = snapshot();
     const isBusy = busy();
-    const r = rates();
     const calendar = IS_WINDOWS ? false : desktopCalendarOn();
     try {
       Tray.set({
         icon: trayIcon(s.state),
-        tooltip: trayTooltip(s, r),
+        tooltip: tooltip(),
         // Windows' notification area shows the icon alone: the tooltip carries the rates there.
-        title: IS_WINDOWS ? undefined : trayTitle(s, r),
+        title: IS_WINDOWS ? undefined : title(),
         titlePlacement: "right",
         menu: buildTrayMenu(s, {
           busy: isBusy,
@@ -388,9 +392,6 @@ function Head(props: { mode: () => Mode }) {
 
 // ── Live rate ──────────────────────────────────────────────────────────────────
 
-/** Slots in the live bars: the retained points of about a minute. */
-const BAR_SLOTS = 30;
-
 function Live() {
   const on = computed(() => snapshot().state === "connected");
   return (
@@ -402,15 +403,12 @@ function Live() {
         draw={(cx, size) => {
           cx.clearRect(0, 0, size.width, size.height);
           const idle = colors().fill;
-          const points = series().slice(-BAR_SLOTS);
-          const live = on();
-          const peak = points.reduce((m, p) => (p.down > m ? p.down : m), 0);
-          const top = Math.max(250_000, peak) * 1.05;
-          const step = size.width / BAR_SLOTS;
+          const bars = trayBars(on() ? series() : [], Date.now());
+          const top = Math.max(250_000, ...bars) * 1.05;
+          const step = size.width / bars.length;
           const bar = Math.max(1.5, step - 2);
-          for (let i = 0; i < BAR_SLOTS; i += 1) {
-            const p = points[points.length - BAR_SLOTS + i];
-            const value = p && live ? p.down : 0;
+          for (let i = 0; i < bars.length; i += 1) {
+            const value = bars[i];
             const h = Math.max(2, (value / top) * (size.height - 2));
             cx.fillStyle = value > 0 ? ramp(0.18 + (value / top) * 0.85) : idle;
             cx.beginPath();
@@ -421,10 +419,10 @@ function Live() {
       />
       <View class="items-end" style={{ minWidth: 92 }}>
         <Text testID="tray-down" class="font-semibold text-foreground" style={{ fontSize: FONT_SIZE.value, fontVariant: ["tabular-nums"] }}>
-          {on() ? formatRate(rates().down) : "—"}
+          {on() ? formatRate(measuredRates().down, measuredRates().downUnit) : "—"}
         </Text>
         <Text testID="tray-up" class="text-muted-foreground" style={{ fontSize: FONT_SIZE.micro, fontVariant: ["tabular-nums"] }}>
-          {on() ? `↑ ${formatRate(rates().up)}` : "↑ —"}
+          {on() ? `↑ ${formatRate(measuredRates().up, measuredRates().upUnit)}` : "↑ —"}
         </Text>
       </View>
     </View>

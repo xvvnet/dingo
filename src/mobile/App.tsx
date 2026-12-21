@@ -3,7 +3,7 @@
 // its telemetry, waveform and heat ramp, and none of its desktop parts: no tray, windows or menus. Updates are the
 // platform's: the App Store and TestFlight on iOS, and Settings' own section on Android.
 //
-// Native is read every two seconds while the app is in front, at once when it comes back, and not at all in
+// Full status is read every two seconds while the app is in front, at once when it comes back, and not at all in
 // the background. Setup links (opened from the system or scanned) only fill in the service's fields: they are
 // confirmed on the login page, or on the change-service page while signed in, never applied as they come.
 
@@ -12,7 +12,7 @@ import type { JSX } from "nsh";
 import { NavPage, NavStack } from "nsh/base";
 import { BackHandler, Icon as TabIcon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
 import { t } from "nsh/i18n";
-import { ready, refresh, snapshot } from "../client";
+import { ready, refresh, snapshot, useTraffic } from "../client";
 import { initLanguage, languageReady } from "../language";
 import { DingoMark } from "../ui/glyphs";
 import { Lucide, svgMarkup } from "../ui/icons/Icon";
@@ -76,6 +76,7 @@ const polling = computed(() => {
  * Coming to the front asks again at once: a request still out from before is old, and its answer is not used.
  */
 function usePolling(): void {
+  useTraffic(() => polling() === "active" && tab() === "overview");
   effect(() => {
     const mode = polling();
     if (mode === "off") return;

@@ -355,17 +355,43 @@ describe("overview", () => {
 describe("rates and waveform", () => {
   /** Connects, then has native move `down` and `up` bytes per second for `seconds`. */
   async function flowing(down: number, up: number, seconds: number, extra: Partial<Wire> & { activeTcp?: number } = {}) {
-    const ctx = await signedIn({}, { clock: true });
-    await ctx.app.press(SEL.power);
-    await ctx.app.waitFor("text:已连接");
-    Object.assign(ctx.native.wire, extra);
-    for (let t = 0; t < seconds; t += 2) {
-      ctx.native.wire.downloaded += down * 2;
-      ctx.native.wire.uploaded += up * 2;
-      await ctx.app.wait(2000);
-    }
-    return ctx;
+    const native = fakeNative({ account: "me@example.com", state: "connected", connectedAt: 1, ...extra });
+    let tick = 0;
+    const traffic = () => {
+      const sampledAt = tick++ * 500;
+      native.wire.downloaded = down * sampledAt / 1000;
+      native.wire.uploaded = up * sampledAt / 1000;
+      return { connectedAt: 1, sessionEpoch: 0, sampledAt, uploaded: native.wire.uploaded, downloaded: native.wire.downloaded };
+    };
+    const modules = { "dingo-native": { ...native.modules["dingo-native"], "Dingo.traffic": traffic } };
+    const app = await open("./App.tsx", { ...WINDOW, modules, clock: {} });
+    await app.waitFor("text:已连接");
+    await app.wait(seconds * 1000);
+    return { app, native };
   }
+
+  test("a connected overview samples twice a second between status polls and stops on disconnect", async () => {
+    const native = fakeNative({ account: "me@example.com", state: "connected", connectedAt: 1 });
+    let reads = 0;
+    const traffic = () => {
+      const tick = reads++;
+      return { sessionEpoch: 0, connectedAt: 1, sampledAt: tick * 500, uploaded: 0, downloaded: tick * 1048576 };
+    };
+    const modules = { "dingo-native": { ...native.modules["dingo-native"], "Dingo.traffic": traffic } };
+    const app = await open("./App.tsx", { ...WINDOW, modules, clock: {} });
+    await app.waitFor(SEL.power);
+    await app.waitUntil(() => reads >= 1);
+    const polls = native.log.length;
+    await app.wait(750);
+    await app.waitUntil(() => app.accessibility("id:rate-down")?.label === "下载速率 2.00 MB/s");
+    expect(native.log.length).toBe(polls);
+    expect(reads).toBeGreaterThanOrEqual(2);
+    await app.press(SEL.power);
+    await app.waitFor("text:未连接");
+    const stopped = reads;
+    await app.wait(1200);
+    expect(reads).toBe(stopped);
+  });
 
   test("the hero reads the live download rate, upload, peak and active TCP from native", async () => {
     const { app } = await flowing(2 * 1024 * 1024, 100 * 1024, 12, { activeTcp: 17 });

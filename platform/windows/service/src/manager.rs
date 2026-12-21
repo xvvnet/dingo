@@ -111,6 +111,7 @@ impl Clock for SystemClock {
 
 /// Synchronous tunnel engine instance contract matching `dingo_engine::Engine`.
 pub trait EngineHandle: Send {
+    fn traffic(&self) -> Option<dingo_engine::stats::Traffic>;
     fn reload(&mut self, yaml: &str, diagnostics: bool) -> Result<(), String>;
     fn status(&mut self, diagnostics: bool) -> Result<serde_json::Value, String>;
     fn stop(&mut self) -> Result<(), String>;
@@ -135,6 +136,10 @@ pub trait RecoveryOps: Send + Sync {
 pub struct RealEngine(dingo_engine::Engine);
 
 impl EngineHandle for RealEngine {
+    fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
+        self.0.traffic()
+    }
+
     fn reload(&mut self, yaml: &str, diagnostics: bool) -> Result<(), String> {
         self.0.reload(yaml, diagnostics)
     }
@@ -211,7 +216,7 @@ impl SessionOwner {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct TrafficAccumulator {
     base_uploaded: u64,
     base_downloaded: u64,
@@ -741,6 +746,7 @@ where
         }
 
         match req {
+            ValidatedRequest::Traffic => self.read_traffic(caller).unwrap_or_default(),
             ValidatedRequest::Status {
                 diagnostics,
                 revision,
@@ -760,6 +766,34 @@ where
             } => self.handle_reload(caller, yaml, revision, diagnostics, expires_at),
             ValidatedRequest::Disconnect => self.handle_disconnect(caller),
         }
+    }
+
+    // Sample without draining flows or advancing the status/reload accounting baseline.
+    fn read_traffic(&self, caller: &CallerIdentity) -> Option<HostResponse> {
+        let meta = self.meta.try_lock().ok()?;
+        meta.check_owner(caller).ok()?;
+        if meta.owner.as_ref().is_some_and(SessionOwner::has_exited) {
+            return None;
+        }
+        if meta.state != TunnelState::Connected
+            || meta.reloading
+            || meta
+                .expires_at_secs
+                .is_some_and(|expires| self.clock.now_secs() >= expires)
+        {
+            return None;
+        }
+        let sample = self.engine.try_lock().ok()?.as_ref()?.traffic()?;
+        let mut counters = meta.traffic;
+        let (uploaded, downloaded) = counters.observe(sample.uploaded, sample.downloaded);
+        Some(HostResponse {
+            sampled_at: Some(sample.sampled_at),
+            state: TunnelState::Connected,
+            uploaded,
+            downloaded,
+            connected_at: meta.connected_at_ms,
+            ..HostResponse::default()
+        })
     }
 
     fn handle_status(
@@ -883,6 +917,7 @@ where
                         connections: Vec::new(),
                         active_tcp: 0,
                         flows: Vec::new(),
+                        sampled_at: None,
                         partial: true,
                     }
                 }
@@ -928,6 +963,7 @@ where
                 connections: Vec::new(),
                 active_tcp: 0,
                 flows: Vec::new(),
+                sampled_at: None,
                 partial: true,
             };
         }
@@ -945,6 +981,7 @@ where
                     connections: Vec::new(),
                     active_tcp: 0,
                     flows: Vec::new(),
+                    sampled_at: None,
                     partial: true,
                 };
             };
@@ -1008,6 +1045,7 @@ where
                     connections: telemetry.connections,
                     active_tcp: telemetry.active_tcp,
                     flows: telemetry.flows,
+                    sampled_at: None,
                     partial: telemetry.partial,
                 }
             }
@@ -1024,6 +1062,7 @@ where
                     connections: Vec::new(),
                     active_tcp: 0,
                     flows: Vec::new(),
+                    sampled_at: None,
                     partial: true,
                 }
             }
@@ -1260,6 +1299,7 @@ where
             connections: Vec::new(),
             active_tcp: 0,
             flows: Vec::new(),
+            sampled_at: None,
             partial: false,
         }
     }
@@ -1476,6 +1516,7 @@ where
                     connections: Vec::new(),
                     active_tcp: 0,
                     flows: Vec::new(),
+                    sampled_at: None,
                     partial: false,
                 }
             }
@@ -1524,6 +1565,7 @@ where
                         connections: Vec::new(),
                         active_tcp: 0,
                         flows: Vec::new(),
+                        sampled_at: None,
                         partial: false,
                     };
                 }
@@ -1593,6 +1635,7 @@ where
                 connections: Vec::new(),
                 active_tcp: 0,
                 flows: Vec::new(),
+                sampled_at: None,
                 partial: false,
             };
         }
@@ -1650,6 +1693,7 @@ where
                             connections: Vec::new(),
                             active_tcp: 0,
                             flows: Vec::new(),
+                            sampled_at: None,
                             partial: false,
                         };
                     }
@@ -1709,6 +1753,7 @@ where
             connections: Vec::new(),
             active_tcp: 0,
             flows: Vec::new(),
+            sampled_at: None,
             partial: false,
         }
     }
@@ -1941,6 +1986,15 @@ mod tests {
     }
 
     impl EngineHandle for MockEngine {
+        fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
+            self.alive.then(|| {
+                dingo_engine::stats::Traffic::new(
+                    self.log.engine_up.load(Ordering::SeqCst),
+                    self.log.engine_down.load(Ordering::SeqCst),
+                )
+            })
+        }
+
         fn reload(&mut self, yaml: &str, diagnostics: bool) -> Result<(), String> {
             self.log
                 .push(format!("engine.reload(len={},diag={diagnostics})", yaml.len()));
@@ -2186,6 +2240,17 @@ mod tests {
         assert_eq!(st.connections.len(), 1);
         assert_eq!(st.flows.len(), 1);
 
+        log.engine_down.store(3000, Ordering::SeqCst);
+        let sample = mgr.handle_raw_request(&alice(), br#"{"action":"traffic"}"#);
+        assert_eq!((sample.uploaded, sample.downloaded), (1000, 3000));
+        assert_eq!(mgr.meta.lock().unwrap().traffic.totals(), (1000, 2000));
+        assert_eq!(sample.connected_at, conn.connected_at);
+        assert!(sample.sampled_at.is_some());
+        assert!(sample.connections.is_empty() && sample.flows.is_empty());
+        assert!(log.diagnostics_enabled.load(Ordering::SeqCst));
+        let denied = mgr.handle_raw_request(&bob(), br#"{"action":"traffic"}"#);
+        assert!(denied.sampled_at.is_none());
+
         // Different Windows user session is denied and never sees Alice's flows/connections.
         let denied = mgr.handle_raw_request(&bob(), br#"{"action":"status","diagnostics":true}"#);
         assert_eq!(denied.state, TunnelState::Error);
@@ -2198,6 +2263,8 @@ mod tests {
 
         // Advance past renewed deadline: expires cleanly and calls stop + restore.
         mgr.clock.advance_secs(300);
+        let expired = mgr.handle_raw_request(&alice(), br#"{"action":"traffic"}"#);
+        assert!(expired.sampled_at.is_none());
         assert!(mgr.expire_if_due());
         assert_eq!(log.take_events(), vec!["engine.stop", "recovery.restore"]);
         let after_exp = mgr.handle_raw_request(&alice(), br#"{"action":"status"}"#);

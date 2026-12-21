@@ -663,17 +663,25 @@ fn sanitize_diagnostic_route(raw: &[String]) -> Option<Vec<String>> {
 #[serde(rename_all = "camelCase")]
 pub enum HostAction {
     Status,
+    Traffic,
     Connect,
     Disconnect,
     Reload,
 }
 
 impl HostAction {
-    pub const ALL: [Self; 4] = [Self::Status, Self::Connect, Self::Disconnect, Self::Reload];
+    pub const ALL: [Self; 5] = [
+        Self::Status,
+        Self::Traffic,
+        Self::Connect,
+        Self::Disconnect,
+        Self::Reload,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Status => "status",
+            Self::Traffic => "traffic",
             Self::Connect => "connect",
             Self::Disconnect => "disconnect",
             Self::Reload => "reload",
@@ -707,6 +715,14 @@ pub struct HostRequest {
 }
 
 impl HostRequest {
+    pub fn traffic() -> Self {
+        Self {
+            action: HostAction::Traffic,
+            diagnostics: None,
+            ..Self::status(false)
+        }
+    }
+
     pub fn status(diagnostics: bool) -> Self {
         Self {
             request_id: None,
@@ -816,6 +832,9 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostResponse {
+    /// Monotonic milliseconds at the counter read. Only present on fresh traffic replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_at: Option<u64>,
     #[serde(default)]
     pub request_id: ControlRequestId,
     #[serde(default)]
@@ -850,6 +869,7 @@ pub struct HostResponse {
 impl Default for HostResponse {
     fn default() -> Self {
         Self {
+            sampled_at: None,
             request_id: 0,
             session_epoch: 0,
             state: TunnelState::Disconnected,
@@ -916,6 +936,7 @@ impl HostResponse {
     pub fn error(message: impl Into<String>) -> Self {
         let message = message.into();
         Self {
+            sampled_at: None,
             request_id: 0,
             session_epoch: 0,
             state: TunnelState::Error,

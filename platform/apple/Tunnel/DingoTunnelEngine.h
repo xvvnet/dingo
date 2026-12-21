@@ -207,6 +207,9 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (NSDictionary<NSString *, id> *)statusSnapshot;
 
+/// Live counters only. No collection, renewal or diagnostic state changes.
+- (NSDictionary<NSString *, id> *)trafficSnapshot;
+
 /**
  * Applies diagnostics opt-in state on change (always OFF in mobileMode), collects
  * up to 32 newly ended TCP/UDP remote diagnostic samples when desktop

@@ -2,10 +2,12 @@
 // connection list native reports. Everything here is derived from the snapshots the client
 // receives; nothing is fetched, nothing is written to disk, and nothing leaves the device.
 //
-// Time is UTC epoch milliseconds throughout. Calendar views (week, month, today) are cut in the
-// user's local time zone.
+// Chart points use UTC epoch milliseconds. Native intervals use a monotonic clock.
+// Calendar views (week, month, today) use the user's local time zone.
 
-import { signal } from "nsh";
+import { batch, signal } from "nsh";
+import type { NativeTraffic } from "dingo-native";
+import { rateParts } from "./format";
 import { sameList } from "./replies";
 
 /** Bytes per second over the interval that ended at `at`. */
@@ -113,55 +115,36 @@ export interface Sample {
 
 /** How long the rate series is kept, and its hard size limit. */
 export const SERIES_WINDOW_MS = 30 * 60 * 1000;
-const SERIES_MAX = 1800;
+export const TRAFFIC_INTERVAL_MS = 500;
+const SERIES_MAX = SERIES_WINDOW_MS / TRAFFIC_INTERVAL_MS + 1;
 /** Hourly history is kept for this long (native persists 35 days). */
 export const HOURS_KEPT_MS = 35 * 24 * 3600 * 1000;
-/** Two samples closer than this are one: the second waits for the next poll. */
 const MIN_INTERVAL_MS = 250;
-/** Stable targets use this many of the newest raw intervals. */
-const TARGET_INTERVALS = 5;
-/** A live display approaches a new target over roughly this long. */
-const DISPLAY_RISE_MS = 1400;
-const DISPLAY_FALL_MS = 900;
-/** A stopped connection should visibly settle much faster than a normal poll. */
-const DISPLAY_STOP_MS = 350;
-/** Do not keep showing the last rate indefinitely when polling has gone quiet. */
-const DISPLAY_STALE_MS = 2600;
-/** Cap the reactive rate signal to a useful visual cadence while it is moving. */
-export const RATE_DISPLAY_FRAME_MS = 50;
-const DISPLAY_SETTLE_RATIO = 0.002;
-const DISPLAY_SETTLE_ABS = 1;
+const DISPLAY_MS = 150;
+const FRAME_MS = 50;
+const STALE_MS = 2600;
 const HOUR_MS = 3600 * 1000;
 
 const KIB = 1024;
 const MIB = KIB * KIB;
 
-/** Units used by a rate formatter. */
-export type RateUnit = "B/s" | "KB/s" | "MB/s";
-
-interface Entry extends Point {
-  /** Seconds the interval lasted. */
-  dt: number;
-}
+export type RateUnit = "B/s" | "KB/s" | "MB/s" | "GB/s";
 
 interface Rate {
   up: number;
   down: number;
 }
 
-interface DisplayTransition {
-  from: Rate;
-  target: Rate;
-  startedAt: number;
-  responseMs: Rate;
-  stop: boolean;
-  lastPollAt: number | null;
-  live: boolean;
+interface MeasuredRate extends Rate {
+  upUnit: RateUnit;
+  downUnit: RateUnit;
 }
 
+const ZERO: MeasuredRate = { up: 0, down: 0, upUnit: "B/s", downUnit: "B/s" };
+const measured = signal(ZERO);
 const pointsSignal = signal<Point[]>([]);
 const peakSignal = signal(0);
-const rateSignal = signal({ up: 0, down: 0 });
+const rateSignal = signal<Rate>(ZERO);
 // Lists are written only when their content changed: a poll that brings the same hours or connections tells nobody.
 const NO_FLOWS: FlowRow[] = [];
 const hoursSignal = signal<Hour[]>([], { equals: sameHours });
@@ -169,7 +152,8 @@ const activeSignal = signal(0);
 const flowsSignal = signal<FlowRow[]>(NO_FLOWS, { equals: sameFlows });
 const partialSignal = signal(false);
 
-let entries: Entry[] = [];
+// Native sample time is monotonic. Wall time is used only to place points and detect missing replies.
+let trafficBaseline: (NativeTraffic & { receivedAt: number }) | null = null;
 /** The session counters seen last, and when. */
 let baseline: { at: number; up: number; down: number } | null = null;
 let owner: string | null = null;
@@ -184,17 +168,10 @@ let nativeHours: Hour[] | null = null;
 let scope: string | null = null;
 /** The sign-in session epoch of the figures shown (0: none said). */
 let seenEpoch = 0;
-let rateFrame: number | null = null;
-let lastRateFrameAt: number | null = null;
-let display: DisplayTransition = {
-  from: { up: 0, down: 0 },
-  target: { up: 0, down: 0 },
-  startedAt: 0,
-  responseMs: { up: 0, down: 0 },
-  stop: false,
-  lastPollAt: null,
-  live: false,
-};
+let frame: ReturnType<typeof setTimeout> | null = null;
+let expiry: ReturnType<typeof setTimeout> | null = null;
+let from: Rate = ZERO;
+let startedAt = 0;
 
 /** Bytes per second over the last intervals, newest last: for sparklines. Reactive. */
 export function series(): Point[] {
@@ -206,29 +183,24 @@ export function hourly(): Hour[] {
   return hoursSignal();
 }
 
-/** The current display rates in bytes per second, and the highest raw rate in the retained series. Reactive. */
-export function rates(at: number = Date.now()): { up: number; down: number; peak: number } {
-  rateSignal();
-  const shown = displayRateAt(at);
-  return { up: shown.up, down: shown.down, peak: peakSignal() };
+/** Only the measured signal drives the native tray. */
+export function measuredRates(): MeasuredRate {
+  return measured();
 }
 
-/**
- * Chooses a rate unit with hysteresis around each boundary. Pass the unit currently shown so a value that moves
- * around a boundary does not make the formatter switch back and forth. The first call uses the usual binary units.
- */
-export function rateUnit(bytesPerSecond: number, previous: RateUnit = "B/s"): RateUnit {
-  const value = nonNegative(bytesPerSecond);
-  if (previous === "MB/s") return value >= 0.9 * MIB ? "MB/s" : value >= 0.9 * KIB ? "KB/s" : "B/s";
-  if (previous === "KB/s") return value >= 1.05 * MIB ? "MB/s" : value >= 0.9 * KIB ? "KB/s" : "B/s";
-  if (value >= 1.05 * MIB) return "MB/s";
-  if (value >= 1.05 * KIB) return "KB/s";
+export function rates(at?: number): Rate & { peak: number } {
+  const value = at === undefined ? rateSignal() : displayAt(at);
+  return { up: value.up, down: value.down, peak: peakSignal() };
+}
+
+/** Pick the first unit normally, then require a clear crossing in either direction. */
+export function rateUnit(value: number, previous?: RateUnit): RateUnit {
+  const r = nonNegative(value);
+  const rise = previous ? 1.05 : 1;
+  if (r >= (previous === "GB/s" ? 0.9 : rise) * MIB * KIB) return "GB/s";
+  if (r >= (previous === "MB/s" || previous === "GB/s" ? 0.9 : rise) * MIB) return "MB/s";
+  if (r >= (previous && previous !== "B/s" ? 0.9 : rise) * KIB) return "KB/s";
   return "B/s";
-}
-
-/** Whether a moving rate signal may publish another visual update at `now`. */
-export function rateFrameDue(lastAt: number | null, now: number): boolean {
-  return lastAt === null || now - lastAt >= RATE_DISPLAY_FRAME_MS;
 }
 
 /** Open TCP connections right now, as native counts them (0 until it says). Reactive. */
@@ -248,20 +220,13 @@ export function partial(): boolean {
 
 /** Forgets everything. Called when the account changes, and by tests. */
 export function resetTelemetry(): void {
-  stopRateFrame();
-  entries = [];
-  baseline = null;
+  startSession();
   session = null;
   sessionSeen = false;
   localHours = new Map();
   localView = null;
   nativeHours = null;
   seenEpoch = 0;
-  lastRateFrameAt = null;
-  pointsSignal.set([]);
-  peakSignal.set(0);
-  rateSignal.set({ up: 0, down: 0 });
-  display = zeroDisplay();
   hoursSignal.set([]);
   activeSignal.set(0);
   flowsSignal.set(NO_FLOWS);
@@ -270,13 +235,25 @@ export function resetTelemetry(): void {
 
 /** A new tunnel session: this session's waveform, peak and rate start over. Hours and connections are kept. */
 function startSession(): void {
-  stopRateFrame();
-  entries = [];
   baseline = null;
+  resetTrafficBaseline();
+  clearRate();
   pointsSignal.set([]);
   peakSignal.set(0);
-  rateSignal.set({ up: 0, down: 0 });
-  display = zeroDisplay();
+}
+
+/** Resume with a fresh pair of counters after a pause or a switch to status polling. */
+export function resetTrafficBaseline(): void {
+  trafficBaseline = null;
+}
+
+function clearRate(): void {
+  if (frame !== null) clearTimeout(frame);
+  if (expiry !== null) clearTimeout(expiry);
+  frame = expiry = null;
+  from = ZERO;
+  measured.set(ZERO);
+  rateSignal.set(ZERO);
 }
 
 function nonNegative(value: number): number {
@@ -304,126 +281,89 @@ function within(hours: Hour[], floor: number): Hour[] {
   return hours.every((h) => h.at >= floor) ? hours : hours.filter((h) => h.at >= floor);
 }
 
-function lowerMedian(values: readonly number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor((sorted.length - 1) / 2)];
-}
-
-function stableTarget(): Rate {
-  const recent = entries.slice(-TARGET_INTERVALS);
+function displayAt(now: number): Rate {
+  const target = measured();
+  const elapsed = now - startedAt;
+  if (elapsed >= STALE_MS) return ZERO;
+  if (elapsed >= DISPLAY_MS) return target;
+  const remaining = (1 - Math.max(0, elapsed) / DISPLAY_MS) ** 2;
   return {
-    up: lowerMedian(recent.map((entry) => entry.up)),
-    down: lowerMedian(recent.map((entry) => entry.down)),
+    up: target.up + (from.up - target.up) * remaining,
+    down: target.down + (from.down - target.down) * remaining,
   };
 }
 
-function zeroDisplay(): DisplayTransition {
-  return {
-    from: { up: 0, down: 0 },
-    target: { up: 0, down: 0 },
-    startedAt: 0,
-    responseMs: { up: 0, down: 0 },
-    stop: false,
-    lastPollAt: null,
-    live: false,
+function animate(): void {
+  const now = Date.now();
+  const shown = displayAt(now);
+  rateSignal.set(shown);
+  const left = DISPLAY_MS - (now - startedAt);
+  frame = left > 0 ? setTimeout(animate, Math.min(FRAME_MS, left)) : null;
+}
+
+function transitionStart(current: number, target: number, oldUnit: RateUnit, unit: RateUnit): number {
+  if (target < current && oldUnit !== unit) return target;
+  return rateParts(current, unit).n === rateParts(target, unit).n ? target : current;
+}
+
+function showRate(up: number, down: number, now: number): void {
+  const previous = measured();
+  if (expiry !== null) clearTimeout(expiry);
+  expiry = up || down ? setTimeout(clearRate, STALE_MS) : null;
+  if (previous.up === up && previous.down === down) {
+    // A steady reading renews freshness without publishing animation frames.
+    startedAt = now;
+    from = previous;
+    return;
+  }
+
+  if (frame !== null) clearTimeout(frame);
+  const current = displayAt(now);
+  const upUnit = rateUnit(up, previous.up ? previous.upUnit : undefined);
+  const downUnit = rateUnit(down, previous.down ? previous.downUnit : undefined);
+  // Never scroll through an enormous number in a newly selected smaller unit.
+  from = {
+    up: transitionStart(current.up, up, previous.upUnit, upUnit),
+    down: transitionStart(current.down, down, previous.downUnit, downUnit),
   };
-}
-
-function stopRateFrame(): void {
-  if (rateFrame !== null) cancelAnimationFrame(rateFrame);
-  rateFrame = null;
-}
-
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
-}
-
-function mix(from: number, target: number, amount: number): number {
-  return from + (target - from) * amount;
-}
-
-function settled(from: number, target: number): boolean {
-  return Math.abs(from - target) <= Math.max(DISPLAY_SETTLE_ABS, Math.max(from, target) * DISPLAY_SETTLE_RATIO);
-}
-
-function smoothStep(amount: number): number {
-  return amount * amount * (3 - 2 * amount);
-}
-
-function approach(from: number, target: number, elapsed: number, responseMs: number, stop: boolean): number {
-  if (settled(from, target)) return target;
-  if (stop) {
-    const progress = clamp01(elapsed / responseMs);
-    return mix(from, target, smoothStep(progress));
+  startedAt = now;
+  const target = { up, down, upUnit, downUnit };
+  measured.set(target);
+  if (from.up === up && from.down === down) {
+    rateSignal.set(target);
+    frame = null;
+  } else {
+    rateSignal.set(from);
+    frame = setTimeout(animate, FRAME_MS);
   }
-  if (elapsed >= responseMs * 4) return target;
-  const amount = 1 - Math.exp(-Math.max(0, elapsed) / responseMs);
-  return mix(from, target, amount);
 }
 
-function displayRateAt(now: number): Rate {
-  const elapsed = Math.max(0, now - display.startedAt);
-  let up = approach(display.from.up, display.target.up, elapsed, display.responseMs.up, display.stop);
-  let down = approach(display.from.down, display.target.down, elapsed, display.responseMs.down, display.stop);
-  if (display.live && display.lastPollAt !== null && now > display.lastPollAt + DISPLAY_STALE_MS) {
-    const decay = clamp01((now - display.lastPollAt - DISPLAY_STALE_MS) / DISPLAY_STOP_MS);
-    const factor = 1 - smoothStep(decay);
-    up *= factor;
-    down *= factor;
-  }
-  return { up, down };
-}
-
-function publishDisplayRate(now: number): void {
-  const next = displayRateAt(now);
-  const current = rateSignal();
-  if (current.up !== next.up || current.down !== next.down) rateSignal.set(next);
-}
-
-function rateFrameNeeded(now: number): boolean {
-  const shown = displayRateAt(now);
-  if (display.live && display.lastPollAt !== null && now >= display.lastPollAt + DISPLAY_STALE_MS) {
-    return now < display.lastPollAt + DISPLAY_STALE_MS + DISPLAY_STOP_MS;
-  }
-  if (settled(shown.up, display.target.up) && settled(shown.down, display.target.down)) return false;
-  if (!display.live) return now < display.startedAt + DISPLAY_STOP_MS;
-  const lastPollAt = display.lastPollAt ?? display.startedAt;
-  return now < lastPollAt + DISPLAY_STALE_MS + DISPLAY_STOP_MS || !settled(shown.up, display.target.up) || !settled(shown.down, display.target.down);
-}
-
-function scheduleRateFrame(): void {
-  if (rateFrame !== null || !rateFrameNeeded(Date.now())) return;
-  rateFrame = requestAnimationFrame(() => {
-    rateFrame = null;
-    const now = Date.now();
-    if (!rateFrameDue(lastRateFrameAt, now)) {
-      scheduleRateFrame();
-      return;
-    }
-    lastRateFrameAt = now;
-    publishDisplayRate(now);
-    scheduleRateFrame();
+function appendRate(at: number, up: number, down: number): void {
+  const points = pointsSignal();
+  let drop = Math.max(0, points.length + 1 - SERIES_MAX);
+  while (drop < points.length && points[drop].at < at - SERIES_WINDOW_MS) drop++;
+  const next = points.slice(drop);
+  next.push({ at, up, down });
+  const peak = peakSignal();
+  const lostPeak = drop > 0 && points.slice(0, drop).some((p) => p.down === peak);
+  batch(() => {
+    peakSignal.set(lostPeak ? next.reduce((max, p) => Math.max(max, p.down), 0) : Math.max(peak, down));
+    pointsSignal.set(next);
+    showRate(up, down, at);
   });
 }
 
-function setDisplayRate(target: Rate, now: number, live: boolean): void {
-  const from = displayRateAt(now);
-  const stop = !live && (from.up > 0 || from.down > 0);
-  display = {
-    from,
-    target,
-    startedAt: now,
-    responseMs: {
-      up: stop ? DISPLAY_STOP_MS : target.up >= from.up ? DISPLAY_RISE_MS : DISPLAY_FALL_MS,
-      down: stop ? DISPLAY_STOP_MS : target.down >= from.down ? DISPLAY_RISE_MS : DISPLAY_FALL_MS,
-    },
-    stop,
-    lastPollAt: now,
-    live,
-  };
-  publishDisplayRate(now);
-  scheduleRateFrame();
+/** A read-only sample never updates the full snapshot, hourly counters or flow history. */
+export function recordTraffic(sample: NativeTraffic, now = Date.now()): void {
+  if (sample.connectedAt !== session || sample.sessionEpoch !== seenEpoch) return;
+  if (![sample.sampledAt, sample.uploaded, sample.downloaded].every((n) => Number.isSafeInteger(n) && n >= 0)) return;
+  const previous = trafficBaseline;
+  if (previous && sample.sampledAt - previous.sampledAt < MIN_INTERVAL_MS) return;
+  trafficBaseline = { ...sample, receivedAt: now };
+  if (!previous) return;
+  const elapsed = sample.sampledAt - previous.sampledAt;
+  if (elapsed > STALE_MS || sample.uploaded < previous.uploaded || sample.downloaded < previous.downloaded) return;
+  appendRate(now, (sample.uploaded - previous.uploaded) * 1000 / elapsed, (sample.downloaded - previous.downloaded) * 1000 / elapsed);
 }
 
 /**
@@ -461,7 +401,6 @@ export function record(sample: Sample, now: number = Date.now()): void {
 
   if (baseline === null) {
     baseline = { at: now, up, down };
-    setDisplayRate({ up: 0, down: 0 }, now, live);
   } else if (now - baseline.at >= MIN_INTERVAL_MS) {
     const dt = (now - baseline.at) / 1000;
     const du = live ? (up >= baseline.up ? up - baseline.up : up) : 0;
@@ -475,20 +414,15 @@ export function record(sample: Sample, now: number = Date.now()): void {
       localHours.set(at, bin);
       localView = null;
     }
-    if (!live && sessionSeen) {
-      // Stopped: the last session's waveform stays as it was until the next one.
-      setDisplayRate({ up: 0, down: 0 }, now, false);
-    } else {
-      entries.push({ at: now, up: du / dt, down: dd / dt, dt });
-      const oldest = now - SERIES_WINDOW_MS;
-      let drop = 0;
-      while (drop < entries.length && (entries[drop].at < oldest || entries.length - drop > SERIES_MAX)) drop += 1;
-      if (drop > 0) entries = entries.slice(drop);
-      pointsSignal.set(entries.map((e) => ({ at: e.at, up: e.up, down: e.down })));
-      peakSignal.set(entries.reduce((m, e) => (e.down > m ? e.down : m), 0));
-      const target = live ? stableTarget() : { up: 0, down: 0 };
-      setDisplayRate(target, now, live);
+    // Older hosts and missed traffic reads fall back to the ordinary status cadence.
+    if (trafficBaseline && now - trafficBaseline.receivedAt >= 3 * TRAFFIC_INTERVAL_MS) resetTrafficBaseline();
+    if ((live || !sessionSeen) && !trafficBaseline && dt * 1000 <= STALE_MS) {
+      appendRate(now, du / dt, dd / dt);
     }
+  }
+  if (!live) {
+    resetTrafficBaseline();
+    clearRate();
   }
 
   if (sample.hours !== undefined) nativeHours = sample.hours;

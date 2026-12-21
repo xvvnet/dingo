@@ -10,6 +10,7 @@ typedef NS_ENUM(NSUInteger, DingoHostAction) {
     DingoHostActionConnect,
     DingoHostActionReload,
     DingoHostActionDisconnect,
+    DingoHostActionTraffic,
 };
 
 /// Validated form of the JSON request Rust passes to `dingo_host_request`.

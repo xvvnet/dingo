@@ -41,7 +41,8 @@ function fakeNative() {
     }
     return { kind: "snapshot", snapshot: wire };
   };
-  return { wire, modules: { "dingo-native": { "Dingo.request": request } } };
+  // Exercise cursor interpolation across the two-second gaps of a status-only host.
+  return { wire, modules: { "dingo-native": { "Dingo.request": request, "Dingo.traffic": () => null } } };
 }
 
 /**

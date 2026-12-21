@@ -6,7 +6,7 @@ import { computed, effect, signal, Text, View, windowSize, type Signal } from "n
 import { t } from "nsh/i18n";
 import { dismissError, refresh, snapshot } from "../client";
 import { formatBytes } from "../format";
-import { activeTcp, hourly, rates, totals } from "../telemetry";
+import { activeTcp, hourly, measuredRates, rates, totals } from "../telemetry";
 import { ConnectSwitch, elapsed, elapsedText, StatusLight, tunnel, useClock } from "../ui/connection";
 import { formatRate, rateParts, speakElapsed } from "../ui/format";
 import { DingoMark } from "../ui/glyphs";
@@ -86,7 +86,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
   // snapshot is still being applied, and a module-level memo that nothing watched yet is then brought up to date by
   // the first thing that reads it. A memo's computation may do that; a binding (an effect) must not.
   const status = computed(() => tunnel.label());
-  const big = computed(() => (tunnel.on() ? rateParts(rates().down) : { n: "—", u: "" }));
+  const big = computed(() => (tunnel.on() ? rateParts(rates().down, measuredRates().downUnit) : { n: "—", u: "" }));
   // Under ~350pt the rate and its two captions no longer share a line: the captions go under it, side by side.
   const stacked = () => props.width < 350;
   const bigSize = () => (!tunnel.on() ? 34 : props.width < 300 ? 42 : 48);
@@ -127,7 +127,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
             testID="rate-down"
             class="flex-row items-baseline gap-1.5"
             accessible
-            accessibilityLabel={t("overview.downloadRate", { value: tunnel.on() ? formatRate(rates().down) : t("overview.none") })}
+            accessibilityLabel={t("overview.downloadRate", { value: tunnel.on() ? `${big().n} ${big().u}` : t("overview.none") })}
           >
             <Text
               class="font-semibold"
@@ -144,7 +144,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
           </View>
         </View>
         <View class={stacked() ? "flex-row justify-between" : "items-end gap-1 pb-1.5"} style={stacked() ? { gap: SPACE.control } : undefined}>
-          <Cap testID="rate-up" icon={Lucide.ArrowUp} label={t("mobile.overview.upload")} value={tunnel.on() ? formatRate(rates().up) : "—"} color={ink().up} fixed={!stacked()} />
+          <Cap testID="rate-up" icon={Lucide.ArrowUp} label={t("mobile.overview.upload")} value={tunnel.on() ? formatRate(rates().up, measuredRates().upUnit) : "—"} color={ink().up} fixed={!stacked()} />
           <Cap testID="rate-peak" label={t("mobile.overview.peak")} value={rates().peak > 0 && tunnel.on() ? formatRate(rates().peak) : "—"} color={ink().peak} fixed={!stacked()} />
         </View>
       </View>

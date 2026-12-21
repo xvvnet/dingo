@@ -341,6 +341,12 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
           [(NSArray *)r[DingoIPCFieldFlows] count] == 0 && gFlowsRecentCalls == 1,
           "collect=NO did not drain diagnostics or flows");
 
+    r = SendAppMessageSync(provider, @{DingoIPCCommandKey: DingoIPCCommandTraffic});
+    CHECK([r[DingoIPCFieldOK] boolValue] && [r[DingoIPCFieldUploaded] longLongValue] == 123 &&
+          [r[DingoIPCFieldDownloaded] longLongValue] == 456 && r[DingoIPCFieldSampledAt] &&
+          !r[DingoIPCFieldFlows] && !r[DingoIPCFieldConnections] && gDiagEnabled == 1 &&
+          gDiagRecentCalls == 0 && gFlowsRecentCalls == 1, "traffic only reads counters");
+
     snprintf(gFlowsJSON, sizeof(gFlowsJSON),
              "{\"activeTcp\":3,\"flows\":[{\"id\":\"f2\",\"startedAt\":15,\"endedAt\":25,\"domain\":\"dingo.test\",\"rule\":\"AI 服务\",\"policy\":\"PROXY\",\"outbound\":\"hk-01\",\"uploaded\":15,\"downloaded\":29,\"count\":1,\"network\":\"udp\",\"status\":\"blocked\",\"latencyMs\":null}],\"partial\":true}");
     r = SendAppMessageSync(provider, DingoIPCStatusCommand(YES, @YES, 0, 0));

@@ -35,6 +35,8 @@ static NSString *const DingoTunnelOptionExpiresAtKey = @"expiresAt";
 // Provider app-message JSON keys (sendProviderMessage <-> handleAppMessage).
 static NSString *const DingoIPCCommandKey = @"cmd";
 static NSString *const DingoIPCCommandStatus = @"status";
+static NSString *const DingoIPCCommandTraffic = @"traffic";
+static NSString *const DingoIPCFieldSampledAt = @"sampledAt";
 static NSString *const DingoIPCCommandReload = @"reload";
 static NSString *const DingoIPCCommandValidate = @"validate";
 static NSString *const DingoIPCCommandSync = @"sync";
@@ -83,6 +85,19 @@ static NSString *const DingoTunnelErrorDomain = @"net.xvv.dingo.tunnel";
 // Header-only on purpose: both macOS (`ext/dingo-native/build.rs`) and iOS
 // (`platform/ios/project.yml` & test harnesses) already track `DingoIPC.h`
 // directly without introducing extra translation units or exported symbols.
+
+/// Keep the fast path independent of host status caches, including on IPC timeout.
+static inline NSString *DingoTrafficReplyJSON(NSDictionary *_Nullable reply) {
+    if ([reply[DingoIPCFieldOK] isEqual:@YES] &&
+        [reply[DingoIPCFieldState] isEqual:DingoStateConnected] &&
+        reply[DingoIPCFieldUploaded] && reply[DingoIPCFieldDownloaded] &&
+        reply[DingoIPCFieldConnectedAt] && reply[DingoIPCFieldSampledAt]) {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
+        NSString *json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+        if (json) return json;
+    }
+    return @"{\"state\":\"disconnected\"}";
+}
 
 /// Builds the shared `status` provider IPC request payload.
 /// - `diagnostics`: enables diagnostic connection sampling on macOS (iOS passes `NO`).

@@ -97,6 +97,7 @@ fn host_request_constructors_and_fixture_round_trip() {
 
     let legacy_cases = [
         ("statusLegacy", HostRequest::status(false)),
+        ("trafficLegacy", HostRequest::traffic()),
         (
             "statusRenewalLegacy",
             HostRequest::status_with_renewal(true, Some(7), Some(4_102_444_800)),

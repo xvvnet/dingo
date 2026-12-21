@@ -105,6 +105,15 @@
     }
     NSString *action = (NSString *)actionObj;
 
+    if ([action isEqualToString:DingoIPCCommandTraffic]) {
+        return [[self alloc] initWithAction:DingoHostActionTraffic
+                                  requestId:requestId
+                               sessionEpoch:sessionEpoch
+                                       yaml:nil
+                                   revision:0
+                                  expiresAt:0];
+    }
+
     if ([action isEqualToString:@"status"]) {
         // Remote diagnostics uploads are disabled on iOS (never forwarded as true),
         // while bounded local flows are returned via local IPC (`collect: true`)
