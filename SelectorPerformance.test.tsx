@@ -88,11 +88,14 @@ function delta(before: WorkCounts, after: WorkCounts): WorkCounts {
 // width; 29 layouts more, 4%: content-sized tabs and a wrapping row are each laid out against their labels). The budget stays
 // exact equality: it is the new measured value, not a tolerance. flow-search reads 2 text measures fewer (10 -> 8) for the same
 // reason; its ops, mount items and layouts are unchanged.
+// On sign-in, reusing ZERO avoids publishing a fresh zero rate on account reset (441 -> 439 ops,
+// 333 -> 332 mount items, one fewer SetTray). Both connect steps now issue one immediate Dingo.traffic
+// read to seed the first 500 ms interval (desktop 46 -> 47 ops, mobile 57 -> 58).
 const EXPECTED = {
   "desktop.type-email": { ops: 14, commits: 1, mountItems: 1, layouts: 9, textMeasures: 2 },
   "desktop.type-password": { ops: 13, commits: 1, mountItems: 3, layouts: 9, textMeasures: 2 },
-  "desktop.sign-in": { ops: 441, commits: 3, mountItems: 333, layouts: 182, textMeasures: 29 },
-  "desktop.connect": { ops: 46, commits: 2, mountItems: 54, layouts: 68, textMeasures: 13 },
+  "desktop.sign-in": { ops: 439, commits: 3, mountItems: 332, layouts: 182, textMeasures: 29 },
+  "desktop.connect": { ops: 47, commits: 2, mountItems: 54, layouts: 68, textMeasures: 13 },
   "desktop.disconnect": { ops: 29, commits: 2, mountItems: 46, layouts: 50, textMeasures: 0 },
   "desktop.open-flow": { ops: 980, commits: 6, mountItems: 949, layouts: 752, textMeasures: 67 },
   "desktop.flow-search": { ops: 157, commits: 1, mountItems: 102, layouts: 53, textMeasures: 8 },
@@ -100,7 +103,7 @@ const EXPECTED = {
   "desktop.open-settings": { ops: 585, commits: 1, mountItems: 313, layouts: 175, textMeasures: 28 },
   "desktop.language-zh": { ops: 87, commits: 2, mountItems: 60, layouts: 194, textMeasures: 50 },
   "desktop.back": { ops: 467, commits: 2, mountItems: 342, layouts: 169, textMeasures: 27 },
-  "mobile.connect": { ops: 57, commits: 2, mountItems: 94, layouts: 134, textMeasures: 15 },
+  "mobile.connect": { ops: 58, commits: 2, mountItems: 94, layouts: 134, textMeasures: 15 },
   "mobile.range-5m": { ops: 13, commits: 1, mountItems: 10, layouts: 17, textMeasures: 4 },
   "mobile.open-language": { ops: 100, commits: 1, mountItems: 79, layouts: 33, textMeasures: 3 },
 } as const;
