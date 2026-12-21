@@ -42,9 +42,18 @@ function fakeNative(initial: Record<string, unknown> = {}) {
 
 const DESKTOP = { platform: "macos", width: 380, height: 520, locale: "en-US" } as const;
 
-async function desktop(initial: Record<string, unknown> = {}, options: { colorScheme?: Scheme; platform?: "macos" | "windows"; reducedMotion?: boolean } = {}) {
+async function desktop(initial: Record<string, unknown> = {}, options: { colorScheme?: Scheme; platform?: "macos" | "windows"; reducedMotion?: boolean; width?: number; height?: number; fontScale?: number } = {}) {
   const native = fakeNative(initial);
-  const app = await open("./App.tsx", { ...DESKTOP, platform: options.platform ?? "macos", colorScheme: options.colorScheme ?? "dark", reducedMotion: options.reducedMotion ?? false, modules: native.modules });
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    width: options.width ?? DESKTOP.width,
+    height: options.height ?? DESKTOP.height,
+    platform: options.platform ?? "macos",
+    colorScheme: options.colorScheme ?? "dark",
+    reducedMotion: options.reducedMotion ?? false,
+    fontScale: options.fontScale ?? 1,
+    modules: native.modules,
+  });
   await app.waitFor(initial.account === null ? "id:login-email" : "id:connect-toggle");
   return { app, native };
 }
@@ -505,5 +514,27 @@ describe("the settings button", () => {
     same("on the glass again", background(app, "open-settings"), token("dark", "glass-well"));
     await app.press("role:button[Settings]");
     await app.waitFor("id:settings-back");
+  });
+});
+
+describe("large text on the desktop settings page", () => {
+  test("a row puts its value under its label instead of squeezing the label into characters, and stays one line at the normal size", async () => {
+    const { app } = await desktop({}, { colorScheme: "dark", width: 360, height: 700, fontScale: 1.5 });
+    await app.press("id:open-settings");
+    await app.waitFor("id:update-action");
+    const label = app.layout("text:Version");
+    const value = app.layout("text:1.6.6");
+    const action = app.layout("id:update-action");
+    expect(label && value && action).toBeTruthy();
+    expect(label!.width > 40 ? "ok" : `label squeezed: ${JSON.stringify(label)}`).toBe("ok");
+    expect(label!.y + label!.height <= value!.y + 1 ? "ok" : `label and value not stacked: ${JSON.stringify({ label, value })}`).toBe("ok");
+    expect(action!.clipped || action!.x + action!.width > 360 + 0.5 ? `action clipped: ${JSON.stringify(action)}` : "ok").toBe("ok");
+
+    const normal = await desktop({}, { colorScheme: "dark", width: 360, height: 700 });
+    await normal.app.press("id:open-settings");
+    await normal.app.waitFor("id:update-action");
+    const normalLabel = normal.app.layout("text:Version")!;
+    const normalValue = normal.app.layout("text:1.6.6")!;
+    expect(normalLabel.y + normalLabel.height > normalValue.y + 1 ? "ok" : `normal row stacked: ${JSON.stringify({ normalLabel, normalValue })}`).toBe("ok");
   });
 });

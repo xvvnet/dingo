@@ -1,7 +1,7 @@
 // Settings: the account and its service, configuration sync, the version and its updates, and signing out.
 // On Windows also the startup choices (start with Windows, restore the connection), both off until chosen.
 
-import { Scroll, Text, View, signal } from "nsh";
+import { fontScale, Scroll, Text, View, signal } from "nsh";
 import { Progress } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, logout, snapshot, sync } from "./client";
@@ -10,7 +10,7 @@ import { Group, Pill } from "./settingsParts";
 import { checkUpdate, currentVersion, downloadFoundUpdate, installDownloadedUpdate, updateErrorText, updateState, type UpdateState } from "./update";
 import { askReset, displayUrl, fingerprint, openSetup } from "./setup";
 import { ConfirmDialog, DialogText } from "./ui/controls/Dialog";
-import { Row } from "./ui/controls/Row";
+import { Row, STACK_SCALE } from "./ui/controls/Row";
 import { Switch } from "./ui/controls/Switch";
 import { LanguagePicker } from "./ui/LanguagePicker";
 import { FONT_SIZE, HAIRLINE, LEADING, SPACE } from "./ui/tokens";
@@ -79,6 +79,7 @@ function updateView(u: UpdateState): UpdateView {
 export function Settings() {
   const confirming = signal(false);
   const view = () => updateView(updateState());
+  const stacked = () => fontScale() > STACK_SCALE;
   const signedIn = () => snapshot().account !== null;
   const initial = () => Array.from(snapshot().account ?? "?")[0]?.toUpperCase() ?? "?";
 
@@ -110,7 +111,7 @@ export function Settings() {
         </Group>
 
         <Group testID="settings-service">
-          <Row first surface="glass" label={t("service.label")} value={snapshot().configured ? null : t("status.unconfigured")}>
+          <Row first surface="glass" stacked={stacked()} label={t("service.label")} value={snapshot().configured ? null : t("status.unconfigured")}>
             <Pill testID="service-change" label={snapshot().configured ? t("service.change") : t("service.setUp")} onPress={openSetup} disabled={busy()} />
           </Row>
           <If when={snapshot().serverUrl}>
@@ -146,13 +147,13 @@ export function Settings() {
         </If>
 
         <Group>
-          <Row first surface="glass" mono label={t("settings.sync")} value={snapshot().revision > 0 ? `#${snapshot().revision}` : null}>
+          <Row first surface="glass" mono stacked={stacked()} label={t("settings.sync")} value={snapshot().revision > 0 ? `#${snapshot().revision}` : null}>
             <Pill testID="settings-sync" label={t("settings.syncNow")} onPress={() => void sync()} disabled={!signedIn() || busy()} busy={busy()} />
           </Row>
         </Group>
 
         <Group>
-          <Row first surface="glass" mono label={t("settings.version")} value={currentVersion()}>
+          <Row first surface="glass" mono stacked={stacked()} label={t("settings.version")} value={currentVersion()}>
             <Pill testID="update-action" label={view().action} accent={view().accent} onPress={view().run} disabled={view().disabled} busy={view().busy} />
           </Row>
           <If when={view().status}>
