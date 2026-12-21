@@ -109,6 +109,7 @@ struct IncomingMeta {
 /// clients both read a single consistent format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Snapshot {
         #[serde(rename = "requestId", default)]
@@ -616,10 +617,12 @@ mod tests {
         )
     }
 
+    type AndroidUpdateHandler = dyn Fn(&str, &str) -> Result<String, String> + Send + Sync;
+
     struct LoopbackBridge {
         manager: Arc<OperatorManager>,
         baselines: Arc<Baselines>,
-        update_handler: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
+        update_handler: Box<AndroidUpdateHandler>,
     }
 
     impl AndroidUiBridge for LoopbackBridge {
