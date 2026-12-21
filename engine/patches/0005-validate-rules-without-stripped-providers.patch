@@ -1,22 +1,51 @@
 --- a/core/rust/meow-ios-ffi/src/engine.rs
 +++ b/core/rust/meow-ios-ffi/src/engine.rs
-@@ -305,6 +305,19 @@
+@@ -268,5 +268,5 @@
+ /// Two safety hops vs the engine-start path:
+ ///
+-/// 1. Strip `rule-providers:` in addition to listener fields. Upstream
++/// 1. Substitute offline rule providers for validation. Upstream
+ ///    `meow_config::rule_provider::load_providers` synchronously
+ ///    `block_on`s its own `Runtime::new()`; calling that from inside any
+@@ -274,5 +274,5 @@
+ ///    runtime from within a runtime"). Editor validation cares about
+ ///    YAML grammar + proxy/rule shape, not whether provider URLs resolve,
+-///    so dropping the section is harmless.
++///    so retain the names for reference checks.
+ ///
+ /// 2. Drive `load_config_from_str` from `spawn_blocking` + `futures::executor`
+@@ -294,5 +294,5 @@
+ }
+
+-/// Editor-only variant of [`strip_listener_fields`]: also drops
++/// Editor-only variant of [`strip_listener_fields`]: substitutes offline
+ /// `rule-providers:`. See `load_stripped_config_from_str` doc comment
+ /// for the nested-runtime rationale. The engine-start path keeps
+@@ -305,5 +305,12 @@
          serde_yaml::from_str(&listener_stripped).context("parsing stripped YAML for validation")?;
      if let serde_yaml::Value::Mapping(m) = &mut doc {
-         m.remove(serde_yaml::Value::String("rule-providers".into()));
-+        // Provider definitions are removed to avoid nested runtimes during
-+        // editor validation. Drop the corresponding RULE-SET entries too,
-+        // otherwise the remaining rules refer to missing providers.
-+        if let Some(serde_yaml::Value::Sequence(rules)) =
-+            m.get_mut(serde_yaml::Value::String("rules".into()))
-+        {
-+            rules.retain(|rule| match rule {
-+                serde_yaml::Value::String(value) => {
-+                    !value.to_ascii_uppercase().starts_with("RULE-SET,")
+-        m.remove(serde_yaml::Value::String("rule-providers".into()));
++        // Validate rule names and targets without fetching remote data.
++        if let Some(providers) = m.get_mut("rule-providers").and_then(serde_yaml::Value::as_mapping_mut) {
++            for (_, provider) in providers.iter_mut() {
++                if matches!(provider.get("type").and_then(serde_yaml::Value::as_str), Some("http" | "file")) {
++                    *provider = serde_yaml::from_str("{type: inline, behavior: domain, payload: [offline.invalid]}")?;
 +                }
-+                _ => true,
-+            });
++            }
 +        }
      }
      serde_yaml::to_string(&doc).context("serializing validation YAML")
- }
+@@ -1296,5 +1303,5 @@
+
+     #[test]
+-    fn strip_for_validation_drops_rule_providers() {
++    fn strip_for_validation_substitutes_remote_rule_providers() {
+         let yaml = r#"
+ mixed-port: 7890
+@@ -1314,5 +1321,5 @@
+         let doc: serde_yaml::Value = serde_yaml::from_str(&out).unwrap();
+         let m = doc.as_mapping().unwrap();
+-        assert!(!m.contains_key(serde_yaml::Value::String("rule-providers".into())));
++        assert_eq!(doc["rule-providers"]["reject"]["type"], "inline");
+         assert!(m.contains_key(serde_yaml::Value::String("proxies".into())));
+         assert!(m.contains_key(serde_yaml::Value::String("rules".into())));

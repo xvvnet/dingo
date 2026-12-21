@@ -1427,7 +1427,7 @@ int main(void) {
           "meow_engine_validate_config unexpectedly made HTTP requests (%d)",
           atomic_load(&g_http_total_hits));
 
-    /* Validation drops provider definitions and their RULE-SET references, so
+    /* Validation substitutes offline providers and retains RULE-SET references, so
      * strict configs still validate without starting provider runtimes. */
     const char *strict_with_ruleset =
         "strict: true\n"
@@ -1444,9 +1444,13 @@ int main(void) {
     int strict_rc = meow_engine_validate_config(strict_with_ruleset,
                                                 (int)strlen(strict_with_ruleset));
     CHECK(strict_rc == 0,
-          "strict:true + RULE-SET should validate after stripping provider references: %s",
+          "strict:true + RULE-SET should validate with offline providers: %s",
           meow_core_last_error());
-    printf("      validate(Dingo mode:rule)=0 (0 HTTP hits), validate(strict:true + RULE-SET)=0 (provider references stripped)\n");
+    printf("      validate(Dingo mode:rule)=0 (0 HTTP hits), validate(strict:true + RULE-SET)=0 (offline providers)\n");
+
+    const char *missing_set = "strict: true\nrules: [\"RULE-SET,missing,DIRECT\", \"MATCH,DIRECT\"]\n";
+    CHECK(meow_engine_validate_config(missing_set, (int)strlen(missing_set)) != 0,
+          "validation accepted an undeclared RULE-SET");
 
     char *patched_v1 = patch_yaml_checked(raw_yaml_v1, mixed_port, dns_port);
     CHECK(strstr(patched_v1, "rule-providers:") != NULL &&
@@ -1584,11 +1588,11 @@ int main(void) {
         char *flows = dingo_recent_flows();
         if (flows) {
             if (strstr(flows, "exact-hit.mrs.test") != NULL &&
-                strstr(flows, "\"rule\":\"RuleSet\"") != NULL) {
+                strstr(flows, "mrs_domain_default") != NULL) {
                 saw_ascii_flow = true;
             }
             if (strstr(flows, "cjk-named-hit.mrs.test") != NULL &&
-                strstr(flows, "\"rule\":\"RuleSet\"") != NULL) {
+                strstr(flows, "国内规则 MRS") != NULL) {
                 saw_cjk_flow = true;
             }
             meow_string_free(flows);

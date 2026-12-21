@@ -2570,7 +2570,7 @@ fn format_outbound_label(raw: &str) -> Option<String> {
 fn format_rule_label(rule_type: &str, rule_payload: &str) -> String {
     let trimmed = rule_type.trim();
     match trimmed.to_ascii_uppercase().as_str() {
-        "RULE-SET" => sanitize_label(rule_payload).unwrap_or_else(|| "规则组".to_string()),
+        "RULE-SET" | "RULESET" => sanitize_label(rule_payload).unwrap_or_else(|| "规则组".to_string()),
         "MATCH" | "FINAL" | "" => "默认".to_string(),
         "DIRECT" => "直连".to_string(),
         "GLOBAL" => "全局".to_string(),
