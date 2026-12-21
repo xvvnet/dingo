@@ -4,12 +4,14 @@
 // icons and below every ordinary window, so it never covers one. It is off until the menu bar
 // menu turns it on, shows only while signed in, and a click opens the menu bar panel at its month.
 
-import { computed, effect, signal, Storage, Text, token, untracked, View, type Bounds } from "nsh";
+import { computed, effect, signal, Storage, Text, untracked, View, type Bounds } from "nsh";
+import { Button } from "nsh/base";
 import { currentWindow, displays, isAvailable, Window } from "nsh/desktop";
 import { snapshot } from "./client";
 import { formatBytes, monthName, tr, trCount, weekdays } from "./format";
 import { hourly, monthGrid } from "./telemetry";
-import { EMBER, FUTURE_EDGE, heat } from "./ui/heat";
+import { heat, heatInk } from "./ui/heat";
+import { colors } from "./ui/tokens";
 
 // ── Whether it is on ───────────────────────────────────────────────────────────
 
@@ -143,13 +145,11 @@ function CalendarContent(props: { open: () => void }) {
   });
 
   return (
-    <View
+    <Button
       testID="desktop-calendar"
-      accessible
-      role="button"
       accessibilityLabel={tr("tray.desktop.label", { month: monthName(grid().month), summary: summary() })}
       onPress={props.open}
-      class="rounded-[14px] overflow-hidden border border-border"
+      class="rounded-[14px] overflow-hidden border border-border focus-visible:ring-2 focus-visible:ring-ring"
       style={{ width: size().width, height: size().height, padding: PAD }}
       macos={{ backdrop: { material: "popover", blending: "behindWindow", state: "active" } }}
     >
@@ -177,22 +177,17 @@ function CalendarContent(props: { open: () => void }) {
           )}
         </Each>
       </View>
-    </View>
+    </Button>
   );
 }
 
 function Day(props: { index: number; grid: () => ReturnType<typeof monthGrid> }) {
   const cell = computed(() => props.grid().cells[props.index]);
   const blank = computed(() => !cell() || cell().day === 0);
-  const t = computed(() => {
-    const c = cell();
-    return !c || c.bytes === null || props.grid().max <= 0 ? 0 : Math.sqrt(c.bytes / props.grid().max);
-  });
   /** Numbers read on the ramp: white on the dark end, brown on the pale end, muted where there is nothing. */
   const ink = computed(() => {
     const c = cell();
-    if (!c || c.bytes === null || c.bytes === 0) return token("muted-foreground");
-    return t() > 0.6 ? "#FFFFFF" : "#3A1A0C";
+    return (c && heatInk(c.bytes, props.grid().max)) ?? colors().muted;
   });
   const marked = computed(() => !blank() && (cell().now || cell().bytes === null));
   return (
@@ -204,7 +199,7 @@ function Day(props: { index: number; grid: () => ReturnType<typeof monthGrid> })
         height: CELL,
         backgroundColor: blank() ? "transparent" : heat(cell().bytes, props.grid().max),
         borderWidth: marked() ? 1 : 0,
-        borderColor: cell()?.now ? EMBER : FUTURE_EDGE,
+        borderColor: cell()?.now ? colors().brand : colors().line,
       }}
     >
       <If when={!blank()}>

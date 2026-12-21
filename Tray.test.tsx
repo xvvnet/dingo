@@ -7,7 +7,9 @@
 import { beforeEach, describe, expect, open, test } from "nsh/test";
 import { formatBytes, formatDuration, formatRate, monthDay, monthName, shortRate, stateText, weekdayCompact, weekdays, weekdayShort } from "./src/format";
 import { activeTcp, flows, hourly, monthGrid, partial, rates, record, resetTelemetry, series, totals, weekGrid } from "./src/telemetry";
-import { placePanel } from "./src/tray";
+import { gridMove, placePanel } from "./src/tray";
+import { value } from "./src/ui/palette";
+import type { Scheme, TokenName } from "./src/ui/palette";
 import { calendarSize, placeCalendar } from "./src/desktop";
 import { buildTrayMenu, trayAction, trayTitle, trayTooltip } from "./src/trayMenu";
 
@@ -625,4 +627,201 @@ describe("desktop month window", () => {
     await app.wait(100);
     expect(app.windowIds()).not.toContain("desktop-calendar");
   });
+});
+
+// ── Appearance: the panel and the desktop month follow the system's light and dark live ────────────────────────────
+
+/** A theme color as `app.viewStyle` and `app.spanStyle` report it: `#rrggbbaa`, lower case. */
+function seen(scheme: Scheme, name: TokenName): string {
+  const css = value(scheme, name).trim().toLowerCase();
+  const hex = /^#([0-9a-f]{6})([0-9a-f]{2})?$/.exec(css);
+  if (hex) return `#${hex[1]}${hex[2] ?? "ff"}`;
+  const fn = /^rgba?\(([^)]+)\)$/.exec(css);
+  if (!fn) throw new Error(`not a color the test reads: ${css}`);
+  const [r, g, b, a = "1"] = fn[1].split(",").map((x) => x.trim());
+  return "#" + [Number(r), Number(g), Number(b), Math.round(Number(a) * 255)].map((n) => n.toString(16).padStart(2, "0")).join("");
+}
+
+/** `expect` with a label: this version of `nsh/test` takes no message, so the label travels in the compared text. */
+function same(label: string, actual: unknown, expected: unknown) {
+  expect(`${label}: ${String(actual)}`).toBe(`${label}: ${String(expected)}`);
+}
+
+const SCHEMES = ["light", "dark"] as const;
+const DESKTOPS = ["macos", "windows"] as const;
+
+async function openedAs(platform: (typeof DESKTOPS)[number], colorScheme: Scheme, initial: Partial<Wire> = {}, storage: Record<string, string> = {}) {
+  const n = native(initial);
+  const app = await open("./TrayHarness.tsx", { ...WINDOW, platform, colorScheme, locale: "en-US", modules: n.modules, storage });
+  await app.waitFor("id:icon");
+  return app;
+}
+
+const borders = (app: Awaited<ReturnType<typeof openedAs>>, id: string) => JSON.stringify(app.viewStyle(id)?.borderColors);
+const fourTimes = (color: string) => JSON.stringify(Array(4).fill(color));
+
+describe("panel appearance", () => {
+  for (const platform of DESKTOPS)
+    test(`${platform}: ink, border, state dot, segments and a picked cell follow light and dark while it is open`, async () => {
+      const app = await openedAs(platform, "light");
+      await app.press("id:icon");
+      await app.waitFor("id:tray-view-month");
+      await app.press("id:tray-cell-0-0");
+      for (const scheme of ["light", "dark", "light", "dark"] as const) {
+        await app.setColorScheme(scheme);
+        const at = `${platform} ${scheme}`;
+        same(`${at} border`, borders(app, PANEL), fourTimes(seen(scheme, "border")));
+        // Windows paints the panel itself; the Mac's is the system's popover material behind it.
+        if (platform === "windows") same(`${at} panel`, app.viewStyle(PANEL)?.backgroundColor, seen(scheme, "popover"));
+        same(`${at} ink`, app.spanStyle("text:Dingo >> nth=0").color, seen(scheme, "foreground"));
+        same(`${at} rate`, app.spanStyle("text:0 B/s >> nth=0").color, seen(scheme, "foreground"));
+        same(`${at} caption`, app.spanStyle("text:Connected · 00:00").color, seen(scheme, "muted-foreground"));
+        same(`${at} dot`, app.viewStyle("id:tray-dot")?.backgroundColor, seen(scheme, "success"));
+        same(`${at} segment`, app.viewStyle("id:tray-view-week")?.backgroundColor, seen(scheme, "thumb"));
+        same(`${at} picked cell`, JSON.stringify(app.viewStyle("id:tray-cell-0-0")?.borderColors), fourTimes(seen(scheme, "foreground")));
+      }
+    });
+
+  for (const platform of DESKTOPS)
+    test(`${platform}: the state dot is the appearance's own danger, warning and quiet color`, async () => {
+      for (const [state, token, extra] of [
+        ["connecting", "warning", {}],
+        ["error", "destructive", { error: "boom" }],
+        ["disconnected", "muted-foreground", {}],
+      ] as const) {
+        const app = await openedAs(platform, "light", { state, connectedAt: null, ...extra });
+        await app.press("id:icon");
+        await app.waitFor("id:tray-dot");
+        for (const scheme of ["light", "dark"] as const) {
+          await app.setColorScheme(scheme);
+          same(`${platform} ${state} ${scheme}`, app.viewStyle("id:tray-dot")?.backgroundColor, seen(scheme, token));
+        }
+      }
+    });
+
+  for (const platform of DESKTOPS)
+    test(`${platform}: the sign-in button is the brand's ember with its own ink in both appearances`, async () => {
+      const app = await openedAs(platform, "light", { account: null, state: "disconnected", connectedAt: null });
+      await app.press("id:icon");
+      await app.waitFor("id:tray-login");
+      for (const scheme of SCHEMES) {
+        await app.setColorScheme(scheme);
+        same(`${platform} ${scheme} button`, app.viewStyle("id:tray-login")?.backgroundColor, seen(scheme, "brand"));
+        same(`${platform} ${scheme} label`, app.spanStyle("text:Sign In").color, seen(scheme, "primary-foreground"));
+      }
+    });
+
+  test("the month's picked day takes the ink, and today's the brand's ember, in the appearance shown", async () => {
+    const app = await openedAs("macos", "light");
+    await app.press("id:icon");
+    await app.waitFor("id:tray-view-month");
+    await app.press("id:tray-view-month");
+    await app.press("id:tray-day-10");
+    for (const scheme of ["dark", "light"] as const) {
+      await app.setColorScheme(scheme);
+      same(`picked ${scheme}`, JSON.stringify(app.viewStyle("id:tray-day-10")?.borderColors), fourTimes(seen(scheme, "foreground")));
+    }
+  });
+});
+
+describe("desktop month appearance", () => {
+  test("its border and ink follow light and dark while it is shown", async () => {
+    const app = await openedAs("macos", "light", { state: "disconnected", connectedAt: null }, { desktopCalendar: "1" });
+    await app.waitFor("id:desktop-calendar");
+    for (const scheme of ["light", "dark", "light"] as const) {
+      await app.setColorScheme(scheme);
+      same(`${scheme} border`, borders(app, "id:desktop-calendar"), fourTimes(seen(scheme, "border")));
+      same(`${scheme} summary`, app.spanStyle("text:No traffic").color, seen(scheme, "muted-foreground"));
+      same(`${scheme} weekday`, app.spanStyle("text:Mo").color, seen(scheme, "muted-foreground"));
+    }
+  });
+});
+
+// ── Keyboard, focus and screen readers ─────────────────────────────────────────────────────────────────────────────
+
+describe("keyboard", () => {
+  // Hardware keys do not reach a view's `onKeyDown` in `nsh test` (`app.keyboard.press` is for shortcuts, menus and
+  // inputs), so the arrow keys' stepping is read here where it is worked out.
+  test("arrow keys step one cell, Home and End go to the row's ends, and nothing moves past an edge", () => {
+    // The week: 24 hours by 7 days.
+    expect(gridMove("ArrowRight", 0, 24, 168)).toBe(1);
+    expect(gridMove("ArrowLeft", 5, 24, 168)).toBe(4);
+    expect(gridMove("ArrowDown", 5, 24, 168)).toBe(29);
+    expect(gridMove("ArrowUp", 29, 24, 168)).toBe(5);
+    expect(gridMove("ArrowLeft", 24, 24, 168)).toBe(24);
+    expect(gridMove("ArrowRight", 23, 24, 168)).toBe(23);
+    expect(gridMove("ArrowUp", 3, 24, 168)).toBe(3);
+    expect(gridMove("ArrowDown", 165, 24, 168)).toBe(165);
+    expect(gridMove("Home", 30, 24, 168)).toBe(24);
+    expect(gridMove("End", 30, 24, 168)).toBe(47);
+  });
+
+  test("it skips the blank days of a month, and stops where there is no day to go to", () => {
+    // March 2026 starts on a Sunday: six blanks lead the first row, 31 days follow, the last row has 5 of 42 left blank.
+    const day = (i: number) => i >= 6 && i < 37;
+    expect(gridMove("ArrowLeft", 8, 7, 42, day)).toBe(7);
+    // Left and right stay in their row: the Sunday that ends the first row is its only day.
+    expect(gridMove("ArrowLeft", 7, 7, 42, day)).toBe(7);
+    expect(gridMove("ArrowLeft", 6, 7, 42, day)).toBe(6);
+    expect(gridMove("Home", 8, 7, 42, day)).toBe(7);
+    expect(gridMove("Home", 10, 7, 42, day)).toBe(7);
+    expect(gridMove("End", 35, 7, 42, day)).toBe(36);
+    expect(gridMove("ArrowRight", 36, 7, 42, day)).toBe(36);
+    expect(gridMove("ArrowDown", 8, 7, 42, day)).toBe(15);
+    expect(gridMove("ArrowDown", 31, 7, 42, day)).toBe(31);
+    expect(gridMove("ArrowUp", 8, 7, 42, day)).toBe(8);
+  });
+
+  test("other keys do not move it", () => {
+    for (const key of ["Enter", " ", "Tab", "a", "PageDown", "Escape"]) expect(gridMove(key, 5, 24, 168)).toBeNull();
+  });
+});
+
+describe("screen readers", () => {
+  test("the cells are buttons that say their hour and traffic, and the picked one says so", async () => {
+    const app = await openedAs("macos", "light");
+    await app.press("id:icon");
+    await app.waitFor("id:tray-cell-0-0");
+    const cell = app.accessibility("id:tray-cell-0-0")!;
+    expect(cell.role).toBe("button");
+    expect(cell.name).toBe("Mon 0:00, 0 B");
+    expect(cell.selected).toBe(false);
+    await app.press("id:tray-cell-0-0");
+    expect(app.accessibility("id:tray-cell-0-0")!.selected).toBe(true);
+    await app.press("id:tray-cell-0-0");
+    expect(app.accessibility("id:tray-cell-0-0")!.selected).toBe(false);
+  });
+
+  test("the grid is a named group with the keyboard's hint, and the view switch is a tab list", async () => {
+    const app = await openedAs("windows", "dark");
+    await app.press("id:icon");
+    await app.waitFor("id:tray-view-month");
+    expect(app.accessibility("role:group[This week]")).not.toBeNull();
+    expect(app.accessibility("role:tablist[Heat map view]")).not.toBeNull();
+    expect(app.accessibility("id:tray-view-week")).toMatchObject({ role: "tab", selected: true });
+    expect(app.accessibility("id:tray-view-month")).toMatchObject({ role: "tab", selected: false });
+    await app.press("id:tray-view-month");
+    expect(app.accessibility("id:tray-view-month")).toMatchObject({ role: "tab", selected: true });
+    expect(app.accessibility(`role:group[${monthName(new Date().getMonth() + 1, "en")}]`)).not.toBeNull();
+  });
+
+  test("a day of the month says its date and traffic, and a blank one is left out", async () => {
+    const app = await openedAs("macos", "light");
+    await app.press("id:icon");
+    await app.waitFor("id:tray-view-month");
+    await app.press("id:tray-view-month");
+    const day = app.accessibility("id:tray-day-10")!;
+    expect(day.role).toBe("button");
+    expect(day.name).toMatch(/^[A-Z][a-z]{2} \d+, /);
+    expect(app.accessibility("id:tray-day-10")!.selected).toBe(false);
+  });
+
+  test("the desktop month is a button that names the month and its traffic", async () => {
+    const app = await openedAs("macos", "light", { state: "disconnected", connectedAt: null }, { desktopCalendar: "1" });
+    await app.waitFor("id:desktop-calendar");
+    const node = app.accessibility("id:desktop-calendar")!;
+    expect(node.role).toBe("button");
+    expect(node.name).toMatch(/ traffic, No traffic$/);
+  });
+
 });

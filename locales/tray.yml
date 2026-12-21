@@ -119,6 +119,13 @@ tray.heat.byHour:
 tray.heat.month:
   zh: "本月"
   en: "Month"
+# Spoken names of the heat map's view switch and of its grid (the hint says how the keyboard moves in it).
+tray.heat.view:
+  zh: "热力图视图"
+  en: "Heat map view"
+tray.heat.keys:
+  zh: "用方向键在格子间移动，按回车键选取"
+  en: "Arrow keys move between cells, Return picks one"
 # Width in points of the weekday column of the week map: Latin names are wider than Chinese ones.
 tray.heat.dayColumn:
   zh: "16"

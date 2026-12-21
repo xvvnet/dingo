@@ -6,21 +6,17 @@
 // and the window actions. A secondary click opens the plain menu, which on the Mac also turns the
 // desktop month (desktop.tsx) on or off; Windows has no desktop month.
 
-import { Canvas, computed, effect, Path2D, signal, Text, token, untracked, View, type Bounds } from "nsh";
+import { Canvas, computed, effect, Path2D, signal, Text, token, untracked, View, type Bounds, type ViewRef } from "nsh";
 import { Button, Switch } from "nsh/base";
 import { currentWindow, displays, isAvailable, Menu, Tray, Window, type TrayClickEvent } from "nsh/desktop";
 import { busy, snapshot, toggle } from "./client";
 import { formatBytes, formatDuration, formatRate, monthDay, monthName, stateText, tr, trCount, truncate, weekdayCompact, weekdays, weekdayShort } from "./format";
 import { hourly, monthGrid, rates, series, totals, weekGrid, type MonthGrid, type WeekGrid } from "./telemetry";
 import { DesktopCalendar, desktopCalendarOn, loadDesktopCalendar, setDesktopCalendar } from "./desktop";
-import { EMBER, EMPTY_CELL, FUTURE_EDGE, heat, ramp } from "./ui/heat";
+import { heat, heatInk, ramp } from "./ui/heat";
+import { colors, EMBER, HAIRLINE, status } from "./ui/tokens";
 import { buildTrayMenu, trayAction, trayIcon, trayTitle, trayTooltip } from "./trayMenu";
 import { IS_WINDOWS, shortcutLabel } from "./platform";
-
-const AMBER = "#FFC25E";
-const GREEN = "#3BD671";
-const RED = "#E5484D";
-const IDLE_DOT = "#8A8A92";
 
 // ── Panel geometry ─────────────────────────────────────────────────────────────
 
@@ -277,10 +273,9 @@ function PanelContent() {
                 closePanel();
                 actions.showWindow();
               }}
-              class="h-8 rounded-[9px] items-center justify-center active:opacity-80"
-              style={{ backgroundColor: EMBER }}
+              class="h-8 rounded-[9px] items-center justify-center bg-brand active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <Text class="text-[13px] font-medium" style={{ color: "#FFFFFF" }}>{tr("tray.panel.signIn")}</Text>
+              <Text class="text-[13px] font-medium text-primary-foreground">{tr("tray.panel.signIn")}</Text>
             </Button>
           </View>
         </If>
@@ -306,9 +301,9 @@ function Tile(props: { size: number }) {
         const k = w / 24;
         cx.clearRect(0, 0, w, size.height);
         const fill = cx.createLinearGradient(0, 0, w * 0.34, w);
-        fill.addColorStop(0, AMBER);
-        fill.addColorStop(0.45, "#FF8A3D");
-        fill.addColorStop(1, EMBER);
+        fill.addColorStop(0, EMBER.light);
+        fill.addColorStop(0.45, EMBER.mid);
+        fill.addColorStop(1, EMBER.deep);
         cx.fillStyle = fill;
         cx.beginPath();
         cx.roundRect(0, 0, w, w, w * 0.28);
@@ -316,7 +311,7 @@ function Tile(props: { size: number }) {
         cx.save();
         cx.translate(w * 0.17, w * 0.17);
         cx.scale(k * 0.66, k * 0.66);
-        cx.fillStyle = "#FFFFFF";
+        cx.fillStyle = colors().onAccent;
         cx.fill(new Path2D(`${HEAD} ${EYES}`), "evenodd");
         cx.restore();
       }}
@@ -324,11 +319,12 @@ function Tile(props: { size: number }) {
   );
 }
 
+/** The state's dot: the appearance's own danger, success and warning, and the muted ink while idle. */
 function dotColor(state: string, failed: boolean): string {
-  if (failed) return RED;
-  if (state === "connected") return GREEN;
-  if (state === "connecting" || state === "disconnecting") return AMBER;
-  return IDLE_DOT;
+  if (failed) return status().danger;
+  if (state === "connected") return status().success;
+  if (state === "connecting" || state === "disconnecting") return status().warning;
+  return colors().muted;
 }
 
 function Head(props: { mode: () => Mode }) {
@@ -358,7 +354,7 @@ function Head(props: { mode: () => Mode }) {
       <View class="flex-1 min-w-0">
         <Text class="text-[13px] font-semibold text-foreground">Dingo</Text>
         <View class="flex-row items-center gap-1.5">
-          <View class="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: dotColor(s().state, failed()) }} />
+          <View testID="tray-dot" class="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: dotColor(s().state, failed()) }} />
           <Text
             testID="tray-state"
             class={`text-[11px] ${failed() ? "text-destructive" : "text-muted-foreground"} line-clamp-1`}
@@ -375,9 +371,8 @@ function Head(props: { mode: () => Mode }) {
           checked={on() || s().state === "connecting"}
           disabled={locked()}
           onChange={() => void toggle()}
-          trackClass={`h-6 w-10 flex-row items-center rounded-full p-0.5 ${moving() ? "opacity-70" : ""} disabled:opacity-40`}
-          trackStyle={{ backgroundColor: on() || s().state === "connecting" ? EMBER : "rgba(128,128,136,0.32)" }}
-          thumbClass="h-5 w-5 rounded-full bg-white checked:translate-x-4"
+          trackClass={`h-6 w-10 flex-row items-center rounded-full p-0.5 bg-track checked:bg-brand ${moving() ? "opacity-70" : ""} disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring`}
+          thumbClass="h-5 w-5 rounded-full bg-primary-foreground checked:translate-x-4"
         />
       </If>
     </View>
@@ -399,6 +394,7 @@ function Live() {
         style={{ flex: 1, height: 40 }}
         draw={(cx, size) => {
           cx.clearRect(0, 0, size.width, size.height);
+          const idle = colors().fill;
           const points = series().slice(-BAR_SLOTS);
           const live = on();
           const peak = points.reduce((m, p) => (p.down > m ? p.down : m), 0);
@@ -409,7 +405,7 @@ function Live() {
             const p = points[points.length - BAR_SLOTS + i];
             const value = p && live ? p.down : 0;
             const h = Math.max(2, (value / top) * (size.height - 2));
-            cx.fillStyle = value > 0 ? ramp(0.18 + (value / top) * 0.85) : "rgba(128,128,136,0.22)";
+            cx.fillStyle = value > 0 ? ramp(0.18 + (value / top) * 0.85) : idle;
             cx.beginPath();
             cx.roundRect(i * step + (step - bar) / 2, size.height - h, bar, h, Math.min(1.5, bar / 2));
             cx.fill();
@@ -434,18 +430,61 @@ type Pick = { kind: "week"; day: number; hour: number } | { kind: "month"; index
 
 const DAY_ROWS = [0, 1, 2, 3, 4, 5, 6];
 const HOUR_COLS = Array.from({ length: 24 }, (_, i) => i);
-const MONTH_SLOTS = Array.from({ length: 42 }, (_, i) => i);
 const HOUR_MARKS = [0, 6, 12, 18];
+const WEEK_COLUMNS = 24;
+const MONTH_COLUMNS = 7;
 
 const view = signal<"week" | "month">("week");
 const picked = signal<Pick>(null);
 const hovered = signal<Pick>(null);
+/** The cell the keyboard focus is on (the grid's one Tab stop follows it), by its index in the grid. */
+const weekFocus = signal<number | null>(null);
+const monthFocus = signal<number | null>(null);
 
 function same(a: Pick, b: Pick): boolean {
   if (a === null || b === null) return a === b;
   if (a.kind === "week" && b.kind === "week") return a.day === b.day && a.hour === b.hour;
   if (a.kind === "month" && b.kind === "month") return a.index === b.index;
   return false;
+}
+
+/**
+ * Where an arrow key (or Home / End) takes the keyboard focus in a grid of `count` cells in rows of `columns`: the
+ * next cell `usable` in that direction, within the row for left, right, Home and End. `from` when there is none, and
+ * `null` for a key that does not move.
+ */
+export function gridMove(key: string, from: number, columns: number, count: number, usable: (index: number) => boolean = () => true): number | null {
+  const first = Math.floor(from / columns) * columns;
+  const last = Math.min(count, first + columns) - 1;
+  const walk = (step: number, inside: (index: number) => boolean) => {
+    for (let i = from + step; inside(i); i += step) if (usable(i)) return i;
+    return from;
+  };
+  switch (key) {
+    case "ArrowLeft":
+      return walk(-1, (i) => i >= first);
+    case "ArrowRight":
+      return walk(1, (i) => i <= last);
+    case "ArrowUp":
+      return walk(-columns, (i) => i >= 0);
+    case "ArrowDown":
+      return walk(columns, (i) => i < count);
+    case "Home":
+      for (let i = first; i <= last; i += 1) if (usable(i)) return i;
+      return from;
+    case "End":
+      for (let i = last; i >= first; i -= 1) if (usable(i)) return i;
+      return from;
+    default:
+      return null;
+  }
+}
+
+/** The grid's keyboard: arrow keys, Home and End move the focus to the cell they name (with no shortcut modifier held). */
+function moveFocus(e: { key: string; modifiers: { control: boolean; alt: boolean; platform: boolean } }, at: number | null, columns: number, count: number, usable: (index: number) => boolean, cells: (ViewRef | undefined)[]): void {
+  if (at === null || e.modifiers.control || e.modifiers.alt || e.modifiers.platform) return;
+  const next = gridMove(e.key, at, columns, count, usable);
+  if (next !== null && next !== at) cells[next]?.focus();
 }
 
 function Heat() {
@@ -489,7 +528,7 @@ function Heat() {
     <View>
       <View class="flex-row items-center gap-1.5 mx-4 mt-3.5 mb-1.5" style={{ height: 20 }}>
         <Text class="flex-1 text-[12px] font-semibold text-foreground">{view() === "week" ? tr("tray.heat.thisWeek") : monthName(month().month)}</Text>
-        <View class="flex-row p-0.5 rounded-[7px] bg-foreground/5">
+        <View role="tablist" accessibilityLabel={tr("tray.heat.view")} class="flex-row p-0.5 rounded-[7px] bg-track">
           <Segment testID="tray-view-week" label={tr("tray.heat.byHour")} on={() => view() === "week"} onPress={() => choose("week")} />
           <Segment testID="tray-view-month" label={tr("tray.heat.month")} on={() => view() === "month"} onPress={() => choose("month")} />
         </View>
@@ -499,10 +538,10 @@ function Heat() {
           <WeekHeat grid={week} />
         </If>
       </View>
-      <Text testID="tray-insight" class="mx-4 mt-2 text-[11px] text-muted-foreground line-clamp-1" style={{ height: 15 }}>
+      <Text testID="tray-insight" accessibilityLiveRegion="polite" class="mx-4 mt-2 text-[11px] text-muted-foreground line-clamp-1" style={{ height: 15 }}>
         {insight()}
       </Text>
-      <View class="flex-row mx-4 mt-3 pt-2.5 border-t border-border" style={{ borderTopWidth: 0.5 }}>
+      <View class="flex-row mx-4 mt-3 pt-2.5 border-t border-border" style={{ borderTopWidth: HAIRLINE }}>
         <Stat id="tray-session" label={tr("tray.stat.session")} bytes={() => snapshot().uploaded + snapshot().downloaded} first />
         <Stat id="tray-today" label={tr("tray.stat.today")} bytes={() => sums().today} />
         <Stat id="tray-month" label={tr("tray.stat.month")} bytes={() => sums().month} />
@@ -515,12 +554,13 @@ function Segment(props: { testID: string; label: string; on: () => boolean; onPr
   return (
     <Button
       testID={props.testID}
+      role="tab"
       selected={props.on()}
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      class={`px-2.5 py-0.5 rounded-[5px] ${props.on() ? "bg-background" : ""}`}
+      class={`px-2.5 py-0.5 rounded-[5px] focus-visible:ring-2 focus-visible:ring-ring ${props.on() ? "bg-thumb" : ""}`}
     >
-      <Text class={`text-[11px] ${props.on() ? "text-foreground font-medium" : "text-muted-foreground"}`}>{props.label}</Text>
+      <Text class={`text-[11px] ${props.on() ? "text-thumb-ink font-medium" : "text-muted-foreground"}`}>{props.label}</Text>
     </Button>
   );
 }
@@ -528,9 +568,31 @@ function Segment(props: { testID: string; label: string; on: () => boolean; onPr
 /** The weekday column of the week map: wider where the names are Latin (`tray.heat.dayColumn`). */
 const dayColumn = (): number => Number(tr("tray.heat.dayColumn")) || 16;
 
+/** The week's Tab stop before a cell has the focus: the running hour. */
+function weekStop(g: WeekGrid): number {
+  for (const day of DAY_ROWS) for (const hour of HOUR_COLS) if (g.rows[day]?.[hour]?.now) return day * WEEK_COLUMNS + hour;
+  return 0;
+}
+
+/** The month's Tab stop before a cell has the focus: today, else the first day. */
+function monthStop(g: MonthGrid): number {
+  const today = g.cells.findIndex((c) => c.now && c.day > 0);
+  if (today >= 0) return today;
+  return Math.max(0, g.cells.findIndex((c) => c.day > 0));
+}
+
 function WeekHeat(props: { grid: () => WeekGrid }) {
+  const cells: (ViewRef | undefined)[] = [];
+  const stop = computed(() => weekFocus() ?? weekStop(props.grid()));
   return (
-    <View class="flex-1" style={{ gap: 2 }}>
+    <View
+      role="group"
+      accessibilityLabel={tr("tray.heat.thisWeek")}
+      accessibilityHint={tr("tray.heat.keys")}
+      class="flex-1"
+      style={{ gap: 2 }}
+      onKeyDown={(e) => moveFocus(e, untracked(weekFocus), WEEK_COLUMNS, DAY_ROWS.length * WEEK_COLUMNS, () => true, cells)}
+    >
       <View class="flex-row" style={{ height: 12, paddingLeft: dayColumn() + 2 }}>
         <Each of={HOUR_MARKS}>
           {(mark) => (
@@ -546,7 +608,7 @@ function WeekHeat(props: { grid: () => WeekGrid }) {
             <View style={{ width: dayColumn() }} class="justify-center">
               <Text class="text-[9.5px] text-muted-foreground">{weekdayCompact(day())}</Text>
             </View>
-            <Each of={HOUR_COLS}>{(hour) => <WeekCellView day={day()} hour={hour()} grid={props.grid} />}</Each>
+            <Each of={HOUR_COLS}>{(hour) => <WeekCellView day={day()} hour={hour()} grid={props.grid} stop={stop} cells={cells} />}</Each>
           </View>
         )}
       </Each>
@@ -554,25 +616,27 @@ function WeekHeat(props: { grid: () => WeekGrid }) {
   );
 }
 
-function WeekCellView(props: { day: number; hour: number; grid: () => WeekGrid }) {
+function WeekCellView(props: { day: number; hour: number; grid: () => WeekGrid; stop: () => number; cells: (ViewRef | undefined)[] }) {
   const self: Pick = { kind: "week", day: props.day, hour: props.hour };
+  const index = props.day * WEEK_COLUMNS + props.hour;
   const cell = computed(() => props.grid().rows[props.day][props.hour]);
   const edge = computed(() => {
-    if (same(picked(), self) || same(hovered(), self)) return token("foreground");
-    if (cell().now) return EMBER;
-    return cell().bytes === null ? FUTURE_EDGE : "transparent";
+    if (same(picked(), self) || same(hovered(), self)) return colors().ink;
+    if (cell().now) return colors().brand;
+    return cell().bytes === null ? colors().line : "transparent";
   });
   return (
-    <View
+    <Button
       testID={`tray-cell-${props.day}-${props.hour}`}
-      accessible
-      role="button"
+      ref={(r: ViewRef) => (props.cells[index] = r)}
+      focusable={props.stop() === index}
+      selected={same(picked(), self)}
       accessibilityLabel={tr("tray.cell.week", {
         day: weekdayShort(props.day),
         hour: props.hour,
         value: cell().bytes === null ? tr("tray.cell.future") : formatBytes(cell().bytes ?? 0),
       })}
-      class="flex-1 rounded-[2.5px]"
+      class="flex-1 rounded-[2.5px] focus-visible:ring-2 focus-visible:ring-ring"
       style={{
         backgroundColor: heat(cell().bytes, props.grid().max),
         borderWidth: cell().bytes === null || cell().now || same(picked(), self) || same(hovered(), self) ? 1 : 0,
@@ -581,14 +645,30 @@ function WeekCellView(props: { day: number; hour: number; grid: () => WeekGrid }
       onPress={() => picked.set(same(picked(), self) ? null : self)}
       onMouseEnter={() => cell().bytes !== null && hovered.set(self)}
       onMouseLeave={() => same(hovered(), self) && hovered.set(null)}
+      onFocusIn={() => {
+        weekFocus.set(index);
+        if (cell().bytes !== null) hovered.set(self);
+      }}
+      onFocusOut={() => same(hovered(), self) && hovered.set(null)}
     />
   );
 }
 
 function MonthHeat(props: { grid: () => MonthGrid }) {
   const rows = [0, 1, 2, 3, 4, 5];
+  const cells: (ViewRef | undefined)[] = [];
+  const stop = computed(() => monthFocus() ?? monthStop(props.grid()));
   return (
-    <View class="flex-1" style={{ gap: 2 }}>
+    <View
+      role="group"
+      accessibilityLabel={monthName(props.grid().month)}
+      accessibilityHint={tr("tray.heat.keys")}
+      class="flex-1"
+      style={{ gap: 2 }}
+      onKeyDown={(e) =>
+        moveFocus(e, untracked(monthFocus), MONTH_COLUMNS, untracked(props.grid).cells.length, (i) => (untracked(props.grid).cells[i]?.day ?? 0) > 0, cells)
+      }
+    >
       <View class="flex-row" style={{ height: 12, gap: 2 }}>
         <Each of={weekdays()}>
           {(name) => (
@@ -601,7 +681,9 @@ function MonthHeat(props: { grid: () => MonthGrid }) {
       <Each of={rows}>
         {(row) => (
           <View class="flex-1 flex-row" style={{ gap: 2, display: row() * 7 < props.grid().cells.length ? "flex" : "none" }}>
-            <Each of={[0, 1, 2, 3, 4, 5, 6]}>{(col) => <MonthCellView index={row() * 7 + col()} grid={props.grid} />}</Each>
+            <Each of={[0, 1, 2, 3, 4, 5, 6]}>
+              {(col) => <MonthCellView index={row() * MONTH_COLUMNS + col()} grid={props.grid} stop={stop} cells={cells} />}
+            </Each>
           </View>
         )}
       </Each>
@@ -609,57 +691,51 @@ function MonthHeat(props: { grid: () => MonthGrid }) {
   );
 }
 
-function MonthCellView(props: { index: number; grid: () => MonthGrid }) {
+function MonthCellView(props: { index: number; grid: () => MonthGrid; stop: () => number; cells: (ViewRef | undefined)[] }) {
   const self: Pick = { kind: "month", index: props.index };
   const cell = computed(() => props.grid().cells[props.index]);
   const blank = computed(() => !cell() || cell().day === 0);
-  const t = computed(() => {
-    const c = cell();
-    return !c || c.bytes === null || props.grid().max <= 0 ? 0 : Math.sqrt(c.bytes / props.grid().max);
-  });
   /** Numbers read on the ramp: white on the dark end, brown on the pale end, muted where there is nothing. */
   const dayInk = computed(() => {
     const c = cell();
-    if (!c || c.bytes === null || c.bytes === 0) return token("muted-foreground");
-    return t() > 0.6 ? "#FFFFFF" : "#3A1A0C";
+    return (c && heatInk(c.bytes, props.grid().max)) ?? colors().muted;
   });
   const marked = computed(() => !blank() && (same(picked(), self) || same(hovered(), self) || cell().now || cell().bytes === null));
   const edge = computed(() => {
-    if (same(picked(), self) || same(hovered(), self)) return token("foreground");
-    return cell()?.now ? EMBER : FUTURE_EDGE;
+    if (same(picked(), self) || same(hovered(), self)) return colors().ink;
+    return cell()?.now ? colors().brand : colors().line;
   });
   return (
-    <View
-      testID={`tray-day-${props.index}`}
-      accessible={!blank()}
-      role="button"
-      accessibilityLabel={
-        blank()
-          ? ""
-          : tr("tray.cell.month", {
-              date: monthDay(props.grid().month, cell().day),
-              value: cell().bytes === null ? tr("tray.cell.future") : formatBytes(cell().bytes ?? 0),
-            })
-      }
-      class="flex-1 rounded-[3px] items-center justify-center"
-      style={{
-        backgroundColor: blank() ? "transparent" : heat(cell().bytes, props.grid().max),
-        borderWidth: marked() ? 1 : 0,
-        borderColor: edge(),
-      }}
-      onPress={() => !blank() && picked.set(same(picked(), self) ? null : self)}
-      onMouseEnter={() => !blank() && cell().bytes !== null && hovered.set(self)}
-      onMouseLeave={() => same(hovered(), self) && hovered.set(null)}
-    >
-      <If when={!blank()}>
-        <Text
-          class="text-[9.5px]"
-          style={{ color: dayInk() }}
-        >
+    <If when={!blank()} else={<View testID={`tray-day-${props.index}`} class="flex-1 rounded-[3px]" />}>
+      <Button
+        testID={`tray-day-${props.index}`}
+        ref={(r: ViewRef) => (props.cells[props.index] = r)}
+        focusable={props.stop() === props.index}
+        selected={same(picked(), self)}
+        accessibilityLabel={tr("tray.cell.month", {
+          date: monthDay(props.grid().month, cell().day),
+          value: cell().bytes === null ? tr("tray.cell.future") : formatBytes(cell().bytes ?? 0),
+        })}
+        class="flex-1 rounded-[3px] items-center justify-center focus-visible:ring-2 focus-visible:ring-ring"
+        style={{
+          backgroundColor: heat(cell().bytes, props.grid().max),
+          borderWidth: marked() ? 1 : 0,
+          borderColor: edge(),
+        }}
+        onPress={() => picked.set(same(picked(), self) ? null : self)}
+        onMouseEnter={() => cell().bytes !== null && hovered.set(self)}
+        onMouseLeave={() => same(hovered(), self) && hovered.set(null)}
+        onFocusIn={() => {
+          monthFocus.set(props.index);
+          if (cell().bytes !== null) hovered.set(self);
+        }}
+        onFocusOut={() => same(hovered(), self) && hovered.set(null)}
+      >
+        <Text class="text-[9.5px]" style={{ color: dayInk() }}>
           {cell().day}
         </Text>
-      </If>
-    </View>
+      </Button>
+    </If>
   );
 }
 
@@ -670,7 +746,7 @@ function Stat(props: { id: string; label: string; bytes: () => number; first?: b
       accessible
       accessibilityLabel={`${props.label} ${formatBytes(props.bytes())}`}
       class={`flex-1 ${props.first ? "" : "pl-2.5 border-l border-border"}`}
-      style={props.first ? undefined : { borderLeftWidth: 0.5 }}
+      style={props.first ? undefined : { borderLeftWidth: HAIRLINE }}
     >
       <Text class="text-[10.5px] text-muted-foreground">{props.label}</Text>
       <Text class="text-[14px] font-semibold text-foreground" style={{ fontVariant: ["tabular-nums"] }}>
@@ -684,7 +760,7 @@ function Stat(props: { id: string; label: string; bytes: () => number; first?: b
 
 function Actions() {
   return (
-    <View class="mt-2.5 mx-1.5 pt-1.5 border-t border-border" style={{ borderTopWidth: 0.5 }}>
+    <View class="mt-2.5 mx-1.5 pt-1.5 border-t border-border" style={{ borderTopWidth: HAIRLINE }}>
       <Row
         testID="tray-open"
         label={tr("tray.panel.open")}
@@ -702,7 +778,7 @@ function Actions() {
           actions.openSettings();
         }}
       />
-      <View class="h-px mx-2.5 my-1 bg-border" style={{ height: 0.5 }} />
+      <View class="h-px mx-2.5 my-1 bg-border" style={{ height: HAIRLINE }} />
       <Row
         testID="tray-quit"
         label={tr("tray.menu.quit")}
@@ -721,12 +797,11 @@ function Row(props: { testID: string; label: string; hint?: string; onPress: () 
       testID={props.testID}
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      class="group flex-row items-center px-2.5 rounded-lg"
+      class="group flex-row items-center px-2.5 rounded-lg hover:bg-brand focus-visible:ring-2 focus-visible:ring-ring"
       style={{ height: 26 }}
-      hoverStyle={{ backgroundColor: EMBER }}
     >
-      <Text class="flex-1 text-[13px] text-foreground group-hover:text-white">{props.label}</Text>
-      <If when={props.hint}>{(hint) => <Text class="text-[12px] text-muted-foreground group-hover:text-white">{hint()}</Text>}</If>
+      <Text class="flex-1 text-[13px] text-foreground group-hover:text-primary-foreground">{props.label}</Text>
+      <If when={props.hint}>{(hint) => <Text class="text-[12px] text-muted-foreground group-hover:text-primary-foreground">{hint()}</Text>}</If>
     </Button>
   );
 }
