@@ -24,21 +24,26 @@ internal class NotificationPermission(private val activity: ComponentActivity) {
     private val launcher: ActivityResultLauncher<String> =
         activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* only asked once */ }
 
-    /** Shows the system dialog the first time the app is in front without the permission. */
+    /** On the first Android 13+ start, ask only if the permission is missing. */
     fun requestOnce() {
         val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!shouldAsk(Build.VERSION.SDK_INT, isGranted(activity), prefs.getBoolean(KEY_ASKED, false))) return
-        prefs.edit().putBoolean(KEY_ASKED, true).apply()
-        launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        val request = consumeRequest(Build.VERSION.SDK_INT, isGranted(activity), prefs.getBoolean(KEY_HANDLED, false)) {
+            prefs.edit().putBoolean(KEY_HANDLED, true).apply()
+        }
+        if (request) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     companion object {
         private const val PREFS = "dingo_host"
-        private const val KEY_ASKED = "notification_permission_asked"
+        // Keep the original key so a previous denial still counts.
+        private const val KEY_HANDLED = "notification_permission_asked"
 
-        /** The system dialog is for Android 13+, only while the permission is missing, and only once, ever. */
-        internal fun shouldAsk(sdk: Int, granted: Boolean, asked: Boolean): Boolean =
-            sdk >= Build.VERSION_CODES.TIRAMISU && !granted && !asked
+        internal fun consumeRequest(sdk: Int, granted: Boolean, handled: Boolean, markHandled: () -> Unit): Boolean {
+            if (sdk < Build.VERSION_CODES.TIRAMISU || handled) return false
+            // A pre-grant also settles the decision. A later revocation is the user's choice.
+            markHandled()
+            return !granted
+        }
 
         /**
          * Whether the app's notifications can show now: the permission on Android 13+ and the app's switch in the

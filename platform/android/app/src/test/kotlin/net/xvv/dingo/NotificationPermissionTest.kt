@@ -6,25 +6,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NotificationPermissionTest {
-    private val ask = NotificationPermission.Companion::shouldAsk
+    private var handled = false
+
+    private fun ask(sdk: Int, granted: Boolean): Boolean =
+        NotificationPermission.consumeRequest(sdk, granted, handled) { handled = true }
 
     @Test
     fun theDialogIsShownOnceOnAndroid13WithoutThePermission() {
-        assertTrue(ask(Build.VERSION_CODES.TIRAMISU, false, false))
-        assertTrue(ask(Build.VERSION_CODES.TIRAMISU + 1, false, false))
+        assertTrue(ask(Build.VERSION_CODES.TIRAMISU, false))
+        assertTrue(handled)
     }
 
     @Test
     fun aDeniedAnswerIsNeverAskedAgain() {
-        // The user said no once: only the system settings page (opened by the user's own press) can change that.
-        assertFalse(ask(Build.VERSION_CODES.TIRAMISU, false, true))
-        assertFalse(ask(Build.VERSION_CODES.BAKLAVA, false, true))
+        handled = true
+        assertFalse(ask(Build.VERSION_CODES.TIRAMISU, false))
+        assertFalse(ask(Build.VERSION_CODES.BAKLAVA, false))
     }
 
     @Test
-    fun noDialogWhenGrantedOrBeforeAndroid13() {
-        assertFalse(ask(Build.VERSION_CODES.TIRAMISU, true, false))
-        assertFalse(ask(Build.VERSION_CODES.TIRAMISU - 1, false, false))
-        assertFalse(ask(29, false, false))
+    fun turningOffPreGrantedNotificationsDoesNotTriggerADialog() {
+        assertFalse(ask(Build.VERSION_CODES.TIRAMISU, true))
+        assertFalse(ask(Build.VERSION_CODES.TIRAMISU, false))
+    }
+
+    @Test
+    fun olderAndroidDoesNotConsumeTheFirstRequestAfterUpgrade() {
+        assertFalse(ask(Build.VERSION_CODES.TIRAMISU - 1, false))
+        assertFalse(ask(29, true))
+        assertTrue(ask(Build.VERSION_CODES.BAKLAVA, false))
     }
 }
