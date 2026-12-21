@@ -979,6 +979,8 @@ describe("app", () => {
     await pressNode(app, lay, strongest.key);
     expect(app.shows(SEL.step(0))).toBe(true);
     expect(app.texts()).toContain(`策略 · ${strongest.label}`);
+    // The chip's cross is a drawn icon, not a typed `✕`.
+    expect(app.texts().filter((t) => t === "✕")).toHaveLength(0);
     const inside = applyPath(items, [stepFor(strongest, "policy")]);
     expect(app.texts()).toContain(summaryOf(strongest.value, sum(inside.map((i) => i.count))));
 

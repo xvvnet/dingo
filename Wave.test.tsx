@@ -265,6 +265,8 @@ describe("a finger on the phone", () => {
     await app.touch([finger(1, "up")]);
     expect(reading(app)).toBeNull();
     expect(selection(app)).toMatch(/^已选 4\d 秒 · ↓ \d+\.\d MB · ↑ 0 B$/);
+    // The clear button's cross is a drawn icon, not a typed `✕`.
+    expect(app.texts().filter((t) => t === "✕")).toHaveLength(0);
     await app.press("id:wave-selection-clear");
     await app.waitFor("id:wave-selection", { state: "gone" });
 
