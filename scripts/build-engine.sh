@@ -418,11 +418,6 @@ verify_patched_cargo_lock
 
 LOCK_HASH_BEFORE="$(shasum -a 256 "$CRATE_DIR/Cargo.lock" | awk '{print $1}')"
 
-CARGO_JOBS_ARGS=()
-if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
-    CARGO_JOBS_ARGS=(-j "$CARGO_BUILD_JOBS")
-fi
-
 echo "==> Building meow-ios-ffi staticlib ($RUST_TARGET, macOS >= $MACOSX_DEPLOYMENT_TARGET)"
 BUILD_LOG="$(mktemp)"
 trap 'rm -f "$BUILD_LOG"' EXIT
@@ -432,7 +427,6 @@ trap 'rm -f "$BUILD_LOG"' EXIT
 (
     cd "$CRATE_DIR"
     cargo rustc \
-        "${CARGO_JOBS_ARGS[@]}" \
         --lib \
         --release \
         --locked \
