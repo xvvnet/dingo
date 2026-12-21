@@ -8,7 +8,7 @@ import { Tab, Tabs, TitleBar } from "nsh/base";
 import { currentWindow } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { IS_WINDOWS, shortcutLabel } from "../platform";
-import { RING } from "./controls/base";
+import { IconButton } from "./controls/Button";
 import { Icon, Lucide } from "./icons/Icon";
 import { MOTION } from "./motion";
 import { FONT_SIZE, HAIRLINE, RADIUS, SPACE, TRACK_PADDING } from "./tokens";
