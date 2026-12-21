@@ -8,6 +8,12 @@
   "singleInstance": true,
   "schemes": ["dingo"],
   "theme": "src/ui/theme.json",
+  "capabilities": {
+    "application": true,
+    "windows": { "kinds": ["normal", "popup"], "levels": ["floating", "desktopIcon"], "max": 3 },
+    "openUrl": { "schemes": ["https"] },
+    "statusBar": true
+  },
   "dependencies": {
     "dingo-native": {
       "path": "ext/dingo-native"
