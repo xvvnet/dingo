@@ -49,7 +49,7 @@ NORMALIZED = {
 
 
 class CapabilitiesGateTests(unittest.TestCase):
-    def run_verifier(self, artifact, target, nsh_json, *, if_declared=True):
+    def run_verifier(self, artifact, target, nsh_json):
         command = [
             sys.executable,
             str(CAPABILITIES_SCRIPT),
@@ -59,8 +59,6 @@ class CapabilitiesGateTests(unittest.TestCase):
             "--nsh-json",
             str(nsh_json),
         ]
-        if if_declared:
-            command.append("--if-declared")
         return subprocess.run(command, capture_output=True, text=True, check=False)
 
     def write_json(self, path, value):
@@ -71,7 +69,7 @@ class CapabilitiesGateTests(unittest.TestCase):
     def test_build_android_gates_bundle_and_apk_using_repo_verifier(self):
         text = BUILD_ANDROID.read_text(encoding="utf-8")
         self.assertIn('"$REPO_ROOT/scripts/capabilities-ci/verify-capabilities.py"', text)
-        self.assertIn("--if-declared", text)
+        self.assertNotIn("--if-declared", text)
         self.assertIn('files = ["Mobile.tsx", "nsh.json", "nsh.lock", "tsconfig.json", "package.json"]', text)
 
         build_pos = text.index('nsh build Mobile.tsx --release --out "$stage/out"')
@@ -102,6 +100,16 @@ class CapabilitiesGateTests(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("matches nsh.json declaration", ok.stdout)
 
+            undeclared = self.write_json(
+                root / "plain.json", {"name": "Dingo", "version": "1.6.5", "build": 17}
+            )
+            missing_decl = self.run_verifier(bundle, "nsh", undeclared)
+            self.assertEqual(missing_decl.returncode, 1)
+            self.assertIn("declares no capabilities", missing_decl.stderr)
+            absent_decl = self.run_verifier(bundle, "nsh", root / "absent.json")
+            self.assertEqual(absent_decl.returncode, 1)
+            self.assertIn("nsh.json not found", absent_decl.stderr)
+
             caps.unlink()
             missing = self.run_verifier(bundle, "nsh", nsh_json)
             self.assertEqual(missing.returncode, 1)
@@ -124,7 +132,7 @@ class CapabilitiesGateTests(unittest.TestCase):
             verify_apk_text,
         )
         self.assertIn('nsh_json_path = Path(repo_root) / "nsh.json"', verify_apk_text)
-        self.assertIn("if_declared=True", verify_apk_text)
+        self.assertNotIn("if_declared", verify_apk_text)
 
         gradle = (REPO_ROOT / "platform/android/app/build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn('"scripts/capabilities-ci/verify-capabilities.py"', gradle)

@@ -282,19 +282,17 @@ def verify_apk(
     errors = []
     allowed_abis = RELEASE_ALLOWED_ABIS if mode == "release" else DEBUG_ALLOWED_ABIS
 
-    # 0. Capabilities declaration gate: enforced when nsh.json declares capabilities,
-    # while legacy fixtures without a declaration remain valid.
+    # 0. Capabilities declaration gate: packaged APKs must carry exactly the
+    # capabilities declared in nsh.json; a missing declaration or resource fails closed.
     capabilities_summary = None
-    if nsh_json_path.is_file():
-        try:
-            capabilities_summary = _capabilities_module().verify_capabilities(
-                apk,
-                target="android",
-                nsh_json=nsh_json_path,
-                if_declared=True,
-            )
-        except ValueError as exc:
-            errors.append(str(exc))
+    try:
+        capabilities_summary = _capabilities_module().verify_capabilities(
+            apk,
+            target="android",
+            nsh_json=nsh_json_path,
+        )
+    except ValueError as exc:
+        errors.append(str(exc))
 
     # 1. Inspect ZIP entries, ABIs, ELF 16KB PT_LOAD alignment, and uncompressed .so 16KB zip offset.
     found_abis = set()

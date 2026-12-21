@@ -62,7 +62,7 @@ $python = Get-Command python -ErrorAction SilentlyContinue | Select-Object -Firs
 if (!$python) { $python = Get-Command python3 -ErrorAction SilentlyContinue | Select-Object -First 1 }
 if (!$python) { throw 'Python 3 is required to verify packaged capabilities' }
 $pythonPath = $python.Source
-& $pythonPath -X utf8 (Join-Path $root 'scripts\capabilities-ci\verify-capabilities.py') $app --target windows --nsh-json (Join-Path $root 'nsh.json') --if-declared
+& $pythonPath -X utf8 (Join-Path $root 'scripts\capabilities-ci\verify-capabilities.py') $app --target windows --nsh-json (Join-Path $root 'nsh.json')
 if ($LASTEXITCODE) { throw 'Packaged capabilities do not match nsh.json' }
 if ($env:DINGO_UPDATE_URL) {
     $feed = Get-Content -Raw "$app\nsh\assets\nsh-updater.json" | ConvertFrom-Json

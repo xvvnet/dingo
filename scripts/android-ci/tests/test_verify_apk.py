@@ -19,6 +19,32 @@ def load_verify_apk():
     return mod
 
 
+MINIMAL_DECLARATION = {
+    "name": "Dingo",
+    "id": "net.xvv.dingo",
+    "version": "1.6.5",
+    "build": 17,
+    "capabilities": {"application": True},
+}
+
+MINIMAL_CAPABILITIES = {
+    "network": {"hosts": [], "http": []},
+    "process": {"execute": [], "exit": False, "env": []},
+    "fs": {"read": [], "write": []},
+    "statusBar": False,
+    "clipboard": False,
+    "picker": False,
+    "application": True,
+    "openUrl": False,
+}
+
+
+def write_minimal_repo(root):
+    path = Path(root) / "nsh.json"
+    path.write_text(json.dumps(MINIMAL_DECLARATION), encoding="utf-8")
+    return path
+
+
 def make_elf64(*, e_machine=183, p_align=16384, p_offset=0x4000, p_vaddr=0x4000, ei_class=2):
     """Synthesize a minimal valid ELF64 binary with one PT_LOAD program header."""
     # 64-byte ELF64 header + 56-byte program header = 120 bytes
@@ -93,6 +119,7 @@ def build_synthetic_apk(
     include_manifest=True,
     include_dex=True,
     extra_entries=None,
+    capabilities=MINIMAL_CAPABILITIES,
 ):
     """Build a synthetic APK ZIP with configurable .so ELF contents, 16KB ZIP alignment, and v2 block."""
     with zipfile.ZipFile(path, "w") as zf:
@@ -100,7 +127,12 @@ def build_synthetic_apk(
             zf.writestr("AndroidManifest.xml", b"AXML-stub", compress_type=zipfile.ZIP_DEFLATED)
         if include_dex:
             zf.writestr("classes.dex", b"dex\n039\0", compress_type=zipfile.ZIP_DEFLATED)
-        for name, payload in (extra_entries or {}).items():
+        entries = dict(extra_entries or {})
+        if capabilities is not None:
+            entries.setdefault(
+                "assets/nsh/capabilities.json", json.dumps(capabilities).encode("utf-8")
+            )
+        for name, payload in entries.items():
             zf.writestr(name, payload)
         for rel_name, elf_bytes in libs.items():
             zinfo = zipfile.ZipInfo(rel_name)
@@ -128,6 +160,7 @@ class VerifyApkTests(unittest.TestCase):
 
     def test_accepts_valid_release_arm64_16k_signed_apk(self):
         with tempfile.TemporaryDirectory() as tmp:
+            write_minimal_repo(tmp)
             apk = Path(tmp) / "Dingo-1.6.5-android-arm64-v8a.apk"
             build_synthetic_apk(
                 apk,
@@ -149,6 +182,7 @@ class VerifyApkTests(unittest.TestCase):
 
     def test_rejects_4k_elf_alignment_and_non_congruent_segments(self):
         with tempfile.TemporaryDirectory() as tmp:
+            write_minimal_repo(tmp)
             apk_4k = Path(tmp) / "bad-4k.apk"
             build_synthetic_apk(
                 apk_4k,
@@ -171,6 +205,7 @@ class VerifyApkTests(unittest.TestCase):
 
     def test_rejects_misaligned_uncompressed_so_in_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
+            write_minimal_repo(tmp)
             apk = Path(tmp) / "bad-zip-align.apk"
             build_synthetic_apk(
                 apk,
@@ -182,6 +217,7 @@ class VerifyApkTests(unittest.TestCase):
 
     def test_rejects_unsigned_release_apk_and_disallowed_abis(self):
         with tempfile.TemporaryDirectory() as tmp:
+            write_minimal_repo(tmp)
             unsigned_apk = Path(tmp) / "unsigned.apk"
             build_synthetic_apk(
                 unsigned_apk,
@@ -214,6 +250,7 @@ class VerifyApkTests(unittest.TestCase):
 
     def test_rejects_wrong_elf_architecture_and_missing_native_lib(self):
         with tempfile.TemporaryDirectory() as tmp:
+            write_minimal_repo(tmp)
             wrong_arch = Path(tmp) / "wrong-arch.apk"
             build_synthetic_apk(
                 wrong_arch,
@@ -277,6 +314,7 @@ class VerifyApkTests(unittest.TestCase):
         # Mock build-tools directory to test full SDK tool enforcement end-to-end.
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
+            write_minimal_repo(td)
             tools = td / "build-tools"
             tools.mkdir()
             (tools / "aapt2").write_text(
@@ -333,38 +371,7 @@ class VerifyApkTests(unittest.TestCase):
             )
             self.assertEqual(summary["tools_used"], ["aapt2", "apksigner", "zipalign"])
 
-    def test_capabilities_gate_enforced_when_declared_and_skipped_without_declaration(self):
-        declaration = {
-            "name": "Dingo",
-            "id": "net.xvv.dingo",
-            "version": "1.6.5",
-            "build": 17,
-            "capabilities": {
-                "application": True,
-                "windows": {
-                    "kinds": ["normal", "popup"],
-                    "levels": ["floating", "desktopIcon"],
-                    "max": 3,
-                },
-                "openUrl": {"schemes": ["https"]},
-                "statusBar": True,
-            },
-        }
-        normalized = {
-            "network": {"hosts": [], "http": []},
-            "process": {"execute": [], "exit": False, "env": []},
-            "fs": {"read": [], "write": []},
-            "statusBar": True,
-            "clipboard": False,
-            "picker": False,
-            "application": True,
-            "openUrl": {"schemes": ["https"]},
-            "windows": {
-                "kinds": ["normal", "popup"],
-                "levels": ["floating", "desktopIcon"],
-                "max": 3,
-            },
-        }
+    def test_capabilities_gate_requires_declaration_and_matching_artifact(self):
         libs = {"lib/arm64-v8a/libnsh.so": make_elf64(e_machine=183, p_align=16384)}
         base_entries = {
             "assets/nsh/bundle.nshc": b"NSHC",
@@ -373,24 +380,42 @@ class VerifyApkTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
-            legacy = td / "legacy.apk"
-            build_synthetic_apk(legacy, libs=libs, extra_entries=base_entries)
-            summary = self.mod.verify_apk(
-                legacy,
-                mode="release",
-                expected_version_name="1.6.5",
-                expected_version_code=17,
-                require_nsh_bundle=True,
-                build_tools_dir="/nonexistent",
-                repo_root=td,
+            missing_caps = td / "missing-caps.apk"
+            build_synthetic_apk(
+                missing_caps, libs=libs, extra_entries=base_entries, capabilities=None
             )
-            self.assertIsNone(summary["capabilities"])
 
+            # Missing nsh.json fails closed.
+            with self.assertRaisesRegex(ValueError, "nsh.json not found"):
+                self.mod.verify_apk(
+                    missing_caps,
+                    mode="release",
+                    require_nsh_bundle=True,
+                    build_tools_dir="/nonexistent",
+                    repo_root=td,
+                )
+
+            # nsh.json without capabilities fails closed.
+            undeclared_root = td / "undeclared"
+            undeclared_root.mkdir()
+            (undeclared_root / "nsh.json").write_text(
+                json.dumps({"name": "Dingo", "version": "1.6.5", "build": 17}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "declares no capabilities"):
+                self.mod.verify_apk(
+                    missing_caps,
+                    mode="release",
+                    require_nsh_bundle=True,
+                    build_tools_dir="/nonexistent",
+                    repo_root=undeclared_root,
+                )
+
+            write_minimal_repo(td)
             # With a declaration, missing capabilities.json fails closed.
-            (td / "nsh.json").write_text(json.dumps(declaration), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "APK missing assets/nsh/capabilities.json"):
                 self.mod.verify_apk(
-                    legacy,
+                    missing_caps,
                     mode="release",
                     require_nsh_bundle=True,
                     build_tools_dir="/nonexistent",
@@ -398,14 +423,7 @@ class VerifyApkTests(unittest.TestCase):
                 )
 
             good = td / "good.apk"
-            build_synthetic_apk(
-                good,
-                libs=libs,
-                extra_entries={
-                    **base_entries,
-                    "assets/nsh/capabilities.json": json.dumps(normalized).encode("utf-8"),
-                },
-            )
+            build_synthetic_apk(good, libs=libs, extra_entries=base_entries)
             summary = self.mod.verify_apk(
                 good,
                 mode="release",
@@ -421,10 +439,7 @@ class VerifyApkTests(unittest.TestCase):
             build_synthetic_apk(
                 malformed,
                 libs=libs,
-                extra_entries={
-                    **base_entries,
-                    "assets/nsh/capabilities.json": b"{not json",
-                },
+                extra_entries={**base_entries, "assets/nsh/capabilities.json": b"{not json"},
             )
             with self.assertRaisesRegex(ValueError, "Invalid capabilities.json"):
                 self.mod.verify_apk(
@@ -442,7 +457,7 @@ class VerifyApkTests(unittest.TestCase):
                 extra_entries={
                     **base_entries,
                     "assets/nsh/capabilities.json": json.dumps(
-                        {**normalized, "clipboard": True}
+                        {**MINIMAL_CAPABILITIES, "clipboard": True}
                     ).encode("utf-8"),
                 },
             )
@@ -454,22 +469,6 @@ class VerifyApkTests(unittest.TestCase):
                     build_tools_dir="/nonexistent",
                     repo_root=td,
                 )
-
-            # A legacy nsh.json without capabilities keeps old fixtures valid.
-            legacy_root = td / "legacy-repo"
-            legacy_root.mkdir()
-            (legacy_root / "nsh.json").write_text(
-                json.dumps({"name": "Dingo", "version": "1.6.5", "build": 17}),
-                encoding="utf-8",
-            )
-            summary = self.mod.verify_apk(
-                legacy,
-                mode="release",
-                require_nsh_bundle=True,
-                build_tools_dir="/nonexistent",
-                repo_root=legacy_root,
-            )
-            self.assertIsNone(summary["capabilities"])
 
     def test_locate_apk_rejects_unsigned_only_release_and_stages_canonical_output(self):
         with tempfile.TemporaryDirectory() as tmp:

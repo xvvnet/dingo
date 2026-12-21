@@ -50,7 +50,7 @@ die() { echo "error: $*" >&2; exit 1; }
 verify_capabilities() {
     local target="$1" artifact="$2"
     python3 -I "$REPO_ROOT/scripts/capabilities-ci/verify-capabilities.py" \
-        "$artifact" --target "$target" --nsh-json "$REPO_ROOT/nsh.json" --if-declared
+        "$artifact" --target "$target" --nsh-json "$REPO_ROOT/nsh.json"
 }
 
 ndk_bin() {

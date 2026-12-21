@@ -48,7 +48,7 @@ NORMALIZED = {
 
 
 class WindowsCapabilitiesFixtureTests(unittest.TestCase):
-    def run_verifier(self, artifact, nsh_json, *, if_declared=True):
+    def run_verifier(self, artifact, nsh_json):
         command = [
             sys.executable,
             str(CAPABILITIES_SCRIPT),
@@ -58,8 +58,6 @@ class WindowsCapabilitiesFixtureTests(unittest.TestCase):
             "--nsh-json",
             str(nsh_json),
         ]
-        if if_declared:
-            command.append("--if-declared")
         return subprocess.run(command, capture_output=True, text=True, check=False)
 
     def write_json(self, path, value):
@@ -67,7 +65,7 @@ class WindowsCapabilitiesFixtureTests(unittest.TestCase):
         path.write_text(json.dumps(value), encoding="utf-8")
         return path
 
-    def test_windows_fixture_validates_capabilities_with_if_declared(self):
+    def test_windows_fixture_validates_capabilities_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             nsh_json = self.write_json(root / "nsh.json", DECLARATION)
@@ -93,15 +91,16 @@ class WindowsCapabilitiesFixtureTests(unittest.TestCase):
             self.assertEqual(malformed.returncode, 1)
             self.assertIn("Invalid capabilities.json", malformed.stderr)
 
-            # Missing declaration or legacy nsh.json without capabilities skips cleanly.
+            # Missing declaration or nsh.json without capabilities fails closed.
             undeclared = self.write_json(
                 root / "plain.json", {"name": "Dingo", "version": "1.6.5", "build": 17}
             )
-            caps.unlink()
-            skipped_undeclared = self.run_verifier(app, undeclared)
-            self.assertEqual(skipped_undeclared.returncode, 0, skipped_undeclared.stderr)
-            skipped_missing = self.run_verifier(app, root / "absent.json")
-            self.assertEqual(skipped_missing.returncode, 0, skipped_missing.stderr)
+            missing_decl = self.run_verifier(app, undeclared)
+            self.assertEqual(missing_decl.returncode, 1)
+            self.assertIn("declares no capabilities", missing_decl.stderr)
+            absent_decl = self.run_verifier(app, root / "absent.json")
+            self.assertEqual(absent_decl.returncode, 1)
+            self.assertIn("nsh.json not found", absent_decl.stderr)
 
             # Malformed declarations still fail closed.
             broken = root / "broken.json"
@@ -110,17 +109,12 @@ class WindowsCapabilitiesFixtureTests(unittest.TestCase):
             self.assertEqual(malformed_decl.returncode, 1)
             self.assertIn("Invalid nsh.json", malformed_decl.stderr)
 
-            # Standalone invocation remains fail-closed without --if-declared.
-            standalone = self.run_verifier(app, undeclared, if_declared=False)
-            self.assertEqual(standalone.returncode, 1)
-            self.assertIn("declares no capabilities", standalone.stderr)
-
     def test_build_windows_gate_runs_before_installer_compilation(self):
         text = BUILD_WINDOWS.read_text(encoding="utf-8")
         self.assertIn("Join-Path $root 'scripts\\capabilities-ci\\verify-capabilities.py'", text)
         self.assertIn("Join-Path $root 'nsh.json'", text)
         self.assertIn("--target windows", text)
-        self.assertIn("--if-declared", text)
+        self.assertNotIn("--if-declared", text)
 
         prepare_pos = text.index("if ($PrepareOnly) {")
         verify_pos = text.index("verify-capabilities.py")
