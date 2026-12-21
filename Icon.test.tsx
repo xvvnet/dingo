@@ -7,7 +7,7 @@ import { Lucide, svgMarkup, withStrokeWidth } from "./src/ui/icons/Icon";
 describe("Lucide icons", () => {
   test("every icon is an SVG data URI drawn with currentColor on the 24-point grid", () => {
     const names = Object.keys(Lucide);
-    expect(names.sort()).toEqual(["ArrowUpRight", "ChevronRight", "Gauge", "Grid3x3", "Settings"]);
+    expect(names.sort()).toEqual(["ArrowDown", "ArrowUp", "ArrowUpRight", "Check", "ChevronRight", "Gauge", "Grid3x3", "ScanQrCode", "Settings"]);
     for (const icon of Object.values(Lucide) as string[]) {
       expect(icon.startsWith("data:image/svg+xml,")).toBe(true);
       const svg = svgMarkup(icon);
