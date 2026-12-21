@@ -423,6 +423,11 @@ pub struct AndroidUpdateResponse {
     #[prop(skip_none)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// Stable, language-neutral reason for `error` (or for a cancelled install, which leaves `state`
+    /// `ready`); the page words it in the user's language. Absent for failures with no stable reason.
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl AndroidUpdateResponse {
@@ -434,6 +439,7 @@ impl AndroidUpdateResponse {
             total: None,
             error: Some(message.into()),
             notes: None,
+            code: None,
         }
     }
 }

@@ -17,6 +17,41 @@ enum class UpdateState(val wireName: String) {
 }
 
 /**
+ * Stable, language-neutral reason for an error (or a noteworthy outcome such as a cancelled install). The UI words
+ * it in the user's language from [wireName]; the English `error` text beside it is only a fallback for logs and for
+ * failures that carry no code.
+ */
+enum class UpdateErrorCode(val wireName: String) {
+    UNSUPPORTED_ACTION("unsupportedAction"),
+    SIGNING_KEY("signingKey"),
+    SERVER_URL("serverUrl"),
+    CHECK_FIRST("checkFirst"),
+    MANIFEST_INVALID("manifestInvalid"),
+    STAGED_MISSING("stagedMissing"),
+    STAGED_OBSOLETE("stagedObsolete"),
+    PERMISSION_OPENED("permissionOpened"),
+    PERMISSION_REQUIRED("permissionRequired"),
+    DOWNLOAD_EMPTY("downloadEmpty"),
+    DOWNLOAD_SIZE("downloadSize"),
+    DOWNLOAD_HASH("downloadHash"),
+    STAGED_EMPTY("stagedEmpty"),
+    SESSION_CREATE("sessionCreate"),
+    SESSION_COPY("sessionCopy"),
+    INSTALL_PREPARE("installPrepare"),
+    CONFIRM_MISSING("confirmMissing"),
+    CONFIRM_LAUNCH("confirmLaunch"),
+    INSTALL_CANCELLED("installCancelled"),
+    INSTALL_STORAGE("installStorage"),
+    INSTALL_CONFLICT("installConflict"),
+    INSTALL_INCOMPATIBLE("installIncompatible"),
+    INSTALL_INVALID("installInvalid"),
+    INSTALL_BLOCKED("installBlocked"),
+    INSTALL_TIMEOUT("installTimeout"),
+    INSTALL_FAILED("installFailed"),
+    NOT_INITIALIZED("notInitialized"),
+}
+
+/**
  * Snapshot serialized as JSON and returned from `ApkUpdates.request(action, serverUrl)`.
  */
 data class UpdateSnapshot(
@@ -26,6 +61,8 @@ data class UpdateSnapshot(
     val total: Long? = null,
     val error: String? = null,
     val notes: String? = null,
+    /** Why `error` happened (or why an install was cancelled); `null` for failures with no stable reason. */
+    val code: UpdateErrorCode? = null,
 ) {
     fun toJson(): String {
         val obj = JSONObject()
@@ -35,6 +72,7 @@ data class UpdateSnapshot(
         obj.put("total", total ?: JSONObject.NULL)
         obj.put("error", error ?: JSONObject.NULL)
         obj.put("notes", notes ?: JSONObject.NULL)
+        obj.put("code", code?.wireName ?: JSONObject.NULL)
         return obj.toString()
     }
 }
@@ -149,6 +187,23 @@ data class SemVer(
     }
 }
 
-class UpdateException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class UpdateException(
+    message: String,
+    cause: Throwable? = null,
+    val code: UpdateErrorCode? = null,
+) : Exception(message, cause)
+
+/**
+ * The error snapshot for a failure: its [UpdateErrorCode] when it has one, otherwise only its own message (which is
+ * `null`, not an English placeholder, when it has none, so the UI words a plain failure for the step itself).
+ */
+internal fun Throwable.toErrorSnapshot(version: String? = null, notes: String? = null): UpdateSnapshot =
+    UpdateSnapshot(
+        state = UpdateState.ERROR,
+        version = version,
+        error = message?.trim()?.takeIf { it.isNotEmpty() },
+        notes = notes,
+        code = (this as? UpdateException)?.code,
+    )
 
 class UpdateCancelledException(message: String = "Update download cancelled.") : Exception(message)

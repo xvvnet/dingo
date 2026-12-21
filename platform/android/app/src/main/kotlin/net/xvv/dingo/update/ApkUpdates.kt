@@ -41,14 +41,12 @@ object ApkUpdates {
             ?: return UpdateSnapshot(
                 state = UpdateState.ERROR,
                 error = "Android updater has not been initialized.",
+                code = UpdateErrorCode.NOT_INITIALIZED,
             ).toJson()
         return try {
             engine.request(action, serverUrl).toJson()
         } catch (e: Exception) {
-            UpdateSnapshot(
-                state = UpdateState.ERROR,
-                error = e.message ?: "Unexpected Android update error.",
-            ).toJson()
+            e.toErrorSnapshot().toJson()
         }
     }
 

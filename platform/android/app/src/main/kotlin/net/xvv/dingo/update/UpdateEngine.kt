@@ -58,6 +58,7 @@ class UpdateEngine(
             else -> UpdateSnapshot(
                 state = UpdateState.ERROR,
                 error = "Unsupported update action: $action",
+                code = UpdateErrorCode.UNSUPPORTED_ACTION,
             )
         }
     }
@@ -81,6 +82,7 @@ class UpdateEngine(
                                 version = pendingRelease?.version,
                                 error = e.message ?: "Unable to launch system installer confirmation.",
                                 notes = pendingRelease?.notes,
+                                code = (e as? UpdateException)?.code ?: UpdateErrorCode.CONFIRM_LAUNCH,
                             )
                         }
                     }
@@ -114,12 +116,28 @@ class UpdateEngine(
                     activeSessionId = -1
                     awaitingInstallPermission = false
                     clearStaged = event.isPackageCorruptOrIncompatible
-                    snapshot = UpdateSnapshot(
-                        state = UpdateState.ERROR,
-                        version = pendingRelease?.version,
-                        error = event.message,
-                        notes = pendingRelease?.notes,
-                    )
+                    val release = pendingRelease
+                    val stagedApkSize = if (release != null && store.apkFile.isFile) store.apkFile.length().takeIf { it > 0L } else null
+                    snapshot = if (event.code == UpdateErrorCode.INSTALL_CANCELLED && release != null && stagedApkSize != null) {
+                        // The user turned the system installer down: not a failure. The verified APK stays staged and
+                        // the install button is the retry; the code only lets the UI say so, in the user's language.
+                        UpdateSnapshot(
+                            state = UpdateState.READY,
+                            version = release.version,
+                            received = stagedApkSize,
+                            total = stagedApkSize,
+                            notes = release.notes,
+                            code = UpdateErrorCode.INSTALL_CANCELLED,
+                        )
+                    } else {
+                        UpdateSnapshot(
+                            state = UpdateState.ERROR,
+                            version = release?.version,
+                            error = event.message,
+                            notes = release?.notes,
+                            code = event.code,
+                        )
+                    }
                 }
                 installer.abandonSession(event.sessionId)
                 if (clearStaged) {
@@ -168,6 +186,7 @@ class UpdateEngine(
                 UpdateSnapshot(
                     state = UpdateState.ERROR,
                     error = e.message ?: "Update signing key is not configured.",
+                    code = UpdateErrorCode.SIGNING_KEY,
                 )
             }
         }
@@ -180,6 +199,7 @@ class UpdateEngine(
                 UpdateSnapshot(
                     state = UpdateState.ERROR,
                     error = e.message ?: "Configured server URL cannot serve updates.",
+                    code = UpdateErrorCode.SERVER_URL,
                 )
             }
         }
@@ -289,10 +309,7 @@ class UpdateEngine(
             synchronized(lock) {
                 if (opId != currentOpId) return
                 activeCancellation = null
-                snapshot = UpdateSnapshot(
-                    state = UpdateState.ERROR,
-                    error = e.message ?: "Update check failed.",
-                )
+                snapshot = e.toErrorSnapshot()
             }
         }
     }
@@ -306,6 +323,7 @@ class UpdateEngine(
             return UpdateSnapshot(
                 state = UpdateState.ERROR,
                 error = e.message ?: "Update signing key is not configured.",
+                code = UpdateErrorCode.SIGNING_KEY,
             )
         }
 
@@ -317,6 +335,7 @@ class UpdateEngine(
                 snapshot = UpdateSnapshot(
                     state = UpdateState.ERROR,
                     error = e.message ?: "Configured server URL cannot serve updates.",
+                    code = UpdateErrorCode.SERVER_URL,
                 )
                 snapshot
             }
@@ -344,6 +363,7 @@ class UpdateEngine(
                 snapshot = UpdateSnapshot(
                     state = UpdateState.ERROR,
                     error = "Check for updates before downloading.",
+                    code = UpdateErrorCode.CHECK_FIRST,
                 )
                 return snapshot
             }
@@ -355,10 +375,7 @@ class UpdateEngine(
             val installed = try {
                 inspector.inspectInstalledApp()
             } catch (e: Exception) {
-                snapshot = UpdateSnapshot(
-                    state = UpdateState.ERROR,
-                    error = e.message ?: "Unable to inspect installed app.",
-                )
+                snapshot = e.toErrorSnapshot()
                 return snapshot
             }
             val verifiedRelease = try {
@@ -374,6 +391,7 @@ class UpdateEngine(
                 snapshot = UpdateSnapshot(
                     state = UpdateState.ERROR,
                     error = e.message ?: "Signed update manifest verification failed.",
+                    code = UpdateErrorCode.MANIFEST_INVALID,
                 )
                 return snapshot
             }
@@ -477,16 +495,17 @@ class UpdateEngine(
             cancellation.throwIfCancelled()
 
             if (writtenBytes <= 0L) {
-                throw UpdateException("Downloaded update package is empty.")
+                throw UpdateException("Downloaded update package is empty.", code = UpdateErrorCode.DOWNLOAD_EMPTY)
             }
             if (release.size != null && writtenBytes != release.size) {
                 throw UpdateException(
                     "Downloaded update size ($writtenBytes bytes) does not match manifest (${release.size} bytes).",
+                    code = UpdateErrorCode.DOWNLOAD_SIZE,
                 )
             }
             val streamSha = bytesToHex(digest.digest())
             if (!ApkFileVerifier.constantTimeEquals(streamSha, release.sha256Hex)) {
-                throw UpdateException("Downloaded APK SHA-256 does not match the signed manifest.")
+                throw UpdateException("Downloaded APK SHA-256 does not match the signed manifest.", code = UpdateErrorCode.DOWNLOAD_HASH)
             }
 
             // Full verification of the downloaded APK before committing it to staged ready state:
@@ -532,12 +551,7 @@ class UpdateEngine(
             synchronized(lock) {
                 if (opId != currentOpId) return
                 activeCancellation = null
-                snapshot = UpdateSnapshot(
-                    state = UpdateState.ERROR,
-                    version = release.version,
-                    error = e.message ?: "Update download failed.",
-                    notes = release.notes,
-                )
+                snapshot = e.toErrorSnapshot(version = release.version, notes = release.notes)
             }
         }
     }
@@ -551,6 +565,7 @@ class UpdateEngine(
             return UpdateSnapshot(
                 state = UpdateState.ERROR,
                 error = e.message ?: "Update signing key is not configured.",
+                code = UpdateErrorCode.SIGNING_KEY,
             )
         }
 
@@ -562,6 +577,7 @@ class UpdateEngine(
                 snapshot = UpdateSnapshot(
                     state = UpdateState.ERROR,
                     error = e.message ?: "Configured server URL cannot serve updates.",
+                    code = UpdateErrorCode.SERVER_URL,
                 )
                 snapshot
             }
@@ -582,9 +598,9 @@ class UpdateEngine(
         try {
             installed = inspector.inspectInstalledApp()
             val stagedManifest = store.readStagedBytes(store.manifestFile, UpdateManifestVerifier.MAX_MANIFEST_BYTES)
-                ?: throw UpdateException("No downloaded update is ready to install.")
+                ?: throw UpdateException("No downloaded update is ready to install.", code = UpdateErrorCode.STAGED_MISSING)
             val stagedSig = store.readStagedBytes(store.signatureFile, UpdateManifestVerifier.MAX_SIGNATURE_BYTES)
-                ?: throw UpdateException("Staged update signature is missing.")
+                ?: throw UpdateException("Staged update signature is missing.", code = UpdateErrorCode.STAGED_MISSING)
             val release = UpdateManifestVerifier.verifySignedManifest(
                 publicKeyBase64 = publicKey,
                 expectedAppId = installed.packageName,
@@ -592,7 +608,7 @@ class UpdateEngine(
                 sourcePolicy = policy,
                 manifestBytes = stagedManifest,
                 signatureBytes = stagedSig,
-            ) ?: throw UpdateException("Staged update is no longer newer than the installed app.")
+            ) ?: throw UpdateException("Staged update is no longer newer than the installed app.", code = UpdateErrorCode.STAGED_OBSOLETE)
 
             ApkFileVerifier.verifyDownloadedApk(store.apkFile, release, inspector)
             verifiedRelease = release
@@ -603,12 +619,7 @@ class UpdateEngine(
             }
             return synchronized(lock) {
                 awaitingInstallPermission = false
-                snapshot = UpdateSnapshot(
-                    state = UpdateState.ERROR,
-                    version = pendingRelease?.version,
-                    error = e.message ?: "Staged update verification failed.",
-                    notes = pendingRelease?.notes,
-                )
+                snapshot = e.toErrorSnapshot(version = pendingRelease?.version, notes = pendingRelease?.notes)
                 snapshot
             }
         }
@@ -621,6 +632,7 @@ class UpdateEngine(
             } else {
                 "Permission to install unknown apps is required. Enable it in system settings and try again."
             }
+            val code = if (opened) UpdateErrorCode.PERMISSION_OPENED else UpdateErrorCode.PERMISSION_REQUIRED
             return synchronized(lock) {
                 pendingRelease = verifiedRelease
                 awaitingInstallPermission = true
@@ -629,6 +641,7 @@ class UpdateEngine(
                     version = verifiedRelease.version,
                     error = msg,
                     notes = verifiedRelease.notes,
+                    code = code,
                 )
                 snapshot
             }
@@ -673,12 +686,7 @@ class UpdateEngine(
             synchronized(lock) {
                 if (opId != currentOpId) return
                 activeSessionId = -1
-                snapshot = UpdateSnapshot(
-                    state = UpdateState.ERROR,
-                    version = release.version,
-                    error = e.message ?: "Failed to start Android package installation.",
-                    notes = release.notes,
-                )
+                snapshot = e.toErrorSnapshot(version = release.version, notes = release.notes)
             }
         }
     }

@@ -474,6 +474,89 @@ update.openFailed:
   zh: "无法打开下载页面：%{url}"
   en: "Can't open the download page: %{url}"
 
+# Why an Android update failed or was turned down, by the stable code native reports (never native's English text)
+update.code.unsupportedAction:
+  zh: "不支持的更新操作。"
+  en: "Unsupported update action."
+update.code.signingKey:
+  zh: "更新签名密钥未配置或无效。"
+  en: "The update signing key is missing or invalid."
+update.code.serverUrl:
+  zh: "当前服务地址无法提供更新。"
+  en: "The configured service address can't provide updates."
+update.code.checkFirst:
+  zh: "请先检查更新，再下载。"
+  en: "Check for updates before downloading."
+update.code.manifestInvalid:
+  zh: "无法验证已签名的更新清单。"
+  en: "The signed update manifest could not be verified."
+update.code.stagedMissing:
+  zh: "没有可安装的已下载更新，请重新下载。"
+  en: "There is no downloaded update to install. Download it again."
+update.code.stagedObsolete:
+  zh: "已下载的更新不再比当前版本新。"
+  en: "The downloaded update is no longer newer than this app."
+update.code.permissionOpened:
+  zh: "请在系统设置中允许 Dingo 安装更新，然后回来继续安装。"
+  en: "Allow Dingo to install updates in system settings, then return to install."
+update.code.permissionRequired:
+  zh: "需要“安装未知应用”权限。请在系统设置中开启后重试。"
+  en: "Permission to install unknown apps is required. Enable it in system settings and try again."
+update.code.downloadEmpty:
+  zh: "下载的更新包为空。"
+  en: "The downloaded update package is empty."
+update.code.downloadSize:
+  zh: "下载的更新大小与清单不符。"
+  en: "The downloaded update's size doesn't match the manifest."
+update.code.downloadHash:
+  zh: "下载的更新校验和与已签名的清单不符。"
+  en: "The downloaded update's checksum doesn't match the signed manifest."
+update.code.stagedEmpty:
+  zh: "已保存的安装包为空，请重新下载。"
+  en: "The saved update package is empty. Download it again."
+update.code.sessionCreate:
+  zh: "无法创建 Android 安装会话。"
+  en: "Couldn't create an Android install session."
+update.code.sessionCopy:
+  zh: "无法把完整的安装包写入 Android 安装会话。"
+  en: "Couldn't copy the whole update package into the Android install session."
+update.code.installPrepare:
+  zh: "无法准备安装更新。"
+  en: "Couldn't prepare the update for installation."
+update.code.confirmMissing:
+  zh: "系统安装程序没有提供确认界面。"
+  en: "The system installer didn't provide a confirmation screen."
+update.code.confirmLaunch:
+  zh: "无法打开系统安装确认界面。"
+  en: "Couldn't open the system install confirmation screen."
+update.code.installCancelled:
+  zh: "安装已取消。"
+  en: "Installation was cancelled."
+update.code.installStorage:
+  zh: "存储空间不足，无法安装更新。"
+  en: "Not enough storage space to install the update."
+update.code.installConflict:
+  zh: "更新与已安装应用的签名或状态冲突，请重新下载。"
+  en: "The update conflicts with the installed app's signature or state. Download it again."
+update.code.installIncompatible:
+  zh: "更新包与此设备不兼容。"
+  en: "The update package is incompatible with this device."
+update.code.installInvalid:
+  zh: "Android 判定更新包无效，请重新下载。"
+  en: "Android rejected the update package as invalid. Download it again."
+update.code.installBlocked:
+  zh: "系统策略或设备管理员阻止了安装。"
+  en: "Installation was blocked by system policy or a device administrator."
+update.code.installTimeout:
+  zh: "等待确认超时，安装未完成。"
+  en: "Installation timed out waiting for confirmation."
+update.code.installFailed:
+  zh: "Android 安装失败。"
+  en: "Android installation failed."
+update.code.notInitialized:
+  zh: "更新程序尚未就绪，请稍后重试。"
+  en: "The updater isn't ready yet; try again in a moment."
+
 # The restart prompt of a downloaded update (shown on every page; "Restart to update" is update.restart)
 notice.ready:
   zh: "新版本 %{version} 已下载，重启即可更新。"

@@ -248,6 +248,7 @@ class UpdateEngineTest {
 
         val deniedSnap = engine.request("install", serverBaseUrl)
         assertEquals(UpdateState.ERROR, deniedSnap.state)
+        assertEquals(UpdateErrorCode.PERMISSION_OPENED, deniedSnap.code)
         assertTrue(installer.settingsOpened)
         assertTrue(installer.startedSessions.isEmpty())
         assertTrue(store.apkFile.isFile) // Verified staged APK kept for immediate install after grant.
@@ -277,7 +278,8 @@ class UpdateEngineTest {
         assertEquals(UpdateState.READY, engine.request("download", serverBaseUrl).state)
         assertEquals(1, apkRequests.get())
 
-        // Attempt 1: user aborts install -> error, staged APK retained.
+        // Attempt 1: user turns the system installer down -> not a failure: READY again (staged APK kept), with a
+        // code so the UI can say so in the user's language.
         assertEquals(UpdateState.INSTALLING, engine.request("install", serverBaseUrl).state)
         val firstSession = installer.startedSessions.last()
         engine.onInstallEvent(
@@ -286,16 +288,36 @@ class UpdateEngineTest {
                 status = 3, // STATUS_FAILURE_ABORTED
                 message = "Installation was cancelled.",
                 isPackageCorruptOrIncompatible = false,
+                code = UpdateErrorCode.INSTALL_CANCELLED,
             ),
         )
         val abortedSnap = engine.request("status", serverBaseUrl)
-        assertEquals(UpdateState.ERROR, abortedSnap.state)
-        assertTrue(abortedSnap.error!!.contains("cancelled"))
+        assertEquals(UpdateState.READY, abortedSnap.state)
+        assertEquals(UpdateErrorCode.INSTALL_CANCELLED, abortedSnap.code)
+        assertEquals(null, abortedSnap.error)
+        assertEquals("1.7.0", abortedSnap.version)
         assertTrue(store.apkFile.isFile)
+        assertTrue(installer.abandonedSessions.contains(firstSession))
+
+        // Retry is the install button itself: it starts a fresh session with no re-download and no stale code.
+        val retried = engine.request("install", serverBaseUrl)
+        assertEquals(UpdateState.INSTALLING, retried.state)
+        assertEquals(null, retried.code)
+        assertEquals(1, apkRequests.get())
+        engine.onInstallEvent(
+            InstallCallbackEvent.Failure(
+                sessionId = installer.startedSessions.last(),
+                status = 3,
+                message = "Installation was cancelled.",
+                isPackageCorruptOrIncompatible = false,
+                code = UpdateErrorCode.INSTALL_CANCELLED,
+            ),
+        )
 
         // Retry via check -> immediately READY without re-downloading.
         val retrySnap = engine.request("check", serverBaseUrl)
         assertEquals(UpdateState.READY, retrySnap.state)
+        assertEquals(null, retrySnap.code)
         assertEquals(1, apkRequests.get())
 
         // Attempt 2: corrupt/conflicting package failure -> error AND staging cleared!
@@ -307,13 +329,70 @@ class UpdateEngineTest {
                 status = 5, // STATUS_FAILURE_CONFLICT
                 message = "Update conflicts with installed package.",
                 isPackageCorruptOrIncompatible = true,
+                code = UpdateErrorCode.INSTALL_CONFLICT,
             ),
         )
-        assertEquals(UpdateState.ERROR, engine.request("status", serverBaseUrl).state)
+        val conflictSnap = engine.request("status", serverBaseUrl)
+        assertEquals(UpdateState.ERROR, conflictSnap.state)
+        assertEquals(UpdateErrorCode.INSTALL_CONFLICT, conflictSnap.code)
         assertFalse(store.apkFile.exists())
 
         // Retry via check now requires fresh download (returns AVAILABLE, not READY).
         assertEquals(UpdateState.AVAILABLE, engine.request("check", serverBaseUrl).state)
+    }
+
+    @Test
+    fun cancelledInstallWithoutStagedApkIsAnErrorNotAReadyState() {
+        val installer = FakeInstaller(canInstall = true)
+        val engine = makeEngine(installer = installer)
+
+        assertEquals(UpdateState.AVAILABLE, engine.request("check", serverBaseUrl).state)
+        assertEquals(UpdateState.READY, engine.request("download", serverBaseUrl).state)
+        assertEquals(UpdateState.INSTALLING, engine.request("install", serverBaseUrl).state)
+        store.clearAll()
+        engine.onInstallEvent(
+            InstallCallbackEvent.Failure(
+                sessionId = installer.startedSessions.last(),
+                status = 3,
+                message = "Installation was cancelled.",
+                isPackageCorruptOrIncompatible = false,
+                code = UpdateErrorCode.INSTALL_CANCELLED,
+            ),
+        )
+        val snap = engine.request("status", serverBaseUrl)
+        assertEquals(UpdateState.ERROR, snap.state)
+        assertEquals(UpdateErrorCode.INSTALL_CANCELLED, snap.code)
+    }
+
+    @Test
+    fun failuresCarryAStableCodeInsteadOfRelyingOnEnglishText() {
+        val engine = makeEngine()
+
+        assertEquals(UpdateErrorCode.UNSUPPORTED_ACTION, engine.request("nope", serverBaseUrl).code)
+        assertEquals(UpdateErrorCode.CHECK_FIRST, engine.request("download", serverBaseUrl).code)
+        assertEquals(UpdateErrorCode.SERVER_URL, engine.request("check", "ftp://example.com").code)
+        assertEquals(UpdateErrorCode.SIGNING_KEY, makeEngine(publicKey = "").request("check", serverBaseUrl).code)
+
+        val json = engine.request("nope", serverBaseUrl).toJson()
+        assertTrue(json.contains("\"code\":\"unsupportedAction\""))
+        assertTrue(UpdateSnapshot(UpdateState.IDLE).toJson().contains("\"code\":null"))
+    }
+
+    @Test
+    fun installFailureStatusesMapToCodesAndOnlyBadPackagesClearStaging() {
+        fun code(status: Int) = AndroidApkPackageInstaller.describeInstallFailure(status, null)
+        assertEquals(UpdateErrorCode.INSTALL_CANCELLED, code(3).code)
+        assertEquals(UpdateErrorCode.INSTALL_BLOCKED, code(2).code)
+        assertEquals(UpdateErrorCode.INSTALL_INVALID, code(4).code)
+        assertEquals(UpdateErrorCode.INSTALL_CONFLICT, code(5).code)
+        assertEquals(UpdateErrorCode.INSTALL_STORAGE, code(6).code)
+        assertEquals(UpdateErrorCode.INSTALL_INCOMPATIBLE, code(7).code)
+        assertEquals(UpdateErrorCode.INSTALL_TIMEOUT, code(8).code)
+        assertEquals(UpdateErrorCode.INSTALL_FAILED, code(1).code)
+        assertFalse(code(3).isPackageCorruptOrIncompatible)
+        assertFalse(code(6).isPackageCorruptOrIncompatible)
+        assertTrue(code(5).isPackageCorruptOrIncompatible)
+        assertTrue(AndroidApkPackageInstaller.describeInstallFailure(1, " boom ").message.endsWith("boom"))
     }
 
     @Test

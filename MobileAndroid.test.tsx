@@ -13,7 +13,7 @@ const TABLET = { ...PHONE, width: 800, height: 1280 } as const;
 const SCANNER = { params: { qrScanner: true } };
 const link = (url: string, key: string) => `dingo://setup?url=${encodeURIComponent(url)}&key=${encodeURIComponent(key)}`;
 
-type Reply = { state: string; version?: string | null; received?: number | null; total?: number | null; error?: string | null; notes?: string | null };
+type Reply = { state: string; version?: string | null; received?: number | null; total?: number | null; error?: string | null; notes?: string | null; code?: string | null };
 
 /** A fake native: a signed-in session and a scripted update. `update.now` is what native reports next; steps move it. */
 function fakeNative(initial: Record<string, unknown> = {}) {
@@ -340,6 +340,54 @@ describe("updates", () => {
     await app.press("id:update-download");
     expect(app.dialogs()[0].title).toBe("下载更新？");
     expect(app.dialogs()[0].message).toContain("更快的重连");
+  });
+});
+
+describe("update failures and a turned-down install", () => {
+  test("a cancelled install is not a failure: the update stays downloaded, it says so, and Install is the retry", async () => {
+    const { app, native } = await signedIn();
+    native.update.now = { state: "ready", version: "1.7.0", code: "installCancelled" };
+    await toSettings(app);
+    await app.waitFor("id:update-install");
+    expect(app.shows("id:update-retry")).toBe(false);
+    expect(app.texts()).toContain("Installation was cancelled.");
+    expect(app.texts().some((s) => s.includes("Install failed"))).toBe(false);
+
+    native.update.onStep = (step) => (step === "install" ? { state: "installing", version: "1.7.0" } : undefined);
+    app.onDialog(() => "Install update");
+    await app.press("id:update-install");
+    await app.waitUntil(() => native.steps.includes("install"));
+    expect(app.texts()).toContain("Installing 1.7.0…");
+    expect(app.texts()).not.toContain("Installation was cancelled.");
+  });
+
+  test("a cancelled install and a coded failure are worded in the language of the page, not native's English", async () => {
+    for (const [options, cancelled, storage, english] of [
+      [PHONE, "Installation was cancelled.", "Not enough storage space to install the update.", "Not enough storage space (native)"],
+      [PHONE_ZH, "安装已取消。", "存储空间不足，无法安装更新。", "Not enough storage space (native)"],
+    ] as const) {
+      const { app, native } = await signedIn(options);
+      native.update.now = { state: "ready", version: "1.7.0", code: "installCancelled" };
+      await toSettings(app);
+      await app.waitFor("id:update-install");
+      expect(app.texts()).toContain(cancelled);
+
+      // A fresh page: the state is read when Settings is shown.
+      const failed = await signedIn(options);
+      failed.native.update.now = { state: "error", version: "1.7.0", error: english, code: "installStorage" };
+      await toSettings(failed.app);
+      await failed.app.waitFor("id:update-retry");
+      expect(failed.app.texts()).toContain(storage);
+      expect(failed.app.texts().some((s) => s.includes(english))).toBe(false);
+    }
+  });
+
+  test("a failure with a code Dingo does not know falls back to native's own words for the step", async () => {
+    const { app, native } = await signedIn();
+    native.update.now = { state: "error", error: "Something new broke", code: "fromTheFuture" };
+    await toSettings(app);
+    await app.waitFor("id:update-retry");
+    expect(app.texts().some((s) => s.startsWith("Update check failed: Something new broke"))).toBe(true);
   });
 });
 

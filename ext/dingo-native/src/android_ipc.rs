@@ -737,6 +737,26 @@ mod tests {
     }
 
     #[test]
+    fn android_update_reply_keeps_the_error_code_and_a_cancelled_install_stays_ready() {
+        let cancelled = parse_android_update_json(
+            r#"{"state":"ready","version":"1.7.0","received":1,"total":1,"error":null,"notes":null,"code":"installCancelled"}"#,
+        );
+        assert_eq!(cancelled.state, "ready");
+        assert_eq!(cancelled.error, None);
+        assert_eq!(cancelled.code.as_deref(), Some("installCancelled"));
+
+        let failed = parse_android_update_json(
+            r#"{"state":"error","error":"Not enough storage space to install the update.","code":"installStorage"}"#,
+        );
+        assert_eq!(failed.state, "error");
+        assert_eq!(failed.code.as_deref(), Some("installStorage"));
+
+        // An older updater that sends no code still parses, with none.
+        assert_eq!(parse_android_update_json(r#"{"state":"idle"}"#).code, None);
+        assert_eq!(AndroidUpdateResponse::error("x").code, None);
+    }
+
+    #[test]
     fn android_update_fails_closed_when_server_settings_cannot_be_read() {
         let called = Arc::new(AtomicUsize::new(0));
         let called_c = Arc::clone(&called);

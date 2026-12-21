@@ -39,19 +39,20 @@ class InstallResultReceiver : BroadcastReceiver() {
                         status = PackageInstaller.STATUS_FAILURE,
                         message = "System installer did not provide a confirmation dialog.",
                         isPackageCorruptOrIncompatible = false,
+                        code = UpdateErrorCode.CONFIRM_MISSING,
                     )
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> InstallCallbackEvent.Success(sessionId)
             else -> {
                 val sysMsg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                val (message, corruptOrIncompatible) =
-                    AndroidApkPackageInstaller.describeInstallFailure(status, sysMsg)
+                val failure = AndroidApkPackageInstaller.describeInstallFailure(status, sysMsg)
                 InstallCallbackEvent.Failure(
                     sessionId = sessionId,
                     status = status,
-                    message = message,
-                    isPackageCorruptOrIncompatible = corruptOrIncompatible,
+                    message = failure.message,
+                    isPackageCorruptOrIncompatible = failure.isPackageCorruptOrIncompatible,
+                    code = failure.code,
                 )
             }
         }

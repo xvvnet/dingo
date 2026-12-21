@@ -14,6 +14,66 @@ export type AndroidUpdateStep = "check" | "download" | "install" | "cancel" | "s
 
 export type AndroidUpdateState = "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing" | "error";
 
+/** Native's stable reason for an error (or for an install the user turned down); the page words it, never native's English. */
+export type AndroidUpdateCode =
+  | "unsupportedAction"
+  | "signingKey"
+  | "serverUrl"
+  | "checkFirst"
+  | "manifestInvalid"
+  | "stagedMissing"
+  | "stagedObsolete"
+  | "permissionOpened"
+  | "permissionRequired"
+  | "downloadEmpty"
+  | "downloadSize"
+  | "downloadHash"
+  | "stagedEmpty"
+  | "sessionCreate"
+  | "sessionCopy"
+  | "installPrepare"
+  | "confirmMissing"
+  | "confirmLaunch"
+  | "installCancelled"
+  | "installStorage"
+  | "installConflict"
+  | "installIncompatible"
+  | "installInvalid"
+  | "installBlocked"
+  | "installTimeout"
+  | "installFailed"
+  | "notInitialized";
+
+const CODES: readonly AndroidUpdateCode[] = [
+  "unsupportedAction",
+  "signingKey",
+  "serverUrl",
+  "checkFirst",
+  "manifestInvalid",
+  "stagedMissing",
+  "stagedObsolete",
+  "permissionOpened",
+  "permissionRequired",
+  "downloadEmpty",
+  "downloadSize",
+  "downloadHash",
+  "stagedEmpty",
+  "sessionCreate",
+  "sessionCopy",
+  "installPrepare",
+  "confirmMissing",
+  "confirmLaunch",
+  "installCancelled",
+  "installStorage",
+  "installConflict",
+  "installIncompatible",
+  "installInvalid",
+  "installBlocked",
+  "installTimeout",
+  "installFailed",
+  "notInitialized",
+];
+
 export interface AndroidUpdateInfo {
   state: AndroidUpdateState;
   version: string | null;
@@ -22,11 +82,13 @@ export interface AndroidUpdateInfo {
   /** Native's own words for what failed (empty when it gave none); only read with `state` `error`. */
   error: string | null;
   notes: string | null;
+  /** Why `error` happened, or why an install was cancelled (state `ready`); `null` when native gave no known reason. */
+  code: AndroidUpdateCode | null;
 }
 
 const STATES: readonly AndroidUpdateState[] = ["idle", "checking", "current", "available", "downloading", "ready", "installing", "error"];
 
-const IDLE: AndroidUpdateInfo = { state: "idle", version: null, received: null, total: null, error: null, notes: null };
+const IDLE: AndroidUpdateInfo = { state: "idle", version: null, received: null, total: null, error: null, notes: null, code: null };
 
 /** How often native is asked for the state while it checks, downloads or installs. */
 const POLL_MS = 1000;
@@ -55,12 +117,16 @@ function count(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function codeOf(value: unknown): AndroidUpdateCode | null {
+  return CODES.find((c) => c === value) ?? null;
+}
+
 /** Native's reply as the page reads it: a state it does not know, or a reply that is no object, is an error. */
 export function readReply(reply: unknown): AndroidUpdateInfo {
   if (!reply || typeof reply !== "object") return { ...IDLE, state: "error" };
   const r = reply as Record<string, unknown>;
   const state = STATES.find((s) => s === r.state);
-  if (!state) return { ...IDLE, state: "error", error: text(r.error) };
+  if (!state) return { ...IDLE, state: "error", error: text(r.error), code: codeOf(r.code) };
   return {
     state,
     version: text(r.version),
@@ -68,6 +134,7 @@ export function readReply(reply: unknown): AndroidUpdateInfo {
     total: count(r.total),
     error: text(r.error),
     notes: text(r.notes),
+    code: codeOf(r.code),
   };
 }
 
@@ -116,8 +183,72 @@ export function followAndroidUpdate(): () => void {
   return () => clearInterval(timer);
 }
 
-/** The failure in the language of the moment (reactive), worded for the step that was out when it came. */
+/** A code in the language of the moment (reactive). Written out key by key so every wording is a checked locale key. */
+function codeText(code: AndroidUpdateCode): string {
+  switch (code) {
+    case "unsupportedAction":
+      return t("update.code.unsupportedAction");
+    case "signingKey":
+      return t("update.code.signingKey");
+    case "serverUrl":
+      return t("update.code.serverUrl");
+    case "checkFirst":
+      return t("update.code.checkFirst");
+    case "manifestInvalid":
+      return t("update.code.manifestInvalid");
+    case "stagedMissing":
+      return t("update.code.stagedMissing");
+    case "stagedObsolete":
+      return t("update.code.stagedObsolete");
+    case "permissionOpened":
+      return t("update.code.permissionOpened");
+    case "permissionRequired":
+      return t("update.code.permissionRequired");
+    case "downloadEmpty":
+      return t("update.code.downloadEmpty");
+    case "downloadSize":
+      return t("update.code.downloadSize");
+    case "downloadHash":
+      return t("update.code.downloadHash");
+    case "stagedEmpty":
+      return t("update.code.stagedEmpty");
+    case "sessionCreate":
+      return t("update.code.sessionCreate");
+    case "sessionCopy":
+      return t("update.code.sessionCopy");
+    case "installPrepare":
+      return t("update.code.installPrepare");
+    case "confirmMissing":
+      return t("update.code.confirmMissing");
+    case "confirmLaunch":
+      return t("update.code.confirmLaunch");
+    case "installCancelled":
+      return t("update.code.installCancelled");
+    case "installStorage":
+      return t("update.code.installStorage");
+    case "installConflict":
+      return t("update.code.installConflict");
+    case "installIncompatible":
+      return t("update.code.installIncompatible");
+    case "installInvalid":
+      return t("update.code.installInvalid");
+    case "installBlocked":
+      return t("update.code.installBlocked");
+    case "installTimeout":
+      return t("update.code.installTimeout");
+    case "installFailed":
+      return t("update.code.installFailed");
+    case "notInitialized":
+      return t("update.code.notInitialized");
+  }
+}
+
+/**
+ * The failure in the language of the moment (reactive). A reason native gave a code for is worded from that code; any
+ * other failure is worded for the step that was out when it came, with native's own words after it when it gave some.
+ */
 export function androidUpdateErrorText(u: AndroidUpdateInfo = info()): string {
+  if (u.code) return codeText(u.code);
   switch (lastStep()) {
     case "download":
       return u.error ? t("update.downloadFailed", { message: u.error }) : t("update.downloadFailedPlain");
@@ -126,6 +257,16 @@ export function androidUpdateErrorText(u: AndroidUpdateInfo = info()): string {
     default:
       return u.error ? t("update.checkFailed", { message: u.error }) : t("update.checkFailedPlain");
   }
+}
+
+/**
+ * What the section says under its rows (reactive): the failure of an error state, or that an install was turned down.
+ * A cancelled install is not an error: the update stays downloaded (`ready`) and its install row is the retry.
+ */
+export function androidUpdateFooter(u: AndroidUpdateInfo = info()): string | null {
+  if (u.state === "error") return androidUpdateErrorText(u);
+  if (u.state === "ready" && u.code === "installCancelled") return codeText("installCancelled");
+  return null;
 }
 
 /** Forgets everything (for tests, and a signed-out client). */

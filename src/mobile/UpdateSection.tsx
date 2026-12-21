@@ -8,7 +8,7 @@ import { t } from "nsh/i18n";
 import { formatBytes } from "../format";
 import {
   androidUpdate,
-  androidUpdateErrorText,
+  androidUpdateFooter,
   androidUpdateStepping,
   followAndroidUpdate,
   isWorking,
@@ -104,7 +104,7 @@ export function UpdateSection() {
   };
 
   return (
-    <Section title={t("mobile.update.title")} testID="settings-update" footer={u().state === "error" ? androidUpdateErrorText(u()) : null}>
+    <Section title={t("mobile.update.title")} testID="settings-update" footer={androidUpdateFooter(u())}>
       <If when={status()}>
         {(text) => <Row first label={text()} value={u().state === "downloading" ? progressText() : null} testID="update-status" />}
       </If>

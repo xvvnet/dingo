@@ -21,6 +21,7 @@ sealed class InstallCallbackEvent {
         val status: Int,
         val message: String,
         val isPackageCorruptOrIncompatible: Boolean,
+        val code: UpdateErrorCode = UpdateErrorCode.INSTALL_FAILED,
     ) : InstallCallbackEvent()
 }
 
@@ -80,7 +81,7 @@ class AndroidApkPackageInstaller(
         val installer = context.packageManager.packageInstaller
         val apkSize = apkFile.length()
         if (apkSize <= 0L) {
-            throw UpdateException("Staged APK file is empty.")
+            throw UpdateException("Staged APK file is empty.", code = UpdateErrorCode.STAGED_EMPTY)
         }
 
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -94,7 +95,11 @@ class AndroidApkPackageInstaller(
         val sessionId = try {
             installer.createSession(params)
         } catch (e: Exception) {
-            throw UpdateException("Failed to create Android installer session: ${e.message ?: "unknown error"}", e)
+            throw UpdateException(
+                "Failed to create Android installer session: ${e.message ?: "unknown error"}",
+                e,
+                UpdateErrorCode.SESSION_CREATE,
+            )
         }
 
         var committed = false
@@ -112,7 +117,7 @@ class AndroidApkPackageInstaller(
                             copied += n.toLong()
                         }
                         if (copied != apkSize) {
-                            throw UpdateException("Failed copying complete APK into installer session.")
+                            throw UpdateException("Failed copying complete APK into installer session.", code = UpdateErrorCode.SESSION_COPY)
                         }
                         session.fsync(output)
                     }
@@ -142,7 +147,11 @@ class AndroidApkPackageInstaller(
             throw e
         } catch (e: Exception) {
             if (!committed) abandonSession(sessionId)
-            throw UpdateException("Failed preparing Android update install: ${e.message ?: "unknown error"}", e)
+            throw UpdateException(
+                "Failed preparing Android update install: ${e.message ?: "unknown error"}",
+                e,
+                UpdateErrorCode.INSTALL_PREPARE,
+            )
         }
     }
 
@@ -156,7 +165,7 @@ class AndroidApkPackageInstaller(
 
     override fun launchUserConfirmation(confirmIntent: Intent?) {
         if (confirmIntent == null) {
-            throw UpdateException("System installer did not provide a confirmation dialog.")
+            throw UpdateException("System installer did not provide a confirmation dialog.", code = UpdateErrorCode.CONFIRM_MISSING)
         }
         val launch = Intent(confirmIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
@@ -165,6 +174,7 @@ class AndroidApkPackageInstaller(
             throw UpdateException(
                 "Unable to open system installation confirmation dialog: ${e.message ?: "unknown error"}",
                 e,
+                UpdateErrorCode.CONFIRM_LAUNCH,
             )
         }
     }
@@ -172,27 +182,41 @@ class AndroidApkPackageInstaller(
     companion object {
         private const val COPY_BUFFER_BYTES = 64 * 1024
 
-        fun describeInstallFailure(status: Int, systemMessage: String?): Pair<String, Boolean> {
+        /** A `PackageInstaller` failure status as the engine reads it: a stable code, English fallback text, and whether the staged APK is bad. */
+        data class InstallFailure(
+            val code: UpdateErrorCode,
+            val message: String,
+            val isPackageCorruptOrIncompatible: Boolean,
+        )
+
+        fun describeInstallFailure(status: Int, systemMessage: String?): InstallFailure {
             val detail = systemMessage?.trim()?.takeIf { it.isNotEmpty() }
             return when (status) {
                 PackageInstaller.STATUS_FAILURE_ABORTED ->
-                    "Installation was cancelled." to false
+                    InstallFailure(UpdateErrorCode.INSTALL_CANCELLED, "Installation was cancelled.", false)
                 PackageInstaller.STATUS_FAILURE_STORAGE ->
-                    "Not enough storage space to install the update." to false
+                    InstallFailure(UpdateErrorCode.INSTALL_STORAGE, "Not enough storage space to install the update.", false)
                 PackageInstaller.STATUS_FAILURE_CONFLICT ->
-                    "Update conflicts with the installed package signature or state." to true
+                    InstallFailure(
+                        UpdateErrorCode.INSTALL_CONFLICT,
+                        "Update conflicts with the installed package signature or state.",
+                        true,
+                    )
                 PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
-                    "Update package is incompatible with this device." to true
+                    InstallFailure(UpdateErrorCode.INSTALL_INCOMPATIBLE, "Update package is incompatible with this device.", true)
                 PackageInstaller.STATUS_FAILURE_INVALID ->
-                    "Update package was rejected by Android as invalid." to true
+                    InstallFailure(UpdateErrorCode.INSTALL_INVALID, "Update package was rejected by Android as invalid.", true)
                 PackageInstaller.STATUS_FAILURE_BLOCKED ->
-                    "Installation was blocked by system policy or device administrator." to false
+                    InstallFailure(
+                        UpdateErrorCode.INSTALL_BLOCKED,
+                        "Installation was blocked by system policy or device administrator.",
+                        false,
+                    )
                 PackageInstaller.STATUS_FAILURE_TIMEOUT ->
-                    "Installation timed out waiting for confirmation." to false
+                    InstallFailure(UpdateErrorCode.INSTALL_TIMEOUT, "Installation timed out waiting for confirmation.", false)
                 else -> {
                     val base = "Android installation failed (status $status)."
-                    val msg = if (detail != null) "$base $detail" else base
-                    msg to false
+                    InstallFailure(UpdateErrorCode.INSTALL_FAILED, if (detail != null) "$base $detail" else base, false)
                 }
             }
         }
