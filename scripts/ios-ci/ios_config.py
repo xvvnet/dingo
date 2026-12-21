@@ -4,6 +4,17 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import runpy
+
+
+def verify_ios_capabilities(nsh_dir, repo_root):
+    # Resolve the verifier from this script, even when checking a fixture repo.
+    verifier = Path(__file__).resolve().parents[1] / "capabilities-ci/verify-capabilities.py"
+    verify = runpy.run_path(str(verifier))["verify_capabilities"]
+    path = Path(nsh_dir) / "capabilities.json"
+    if not path.is_file():
+        raise ValueError(f"Missing capabilities.json: {path}")
+    verify(path, target="ios", nsh_json=Path(repo_root) / "nsh.json")
 
 
 def _repo_root(repo_root):

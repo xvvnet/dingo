@@ -68,6 +68,7 @@ class ArchitectureGuardTests(unittest.TestCase):
             root, root / "platform/ios/Config/App-Info.plist", build=build
         )
         nsh_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / "platform/ios/Tests/capabilities.json", nsh_dir / "capabilities.json")
         (nsh_dir / "bundle.nshc").write_bytes(b"NSHC mobile bytecode")
         (nsh_dir / "app.json").write_text(json.dumps(manifest), encoding="utf-8")
         return manifest
@@ -122,6 +123,11 @@ class ArchitectureGuardTests(unittest.TestCase):
             root_vc.write_text(original.replace("NshAppView", "LegacyView"), encoding="utf-8")
             errors = "\n".join(self.mod.host_ui_violations(root))
             self.assertIn("NshAppView", errors)
+
+            for replacement in ("", "try nshApp.grantCapabilities(nil)", "try? nshApp.grantCapabilities(grant)"):
+                with self.subTest(replacement=replacement):
+                    root_vc.write_text(original.replace("try nshApp.grantCapabilities(grant)", replacement))
+                    self.assertIn("grant capabilities before loadBundle", "\n".join(self.mod.host_ui_violations(root)))
 
             root_vc.write_text(original, encoding="utf-8")
             scan_dialog = root / "src/mobile/ScanDialog.tsx"
@@ -258,6 +264,16 @@ class ArchitectureGuardTests(unittest.TestCase):
                 nsh_dir, root, expected_product_version=self.project["version"], expected_build=42
             )
             self.assertEqual(summary["nsh_version"], self.nsh_version)
+
+            capabilities = nsh_dir / "capabilities.json"
+            approved = json.loads(capabilities.read_text())
+            capabilities.unlink()
+            with self.assertRaisesRegex(ValueError, "Missing capabilities.json"):
+                self.mod.verify_nsh_bundle(nsh_dir, root, expected_build=42)
+            capabilities.write_text(json.dumps({**approved, "clipboard": True}))
+            with self.assertRaisesRegex(ValueError, "capabilities.clipboard"):
+                self.mod.verify_nsh_bundle(nsh_dir, root, expected_build=42)
+            self._write_app_manifest(nsh_dir, root, build=42)
 
             for key, bad_value, expected in (
                 ("nsh", "0.9.0", "nsh version"),

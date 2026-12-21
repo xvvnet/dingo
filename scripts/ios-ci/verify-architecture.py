@@ -90,6 +90,7 @@ from ios_config import (
     pinned_nsh_version,
     product_build,
     product_version,
+    verify_ios_capabilities,
 )
 
 
@@ -461,6 +462,12 @@ def host_ui_violations(repo_root="."):
             errors.append("RootViewController.swift missing required NshAppView API usage")
         if "loadBundle(at:" not in root_source or "bundle.nshc" not in root_source and 'withExtension: "nshc"' not in root_source:
             errors.append("RootViewController.swift must load the shipped NSH bundle.nshc via NshAppView.loadBundle(at:)")
+        if not re.search(
+            r"let grant = try DingoCapabilities\.grant\(for: bundleURL\)\s+"
+            r"try nshApp\.grantCapabilities\(grant\)\s+try nshApp\.loadBundle\(at: bundleURL\)",
+            root_source,
+        ) or root_source.count("loadBundle(") != 1:
+            errors.append("RootViewController.swift must validate and grant capabilities before loadBundle")
         if "dingo_nsh_register_ui_sets()" not in root_source:
             errors.append("RootViewController.swift must call dingo_nsh_register_ui_sets() before creating NshAppView")
         elif "NshAppView()" in root_source and root_source.index("dingo_nsh_register_ui_sets()") > root_source.index("NshAppView()"):
@@ -841,6 +848,7 @@ def verify_nsh_bundle(
     nsh_dir = Path(nsh_dir)
     errors = []
 
+    verify_ios_capabilities(nsh_dir, root)
     bundle_path = nsh_dir / "bundle.nshc"
     if not bundle_path.is_file() or bundle_path.stat().st_size == 0:
         errors.append(f"Missing non-empty NSH bytecode bundle: {bundle_path}")

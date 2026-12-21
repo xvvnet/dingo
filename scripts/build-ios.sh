@@ -335,9 +335,7 @@ PY
     rm -rf "$NSH_OUT_DIR"
     mkdir -p "$NSH_OUT_DIR"
     cp "$NSH_STAGE/out/bundle.nshc" "$NSH_OUT_DIR/bundle.nshc"
-    if [[ -f "$NSH_STAGE/out/capabilities.json" ]]; then
-        cp "$NSH_STAGE/out/capabilities.json" "$NSH_OUT_DIR/capabilities.json"
-    fi
+    cp "$NSH_STAGE/out/capabilities.json" "$NSH_OUT_DIR/capabilities.json"
     if [[ -d "$NSH_STAGE/out/assets" ]]; then
         cp -R "$NSH_STAGE/out/assets" "$NSH_OUT_DIR/assets"
         # Ensure desktop updater manifest never leaks into iOS bundle resources.

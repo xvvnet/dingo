@@ -122,6 +122,7 @@ class VerifyBundleTests(unittest.TestCase):
         ext = app / "PlugIns" / "DingoTunnel.appex"
         (app / "nsh").mkdir(parents=True, exist_ok=True)
         ext.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / "platform/ios/Tests/capabilities.json", app / "nsh" / "capabilities.json")
         (app / "nsh" / "bundle.nshc").write_bytes(b"NSHC")
         (app / "nsh" / "app.json").write_text(
             '{"id":"net.xvv.dingo.ios","name":"Dingo","schemes":["dingo"],'
@@ -187,6 +188,18 @@ class VerifyBundleTests(unittest.TestCase):
         with open(ext / "Info.plist", "wb") as handle:
             plistlib.dump(ext_info, handle)
         return app
+
+    def test_capabilities_must_match_in_embedded_nsh_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            path = app / "nsh/capabilities.json"
+            path.rename(app / "capabilities.json")
+            for payload in (None, "{", '{"openUrl":true}'):
+                with self.subTest(payload=payload):
+                    if payload is not None:
+                        path.write_text(payload)
+                    with self.assertRaisesRegex(ValueError, "capabilities.json"):
+                        self.mod.verify_bundle(app, expected_build="42", expected_product_version="1.6.1")
 
     def test_rejects_desktop_modules_in_mobile_bytecode(self):
         with tempfile.TemporaryDirectory() as tmp:

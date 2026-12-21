@@ -12,7 +12,7 @@ import sys
 import xml.parsers.expat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ios_config import marketing_version, pinned_engine_config, pinned_nsh_version
+from ios_config import marketing_version, pinned_engine_config, pinned_nsh_version, verify_ios_capabilities
 
 
 EXPECTED_APP_ID = "net.xvv.dingo.ios"
@@ -452,6 +452,7 @@ def verify_bundle(
     if not app_info.get("NSCameraUsageDescription"):
         errors.append("App Info.plist missing NSCameraUsageDescription for the NSH QR scanner")
 
+    verify_ios_capabilities(app_path / "nsh", repo_root)
     # Verify full NSH bytecode bundle is embedded (not a stub).
     for rel in ("nsh/bundle.nshc", "nsh/app.json"):
         target = app_path / rel
