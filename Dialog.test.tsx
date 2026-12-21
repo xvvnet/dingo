@@ -5,6 +5,8 @@
 // the focused button. Every address, account and key here is synthetic.
 
 import { describe, expect, open, test } from "nsh/test";
+import { value } from "./src/ui/palette";
+import type { Scheme, TokenName } from "./src/ui/palette";
 
 type App = Awaited<ReturnType<typeof open>>;
 
@@ -291,4 +293,66 @@ describe("confirming the service", () => {
     expect(app.accessibility(SEL.cancel)?.label).toBe("取消");
     expect(app.accessibility("id:setup-confirm-dialog")?.label).toBe("使用此服务？");
   });
+});
+
+// ── The label on the confirm fills: read from the real dialog, in both appearances ─────────────────────────────────
+
+/** A color as `app.viewStyle` and `app.spanStyle` report it (`#rrggbbaa`) as red, green, blue (0 to 255) and alpha (0 to 1). */
+function channels(hex: string): [number, number, number, number] {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})?$/.exec(hex);
+  if (!m) throw new Error(`not a color the test reads: ${hex}`);
+  return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16), m[4] ? parseInt(m[4], 16) / 255 : 1];
+}
+
+/** The WCAG contrast ratio of `ink` over `fill`, a fill that is opaque. */
+function contrast(ink: string, fill: string): number {
+  const [fr, fg, fb, fa] = channels(fill);
+  expect(fa).toBe(1);
+  const [r, g, b, a] = channels(ink);
+  const mixed = [r, g, b].map((c, i) => c * a + [fr, fg, fb][i] * (1 - a));
+  const light = (rgb: number[]) => {
+    const f = (c: number) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * f(rgb[0]) + 0.7152 * f(rgb[1]) + 0.0722 * f(rgb[2]);
+  };
+  const [hi, lo] = [light(mixed), light([fr, fg, fb])].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** A theme color (written `#rrggbb`) as the app reports it. */
+function seen(scheme: Scheme, name: TokenName): string {
+  return value(scheme, name).toLowerCase() + "ff";
+}
+
+describe("the confirm button's label", () => {
+  for (const scheme of ["light", "dark"] as const) {
+    test(`${scheme}: sign out (the red fill) and use this service (the ember fill) read at 4.5:1 or more, in the theme's own ink`, async () => {
+      const native = fakeNative();
+      const app = await open("./App.tsx", { ...EN, colorScheme: scheme, modules: native.modules });
+      await app.waitFor(SEL.openSettings);
+      await app.press(SEL.openSettings);
+      await app.waitFor(SEL.logout);
+      await app.press(SEL.logout);
+      await app.waitFor(SEL.logoutQuestion);
+      const fill = app.viewStyle(SEL.logoutConfirm)?.backgroundColor ?? "";
+      const ink = app.spanStyle(`${SEL.logoutConfirm} >> text:Sign out`).color;
+      // The red is the appearance's own destructive, and the label is the ink the theme makes for fills.
+      expect(`${scheme} fill: ${fill}`).toBe(`${scheme} fill: ${seen(scheme, "destructive")}`);
+      expect(`${scheme} ink: ${ink}`).toBe(`${scheme} ink: ${seen(scheme, "primary-foreground")}`);
+      expect(contrast(ink, fill) >= 4.5 ? "ok" : `${scheme} sign out: ${contrast(ink, fill).toFixed(2)}:1`).toBe("ok");
+    });
+
+    test(`${scheme}: the setup confirmation's ember fill carries the same ink`, async () => {
+      const native = fakeNative({ configured: false, account: null, serverUrl: "", serverKey: "", hasDefaultServer: false });
+      const app = await open("./App.tsx", { ...EN, colorScheme: scheme, modules: native.modules });
+      await app.waitFor(SEL.link);
+      await app.type(SEL.link, link("https://vpn.example.net", KEY_B));
+      await app.submit(SEL.link);
+      await app.waitFor(SEL.confirm);
+      const fill = app.viewStyle(SEL.confirm)?.backgroundColor ?? "";
+      const ink = app.spanStyle(`${SEL.confirm} >> text:Use service`).color;
+      expect(`${scheme} fill: ${fill}`).toBe(`${scheme} fill: ${seen(scheme, "primary")}`);
+      expect(`${scheme} ink: ${ink}`).toBe(`${scheme} ink: ${seen(scheme, "primary-foreground")}`);
+      expect(contrast(ink, fill) >= 4.5 ? "ok" : `${scheme} use this service: ${contrast(ink, fill).toFixed(2)}:1`).toBe("ok");
+    });
+  }
 });
