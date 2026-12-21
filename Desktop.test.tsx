@@ -397,8 +397,8 @@ describe("what screen readers and the keyboard meet", () => {
   test("the toolbar's controls are named buttons and tabs, and the settings one names its shortcut", async () => {
     const { app } = await desktop();
     expect(app.accessibility("id:open-settings")?.role).toBe("button");
-    expect(app.accessibility("id:open-settings")?.label).toContain("Settings");
-    expect(app.accessibility("id:open-settings")?.label).toContain(",");
+    expect(app.accessibility("id:open-settings")?.label).toBe("Settings");
+    expect(app.accessibility("role:button[Settings]")?.role).toBe("button");
     expect(app.accessibility("id:page-tabs")?.label).toBe("Views");
     expect(app.accessibility("id:tab-overview")?.selected).toBe(true);
     expect(app.accessibility("id:tab-flow")?.selected).toBe(false);
@@ -450,5 +450,23 @@ describe("what screen readers and the keyboard meet", () => {
     expect(app.accessibility("id:language-picker-zh")?.selected).toBe(true);
     expect(app.texts()).toContain("简体中文");
     expect(app.texts()).toContain("English");
+  });
+});
+
+describe("the settings button", () => {
+  test("it is named Settings (the shortcut is its tooltip and hint, not its name) on both surfaces, and is restyled in place between them", async () => {
+    const { app } = await desktop({ state: "connected", connectedAt: Date.now() }, { colorScheme: "dark" });
+    const name = () => app.accessibility("role:button[Settings]")?.label;
+    expect(name()).toBe("Settings");
+    same("on the glass", background(app, "open-settings"), token("dark", "glass-well"));
+    await app.press("id:tab-flow");
+    await app.waitFor("id:flow-range-1h").catch(() => {});
+    expect(name()).toBe("Settings");
+    same("on the paper", background(app, "open-settings"), token("light", "paper-light-well"));
+    await app.press("id:tab-overview");
+    await app.waitFor("id:connect-toggle");
+    same("on the glass again", background(app, "open-settings"), token("dark", "glass-well"));
+    await app.press("role:button[Settings]");
+    await app.waitFor("id:settings-back");
   });
 });

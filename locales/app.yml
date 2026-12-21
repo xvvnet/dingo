@@ -54,6 +54,10 @@ toolbar.settings:
 toolbar.settingsTip:
   zh: "设置（%{key}）"
   en: "Settings (%{key})"
+# The settings button's hint, read after its name; `key` as above.
+toolbar.shortcutHint:
+  zh: "快捷键 %{key}"
+  en: "Shortcut %{key}"
 toolbar.views:
   zh: "视图"
   en: "Views"

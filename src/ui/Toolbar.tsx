@@ -9,7 +9,6 @@ import { currentWindow } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { IS_WINDOWS, shortcutLabel } from "../platform";
 import { RING } from "./controls/base";
-import { IconButton } from "./controls/Button";
 import { Icon, Lucide } from "./icons/Icon";
 import { MOTION } from "./motion";
 import { FONT_SIZE, HAIRLINE, RADIUS, SPACE, TRACK_PADDING } from "./tokens";
@@ -120,15 +119,38 @@ export function Toolbar(props: {
   );
 }
 
-/** A round icon button of the bar: the controls' `IconButton` on the glass, or on the flow page's paper. */
-function BarButton(props: { testID: string; label: string; icon: string; onPress: () => void; paper: boolean }) {
-  return <IconButton testID={props.testID} label={props.label} icon={props.icon} onPress={props.onPress} surface={props.paper ? "paper" : "glass"} />;
+/**
+ * A round icon button of the bar, 28 across. One component for both surfaces: it reads the surface where it paints
+ * (`surface`), so going from the overview to the flow page restyles the button that is there rather than mounting another.
+ * `label` is its name (what screen readers read); `tooltip` is what the pointer shows, which may add the shortcut.
+ */
+function BarButton(props: { testID: string; label: string; tooltip?: string; hint?: string; icon: string; onPress: () => void; paper: boolean }) {
+  return (
+    <IconButton
+      testID={props.testID}
+      label={props.label}
+      tooltip={props.tooltip ?? props.label}
+      accessibilityHint={props.hint}
+      icon={props.icon}
+      onPress={props.onPress}
+      surface={props.paper ? "paper" : "glass"}
+    />
+  );
 }
 
 function SettingsButton(props: { open: () => void; paper: boolean }) {
-  // The shortcut is part of its name: the tooltip shows it, and screen readers read it as the app menu does.
+  // Its name is "Settings"; the shortcut is the tooltip's and the hint's, which screen readers read after the name as the app menu does.
+  const key = shortcutLabel(",");
   return (
-    <BarButton testID="open-settings" label={t("toolbar.settingsTip", { key: shortcutLabel(",") })} icon={Lucide.Settings} onPress={props.open} paper={props.paper} />
+    <BarButton
+      testID="open-settings"
+      label={t("toolbar.settings")}
+      tooltip={t("toolbar.settingsTip", { key })}
+      hint={t("toolbar.shortcutHint", { key })}
+      icon={Lucide.Settings}
+      onPress={props.open}
+      paper={props.paper}
+    />
   );
 }
 
