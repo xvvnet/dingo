@@ -54,9 +54,11 @@ APK_SIG_SCHEME_V31_ID = 0x1B93AD61
 
 
 def _find_build_tool(name, explicit_dir=None):
+    if explicit_dir is not None:
+        candidate = Path(explicit_dir) / name
+        return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+
     candidates = []
-    if explicit_dir:
-        candidates.append(Path(explicit_dir) / name)
     for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
         sdk_root = (os.environ.get(env_key) or "").strip()
         if not sdk_root:
