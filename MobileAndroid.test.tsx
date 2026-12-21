@@ -241,7 +241,51 @@ describe("scanner", () => {
   });
 });
 
+async function delayedSettings() {
+  const native = fakeNative();
+  const app = await open("./UpdateRaceHarness.tsx", { ...PHONE, modules: native.modules, clock: {} });
+  await app.waitFor("id:connect-toggle");
+  return { app, native };
+}
+
 describe("updates", () => {
+  for (const newer of ["check", "refresh"]) {
+    test(`a late status cannot overwrite a completed ${newer}`, async () => {
+      const { app, native } = await delayedSettings();
+      let calls = 0;
+      native.update.onStep = () => {
+        calls += 1;
+        return calls === 1 ? { state: "idle" } : { state: "available", version: "1.7.0" };
+      };
+      await toSettings(app);
+      expect(calls).toBe(1);
+      if (newer === "check") {
+        await app.press("id:update-check");
+      } else {
+        await app.keyboard.press("mod+1");
+        await app.waitFor("id:connect-toggle");
+        await toSettings(app);
+      }
+      await app.waitFor("id:update-download");
+      await app.wait(1500);
+      expect(app.shows("id:update-download")).toBe(true);
+    });
+  }
+
+  test("manifestInvalid replaces native details in English and Chinese", async () => {
+    for (const [options, message] of [
+      [PHONE, "The signed update manifest could not be verified."],
+      [PHONE_ZH, "无法验证已签名的更新清单。"],
+    ] as const) {
+      const { app, native } = await signedIn(options);
+      native.update.now = { state: "error", code: "manifestInvalid", error: "native detail" };
+      await toSettings(app);
+      await app.waitFor("id:update-retry");
+      expect(app.texts()).toContain(message);
+      expect(app.texts().some((s) => s.includes("native detail"))).toBe(false);
+    }
+  });
+
   test("the section is Android's: an iPhone's Settings has none, and a host can switch it off", async () => {
     const ios = await signedIn({ ...PHONE, platform: "ios" });
     await toSettings(ios.app);

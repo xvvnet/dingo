@@ -96,6 +96,8 @@ const POLL_MS = 1000;
 const info = signal<AndroidUpdateInfo>(IDLE);
 /** A step is out: its button waits (a reply is on its way, even when the state it brings is the same). */
 const stepping = signal(false);
+// Each accepted request supersedes earlier replies, even after the new request has finished.
+let requestId = 0;
 /** The step of the last request that changed the state: a failure is worded for it. */
 const lastStep = signal<AndroidUpdateStep>("check");
 
@@ -150,21 +152,24 @@ async function ask(step: AndroidUpdateStep): Promise<AndroidUpdateInfo> {
 /** One step. Steps do not overlap: one asked while another waits is dropped. */
 export async function runAndroidUpdate(step: AndroidUpdateStep): Promise<void> {
   if (untracked(stepping)) return;
+  const id = ++requestId;
   stepping.set(true);
   try {
     const reply = await ask(step);
+    if (id !== requestId) return;
     if (step !== "status" && step !== "cancel") lastStep.set(step);
     info.set(reply);
   } finally {
-    stepping.set(false);
+    if (id === requestId) stepping.set(false);
   }
 }
 
-/** Reads the state again, with no step out; a reply that comes while a step waits is the older one and is dropped. */
+/** Only the newest refresh can publish, and starting a step invalidates every pending refresh. */
 export async function refreshAndroidUpdate(): Promise<void> {
   if (untracked(stepping)) return;
+  const id = ++requestId;
   const reply = await ask("status");
-  if (!untracked(stepping)) info.set(reply);
+  if (id === requestId) info.set(reply);
 }
 
 /** Whether native is working on its own now: the state is read again until it settles. */
@@ -271,6 +276,7 @@ export function androidUpdateFooter(u: AndroidUpdateInfo = info()): string | nul
 
 /** Forgets everything (for tests, and a signed-out client). */
 export function resetAndroidUpdate(): void {
+  requestId++;
   info.set(IDLE);
   stepping.set(false);
   lastStep.set("check");
