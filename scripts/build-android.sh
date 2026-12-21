@@ -284,6 +284,9 @@ EOF
         check_elf "$so" "$bin"
         mkdir -p "$dest"
         cp "$so" "$dest/libnsh.so"
+        local cxx_shared="$bin/../sysroot/usr/lib/${triple}/libc++_shared.so"
+        [[ -f "$cxx_shared" ]] || die "missing Android libc++ runtime $cxx_shared"
+        cp "$cxx_shared" "$dest/libc++_shared.so"
         echo "==> $abi: $(wc -c <"$dest/libnsh.so" | tr -d ' ') bytes -> $dest/libnsh.so"
     done
 }
