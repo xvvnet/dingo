@@ -6,6 +6,7 @@ import { busy, snapshot, toggle } from "../client";
 import { formatDuration, stateText } from "../format";
 import { Switch } from "./controls/Switch";
 import { MOTION } from "./motion";
+import { colors, status, STATUS, value } from "./tokens";
 
 export const tunnel = {
   state: computed(() => snapshot().state),
@@ -38,30 +39,35 @@ export function elapsedText(now: () => number): string {
   return ms === null ? "" : formatDuration(ms);
 }
 
-/** The status light: green when up, amber while moving, red after a failure, grey when off. */
-export function StatusLight(props: { size?: number }) {
+/**
+ * The status light: green when up, amber while moving, red after a failure, grey when off. Its colors are the theme's
+ * status tokens of the appearance shown; `paper` is the flow page's, which is light paper whatever the appearance, so it
+ * takes the light appearance's.
+ */
+export function StatusLight(props: { size?: number; paper?: boolean }) {
   const size = props.size ?? 7;
   // A memo of its own: the light can be mounted while a change of the snapshot is still being applied, and a memo
   // that nothing watched yet is then brought up to date by whoever reads it first. In a computation that is routine;
   // read straight from the class binding (an effect) it is a write from inside a run.
-  const look = computed(() => {
-    const color = tunnel.failed() ? "bg-[#FF453A]" : tunnel.on() ? "bg-[#3BD671]" : tunnel.moving() ? "bg-[#FFC25E]" : "bg-[#6b6b72]";
-    return `rounded-full ${color} ${tunnel.moving() ? MOTION.pulse : ""}`;
-  });
-  return (
-    <View
-      accessibilityElementsHidden
-      class={look()}
-      style={{ width: size, height: size }}
-    />
-  );
+  const kind = computed(() => (tunnel.failed() ? "danger" : tunnel.on() ? "success" : tunnel.moving() ? "warning" : "off"));
+  const look = computed(() => `rounded-full ${tunnel.moving() ? MOTION.pulse : ""}`);
+  const color = () => {
+    const k = kind();
+    if (props.paper) return k === "off" ? value("light", "faint") : STATUS[k].light;
+    return k === "off" ? colors().faint : status()[k];
+  };
+  return <View accessibilityElementsHidden class={look()} style={{ width: size, height: size, backgroundColor: color() }} />;
 }
 
 /**
- * The connect switch. On while connected or connecting: pressing it while connecting cancels.
- * It refuses presses while disconnecting, or while another action (sync, logout) runs.
+ * The connect switch (`Switch` of the controls, its large size on the overview). On while connected or connecting:
+ * pressing it while connecting cancels. It refuses presses while disconnecting, or while another action (sync, logout) runs.
  */
-export function ConnectSwitch(props: { large?: boolean; surface?: "glass" | "paper" }) {
+export function ConnectSwitch(props: {
+  large?: boolean;
+  /** Kept for the pages that name the surface they sit on: the track's color is a token of the appearance, the same on each. */
+  surface?: "glass" | "paper";
+}) {
   const checked = computed(() => tunnel.on() || tunnel.connecting());
   const locked = computed(() => tunnel.state() === "disconnecting" || (busy() && !tunnel.connecting()));
   const hint = computed(() => (tunnel.on() ? t("connect.disconnect") : tunnel.connecting() ? t("connect.cancel") : tunnel.state() === "disconnecting" ? "" : t("connect.connect")));
