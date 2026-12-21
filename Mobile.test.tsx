@@ -8,6 +8,7 @@ import { isLink, normalizeAddress } from "./src/mobile/service";
 import { dayHours } from "./src/mobile/Flow";
 import { LANGUAGE_PREFERENCES } from "./src/language";
 import { SPACE } from "./src/mobile/theme";
+import { reachFor } from "./src/ui/controls/base";
 
 // Synthetic Ed25519 public keys (32 bytes each, standard base64) and their SHA-256 fingerprints.
 const KEY_A = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -1225,6 +1226,31 @@ describe("sign-in and settings layout", () => {
     { name: "iPad mini split, middle", width: 507, height: 744 },
     { name: "small phone", width: 320, height: 568 },
   ] as const;
+
+  test("the sign-in page's fields, buttons and choices reach a finger's size (44 on iOS, 48 on Android), also with large text", async () => {
+    for (const [platform, least] of [["ios", 44], ["android", 48]] as const) {
+      for (const fontScale of [1, 1.6]) {
+        const app = await open("./App.tsx", { ...EN, platform, fontScale, width: 390, height: 844, modules: fakeNative().modules });
+        await app.waitFor("id:login-submit");
+        const at = `${platform} at ${fontScale}x`;
+        // What is pressed or typed into is a finger high, and grows with the text rather than clipping it.
+        for (const id of ["login-server", "login-email", "login-password", "login-submit", "language-picker-system", "language-picker-zh", "language-picker-en"]) {
+          const b = app.layout(`id:${id}`)!;
+          expect(b.height >= least ? "ok" : `${at}: ${id} is ${b.height} high`).toBe("ok");
+          expect(b.hidden || b.clipped).toBe(false);
+        }
+        // A capsule or a link is smaller than a finger and asks for a press area that reaches past it, up and down; sideways
+        // it is a finger wide itself.
+        for (const id of ["login-scan", "login-key-toggle"]) {
+          const b = app.layout(`id:${id}`)!;
+          expect(b.width >= least ? "ok" : `${at}: ${id} is ${b.width} wide`).toBe("ok");
+          expect(b.height + 2 * reachFor(b.height, least) >= least ? "ok" : `${at}: ${id} reaches too little`).toBe("ok");
+        }
+        // Nothing is clipped by a larger text size: the field keeps its label and the page its last choice on screen.
+        expect(app.layout("id:language-picker-en")!.clipped).toBe(false);
+      }
+    }
+  });
 
   test("the sign-in column stays centered and readable at every window, nothing wider than the window", async () => {
     for (const size of SIZES) {
