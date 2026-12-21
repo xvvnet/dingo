@@ -4,16 +4,16 @@
 // The page itself carries no standing explanation, only a small link to the full privacy notice.
 
 import { keyboardFrame, signal, Text, untracked, View, windowSize, type InputRef } from "nsh";
-import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, login, snapshot } from "../client";
+import { TextInput } from "../ui/controls/TextInput";
 import { DingoMark } from "../ui/glyphs";
+import { colors, SPACE } from "../ui/tokens";
 import { LanguageChoice } from "./LanguageChoice";
 import { confirmSend, NoticeLink } from "./Consent";
 import { Banner, Page, PrimaryButton } from "./parts";
 import { resolveService, useService } from "./service";
-import { INPUT, ServiceFields, serviceForm } from "./ServiceFields";
-import { palette, RADIUS, SPACE } from "./theme";
+import { ServiceFields, serviceForm } from "./ServiceFields";
 
 type Stage = "idle" | "checking" | "signing";
 
@@ -65,7 +65,6 @@ export function Login() {
   };
 
   const message = () => form.problem()?.() ?? snapshot().error;
-  const fieldStyle = () => ({ color: palette().ink, placeholderColor: palette().faint, caretColor: palette().accent });
   // What the window leaves above the keyboard: a short one gives its room to the fields, and with only a few
   // rows left the title steps aside too (the mark stays).
   const room = () => windowSize().height - keyboardFrame().height;
@@ -81,7 +80,7 @@ export function Login() {
         >
           <DingoMark size={tight() ? 44 : 64} />
           <If when={!squeezed()}>
-            <Text role="header" class={`${tight() ? "text-[22px]" : "text-[28px]"} font-bold`} style={{ color: palette().ink, letterSpacing: 0.2 }}>
+            <Text role="header" class={`${tight() ? "text-[22px]" : "text-[28px]"} font-bold`} style={{ color: colors().ink, letterSpacing: 0.2 }}>
               {t("mobile.login.title")}
             </Text>
           </If>
@@ -90,51 +89,38 @@ export function Login() {
         <View style={{ gap: SPACE.control }}>
           <ServiceFields form={form} disabled={working()} onEdit={edit} onSubmit={() => emailInput?.focus()} testPrefix="login" />
 
-          <View class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
-            <View style={{ paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
-              <Input
-                testID="login-email"
-                accessibilityLabel={t("mobile.login.email")}
-                placeholder={t("mobile.login.email")}
-                value={email()}
-                onChange={(e) => {
-                  email.set(e.value);
-                  edit();
-                }}
-                ref={(r: InputRef) => (emailInput = r)}
-                onSubmit={() => passwordInput?.focus()}
-                // Return moves on to the password and the keyboard stays up.
-                submitBehavior="submit"
-                keyboardType="email-address"
-                autoComplete="email"
-                autoCapitalize="none"
-                autoCorrect={false}
-                returnKeyType="next"
-                readonly={working()}
-                class={INPUT}
-                style={fieldStyle()}
-              />
-            </View>
-            <View style={{ marginLeft: SPACE.card, paddingRight: SPACE.card, borderTopWidth: 0.5, borderColor: palette().line }}>
-              <Input
-                testID="login-password"
-                accessibilityLabel={t("mobile.login.password")}
-                placeholder={t("mobile.login.password")}
-                masked
-                value={password()}
-                onChange={(e) => {
-                  password.set(e.value);
-                  edit();
-                }}
-                ref={(r: InputRef) => (passwordInput = r)}
-                onSubmit={() => void submit()}
-                autoComplete="current-password"
-                returnKeyType="go"
-                readonly={working()}
-                class={INPUT}
-                style={fieldStyle()}
-              />
-            </View>
+          <View style={{ gap: SPACE.compact }}>
+            <TextInput
+              testID="login-email"
+              label={t("mobile.login.email")}
+              placeholder={t("mobile.login.email")}
+              kind="email"
+              value={email()}
+              onChange={(value) => {
+                email.set(value);
+                edit();
+              }}
+              ref={(r: InputRef) => (emailInput = r)}
+              // Return moves on to the password and the keyboard stays up.
+              returnKey="next"
+              onSubmit={() => passwordInput?.focus()}
+              disabled={working()}
+            />
+            <TextInput
+              testID="login-password"
+              label={t("mobile.login.password")}
+              placeholder={t("mobile.login.password")}
+              kind="password"
+              value={password()}
+              onChange={(value) => {
+                password.set(value);
+                edit();
+              }}
+              ref={(r: InputRef) => (passwordInput = r)}
+              returnKey="go"
+              onSubmit={() => void submit()}
+              disabled={working()}
+            />
           </View>
 
           <If when={message()}>

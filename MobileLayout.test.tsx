@@ -351,7 +351,7 @@ describe("shape and spacing", () => {
     expect(radii(app, "flow-table-card")).toEqual(corners(RADIUS.card));
   });
 
-  test("the sign-in page: fields on a large card, capsule buttons, the margin of every other page", async () => {
+  test("the sign-in page: fields on wells, capsule buttons, the margin of every other page", async () => {
     const app = await open("./App.tsx", { platform: "ios", width: PHONE, height: 812, locale: "en-US", modules: signedOut() });
     await app.waitFor("id:login-submit");
     const submit = box(app, "login-submit");
@@ -364,10 +364,16 @@ describe("shape and spacing", () => {
       expect(corner).toHaveLength(4);
       for (const radius of corner!) expect(radius).toBeGreaterThanOrEqual(height / 2);
     }
-    // The scan button keeps its small margin to the card's edge, the field its padding.
-    expect(box(app, "login-server").x).toBe(SPACE.page + SPACE.card);
-    expect(SPACE.page + submit.width - (scan.x + scan.width)).toBeGreaterThanOrEqual(SPACE.compact);
-    expect(box(app, "login-email").x).toBe(SPACE.page + SPACE.card);
+    // Each field is a well the width of the page's column (its 1 point edge inside the margin), a finger high on iOS; the scan
+    // button keeps a small margin to its edge.
+    for (const id of ["login-email", "login-password"]) {
+      const field = box(app, id);
+      expect(field.x).toBe(SPACE.page + 1);
+      expect(field.width).toBe(submit.width - 2);
+      expect(field.height).toBeGreaterThanOrEqual(44);
+    }
+    expect(box(app, "login-server").x).toBe(SPACE.page + 1);
+    expect(SPACE.page + submit.width - 1 - (scan.x + scan.width)).toBeGreaterThanOrEqual(SPACE.compact);
     expect(box(app, "language-picker").x).toBe(SPACE.page);
   });
 
