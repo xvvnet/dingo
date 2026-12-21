@@ -91,7 +91,7 @@ function delta(before: WorkCounts, after: WorkCounts): WorkCounts {
 const EXPECTED = {
   "desktop.type-email": { ops: 14, commits: 1, mountItems: 1, layouts: 9, textMeasures: 2 },
   "desktop.type-password": { ops: 13, commits: 1, mountItems: 3, layouts: 9, textMeasures: 2 },
-  "desktop.sign-in": { ops: 441, commits: 3, mountItems: 333, layouts: 203, textMeasures: 29 },
+  "desktop.sign-in": { ops: 441, commits: 3, mountItems: 333, layouts: 182, textMeasures: 29 },
   "desktop.connect": { ops: 46, commits: 2, mountItems: 54, layouts: 68, textMeasures: 13 },
   "desktop.disconnect": { ops: 29, commits: 2, mountItems: 46, layouts: 50, textMeasures: 0 },
   "desktop.open-flow": { ops: 980, commits: 6, mountItems: 949, layouts: 752, textMeasures: 67 },
@@ -99,7 +99,7 @@ const EXPECTED = {
   "desktop.flow-clear": { ops: 315, commits: 2, mountItems: 254, layouts: 183, textMeasures: 0 },
   "desktop.open-settings": { ops: 585, commits: 1, mountItems: 313, layouts: 175, textMeasures: 28 },
   "desktop.language-zh": { ops: 87, commits: 2, mountItems: 60, layouts: 194, textMeasures: 50 },
-  "desktop.back": { ops: 467, commits: 2, mountItems: 342, layouts: 190, textMeasures: 29 },
+  "desktop.back": { ops: 467, commits: 2, mountItems: 342, layouts: 169, textMeasures: 27 },
   "mobile.connect": { ops: 57, commits: 2, mountItems: 94, layouts: 134, textMeasures: 15 },
   "mobile.range-5m": { ops: 13, commits: 1, mountItems: 10, layouts: 17, textMeasures: 4 },
   "mobile.open-language": { ops: 100, commits: 1, mountItems: 79, layouts: 33, textMeasures: 3 },
