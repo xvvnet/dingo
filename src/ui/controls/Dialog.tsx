@@ -6,8 +6,10 @@
 //   - Escape and the backdrop cancel and send nothing, and are ignored while the confirmation is under way (`pending`);
 //   - the confirm action does nothing while it is disabled or busy, so a double press sends once.
 // Colors are the theme's semantic tokens (`bg-popover`, `text-muted-foreground`, `border-border`, ...), never a color of
-// its own, so a theme layer restyles every confirmation at once. The phone's confirmations are the system's own
-// `AlertDialog` and do not come through here.
+// its own, so a theme layer restyles every confirmation at once. The label on both confirm fills (the ember and the red)
+// is `text-primary-foreground`, the ink the theme makes to be read on them: white in the light, near black in the dark,
+// where a fixed white on the lighter red is 2.8:1. The phone's confirmations are the system's own `AlertDialog` and do
+// not come through here.
 
 import { Text, View, type JSX } from "nsh";
 import { Button, Dialog } from "nsh/base";
@@ -103,7 +105,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
               onPress={confirm}
               class={`${BUTTON} hover:opacity-90 disabled:opacity-50 ${props.confirm.tone === "danger" ? "bg-destructive" : "bg-primary"}`}
             >
-              <Text class={`text-[13px] font-medium line-clamp-1 ${props.confirm.tone === "danger" ? "text-white" : "text-primary-foreground"}`}>
+              <Text class="text-[13px] font-medium line-clamp-1 text-primary-foreground">
                 {props.confirm.text ?? props.confirm.label}
               </Text>
             </Button>
