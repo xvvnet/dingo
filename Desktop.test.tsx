@@ -127,7 +127,8 @@ describe("the glass follows the system's appearance", () => {
         token(s, "glass-ink"),
         token(s, "info"),
         token(s, "thumb-ink"),
-        token(s, "glass-muted"),
+        // An unchosen segment is text: the surface's ink, not the weaker muted ink (the controls' contrast rule).
+        token(s, "glass-ink"),
         token(s, "brand"),
       ];
       // The window's own surface and every ink the page writes with are the appearance's, and the switch is the ember when on.
