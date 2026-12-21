@@ -176,13 +176,18 @@ jobs:
           path: admin-ui/dist
       - name: Check the mobile entry point and NSH host boundaries
         run: python3 scripts/ios-ci/verify-architecture.py --repo-check
+      - name: Test the capability artifact verifier
+        run: python3 -m unittest discover -s scripts/capabilities-ci/tests -v
       - run: nsh check
       - name: Run NSH tests
+        id: nsh-tests
         shell: bash
         run: |
+          # One nsh test run: sanitized JUnit and LCOV reports go to target/test-reports.
           # Each mounted NSH tab group repeats the same debug diagnostics.
           # Keep the first occurrence, counts and the original test exit status.
-          nsh test 2>&1 | awk '
+          set -o pipefail
+          python3 scripts/nsh-test-reports.py 2>&1 | awk '
             /^warn a signal was written in a component body:/ {
               if (++seen[$0] > 1) next
             }
@@ -192,6 +197,17 @@ jobs:
                 if (seen[message] > 1)
                   print seen[message] " occurrences: " substr(message, 1, index(message, ":") - 1)
             }'
+      - name: Upload NSH test reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: nsh-test-reports
+          path: |
+            target/test-reports/junit.xml
+            target/test-reports/lcov.info
+            target/test-reports/summary.txt
+          retention-days: 7
+          if-no-files-found: ignore
       - env:
           DINGO_ADMIN_PREBUILT: "1"
         run: python3 scripts/local.py --test
