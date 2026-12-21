@@ -14,9 +14,9 @@ const SEL = {
   openSettings: "id:open-settings",
   back: "id:settings-back",
   picker: "id:language-picker",
-  system: "id:language-system",
-  zh: "id:language-zh",
-  en: "id:language-en",
+  system: "id:language-picker-system",
+  zh: "id:language-picker-zh",
+  en: "id:language-picker-en",
   setupLink: "id:setup-link",
   update: "id:update-action",
   logout: "id:settings-logout",
@@ -263,7 +263,7 @@ describe("signed in", () => {
 
   test("the overview in English", async () => {
     const { app } = await signedIn("en-US");
-    for (const text of ["↓ Download", "↑ Upload", "Peak", "Downloaded", "Uploaded", "Active TCP", "1 min", "5 min", "Session", "Overview", "Flow"]) {
+    for (const text of ["Download", "Upload", "Peak", "Downloaded", "Uploaded", "Active TCP", "1 min", "5 min", "Session", "Overview", "Flow"]) {
       expect(app.texts()).toContain(text);
     }
     expect(app.accessibility("id:rate-down")?.label).toBe("Download rate none");
@@ -281,7 +281,7 @@ describe("signed in", () => {
     await app.press(SEL.back);
     await app.waitFor("id:rate-wave");
     expect(app.accessibility("id:rate-wave")?.label).toContain("1 分钟速率，下载峰值");
-    await app.press("id:range-5m");
+    await app.press("id:wave-range-5m");
     expect(app.accessibility("id:rate-wave")?.label).toContain("5 分钟速率，下载峰值");
     expect(app.texts()).toContain("1 分钟");
   });

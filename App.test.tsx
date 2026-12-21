@@ -390,17 +390,17 @@ describe("rates and waveform", () => {
     await app.waitFor(SEL.waveTip);
     expect(has(app.texts(), "↓ 1.00 MB/s")).toBe(true);
     expect(has(app.texts(), "↑ 64.0 KB/s")).toBe(true);
-    expect(app.accessibility("id:range-1m")?.selected).toBe(true);
-    await app.press("id:range-5m");
-    await app.waitUntil(() => app.accessibility("id:range-5m")?.selected === true);
+    expect(app.accessibility("id:wave-range-1m")?.selected).toBe(true);
+    await app.press("id:wave-range-5m");
+    await app.waitUntil(() => app.accessibility("id:wave-range-5m")?.selected === true);
     expect(app.accessibility(SEL.wave)?.label).toContain("5 分钟速率");
-    await app.press("id:range-session");
-    await app.waitUntil(() => app.accessibility("id:range-session")?.selected === true);
+    await app.press("id:wave-range-session");
+    await app.waitUntil(() => app.accessibility("id:wave-range-session")?.selected === true);
   });
 
   test("dragging across the waveform selects a span and totals its bytes; it can be cleared", async () => {
     const { app } = await flowing(1024 * 1024, 0, 60);
-    await app.press("id:range-1m");
+    await app.press("id:wave-range-1m");
     const box = app.layout(SEL.wave)!;
     expect(box).not.toBeNull();
     await app.drag(SEL.wave, { x: -Math.round(box.width * 0.4) });
