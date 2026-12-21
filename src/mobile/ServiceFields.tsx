@@ -131,9 +131,8 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
           testID={`${props.testPrefix}-key`}
           label={t("mobile.login.key")}
           placeholder={t("mobile.login.keyPlaceholder")}
-          // A key is typed as it is: no capitals or corrections added, and no autofill offered.
-          kind="url"
-          autoComplete="off"
+          // A key is typed as it is: no capitals or corrections added, no autofill offered, and in a monospaced face.
+          kind="key"
           value={f.key()}
           onChange={(value) => {
             f.problem.set(null);

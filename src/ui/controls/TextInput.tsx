@@ -7,8 +7,11 @@ import { Input } from "nsh/base";
 import { colors, FONT_SIZE, RADIUS, SPACE } from "../tokens";
 import { inkOf, isMobile, LINE, touchMin, WELL, type Surface } from "./base";
 
-/** What the field holds: it picks the keyboard, the autofill, and turns capitalization and correction off where they do harm. */
-export type TextKind = "text" | "email" | "url" | "password";
+/**
+ * What the field holds: it picks the keyboard, the autofill, and turns capitalization and correction off where they do
+ * harm. A `key` is a public key or a code: typed as it is (no capitals, corrections or autofill) and in a monospaced face.
+ */
+export type TextKind = "text" | "email" | "url" | "password" | "key";
 
 /** What return does: `next` moves on (the keyboard stays), `go` and `done` finish and close the keyboard. */
 export type ReturnKey = "next" | "go" | "done";
@@ -42,10 +45,11 @@ export interface TextInputProps {
 }
 
 const KIND = {
-  text: { keyboardType: undefined, autoComplete: undefined, autoCapitalize: "sentences", autoCorrect: true, masked: false },
-  email: { keyboardType: "email-address", autoComplete: "email", autoCapitalize: "none", autoCorrect: false, masked: false },
-  url: { keyboardType: "url", autoComplete: "url", autoCapitalize: "none", autoCorrect: false, masked: false },
-  password: { keyboardType: undefined, autoComplete: "current-password", autoCapitalize: "none", autoCorrect: false, masked: true },
+  text: { keyboardType: undefined, autoComplete: undefined, autoCapitalize: "sentences", autoCorrect: true, masked: false, mono: false },
+  email: { keyboardType: "email-address", autoComplete: "email", autoCapitalize: "none", autoCorrect: false, masked: false, mono: false },
+  url: { keyboardType: "url", autoComplete: "url", autoCapitalize: "none", autoCorrect: false, masked: false, mono: false },
+  password: { keyboardType: undefined, autoComplete: "current-password", autoCapitalize: "none", autoCorrect: false, masked: true, mono: false },
+  key: { keyboardType: undefined, autoComplete: "off", autoCapitalize: "none", autoCorrect: false, masked: false, mono: true },
 } as const;
 
 export function TextInput(props: TextInputProps) {
@@ -81,7 +85,7 @@ export function TextInput(props: TextInputProps) {
           readonly={props.disabled}
           autoFocus={props.autoFocus}
           maxLength={props.maxLength}
-          class="flex-1 min-w-0 self-stretch"
+          class={`flex-1 min-w-0 self-stretch ${kind().mono ? "font-mono" : ""}`}
           style={{
             color: ink().ink,
             placeholderColor: ink().placeholder,
