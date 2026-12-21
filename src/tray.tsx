@@ -6,7 +6,7 @@
 // and the window actions. A secondary click opens the plain menu, which on the Mac also turns the
 // desktop month (desktop.tsx) on or off; Windows has no desktop month.
 
-import { Canvas, computed, effect, Path2D, signal, Text, token, untracked, View, type Bounds, type ViewRef } from "nsh";
+import { Canvas, computed, effect, Path2D, signal, Text, token, untracked, View, type Bounds, type Signal, type ViewRef } from "nsh";
 import { Button, Switch } from "nsh/base";
 import { currentWindow, displays, isAvailable, Menu, Tray, Window, type TrayClickEvent } from "nsh/desktop";
 import { busy, snapshot, toggle } from "./client";
@@ -480,14 +480,43 @@ export function gridMove(key: string, from: number, columns: number, count: numb
   }
 }
 
-/** The grid's keyboard: arrow keys, Home and End move the focus to the cell they name (with no shortcut modifier held). */
-function moveFocus(e: { key: string; modifiers: { control: boolean; alt: boolean; platform: boolean } }, at: number | null, columns: number, count: number, usable: (index: number) => boolean, cells: (ViewRef | undefined)[]): void {
-  if (at === null || e.modifiers.control || e.modifiers.alt || e.modifiers.platform) return;
-  const next = gridMove(e.key, at, columns, count, usable);
-  if (next !== null && next !== at) cells[next]?.focus();
+/** What a grid's key handler reads of a key press. */
+export interface GridKey {
+  key: string;
+  modifiers: { control: boolean; alt: boolean; platform: boolean };
 }
 
-function Heat() {
+/**
+ * The grid's keyboard: arrow keys, Home and End move the focus to the cell they name (with no shortcut modifier held).
+ * Only the grid's one Tab stop takes `focus()` (a view that is not a stop stays unfocused), so the target becomes the
+ * stop first, and the focus follows it in the same step: the Tab stop stays single, and it is where the focus is.
+ */
+function moveFocus(e: GridKey, stop: Signal<number | null>, columns: number, count: number, usable: (index: number) => boolean, cells: (ViewRef | undefined)[]): void {
+  const at = untracked(stop);
+  if (at === null || e.modifiers.control || e.modifiers.alt || e.modifiers.platform) return;
+  const next = gridMove(e.key, at, columns, count, usable);
+  if (next === null || next === at || !cells[next]) return;
+  stop.set(next);
+  cells[next]?.focus();
+}
+
+/**
+ * The key handler of the grid on screen, for a test: hardware keys do not reach a view's `onKeyDown` in `nsh test`, so
+ * it sends the grid the key itself, and the focus, the Tab stop and the picked cell are read from the real cells.
+ */
+export const gridKeys: { current: ((e: GridKey) => void) | null } = { current: null };
+
+/** Offers `keys` as the grid's handler while the grid is mounted. */
+function offerKeys(keys: (e: GridKey) => void): void {
+  effect(() => {
+    gridKeys.current = keys;
+    return () => {
+      if (gridKeys.current === keys) gridKeys.current = null;
+    };
+  });
+}
+
+export function Heat() {
   const now = signal(Date.now());
   // The running hour fills in, and the grid rolls over at midnight.
   effect(() => {
@@ -584,6 +613,8 @@ function monthStop(g: MonthGrid): number {
 function WeekHeat(props: { grid: () => WeekGrid }) {
   const cells: (ViewRef | undefined)[] = [];
   const stop = computed(() => weekFocus() ?? weekStop(props.grid()));
+  const keys = (e: GridKey) => moveFocus(e, weekFocus, WEEK_COLUMNS, DAY_ROWS.length * WEEK_COLUMNS, () => true, cells);
+  offerKeys(keys);
   return (
     <View
       role="group"
@@ -591,7 +622,7 @@ function WeekHeat(props: { grid: () => WeekGrid }) {
       accessibilityHint={tr("tray.heat.keys")}
       class="flex-1"
       style={{ gap: 2 }}
-      onKeyDown={(e) => moveFocus(e, untracked(weekFocus), WEEK_COLUMNS, DAY_ROWS.length * WEEK_COLUMNS, () => true, cells)}
+      onKeyDown={keys}
     >
       <View class="flex-row" style={{ height: 12, paddingLeft: dayColumn() + 2 }}>
         <Each of={HOUR_MARKS}>
@@ -658,6 +689,8 @@ function MonthHeat(props: { grid: () => MonthGrid }) {
   const rows = [0, 1, 2, 3, 4, 5];
   const cells: (ViewRef | undefined)[] = [];
   const stop = computed(() => monthFocus() ?? monthStop(props.grid()));
+  const keys = (e: GridKey) => moveFocus(e, monthFocus, MONTH_COLUMNS, untracked(props.grid).cells.length, (i) => (untracked(props.grid).cells[i]?.day ?? 0) > 0, cells);
+  offerKeys(keys);
   return (
     <View
       role="group"
@@ -665,9 +698,7 @@ function MonthHeat(props: { grid: () => MonthGrid }) {
       accessibilityHint={tr("tray.heat.keys")}
       class="flex-1"
       style={{ gap: 2 }}
-      onKeyDown={(e) =>
-        moveFocus(e, untracked(monthFocus), MONTH_COLUMNS, untracked(props.grid).cells.length, (i) => (untracked(props.grid).cells[i]?.day ?? 0) > 0, cells)
-      }
+      onKeyDown={keys}
     >
       <View class="flex-row" style={{ height: 12, gap: 2 }}>
         <Each of={weekdays()}>
