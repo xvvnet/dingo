@@ -7,7 +7,7 @@
 // dismissed or its page has nothing more to say: none is timed out unread. Several different ones stack.
 
 import { announce, cleanup, computed, context, createMotion, effect, safeAreaInsets, signal, Text, untracked, View } from "nsh";
-import { Button } from "nsh/base";
+import { Button } from "../ui/controls/Button";
 import { Haptics } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import { DURATION, EASING } from "../ui/motion";
@@ -174,16 +174,10 @@ function NoticeCard(props: { notice: Notice }) {
       </View>
       <Button
         testID={`${props.notice.testID}-dismiss`}
-        accessibilityLabel={label()}
+        variant="text"
+        label={label()}
         onPress={() => dismiss(props.notice.key)}
-        hitSlop={SPACE.compact}
-        class="min-h-[44px] min-w-[44px] items-center justify-center active:opacity-60"
-        style={{ paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}
-      >
-        <Text class={`${TYPE.action} text-primary`}>
-          {label()}
-        </Text>
-      </Button>
+      />
     </View>
   );
 }

@@ -9,7 +9,7 @@
 
 import { cleanup, computed, effect, keymap, lifecycle, mount, Text, untracked, UrlScheme, View } from "nsh";
 import type { JSX } from "nsh";
-import { NavPage, NavStack, Button } from "nsh/base";
+import { NavPage, NavStack } from "nsh/base";
 import { BackHandler, Icon as TabIcon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import { ready, refresh, snapshot } from "../client";
@@ -25,7 +25,8 @@ import { readLink } from "./service";
 import { LanguagePage } from "./LanguageChoice";
 import { ServicePage, SettingsHome } from "./Settings";
 import { putOffer, resetNavigation, stacks, tab, tabBarInset, TABS, type TabId } from "./state";
-import { applyMobileTheme, palette } from "./theme";
+import { Segmented } from "./parts";
+import { applyMobileTheme, HAIRLINE, palette, SPACE } from "./theme";
 
 /** How often native is read while the app is in front. */
 const POLL_MS = 2000;
@@ -353,24 +354,10 @@ function TabPane(props: { id: TabId; children: JSX.Element }) {
 
 /** Where the platform has no system tab bar: the same three tabs, drawn by the app. */
 function FallbackTabs() {
+  const options = computed(() => TABS.map((id) => ({ id, label: TITLES[id]() })));
   return (
-    <View role="tablist" class="flex-row pb-2 pt-1.5" style={{ backgroundColor: palette().card, borderTopWidth: 0.5, borderColor: palette().line }}>
-      <Each of={TABS}>
-        {(id) => (
-          <Button
-            testID={`tab-${id()}`}
-            role="tab"
-            selected={tab() === id()}
-            accessibilityLabel={TITLES[id()]()}
-            onPress={() => choose(id())}
-            class="flex-1 min-h-[44px] items-center justify-center active:opacity-60"
-          >
-            <Text class={`text-[13px] ${tab() === id() ? "font-semibold" : ""}`} style={{ color: tab() === id() ? palette().accent : palette().muted }}>
-              {TITLES[id()]()}
-            </Text>
-          </Button>
-        )}
-      </Each>
+    <View style={{ backgroundColor: palette().card, borderTopWidth: HAIRLINE, borderColor: palette().line, padding: SPACE.control }}>
+      <Segmented testID="tab" label="Dingo" options={options()} value={tab()} onChange={choose} />
     </View>
   );
 }

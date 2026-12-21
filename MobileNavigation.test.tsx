@@ -88,6 +88,20 @@ describe("error notices", () => {
 });
 
 describe("tabs", () => {
+  test("without a system tab bar the mobile tabs expose selection and switch pages", async () => {
+    const native = fakeNative({ account: "me@example.com", revision: 3 });
+    const app = await open("./Mobile.tsx", { ...EN, platform: "macos", modules: native.modules });
+    await app.waitFor("id:live-card");
+    expect(app.accessibility("id:tab-overview")?.selected).toBe(true);
+    expect(app.accessibility("id:tab-flow")?.label).toBe("Flow");
+    await app.press("id:tab-flow");
+    await app.waitFor("id:mobile-flow");
+    expect(app.accessibility("id:tab-overview")?.selected).toBe(false);
+    expect(app.accessibility("id:tab-flow")?.selected).toBe(true);
+    await app.keyboard.press("mod+3");
+    expect(app.accessibility("id:tab-settings")?.selected).toBe(true);
+  });
+
   test("a hidden tab keeps its size and its scroll position", async () => {
     const native = fakeNative({ account: "me@example.com", revision: 3 });
     const app = await open("./App.tsx", { ...ZH, height: 568, modules: native.modules });

@@ -8,7 +8,7 @@ import { t } from "nsh/i18n";
 import { busy, dismissError, login, snapshot } from "../client";
 import { TextInput } from "../ui/controls/TextInput";
 import { DingoMark } from "../ui/glyphs";
-import { colors, SPACE } from "../ui/tokens";
+import { colors, FONT_SIZE, SPACE } from "../ui/tokens";
 import { LanguageChoice } from "./LanguageChoice";
 import { confirmSend, NoticeLink } from "./Consent";
 import { Banner, Page, PrimaryButton } from "./parts";
@@ -80,7 +80,7 @@ export function Login() {
         >
           <DingoMark size={tight() ? 44 : 64} />
           <If when={!squeezed()}>
-            <Text role="header" class={`${tight() ? "text-[22px]" : "text-[28px]"} font-bold`} style={{ color: colors().ink, letterSpacing: 0.2 }}>
+            <Text role="header" class="font-bold" style={{ fontSize: tight() ? FONT_SIZE.title : FONT_SIZE.display, color: colors().ink, letterSpacing: 0.2 }}>
               {t("mobile.login.title")}
             </Text>
           </If>

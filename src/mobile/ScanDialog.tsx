@@ -1,10 +1,12 @@
 import { computed, lifecycle, nativeComponent, safeAreaInsets, Scroll, signal, Text, View, type NativeComponentRef } from "nsh";
-import { Button, Dialog } from "nsh/base";
+import { Button as Pressable, Dialog } from "nsh/base";
+import { Button } from "../ui/controls/Button";
+import { RING } from "../ui/controls/base";
 import { t } from "nsh/i18n";
 import { isAndroid } from "./capability";
 import { readLink } from "./service";
 import type { Offer } from "./state";
-import { RADIUS, SPACE } from "./theme";
+import { SPACE, TYPE } from "./theme";
 
 type CameraError = "permission" | "blocked" | "unavailable";
 type CameraState = "ready" | "prompt" | CameraError;
@@ -68,15 +70,16 @@ export function ScanDialog(props: { testID: string; onFinish: (offer?: Offer) =>
       statusBar={android ? { foreground: "light" } : undefined}
     >
       <View class="flex-row items-center" style={{ paddingTop: insets().top, ...sides(), gap: SPACE.page }}>
-        <Button
+        {/* The header is always black, even in light appearance. Keep its cancel label white. */}
+        <Pressable
           testID="scan-cancel"
           accessibilityLabel={t("mobile.trust.cancel")}
-          class="min-h-[48px] min-w-[48px] justify-center active:opacity-60"
+          class={`min-h-[48px] min-w-[48px] justify-center active:opacity-60 ${RING}`}
           onPress={cancel}
         >
-          <Text class="text-white text-[16px]">{t("mobile.trust.cancel")}</Text>
-        </Button>
-        <Text class="flex-1 text-white text-[17px] font-semibold">{t("mobile.login.scan")}</Text>
+          <Text class={`text-white ${TYPE.body}`}>{t("mobile.trust.cancel")}</Text>
+        </Pressable>
+        <Text class={`flex-1 text-white ${TYPE.headline} font-semibold`}>{t("mobile.login.scan")}</Text>
       </View>
       <View class="flex-1">
         <QRScanner
@@ -96,38 +99,31 @@ export function ScanDialog(props: { testID: string; onFinish: (offer?: Offer) =>
         <If when={cameraAction()}>
           {(action) => (
             <Scroll class="flex-1" contentClass="grow items-center justify-center" contentStyle={{ ...sides(), gap: SPACE.page }}>
-              <Text accessibilityLiveRegion="polite" class="text-center text-white text-[16px]">{action().message}</Text>
+              <Text accessibilityLiveRegion="polite" class={`text-center text-white ${TYPE.body}`}>{action().message}</Text>
               <Button
                 testID="scan-camera"
-                accessibilityLabel={action().label}
-                class="min-h-[48px] justify-center bg-white active:opacity-60"
-                style={{ borderRadius: RADIUS.pill, paddingHorizontal: SPACE.page }}
+                label={action().label}
+                class="max-w-full"
                 onPress={() => scanner?.command(action().command)}
-              >
-                <Text class="text-center text-black text-[16px] font-semibold">{action().label}</Text>
-              </Button>
+              />
             </Scroll>
           )}
         </If>
       </View>
       <View style={{ ...sides(), paddingTop: SPACE.control, paddingBottom: insets().bottom + SPACE.control, gap: SPACE.control }}>
         <If when={instruction()}>
-          <Text testID="scan-instruction" accessibilityLiveRegion="polite" class="text-center text-white text-[16px]">
+          <Text testID="scan-instruction" accessibilityLiveRegion="polite" class={`text-center text-white ${TYPE.body}`}>
             {instruction()}
           </Text>
         </If>
         <If when={android}>
           <Button
             testID="scan-photo"
-            accessibilityLabel={t("mobile.scan.pickImage")}
-            busy={reading()}
+            label={t("mobile.scan.pickImage")}
+            loading={reading()}
             disabled={reading()}
-            class="min-h-[48px] justify-center items-center border border-white active:opacity-60 disabled:opacity-50"
-            style={{ borderRadius: RADIUS.pill }}
             onPress={() => scanner?.command("pickImage")}
-          >
-            <Text class="text-white text-[16px] font-medium">{t("mobile.scan.pickImage")}</Text>
-          </Button>
+          />
         </If>
       </View>
     </Dialog>
