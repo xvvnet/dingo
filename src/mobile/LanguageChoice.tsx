@@ -9,23 +9,30 @@ import { fontScale, Text, View, windowSize } from "nsh";
 import { Radio, RadioGroup } from "nsh/base";
 import { t } from "nsh/i18n";
 import { LANGUAGE_PREFERENCES, languageName, languagePreference, setLanguagePreference, type LanguagePreference } from "../language";
-import { Card, Page, topLine } from "./parts";
-import { palette, RADIUS, SPACE, TYPE } from "./theme";
+import { touchMin } from "../ui/controls/base";
+import { Icon, Lucide } from "../ui/icons/Icon";
+import { colors, HAIRLINE, RADIUS, SPACE, TOUCH } from "../ui/tokens";
+import { Card, Page } from "./parts";
+import { TYPE } from "./theme";
 
 const name = languageName;
 
-/** The round mark of a choice: empty when off, the accent with a check when on. */
-function Dot(props: { on: boolean }) {
+/** The least height of a choice: a row's (44 on iOS, 48 on Android), which a larger text size only grows. */
+const choiceHeight = () => Math.max(TOUCH.min, touchMin());
+
+/** The hairline above a choice that follows another: the divider is the choice's own top edge. */
+const topLine = (on: boolean) => ({ borderTopWidth: on ? HAIRLINE : 0 });
+
+/** The round mark of a choice: empty when off, the accent with a drawn check, in the ink the accent's label takes, when on. */
+function Dot(props: { id: string; on: boolean }) {
   return (
     <View
       accessibilityElementsHidden
       class="w-[22px] h-[22px] items-center justify-center"
-      style={{ borderRadius: RADIUS.pill, borderWidth: 1.5, borderColor: props.on ? palette().accent : palette().faint, backgroundColor: props.on ? palette().accent : "transparent" }}
+      style={{ borderRadius: RADIUS.pill, borderWidth: 1.5, borderColor: props.on ? colors().accent : colors().faint, backgroundColor: props.on ? colors().accent : "transparent" }}
     >
       <If when={props.on}>
-        <Text class={`${TYPE.caption} font-bold text-primary-foreground`} style={{ lineHeight: 16 }}>
-          ✓
-        </Text>
+        <Icon icon={Lucide.Check} size={14} strokeWidth={3} color={() => colors().onAccent} testID={`language-dot-${props.id}`} />
       </If>
     </View>
   );
@@ -55,18 +62,19 @@ export function LanguageChoice(props: { inCard?: boolean }) {
               accessibilityLabel={name(id())}
               checked={on()}
               onChange={pick(id())}
-              class="flex-1 min-h-[44px] flex-row items-center justify-center active:opacity-70"
+              class="flex-1 flex-row items-center justify-center active:opacity-70"
               style={{
+                minHeight: choiceHeight(),
                 gap: SPACE.compact,
                 paddingLeft: SPACE.control,
                 paddingRight: SPACE.control,
                 borderRadius: RADIUS.control,
                 borderWidth: 1.5,
-                borderColor: on() ? palette().accent : "transparent",
-                backgroundColor: on() ? palette().accentSoft : palette().fill,
+                borderColor: on() ? colors().accent : "transparent",
+                backgroundColor: on() ? colors().accentSoft : colors().fill,
               }}
             >
-              <Dot on={on()} />
+              <Dot id={id()} on={on()} />
               <Text class={`${TYPE.value} line-clamp-1 text-foreground ${on() ? "font-semibold" : ""}`}>
                 {name(id())}
               </Text>
@@ -77,11 +85,11 @@ export function LanguageChoice(props: { inCard?: boolean }) {
               accessibilityLabel={name(id())}
               checked={on()}
               onChange={pick(id())}
-              class="min-h-[48px] flex-row items-center active:opacity-70"
-              style={{ gap: SPACE.control, paddingLeft: SPACE.card }}
+              class="flex-row items-center active:opacity-70"
+              style={{ minHeight: choiceHeight(), gap: SPACE.control, paddingLeft: SPACE.card }}
             >
-              <Dot on={on()} />
-              <View class="flex-1 min-w-0 min-h-[48px] justify-center border-border" style={{ paddingRight: SPACE.card, ...topLine(id() !== LANGUAGE_PREFERENCES[0]) }}>
+              <Dot id={id()} on={on()} />
+              <View class="flex-1 min-w-0 justify-center border-border" style={{ minHeight: choiceHeight(), paddingRight: SPACE.card, ...topLine(id() !== LANGUAGE_PREFERENCES[0]) }}>
                 <Text class={`${TYPE.body} text-foreground ${on() ? "font-semibold" : ""}`}>
                   {name(id())}
                 </Text>
@@ -120,17 +128,15 @@ export function LanguagePage() {
                   accessibilityLabel={name(id())}
                   checked={on()}
                   onChange={pick(id())}
-                  class="min-h-[48px] active:opacity-70"
-                  style={{ paddingLeft: SPACE.card }}
+                  class="active:opacity-70"
+                  style={{ minHeight: choiceHeight(), paddingLeft: SPACE.card }}
                 >
-                  <View class="flex-row items-center min-h-[48px] border-border" style={{ gap: SPACE.control, paddingRight: SPACE.card, ...topLine(id() !== LANGUAGE_PREFERENCES[0]) }}>
+                  <View class="flex-row items-center border-border" style={{ minHeight: choiceHeight(), gap: SPACE.control, paddingRight: SPACE.card, ...topLine(id() !== LANGUAGE_PREFERENCES[0]) }}>
                     <Text class={`flex-1 min-w-0 ${TYPE.body} text-foreground`}>
                       {name(id())}
                     </Text>
                     <If when={on()}>
-                      <Text accessibilityElementsHidden class={`${TYPE.headline} font-semibold text-primary`}>
-                        ✓
-                      </Text>
+                      <Icon icon={Lucide.Check} size={20} strokeWidth={2.4} color={() => colors().accent} testID={`language-check-${id()}`} />
                     </If>
                   </View>
                 </Radio>
