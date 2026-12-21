@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dingo_core::host::HostBridge;
 use dingo_core::types::{
-    FlowRow, HostAction, HostRequest, HostResponse, MAX_STATUS_FLOW_BYTES, MAX_STATUS_FLOW_ROWS,
-    TunnelState,
+    ControlErrorKind, FlowRow, HostAction, HostRequest, HostResponse, MAX_STATUS_FLOW_BYTES,
+    MAX_STATUS_FLOW_ROWS, TunnelState,
 };
 use zeroize::Zeroizing;
 
@@ -417,18 +417,27 @@ where
 
     /// Handle Android OS VPN revocation (`Native.revoke` from `VpnService.onRevoke`).
     ///
-    /// Tears down the engine immediately without waiting on long network ops, closes the TUN fd,
-    /// bumps `VpnHost.stop()`, resets tunnel state cleanly to `Disconnected`, and asynchronously
-    /// reconciles `OperatorManager` so traffic reports flush and the WebSocket heartbeat updates.
-    pub fn handle_os_revoke(&self) {
-        // Take and stop the engine immediately so no connect/status can keep using the revoked fd.
-        let existing = self.engine.lock().ok().and_then(|mut g| g.take());
-        if let Some(eng) = existing {
-            Self::stop_engine_instance(eng);
+    /// Check the generation under the same lock that serializes establish and disconnect.
+    /// A queued revoke must never tear down a replacement TUN or undo an explicit stop.
+    pub fn handle_os_revoke(&self, is_current: impl FnOnce() -> bool) {
+        let Ok(_op) = self.op_lock.lock() else {
+            return;
+        };
+        if !is_current()
+            || self
+                .meta
+                .lock()
+                .is_ok_and(|m| m.state == TunnelState::Disconnected)
+        {
+            return;
         }
+        self.stop_current_engine_locked();
         self.host.stop();
         if let Ok(mut meta) = self.meta.lock() {
-            meta.clear_session(TunnelState::Disconnected, None);
+            meta.clear_session(
+                TunnelState::Disconnected,
+                Some("VPN connection was revoked by the system.".to_owned()),
+            );
         }
         self.watchdog.wake();
         self.notify_external_teardown();
@@ -484,7 +493,14 @@ where
                 return HostResponse::error("Dingo service state lock failed.");
             };
             match meta.state {
-                TunnelState::Disconnected => return HostResponse::default(),
+                TunnelState::Disconnected => {
+                    // Losing VPN permission ends the tunnel, not the account session.
+                    return HostResponse {
+                        error: meta.last_error.clone(),
+                        error_kind: meta.last_error.as_ref().map(|_| ControlErrorKind::Engine),
+                        ..HostResponse::default()
+                    };
+                }
                 TunnelState::Error => {
                     let msg = meta
                         .last_error
@@ -569,6 +585,7 @@ where
             };
         }
 
+        let mut teardown = None;
         let engine_poll = {
             let Ok(mut slot) = self.engine.try_lock() else {
                 return HostResponse {
@@ -581,8 +598,16 @@ where
                     ..HostResponse::default()
                 };
             };
-            slot.as_mut()
-                .map(|eng| (eng.status(), eng.data_channel_error()))
+            slot.as_mut().map(|eng| {
+                let status = eng.status();
+                let reason = eng.data_channel_error();
+                if status.is_err() && reason.is_some() {
+                    // Reserve teardown before releasing this engine. Never stop a replacement
+                    // TUN for an old poll, or block on an operation waiting for the engine.
+                    teardown = self.op_lock.try_lock().ok();
+                }
+                (status, reason)
+            })
         };
 
         match engine_poll {
@@ -638,7 +663,7 @@ where
             }
             Some((Err(_), Some(dead_reason))) => {
                 // TUN data channel died (e.g. OS tore down the interface before onRevoke arrived).
-                if let Ok(_op) = self.op_lock.try_lock() {
+                if let Some(_op) = teardown {
                     self.stop_current_engine_locked();
                     self.host.stop();
                     if let Ok(mut meta) = self.meta.lock()
@@ -1367,12 +1392,21 @@ mod tests {
         mgr.set_external_teardown_hook(Arc::new(move || notify.send(()).unwrap()));
 
         // 8. OS revoke stops engine, calls VpnHost.stop(), transitions cleanly to Disconnected.
-        mgr.handle_os_revoke();
+        mgr.handle_os_revoke(|| true);
         events
             .recv_timeout(Duration::from_secs(2))
             .expect("revocation notification");
         let after_revoke = mgr.request(&HostRequest::status(false));
         assert_eq!(after_revoke.state, TunnelState::Disconnected);
+        assert_eq!(after_revoke.error_kind, Some(ControlErrorKind::Engine));
+        assert_eq!(
+            after_revoke.error.as_deref(),
+            Some("VPN connection was revoked by the system.")
+        );
+        let stopped = mgr.request(&HostRequest::disconnect());
+        assert_eq!(stopped.state, TunnelState::Disconnected);
+        mgr.handle_os_revoke(|| true);
+        assert!(mgr.request(&HostRequest::status(false)).error.is_none());
         assert!(host.stop_calls.load(Ordering::SeqCst) >= 1);
 
         // 9. Expiry triggers automatic teardown.
@@ -1383,6 +1417,12 @@ mod tests {
             1_700_000_060,
         ));
         assert_eq!(conn2.state, TunnelState::Connected);
+        let stops = host.stop_calls.load(Ordering::SeqCst);
+        mgr.handle_os_revoke(|| false);
+        assert_eq!(host.stop_calls.load(Ordering::SeqCst), stops);
+        let live = mgr.request(&HostRequest::status(false));
+        assert_eq!(live.state, TunnelState::Connected);
+        assert!(live.error.is_none());
         mgr.clock.advance_secs(120);
         let expired = mgr.request(&HostRequest::status(false));
         assert_eq!(expired.state, TunnelState::Error);

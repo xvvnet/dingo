@@ -157,15 +157,19 @@ object VpnHost {
     }
 
     /** Asks the main thread to tear `svc` down unless a newer establish()/stop() superseded this. */
-    internal fun requestShutdown(svc: DingoVpnService) {
-        val g = lock.withLock { generation }
+    internal fun requestShutdown(svc: DingoVpnService, g: Long = currentGeneration()) {
         main.post {
             lock.withLock { if (generation != g || service !== svc) return@post }
             svc.shutdown()
         }
     }
 
-    internal fun currentGeneration(): Long = lock.withLock { generation }
+    internal fun generationFor(svc: DingoVpnService): Long? = lock.withLock {
+        if (service === svc) generation else null
+    }
+
+    @JvmStatic
+    fun currentGeneration(): Long = lock.withLock { generation }
 
     private fun shutdownIfCurrent(g: Long) {
         val svc = lock.withLock {

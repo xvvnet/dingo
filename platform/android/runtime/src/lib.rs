@@ -21,7 +21,7 @@ mod android {
     use dingo_core::types::{HostRequest, HostResponse};
     use jni::JNIEnv;
     use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-    use jni::sys::{jboolean, jint, jobject};
+    use jni::sys::{jboolean, jint, jlong, jobject};
 
     use crate::tunnel::{AndroidTunnelManager, RealAndroidEngineFactory, SystemClock, VpnHostOps};
 
@@ -330,12 +330,6 @@ mod android {
         }
     }
 
-    pub fn revoke() {
-        if let Some(runtime) = VPN_RUNTIME.get() {
-            runtime.tunnel.handle_os_revoke();
-        }
-    }
-
     pub fn status() -> Vec<u8> {
         let value = VPN_RUNTIME
             .get()
@@ -467,8 +461,20 @@ mod android {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_net_xvv_dingo_Native_revoke(_env: JNIEnv<'_>, _class: JClass) {
-        revoke();
+    pub extern "system" fn Java_net_xvv_dingo_Native_revoke(
+        mut env: JNIEnv<'_>,
+        _class: JClass,
+        generation: jlong,
+    ) {
+        if let Some(runtime) = VPN_RUNTIME.get() {
+            runtime.tunnel.handle_os_revoke(|| {
+                VPN_HOST_CLASS.get().is_some_and(|class| {
+                    env.call_static_method(class, "currentGeneration", "()J", &[])
+                        .and_then(|value| value.j())
+                        .is_ok_and(|current| current == generation)
+                })
+            });
+        }
     }
 
     #[unsafe(no_mangle)]

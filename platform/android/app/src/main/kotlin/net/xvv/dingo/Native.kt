@@ -35,7 +35,7 @@ object Native {
 
     /** Handle Android OS VPN revocation (`VpnService.onRevoke`) inside `:vpn`. */
     @JvmStatic
-    external fun revoke()
+    external fun revoke(generation: Long)
 
     /**
      * Return a compact `HostResponse` UTF-8 JSON payload for the foreground VPN notification in

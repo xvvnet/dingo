@@ -114,15 +114,16 @@ class DingoVpnService : VpnService() {
     /** The user (or another VPN app) revoked our permission; the system has already dropped the interface. */
     override fun onRevoke() {
         // Main thread: Native.revoke() blocks on engine teardown, so it runs on its own worker.
-        main.postDelayed(::shutdown, REVOKE_WATCHDOG_MS)
+        val generation = VpnHost.generationFor(this) ?: return
+        main.postDelayed({ VpnHost.requestShutdown(this, generation) }, REVOKE_WATCHDOG_MS)
         Workers.revoke.execute {
             try {
-                VpnHost.application()?.let { VpnPrefs.setWantConnected(it, false) }
-                Native.revoke()
+                // VpnHost.stop clears the reconnect preference after native checks the generation.
+                Native.revoke(generation)
             } catch (t: Throwable) {
                 Log.w(TAG, "revoke failed: ${t.javaClass.simpleName}")
             } finally {
-                main.post(::shutdown)
+                VpnHost.requestShutdown(this, generation)
             }
         }
     }
