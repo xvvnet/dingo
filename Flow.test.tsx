@@ -868,7 +868,7 @@ const SEL = {
   metric: (id: string) => `id:flow-metric-${id}`,
 } as const;
 
-async function mount(rows: Row[], opts: { partial?: boolean; width?: number; height?: number; colorScheme?: "light" | "dark"; locale?: string; time?: number } = {}) {
+async function mount(rows: Row[], opts: { partial?: boolean; width?: number; height?: number; colorScheme?: "light" | "dark"; locale?: string; time?: number; fontScale?: number } = {}) {
   const store = new Map<string, string>([["flow-test", JSON.stringify({ flows: rows, partial: opts.partial === true })]]);
   const app = await open("./src/flow/harness.tsx", {
     platform: "macos",
@@ -877,6 +877,7 @@ async function mount(rows: Row[], opts: { partial?: boolean; width?: number; hei
     width: opts.width ?? 800,
     height: opts.height ?? 580,
     colorScheme: opts.colorScheme ?? "light",
+    ...(opts.fontScale === undefined ? {} : { fontScale: opts.fontScale }),
     modules: { nsh: { "Storage.getItem": (key: string) => store.get(key) ?? null } },
   });
   await app.wait(200);
@@ -1779,5 +1780,93 @@ describe("the page follows the system's appearance", () => {
       expect(themed.halo).toBe(base.halo);
       expect(themed.tip.ink).toBe(value(scheme, "paper-ink"));
     }
+  });
+});
+
+describe("the header's controls: the time range, the dimension and the metric", () => {
+  const box = (app: TestApp, id: string) => {
+    const l = app.layout(`id:${id}`);
+    if (!l) throw new Error(`${id} has no layout`);
+    return { ...l, right: l.x + l.width, bottom: l.y + l.height, mid: l.y + l.height / 2 };
+  };
+  const chosen = (app: TestApp, group: string, ids: readonly string[]) => ids.filter((id) => app.accessibility(`id:${group}-${id}`)?.selected === true).join();
+
+  for (const locale of ["en", "zh-CN"]) {
+    for (const width of [800, 1000]) {
+      test(`${locale} at ${width} wide: the search field, the range and the dimension share one row, each tab as wide as its own label asks`, async () => {
+        const { app } = await mount([], { locale, width });
+        const search = box(app, "flow-search");
+        const range = box(app, "flow-range");
+        const dim = box(app, "flow-dim");
+        // One row, in order, inside the page's 16 point margin; the field keeps more than its basis.
+        expect(range.x >= search.right).toBe(true);
+        expect(dim.x >= range.right).toBe(true);
+        expect(dim.right <= width - 16 + 0.5).toBe(true);
+        expect(Math.abs(range.mid - search.mid) < 1 && Math.abs(dim.mid - search.mid) < 1).toBe(true);
+        expect(search.width >= 200).toBe(true);
+        // The tabs are laid side by side inside their track, none over another.
+        for (const [group, ids] of [["flow-range", ["5m", "15m", "session"]], ["flow-dim", ["policy", "rule", "domain"]], ["flow-metric", ["bytes", "count"]]] as const) {
+          const track = box(app, group);
+          let edge = track.x;
+          for (const id of ids) {
+            const tab = box(app, `${group}-${id}`);
+            expect(tab.x >= edge - 0.5 && tab.right <= track.right + 0.5).toBe(true);
+            edge = tab.right;
+          }
+        }
+        // A tab is its label's width (the chosen one's heavier weight included), not a share of the track: a longer label has the wider tab.
+        // 5 min / 15 min / Session, and 5 分钟 / 15 分钟 / 本次, differ in length; the tabs differ with them.
+        const [w5, w15, wSession] = ["5m", "15m", "session"].map((id) => box(app, `flow-range-${id}`).width);
+        expect(w15 > w5).toBe(true);
+        expect(locale === "en" ? wSession > w15 : wSession < w5).toBe(true);
+      });
+    }
+  }
+
+  for (const locale of ["en", "zh-CN"]) {
+    test(`${locale} in a narrow window at a large text size: the controls drop to a line under the field, whole, never over it or out of the window`, async () => {
+      for (const fontScale of [1, 1.6]) {
+        const { app } = await mount([], { locale, width: 600, height: 580, fontScale });
+        const search = box(app, "flow-search");
+        const boxes = [box(app, "flow-range"), box(app, "flow-dim")];
+        for (const b of boxes) {
+          expect(b.right <= 600 - 16 + 0.5).toBe(true);
+          expect(b.x >= search.right || b.y >= search.bottom).toBe(true);
+        }
+        const [range, dim] = boxes;
+        expect(dim.y >= range.bottom || range.y >= dim.bottom || dim.x >= range.right).toBe(true);
+        expect(search.width >= 200).toBe(true);
+      }
+    });
+  }
+
+  test("a new window's Tab chain: the field, the range, the dimension and the metric, each moved by the arrow keys and by Home and End", async () => {
+    const { app } = await mount([], { locale: "en" });
+    // Nothing was focused: the first Tab lands on the search field (a key typed goes into it).
+    await app.keyboard.press("tab");
+    await app.keyboard.press("s");
+    expect(app.value(SEL.search)).toBe("s");
+    await app.clear(SEL.search);
+    // Second Tab: the chosen range tab (15 min). Left, End, Home and Right move the choice.
+    await app.keyboard.press("tab");
+    await app.keyboard.press("left");
+    expect(chosen(app, "flow-range", ["5m", "15m", "session"])).toBe("5m");
+    await app.keyboard.press("end");
+    expect(chosen(app, "flow-range", ["5m", "15m", "session"])).toBe("session");
+    await app.keyboard.press("home");
+    await app.keyboard.press("right");
+    expect(chosen(app, "flow-range", ["5m", "15m", "session"])).toBe("15m");
+    // With nothing to tell the policies apart the dimension starts at the rule, so Right goes on to the domain.
+    await app.keyboard.press("tab");
+    expect(chosen(app, "flow-dim", ["policy", "rule", "domain"])).toBe("rule");
+    await app.keyboard.press("right");
+    expect(chosen(app, "flow-dim", ["policy", "rule", "domain"])).toBe("domain");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("right");
+    expect(chosen(app, "flow-metric", ["bytes", "count"])).toBe("count");
+    // Shift+Tab walks back: to the dimension and on to the range.
+    await app.keyboard.press("shift+tab");
+    await app.keyboard.press("left");
+    expect(chosen(app, "flow-dim", ["policy", "rule", "domain"])).toBe("rule");
   });
 });

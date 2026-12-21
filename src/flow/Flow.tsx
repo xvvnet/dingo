@@ -63,6 +63,9 @@ const graphTheme = computed(() => onSurface(isDark() ? DARK : LIGHT, { ink: pape
 // Defined with the model, which the phone's page shares; kept exported from here for the importers that have it from this page.
 export { TABLE_LIMIT };
 
+/** The narrowest the search field is laid out before the segmented controls wrap to a line under it (800 and 1000 wide leave it 350 and more). */
+const SEARCH_BASIS = 200;
+
 // Labels are getters: read where they are shown, they follow the language.
 const DIMS: readonly { id: LeftDim; readonly label: string }[] = [
   {
@@ -327,9 +330,12 @@ export function FlowView(props: FlowViewProps) {
       }}
     >
       <View class="gap-2 px-4 pb-2 pt-3">
-        <View class="flex-row items-center gap-2">
+        {/* The two segmented controls are as wide as their labels (the chosen one's heavier weight included) and never shrink; the field
+            takes what is left, and drops the controls to a line under it, not into ellipses, when a narrow window or a large type leaves
+            it less than `SEARCH_BASIS`. */}
+        <View class="flex-row flex-wrap items-center gap-2">
           {/* The field's well sits on a plate of the card's color: its placeholder (the paper's muted ink) is 4.5:1 there, a hair under on the bare page in the light. */}
-          <View class="flex-1 min-w-0" style={{ backgroundColor: colors().card, borderRadius: RADIUS.control }}>
+          <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: SEARCH_BASIS, minWidth: 0, backgroundColor: colors().card, borderRadius: RADIUS.control }}>
             <TextInput
               testID="flow-search"
               label={tr("flow.a11y.search")}
@@ -340,8 +346,8 @@ export function FlowView(props: FlowViewProps) {
               surface="paper"
             />
           </View>
-          <Segmented testID="flow-range" label={tr("flow.a11y.range")} options={RANGES} value={range()} onChange={(id) => range.set(id)} surface="paper" />
-          <Segmented testID="flow-dim" label={tr("flow.a11y.dim")} options={DIMS} value={dim()} onChange={chooseDim} surface="paper" />
+          <Segmented testID="flow-range" label={tr("flow.a11y.range")} options={RANGES} value={range()} onChange={(id) => range.set(id)} surface="paper" fit />
+          <Segmented testID="flow-dim" label={tr("flow.a11y.dim")} options={DIMS} value={dim()} onChange={chooseDim} surface="paper" fit />
         </View>
 
         <View class="min-h-6 flex-row flex-wrap items-center gap-1.5">
@@ -376,7 +382,7 @@ export function FlowView(props: FlowViewProps) {
               </Text>
             </View>
           </If>
-          <Segmented testID="flow-metric" label={tr("flow.a11y.metric")} options={METRICS} value={metric()} onChange={(id) => metric.set(id)} surface="paper" />
+          <Segmented testID="flow-metric" label={tr("flow.a11y.metric")} options={METRICS} value={metric()} onChange={(id) => metric.set(id)} surface="paper" fit />
           <Text testID="flow-summary" class="text-[12px]" style={{ color: paper().muted, fontVariant: "tabular-nums" }}>
             {`${props.partial() ? "≥ " : ""}${connections(agg().connections)} · ${formatBytes(agg().bytes)}`}
           </Text>

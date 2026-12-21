@@ -81,16 +81,21 @@ function delta(before: WorkCounts, after: WorkCounts): WorkCounts {
 // explain: language-zh keeps the segments mounted (146 -> 87 ops, 97 -> 60 mount items, 206 -> 194 layouts),
 // open-settings drops the wide picker's empty wrapper (588 -> 585 ops, 316 -> 313 mount items, 177 -> 175 layouts),
 // back mounts one item fewer (343 -> 342), and sign-in adds one op for the Settings name/hint semantics (440 -> 441).
-// open-flow is unchanged because 66bffe0's toolbar already draws one IconButton; every other count is identical to
-// 66bffe0. Keep exact equality as the regression budget.
+// open-flow was unchanged by those, because 66bffe0's toolbar already draws one IconButton; every other count is identical to
+// 66bffe0. The flow header's time-range, dimension and metric segments are now as wide as their labels (`fit`, so the chosen
+// label's heavier weight is never cut to an ellipsis) in a row that wraps under the field when it must: open-flow moves
+// 981/6/955/723/72 -> 980/6/949/752/67 (one op, 6 mount items and 5 text measures fewer: a tab no longer re-measures against a shared
+// width; 29 layouts more, 4%: content-sized tabs and a wrapping row are each laid out against their labels). The budget stays
+// exact equality: it is the new measured value, not a tolerance. flow-search reads 2 text measures fewer (10 -> 8) for the same
+// reason; its ops, mount items and layouts are unchanged.
 const EXPECTED = {
   "desktop.type-email": { ops: 14, commits: 1, mountItems: 1, layouts: 9, textMeasures: 2 },
   "desktop.type-password": { ops: 13, commits: 1, mountItems: 3, layouts: 9, textMeasures: 2 },
   "desktop.sign-in": { ops: 441, commits: 3, mountItems: 333, layouts: 203, textMeasures: 29 },
   "desktop.connect": { ops: 46, commits: 2, mountItems: 54, layouts: 68, textMeasures: 13 },
   "desktop.disconnect": { ops: 29, commits: 2, mountItems: 46, layouts: 50, textMeasures: 0 },
-  "desktop.open-flow": { ops: 981, commits: 6, mountItems: 955, layouts: 723, textMeasures: 72 },
-  "desktop.flow-search": { ops: 157, commits: 1, mountItems: 102, layouts: 53, textMeasures: 10 },
+  "desktop.open-flow": { ops: 980, commits: 6, mountItems: 949, layouts: 752, textMeasures: 67 },
+  "desktop.flow-search": { ops: 157, commits: 1, mountItems: 102, layouts: 53, textMeasures: 8 },
   "desktop.flow-clear": { ops: 315, commits: 2, mountItems: 254, layouts: 183, textMeasures: 0 },
   "desktop.open-settings": { ops: 585, commits: 1, mountItems: 313, layouts: 175, textMeasures: 28 },
   "desktop.language-zh": { ops: 87, commits: 2, mountItems: 60, layouts: 194, textMeasures: 50 },

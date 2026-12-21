@@ -14,7 +14,7 @@ export interface SegmentedProps<T extends string> {
   value: T;
   onChange: (next: T) => void;
   surface?: Surface;
-  /** Only as wide as its labels, and centered, rather than the row's whole width. */
+  /** Only as wide as its labels (the chosen one's heavier weight included, so none is cut to an ellipsis), and centered, rather than the row's whole width. */
   fit?: boolean;
   disabled?: boolean;
 }
@@ -31,7 +31,7 @@ export function Segmented<T extends string>(props: SegmentedProps<T>) {
       testID={props.testID}
       accessibilityLabel={props.label}
       orientation="horizontal"
-      class={`flex-row ${props.fit ? "self-center max-w-full" : ""} ${props.disabled ? "opacity-50" : ""}`}
+      class={`flex-row ${props.fit ? "self-center max-w-full shrink-0" : ""} ${props.disabled ? "opacity-50" : ""}`}
       style={{ backgroundColor: segment().track, padding: TRACK_PADDING, borderRadius: RADIUS.control }}
       indicatorClass="shadow-sm"
       indicatorStyle={{
