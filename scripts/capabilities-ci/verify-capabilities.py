@@ -211,18 +211,29 @@ def normalize_capabilities(declared):
     return out
 
 
-def expected_capabilities(nsh_json_path):
+def declared_capabilities(nsh_json_path):
+    """Return normalized capabilities when ``nsh.json`` declares them, else ``None``."""
     path = Path(nsh_json_path)
     if not path.is_file():
-        raise ValueError(f"nsh.json not found: {path}")
+        return None
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ValueError(f"Invalid nsh.json: {exc}") from exc
     config = _object(config, "nsh.json")
     if "capabilities" not in config:
-        raise ValueError("nsh.json declares no capabilities; packaged apps would be unrestricted")
+        return None
     return normalize_capabilities(config["capabilities"])
+
+
+def expected_capabilities(nsh_json_path):
+    path = Path(nsh_json_path)
+    if not path.is_file():
+        raise ValueError(f"nsh.json not found: {path}")
+    expected = declared_capabilities(path)
+    if expected is None:
+        raise ValueError("nsh.json declares no capabilities; packaged apps would be unrestricted")
+    return expected
 
 
 def _candidate_paths(artifact, target):
@@ -295,10 +306,20 @@ def _difference(expected, actual, prefix="capabilities"):
     return diffs
 
 
-def verify_capabilities(artifact, *, target, nsh_json="nsh.json", expected=None):
-    """Verify ``artifact`` has exactly ``nsh.json``'s declared capabilities."""
+def verify_capabilities(artifact, *, target, nsh_json="nsh.json", expected=None, if_declared=False):
+    """Verify ``artifact`` has exactly ``nsh.json``'s declared capabilities.
+
+    With ``if_declared``, a missing ``nsh.json`` or one without a ``capabilities``
+    key is treated as "no declaration" and returns ``None``; a present but
+    malformed declaration still raises ``ValueError``.
+    """
     if expected is None:
-        expected = expected_capabilities(nsh_json)
+        if if_declared:
+            expected = declared_capabilities(nsh_json)
+            if expected is None:
+                return None
+        else:
+            expected = expected_capabilities(nsh_json)
     location, data = read_artifact_capabilities(artifact, target)
     try:
         actual = json.loads(data.decode("utf-8"))
@@ -329,13 +350,28 @@ def main(argv=None):
         help="Artifact layout to inspect",
     )
     parser.add_argument("--nsh-json", default="nsh.json", help="Path to the app's nsh.json declaration")
+    parser.add_argument(
+        "--if-declared",
+        action="store_true",
+        help="Skip when nsh.json is absent or declares no capabilities (malformed declarations still fail)",
+    )
     parser.add_argument("--json", action="store_true", help="Print the verification summary as JSON")
     args = parser.parse_args(argv)
     try:
-        summary = verify_capabilities(args.artifact, target=args.target, nsh_json=args.nsh_json)
+        summary = verify_capabilities(
+            args.artifact,
+            target=args.target,
+            nsh_json=args.nsh_json,
+            if_declared=args.if_declared,
+        )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    if summary is None:
+        print(
+            f"Skipped {args.target} capabilities check: {args.nsh_json} declares no capabilities",
+        )
+        return 0
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
