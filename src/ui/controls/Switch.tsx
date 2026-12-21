@@ -4,7 +4,6 @@
 import { Switch as Base } from "nsh/base";
 import type { SwitchProps as BaseProps } from "nsh/base";
 import { MOTION } from "../motion";
-import { TRACK_PADDING } from "../tokens";
 import { isMobile, RING, slop, WELL, type Surface } from "./base";
 
 export interface SwitchProps {
@@ -39,7 +38,7 @@ export function Switch(props: SwitchProps) {
   const size = () => props.size ?? (isMobile() ? "large" : "regular");
   const off = () => (props.surface && props.surface !== "card" ? WELL[props.surface] : "bg-track");
   const track = () =>
-    `${TRACK[size()]} rounded-full flex-row items-center ${MOTION.colors} ${props.loading || props.pending ? "bg-brand/60" : off()} checked:bg-brand disabled:opacity-50 ${RING} ${props.class ?? ""}`;
+    `${TRACK[size()]} rounded-full p-(--space-track) flex-row items-center ${MOTION.colors} ${props.loading || props.pending ? "bg-brand/60" : off()} checked:bg-brand disabled:opacity-50 ${RING} ${props.class ?? ""}`;
   return (
     <Base
       ref={props.ref}
@@ -53,7 +52,6 @@ export function Switch(props: SwitchProps) {
         if (!props.loading) props.onChange(e.checked);
       }}
       trackClass={track()}
-      trackStyle={{ padding: TRACK_PADDING }}
       thumbClass={`rounded-full bg-white shadow-md ${MOTION.transform} ${THUMB[size()]}`}
     />
   );
