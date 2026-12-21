@@ -10,11 +10,12 @@
 import { cleanup, computed, effect, keymap, lifecycle, mount, Text, untracked, UrlScheme, View } from "nsh";
 import type { JSX } from "nsh";
 import { NavPage, NavStack, Button } from "nsh/base";
-import { BackHandler, Icon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
+import { BackHandler, Icon as TabIcon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import { ready, refresh, snapshot } from "../client";
 import { initLanguage, languageReady } from "../language";
 import { DingoMark } from "../ui/glyphs";
+import { Lucide, svgMarkup } from "../ui/icons/Icon";
 import { isAndroid } from "./capability";
 import { ConnectionsPage, DayPage, FlowHome } from "./Flow";
 import { Login } from "./Login";
@@ -34,11 +35,31 @@ const TITLES: Record<TabId, () => string> = {
   flow: () => t("mobile.tab.flow"),
   settings: () => t("mobile.tab.settings"),
 };
+/** iOS: SF Symbols, an outline and its filled form for the selected tab. */
 const SYMBOLS: Record<TabId, { icon: string; selected: string }> = {
   overview: { icon: "gauge.with.dots.needle.33percent", selected: "gauge.with.dots.needle.67percent" },
   flow: { icon: "square.grid.3x3", selected: "square.grid.3x3.fill" },
   settings: { icon: "gearshape", selected: "gearshape.fill" },
 };
+/**
+ * Android: a `symbol` names one of the app's drawables there, and SF Symbols' names are none, so the tabs showed no
+ * icon above their titles. Android's bar takes the app's own icons, Lucide's SVG, which it fits to its slot and tints
+ * (the selected tab in the theme's primary), one icon for both states.
+ */
+const SVG_ICONS: Record<TabId, string> = {
+  overview: Lucide.Gauge,
+  flow: Lucide.Grid3x3,
+  settings: Lucide.Settings,
+};
+
+/** A tab's icons on the system's bar: SF Symbols on iOS, Lucide's SVG documents on Android. */
+export function tabIcons(id: TabId, android: boolean): { icon: JSX.Element; selectedIcon: JSX.Element } {
+  if (android) {
+    const icon = <TabIcon svg={svgMarkup(SVG_ICONS[id])} />;
+    return { icon, selectedIcon: icon };
+  }
+  return { icon: <TabIcon symbol={SYMBOLS[id].icon} />, selectedIcon: <TabIcon symbol={SYMBOLS[id].selected} /> };
+}
 
 // UIKit can present the first window while its scene is still inactive. Read the
 // initial session once there, but only keep a timer while the scene is active.
@@ -204,7 +225,7 @@ function useBackButton(): void {
 function FloatingTabBar() {
   const index = computed(() => TABS.indexOf(tab()));
   const items = computed(() =>
-    TABS.map((id) => ({ title: TITLES[id](), icon: <Icon symbol={SYMBOLS[id].icon} />, selectedIcon: <Icon symbol={SYMBOLS[id].selected} /> })),
+    TABS.map((id) => ({ title: TITLES[id](), ...tabIcons(id, isAndroid()) })),
   );
   cleanup(() => tabBarInset.set(0));
   return (

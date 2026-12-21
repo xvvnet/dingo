@@ -95,7 +95,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
   return (
     <Card testID="live-card" surface={() => palette().live} style={{ paddingTop: SPACE.card, paddingBottom: SPACE.card }}>
       <View class="flex-row items-center" style={{ ...INSET, gap: SPACE.control }}>
-        <DingoMark size={34} />
+        <DingoMark size={34} testID="live-mark" />
         <View class="flex-1 min-w-0" accessibilityLiveRegion="polite">
           <View class="flex-row items-center" style={{ gap: SPACE.compact }}>
             <StatusLight size={8} />

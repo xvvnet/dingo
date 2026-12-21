@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 824 824">
+  <title>Dingo</title>
+  <!-- The in-app mark: the app icon's tile (assets/dingo.svg) without the canvas around it and its drop shadow,
+       so the tile fills the view edge to edge and nothing of it falls outside. Same gradients, head and eyes. -->
+  <defs>
+    <linearGradient id="tile" x1="230" y1="0" x2="594" y2="824" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFC25E"/>
+      <stop offset="0.45" stop-color="#FF8A3D"/>
+      <stop offset="1" stop-color="#FF5A36"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="412" y1="0" x2="412" y2="824" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="0.18" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#7A1F05" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="head" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFE6D6"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="824" height="824" rx="186" ry="186" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="821" height="821" rx="184.5" ry="184.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
+
+  <!-- DingoMark on its 24-point grid, placed as in assets/dingo.svg: scale(34.3333) translate(2.88 2.9) scale(0.76). -->
+  <g transform="translate(98.88 99.5667) scale(26.0933)">
+    <path
+      fill="url(#head)"
+      fill-rule="evenodd"
+      d="M4.5 3.5 L9.6 8.2 L14.4 8.2 L19.5 3.5 L19.5 11.6 C19.5 15.6 16.1 18.9 12 21 C7.9 18.9 4.5 15.6 4.5 11.6 Z
+         M8.15 12.4 a1.15 1.35 0 1 0 2.3 0 a1.15 1.35 0 1 0 -2.3 0 Z
+         M13.55 12.4 a1.15 1.35 0 1 0 2.3 0 a1.15 1.35 0 1 0 -2.3 0 Z"
+    />
+  </g>
+</svg>

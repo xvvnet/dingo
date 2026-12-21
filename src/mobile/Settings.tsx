@@ -12,11 +12,12 @@ import { productInfo } from "../discovery";
 import { displayUrl, fingerprint } from "../setupLink";
 import { androidUpdatesAvailable } from "./capability";
 import { openNotice } from "./Consent";
+import { Icon, Lucide } from "../ui/icons/Icon";
 import { Avatar, Banner, Caption, Page, PrimaryButton, Row, Section } from "./parts";
 import { confirmTrust, resolveService, useService, verdict } from "./service";
 import { ServiceFields, serviceForm } from "./ServiceFields";
 import { stacks, tab } from "./state";
-import { SPACE, TYPE } from "./theme";
+import { palette, SPACE, TYPE } from "./theme";
 import { UpdateSection } from "./UpdateSection";
 
 /** The product's version and build, read once; `null` while unknown or where native cannot say. */
@@ -125,11 +126,13 @@ export function SettingsHome() {
         <Row
           first
           label={t("mobile.settings.privacy")}
-          value="↗"
           accessibilityLabel={`${t("mobile.settings.privacy")}, ${t("mobile.privacy.linkHint")}`}
           testID="settings-privacy"
           onPress={() => void openNotice().then((opened) => noticeFailed.set(!opened))}
-        />
+        >
+          {/* Opens outside the app: drawn, not the `↗` character, so it keeps its size and color with any font. */}
+          <Icon icon={Lucide.ArrowUpRight} size={17} color={() => palette().muted} testID="settings-privacy-icon" />
+        </Row>
         <If when={noticeFailed()}>
           <View style={{ paddingBottom: SPACE.control }}>
             <Caption size="footnote" selectable testID="settings-privacy-url">

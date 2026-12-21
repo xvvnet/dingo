@@ -261,3 +261,69 @@ describe("tablet", () => {
     expect(row.width).toBeLessThan(800);
   });
 });
+
+describe("icons and the mark", () => {
+  type Item = { title: string; icon?: string; selectedIcon?: string; svg?: string; selectedSvg?: string };
+  const items = (app: Awaited<ReturnType<typeof open>>) => (app.nativeProps("id:tab-bar")?.props as { items: Item[] }).items;
+  type Node = { type: string; testID?: string; children?: Node[] };
+  const nodes = (app: Awaited<ReturnType<typeof open>>) => {
+    const all: Node[] = [];
+    const walk = (n: Node) => {
+      all.push(n);
+      for (const c of n.children ?? []) walk(c);
+    };
+    for (const n of app.layoutTree() as Node[]) walk(n);
+    return all;
+  };
+
+  test("each tab shows a Lucide icon above its title, not an SF Symbol name Android has no drawable for", async () => {
+    const { app } = await signedIn(PHONE_ZH);
+    const bar = items(app);
+    expect(bar.map((i) => i.title)).toEqual(["概览", "流向", "设置"]);
+    for (const item of bar) {
+      // A `symbol` on Android names one of the app's drawables; SF Symbols' names are none, which left the slot empty.
+      expect(item.icon).toBeUndefined();
+      expect(item.selectedIcon).toBeUndefined();
+      for (const svg of [item.svg, item.selectedSvg]) {
+        expect(svg?.startsWith("<svg ")).toBe(true);
+        expect(svg).toContain("viewBox='0 0 24 24'");
+        expect(svg).toContain("stroke='currentColor'");
+      }
+    }
+    expect(bar[0].svg).toContain("M3.34 19a10 10 0 1 1 17.32 0"); // gauge
+    expect(bar[1].svg).toContain("<rect width='18' height='18' x='3' y='3' rx='2'/>"); // grid-3x3
+    expect(bar[2].svg).toContain("<circle cx='12' cy='12' r='3'/>"); // settings
+  });
+
+  test("iOS keeps its SF Symbols, outlined and filled", async () => {
+    const { app } = await signedIn({ ...PHONE, platform: "ios" });
+    expect(items(app).map(({ icon, selectedIcon, svg }) => ({ icon, selectedIcon, svg }))).toEqual([
+      { icon: "gauge.with.dots.needle.33percent", selectedIcon: "gauge.with.dots.needle.67percent", svg: undefined },
+      { icon: "square.grid.3x3", selectedIcon: "square.grid.3x3.fill", svg: undefined },
+      { icon: "gearshape", selectedIcon: "gearshape.fill", svg: undefined },
+    ]);
+  });
+
+  test("the overview's mark is the brand SVG, whole inside its box", async () => {
+    for (const width of [320, 412]) {
+      const { app } = await signedIn({ ...PHONE, width });
+      const mark = nodes(app).find((n) => n.testID === "live-mark");
+      expect(mark?.type).toBe("image");
+      expect(app.layout("id:live-mark")).toMatchObject({ width: 34, height: 34, hidden: false, clipped: false });
+      // No canvas draws a mark any more: the tile's outline is the SVG's, the same on every platform.
+      expect(nodes(app).some((n) => n.type === "canvas" && /mark/i.test(n.testID ?? ""))).toBe(false);
+    }
+  });
+
+  test("the privacy notice row ends in a drawn icon, not the ↗ character", async () => {
+    const { app } = await signedIn();
+    await toSettings(app);
+    await app.waitFor("id:settings-privacy");
+    expect(app.texts().some((s) => s.includes("↗"))).toBe(false);
+    expect(nodes(app).find((n) => n.testID === "settings-privacy-icon")?.type).toBe("image");
+    expect(app.layout("id:settings-privacy-icon")).toMatchObject({ width: 17, height: 17, hidden: false, clipped: false });
+    // Decorative: the row's label already says where it goes.
+    expect(app.accessibility("id:settings-privacy")?.label).toBe("Privacy Notice, Opens the full notice on GitHub in your browser");
+    expect(app.accessibility("id:settings-privacy")?.children ?? []).toEqual([]);
+  });
+});

@@ -1,45 +1,19 @@
-import { Canvas, Path2D } from "nsh";
-import { EMBER } from "./palette";
+import { Canvas, Image, Path2D } from "nsh";
+import mark from "../assets/dingo-mark.svg";
 
-/** The dingo head: two upright ears over a tapered muzzle, on a 24-point grid. */
-const HEAD = "M4.5 3.5 L9.6 8.2 L14.4 8.2 L19.5 3.5 L19.5 11.6 C19.5 15.6 16.1 18.9 12 21 C7.9 18.9 4.5 15.6 4.5 11.6 Z";
-
-/** Dingo's mark: an ember tile carrying the head, its eyes cut out in the tile's color. */
-export function DingoMark(props: { size: number }) {
+/**
+ * Dingo's mark: the app icon's ember tile carrying the head, its eyes cut through to the tile (`src/assets/dingo-mark.svg`,
+ * the tile of `assets/dingo.svg`). One SVG drawn by the same renderer everywhere, so the tile's rounded outline is the same
+ * on every platform and fills the view exactly, with nothing clipped at its edges.
+ */
+export function DingoMark(props: { size: number; testID?: string }) {
   return (
-    <Canvas
+    <Image
+      testID={props.testID}
+      src={mark}
       accessibilityElementsHidden
-      style={{ width: props.size, height: props.size }}
-      draw={(cx, size) => {
-        const s = size.width;
-        const r = s * 0.28;
-        cx.clearRect(0, 0, s, size.height);
-        const tile = cx.createLinearGradient(s * 0.25, 0, s * 0.75, s);
-        tile.addColorStop(0, EMBER.light);
-        tile.addColorStop(0.45, EMBER.mid);
-        tile.addColorStop(1, EMBER.deep);
-        cx.beginPath();
-        cx.moveTo(r, 0);
-        cx.arcTo(s, 0, s, s, r);
-        cx.arcTo(s, s, 0, s, r);
-        cx.arcTo(0, s, 0, 0, r);
-        cx.arcTo(0, 0, s, 0, r);
-        cx.closePath();
-        cx.fillStyle = tile;
-        cx.fill();
-        cx.save();
-        const k = (s * 0.66) / 24;
-        cx.translate(s * 0.17, s * 0.17);
-        cx.scale(k, k);
-        cx.fillStyle = "#FFFFFF";
-        cx.fill(new Path2D(HEAD));
-        cx.fillStyle = EMBER.mid;
-        cx.beginPath();
-        cx.ellipse(9.3, 12.4, 1.3, 1.55, 0, 0, Math.PI * 2);
-        cx.ellipse(14.7, 12.4, 1.3, 1.55, 0, 0, Math.PI * 2);
-        cx.fill();
-        cx.restore();
-      }}
+      importantForAccessibility="no-hide-descendants"
+      style={{ width: props.size, height: props.size, flexShrink: 0 }}
     />
   );
 }
