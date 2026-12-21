@@ -1134,8 +1134,9 @@ describe("language choice", () => {
     await app.waitFor("text:登录");
     expect([state(app, "system"), state(app, "zh"), state(app, "en")]).toEqual(["false", "true", "false"]);
     await app.waitUntil(() => app.storage()["dingo.language"] === "zh");
-    // The checked one is also drawn as such, not only said: its check mark is on screen.
-    expect(app.texts().filter((s) => s === "✓")).toHaveLength(1);
+    // The checked one is also drawn as such, not only said: its check mark (an icon, not a character) is on screen.
+    expect(["system", "zh", "en"].filter((id) => app.shows(`id:language-dot-${id}`))).toEqual(["zh"]);
+    expect(app.texts().filter((s) => s === "✓")).toHaveLength(0);
   });
 
   test("settings has one row with the current choice on its right; it opens a list of every language", async () => {
@@ -1160,8 +1161,9 @@ describe("language choice", () => {
     expect(state(app, "zh")).toBe("true");
     expect(state(app, "system")).toBe("false");
     await app.waitUntil(() => app.storage()["dingo.language"] === "zh");
-    // The checked row is drawn as such, not only said.
-    expect(app.texts().filter((t) => t === "✓")).toHaveLength(1);
+    // The checked row is drawn as such, not only said: with a check icon, and no typed `✓`.
+    expect(LANGUAGE_PREFERENCES.filter((id) => app.shows(`id:language-check-${id}`))).toEqual(["zh"]);
+    expect(app.texts().filter((t) => t === "✓")).toHaveLength(0);
     await app.back();
     await app.waitFor("id:settings-language");
     expect(app.accessibility("id:settings-language")?.label).toBe("语言, 简体中文");
