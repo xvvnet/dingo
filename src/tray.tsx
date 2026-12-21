@@ -380,8 +380,8 @@ function Head(props: { mode: () => Mode }) {
           checked={switchOn()}
           disabled={locked()}
           onChange={() => void toggle()}
-          class={`rounded-full ${switchOn() ? onTrack : offTrack} ${locked() ? "opacity-40" : moving() ? "opacity-70" : ""}`}
-          trackClass={`h-6 w-10 flex-row items-center rounded-full p-0.5 ${RING}`}
+          class={`rounded-full ${switchOn() ? onTrack : offTrack} ${locked() ? "opacity-40" : moving() ? "opacity-70" : ""} ${RING}`}
+          trackClass="h-6 w-10 flex-row items-center rounded-full p-0.5"
           thumbClass="group h-5 w-5 rounded-full checked:translate-x-4"
           thumb={<View testID="tray-toggle-thumb" class={`absolute inset-0 rounded-full ${thumbInk}`} />}
         />

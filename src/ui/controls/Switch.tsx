@@ -38,7 +38,7 @@ export function Switch(props: SwitchProps) {
   const size = () => props.size ?? (isMobile() ? "large" : "regular");
   const off = () => (props.surface && props.surface !== "card" ? WELL[props.surface] : "bg-track");
   const track = () =>
-    `${TRACK[size()]} rounded-full p-(--space-track) flex-row items-center ${MOTION.colors} ${props.loading || props.pending ? "bg-brand/60" : off()} checked:bg-brand disabled:opacity-50 ${RING} ${props.class ?? ""}`;
+    `${TRACK[size()]} rounded-full p-(--space-track) flex-row items-center ${MOTION.colors} ${props.loading || props.pending ? "bg-brand/60" : off()} checked:bg-brand disabled:opacity-50 ${props.class ?? ""}`;
   return (
     <Base
       ref={props.ref}
@@ -51,6 +51,7 @@ export function Switch(props: SwitchProps) {
       onChange={(e) => {
         if (!props.loading) props.onChange(e.checked);
       }}
+      class={RING}
       trackClass={track()}
       thumbClass={`rounded-full bg-white shadow-md ${MOTION.transform} ${THUMB[size()]}`}
     />
