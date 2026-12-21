@@ -64,7 +64,9 @@ screen-reader roles are the native ones; what they add is the look, from tokens 
   by the same name. `Icon.test.tsx` checks the format.
 - Draw with `<Icon icon={Lucide.Settings} size color />` (`src/ui/icons/Icon.tsx`). Sizes are points (default 16);
   `color` is given, as an image takes none from its text; `strokeWidth` changes only the line width.
-- Icons are drawn, never typed: no `›`, `↗` or emoji standing in for one.
+- Icons are drawn, never typed: no `✕`, `✓`, `›`, `↗` or emoji standing in for one (a clear or close mark is `Lucide.X`).
+  What stays typed is text: the `↑` and `↓` that head a rate or a byte count (`formatRate`, the tray's menu and tooltip
+  lines, a reading's screen-reader text), `×` in a repeat count and `→` in a link's name.
 - With a `label` an icon is an image of that name to screen readers. Without one it is decorative and hidden from them:
   right when text beside it says the same, wrong for an icon-only button (which takes its `label` on the button itself).
 - The Dingo mark (`DingoMark`) and the tray icons (`src/assets/tray-*.svg`) are images, not Lucide.
@@ -157,11 +159,11 @@ over, so check `git log` before relying on it.
 | Area | State |
 | --- | --- |
 | `theme.json`, tokens, palette, both appearances, contrast tests | Done. |
-| Controls and Gallery, tested on 4 platforms x 2 appearances | Done. Pages use `ConfirmDialog` (`Setup.tsx`, `Settings.tsx`); the other controls are used by the Gallery and not yet by pages. |
-| Icons | Lucide is in the phone's pages, the controls and the desktop's toolbar and caption buttons. `src/ui/glyphs.tsx` keeps only the app's mark. |
+| Controls and Gallery, tested on 4 platforms x 2 appearances | Done. The desktop pages use them (`Segmented`, `TextInput`, `Button`, `Switch`, `IconButton`, `Row`, `Card`, `ConfirmDialog`), and the phone's `src/mobile/parts.tsx` re-exports `Card`, `Section`, `Row` and `Segmented` (`ServiceFields.tsx`, `Login.tsx` use `Button` and `TextInput`). |
+| Icons | Done. Lucide is in the phone's pages, the controls, the desktop's toolbar and caption buttons, and the cross of the desktop flow page's step chips, of the rate chart's selection chip, and of the phone's flow chips and search clear button. No typed `✕`, `✓`, `›` or `↗` is left; the `↑` and `↓` in rate readings are text. `src/ui/glyphs.tsx` keeps only the app's mark. |
 | Phone pages | Take their roles and type from `src/mobile/theme.ts` over the tokens; migration to `src/ui/controls` is in progress. |
 | Desktop pages | The window's glass, the toolbar, the overview, settings, sign-in, setup, the restart prompt and the **flow page** follow the system's light or dark appearance live, from the tokens and the shared controls (`Segmented`, `TextInput`, `Button`, `Switch`, `IconButton`). The flow page's sheet is `page`, its cards `card`, its inks the adaptive `paper-*` family and its live blue `traffic().live`; the toolbar over it is the `paper` surface, and the status light and connect switch read the same tokens as on the glass. A step's chip is the paper's ink over `primary-soft` (the accent as text is 4.25:1 there in the light), with the accent only on its cross. The search field sits on a plate of the card's color, where its placeholder holds 4.5:1. The few literals left are the Windows caption close button's red and its white glyph, which the system's own close button draws too. `desktop.tsx` and `tray.tsx` use the tokens. |
-| Charts (`ui/Wave.tsx`, `flow/`, `ui/heat.ts`) | The desktop flow graph is drawn from `graphTheme` (`onSurface` over `LIGHT` or `DARK` with the paper's inks and the card's color) and draws again when the appearance changes, as the phone's does. Heat numbers (`heatInk`) follow their cell's own fill in both appearances; the desktop flow page has no heat map. The ember ramp, the series' bar tints (`flow/model.ts`'s warm and cool lists, lifted on the dark card by `LIFT`) and `ui/heat.ts`'s ramp stops remain chart-only literals, by design. |
+| Charts (`ui/Wave.tsx`, `flow/`, `ui/heat.ts`) | The desktop flow graph is drawn from `graphTheme` (`onSurface` over `LIGHT` or `DARK` with the paper's inks and the card's color) and draws again when the appearance changes, as the phone's does. Heat numbers (`heatInk`) follow their cell's own fill in both appearances; the desktop flow page has no heat map. The ember ramp, the series' bar tints (`flow/model.ts`'s warm and cool lists, lifted on the dark card by `LIFT`), `ui/heat.ts`'s ramp stops and the rate chart's amber pair and light-sheet download text (`ui/Wave.tsx`) remain chart-only literals, by design. |
 | Increased-contrast mode | Not built (see above). |
 | Motion | Done, listed page by page below. |
 
