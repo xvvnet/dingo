@@ -5,7 +5,7 @@
 // The chart is 358 points wide on the phone (60 s across it, so a point is about 0.17 s) and 410 on the desktop.
 
 import { describe, expect, open, test } from "nsh/test";
-import { inkFor } from "./src/ui/Wave";
+import { inkFor, keyCommand, sideways, stepReading } from "./src/ui/Wave";
 import { value } from "./src/ui/palette";
 import { fixed } from "./src/ui/tokens";
 import { atOf, bytesBetween, curveY, lines, MAX_POINTS, nearestAt, stepFrom, thin, trace, valueAt, xOf } from "./src/ui/waveMath";
@@ -426,6 +426,48 @@ describe("the keyboard", () => {
     expect(stepFrom(points, 11_000, 12_000, -1)).toEqual({ current: 1, next: 1 });
     expect(stepFrom(points, 11_000, 14_000, -5)).toEqual({ current: 2, next: 1 });
   });
+  test("each key is one command: arrows by a sample, Page keys by ten, Home and End to the window's ends, Shift to extend, Escape to clear", () => {
+    expect(keyCommand("ArrowLeft", false)).toEqual({ kind: "step", by: -1, extend: false });
+    expect(keyCommand("ArrowRight", true)).toEqual({ kind: "step", by: 1, extend: true });
+    expect(keyCommand("PageUp", false)).toEqual({ kind: "step", by: -10, extend: false });
+    expect(keyCommand("PageDown", true)).toEqual({ kind: "step", by: 10, extend: true });
+    expect(keyCommand("Home", false)).toEqual({ kind: "step", by: Number.NEGATIVE_INFINITY, extend: false });
+    expect(keyCommand("End", true)).toEqual({ kind: "step", by: Number.POSITIVE_INFINITY, extend: true });
+    expect(keyCommand("Escape", false)).toEqual({ kind: "clear" });
+    for (const other of ["a", "Enter", "Tab", "ArrowUp", "ArrowDown", " "]) expect(keyCommand(other, false)).toBeNull();
+  });
+
+  test("a step moves the reading, and a Shift step grows the span from where the reading was (or from the newest sample)", () => {
+    const many = Array.from({ length: 30 }, (_, n) => ({ at: 100_000 + n * 1000, down: n, up: 0 }));
+    // Nothing read: the first step back starts from the newest sample.
+    expect(stepReading(many, 100_000, null, null, -1, false)).toEqual({ at: 128_000, span: null });
+    expect(stepReading(many, 100_000, null, null, -1, true)).toEqual({ at: 128_000, span: { a: 129_000, b: 128_000 } });
+    // From a moment read: one sample, ten, and the ends of the window.
+    expect(stepReading(many, 100_000, 120_000, null, 1, false)).toEqual({ at: 121_000, span: null });
+    expect(stepReading(many, 100_000, 120_000, null, -10, false)).toEqual({ at: 110_000, span: null });
+    expect(stepReading(many, 100_000, 120_000, null, 10, false)).toEqual({ at: 129_000, span: null });
+    expect(stepReading(many, 100_000, 120_000, null, Number.NEGATIVE_INFINITY, false)).toEqual({ at: 100_000, span: null });
+    expect(stepReading(many, 100_000, 120_000, null, Number.POSITIVE_INFINITY, false)).toEqual({ at: 129_000, span: null });
+    // Shift keeps the span's anchor where it was while the end follows the reading.
+    expect(stepReading(many, 100_000, 120_000, { a: 115_000, b: 120_000 }, 3, true)).toEqual({ at: 123_000, span: { a: 115_000, b: 123_000 } });
+    expect(stepReading(many, 100_000, 120_000, null, Number.NEGATIVE_INFINITY, true)).toEqual({ at: 100_000, span: { a: 120_000, b: 100_000 } });
+    // A window with nothing in it reads nothing, and the chart's lower edge holds: no key goes before it.
+    expect(stepReading([], 0, null, null, 1, false)).toBeNull();
+    expect(stepReading(many, 105_000, 106_000, null, -10, false)).toEqual({ at: 105_000, span: null });
+  });
+
+  test("a screen reader meets the chart as an adjustable element with the moment read as its value", async () => {
+    const app = await flowing(PHONE, STEADY, 20);
+    const node = () => app.accessibility(WAVE)!;
+    expect(node().role).toBe("adjustable");
+    expect(node().label).toBe("1 分钟速率，下载峰值 1.00 MB/s，上传峰值 0 B/s");
+    expect(node().value ?? "").toBe("");
+    await app.touch([finger(1, { down: 0.5 }, "up")]);
+    await app.waitFor("id:wave-tip");
+    const r = reading(app)!;
+    expect(node().value).toMatch(/^\d+ 秒前, ↓ 1\.00 MB\/s, ↑ 0 B\/s$/);
+    expect(near(r.ago, 30, 1)).toBe(true);
+  });
 });
 
 describe("the chips over the chart follow the card", () => {
@@ -511,5 +553,56 @@ describe("the chart's colors come from the theme", () => {
     expect(app.workCounts().ops).toBeGreaterThan(before);
     await app.setColorScheme("light");
     await app.waitUntil(() => app.viewStyle("id:wave-tip")?.backgroundColor?.toLowerCase().startsWith("#fbfaf8") === true);
+  });
+});
+
+describe("the page's scrolling and the chart share a finger", () => {
+  // A window short enough that the overview scrolls, so the chart can be dragged over the page it sits on. These drag with
+  // the platform's own pan and scroll (`app.drag`), not the raw touches of `app.touch`: what a person's finger does.
+  const SHORT = { ...PHONE, height: 400 } as const;
+  const page = (app: App) => app.layout("id:live-card")!.y;
+
+  test("a finger that goes up or down on the chart scrolls the page, and reads nothing", async () => {
+    const app = await flowing(SHORT, STEADY, 20);
+    const top = page(app);
+    await app.drag(WAVE, { y: -80 });
+    expect(page(app)).toBeLessThan(top - 40);
+    expect(reading(app)).toBeNull();
+    expect(selection(app)).toBeNull();
+    // And back down again: the chart does not take the touch from the page in either vertical direction.
+    const scrolled = page(app);
+    await app.drag(WAVE, { y: 60 });
+    expect(page(app)).toBeGreaterThan(scrolled + 30);
+    expect(selection(app)).toBeNull();
+  });
+
+  test("a finger that goes sideways on the chart scrubs a span and leaves the page where it was", async () => {
+    const app = await flowing(SHORT, STEADY, 20);
+    const top = page(app);
+    await app.drag(WAVE, { x: -120 });
+    expect(page(app)).toBe(top);
+    expect(selection(app)).toMatch(/^已选 \d+ 秒/);
+    // Leftward and rightward are the same rule, and a rightward one selects too.
+    await app.press("id:wave-selection-clear");
+    await app.waitFor("id:wave-selection", { state: "gone" });
+    await app.drag(WAVE, { x: 80 });
+    expect(page(app)).toBe(top);
+    expect(selection(app)).not.toBeNull();
+  });
+
+  test("the rule is the platform's on a phone and the same rule in the touches for a finger the platform's pan was not given", async () => {
+    // A finger is the chart's once it has gone as far sideways as a drag's slop and farther sideways than up or down.
+    expect(sideways(4, 0)).toBe(true);
+    expect(sideways(-4, 3)).toBe(true);
+    expect(sideways(3, 0)).toBe(false);
+    expect(sideways(10, 10)).toBe(false);
+    expect(sideways(0, 40)).toBe(false);
+    expect(sideways(-12, 40)).toBe(false);
+    // A raw finger (no platform pan under it) that wanders mostly upward and then sideways inside the same stroke follows the rule too.
+    const app = await flowing(PHONE, STEADY, 20);
+    await app.touch([{ id: 1, actions: [{ type: "down", target: WAVE, position: { x: 200, y: 60 } }, { type: "move", position: { x: 204, y: 90 } }, { type: "move", position: { x: 206, y: 120 } }, { type: "up" }] }]);
+    expect(selection(app)).toBeNull();
+    await app.touch([{ id: 1, actions: [{ type: "down", target: WAVE, position: { x: 200, y: 60 } }, { type: "move", position: { x: 190, y: 62 } }, { type: "move", position: { x: 150, y: 64 } }, { type: "up" }] }]);
+    expect(selection(app)).toMatch(/^已选 \d+ 秒/);
   });
 });
