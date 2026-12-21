@@ -562,4 +562,3 @@ describe("the appearance reaches classes and typed tokens, and flips with the sy
     for (const id of adaptiveIds) differ(id, app.viewStyle(`id:${id}`)?.backgroundColor, before[id]);
   });
 });
-
