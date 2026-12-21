@@ -167,6 +167,76 @@ class VerifyCapabilitiesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown key"):
             self.mod.expected_capabilities(typo)
 
+    def test_if_declared_skips_only_when_declaration_is_absent(self):
+        self.assertEqual(self.mod.declared_capabilities(self.nsh_json), NORMALIZED)
+
+        artifact = self.root / "out"
+        artifact.mkdir()
+
+        missing_nsh = self.root / "absent.json"
+        self.assertIsNone(
+            self.mod.verify_capabilities(
+                artifact, target="nsh", nsh_json=missing_nsh, if_declared=True
+            )
+        )
+
+        undeclared = self.root / "plain.json"
+        undeclared.write_text(json.dumps({"name": "Dingo"}), encoding="utf-8")
+        self.assertIsNone(self.mod.declared_capabilities(undeclared))
+        self.assertIsNone(
+            self.mod.verify_capabilities(
+                artifact, target="nsh", nsh_json=undeclared, if_declared=True
+            )
+        )
+
+        malformed = self.root / "malformed.json"
+        malformed.write_text("{bad json", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Invalid nsh.json"):
+            self.mod.verify_capabilities(
+                artifact, target="nsh", nsh_json=malformed, if_declared=True
+            )
+
+        malformed_caps = self.root / "malformed-caps.json"
+        malformed_caps.write_text(
+            json.dumps({"capabilities": {"netwrok": {"hosts": []}}}), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "unknown key"):
+            self.mod.verify_capabilities(
+                artifact, target="nsh", nsh_json=malformed_caps, if_declared=True
+            )
+
+        # A real declaration still fails closed when the artifact lacks capabilities.json.
+        with self.assertRaisesRegex(ValueError, "Missing capabilities.json"):
+            self.mod.verify_capabilities(
+                artifact, target="nsh", nsh_json=self.nsh_json, if_declared=True
+            )
+
+    def test_cli_if_declared_and_standalone_compatibility(self):
+        artifact = self.root / "out"
+        artifact.mkdir()
+        undeclared = self.root / "plain.json"
+        undeclared.write_text(json.dumps({"name": "Dingo"}), encoding="utf-8")
+
+        self.assertEqual(
+            self.mod.main(
+                [str(artifact), "--target", "nsh", "--nsh-json", str(undeclared), "--if-declared"]
+            ),
+            0,
+        )
+        self.assertEqual(
+            self.mod.main([str(artifact), "--target", "nsh", "--nsh-json", str(undeclared)]),
+            1,
+        )
+
+        windows = self.root / "Dingo"
+        self.write(windows / "nsh/capabilities.json")
+        self.assertEqual(
+            self.mod.main(
+                [str(windows), "--target", "windows", "--nsh-json", str(self.nsh_json), "--if-declared"]
+            ),
+            0,
+        )
+
     def test_cli_reports_failure_for_missing_file(self):
         missing = self.root / "empty-dir"
         missing.mkdir()
