@@ -145,14 +145,14 @@ describe("what the pages import keeps its values", () => {
     // The chart's data colors keep their meaning: download is the ember, upload is blue, a live connection a calmer blue.
     expect(SERIES.down).toEqual({ light: "#E8461F", dark: "#FF8A3D" });
     expect(SERIES.up).toEqual({ light: "#0A6FD6", dark: "#8FDCFF" });
-    expect(SERIES.live).toEqual({ light: "#2F6DA8", dark: "#8FDCFF" });
+    expect(SERIES.live).toEqual({ light: "#2A649E", dark: "#8FDCFF" });
     expect(seriesInk(true).up).toBe(COLD);
   });
 
-  test("what changed for contrast is the muted and faint inks, the light accent and states, and the white-on-ember label, and nothing else", () => {
+  test("what changed for contrast is the muted and faint inks, the light accent, states and live blue, and the white-on-ember label, and nothing else", () => {
     const light = mobileTheme.cssVars.light as Record<string, string>;
     const dark = mobileTheme.cssVars.dark as Record<string, string>;
-    expect(light).toMatchObject({ primary: "#C7370F", destructive: "#C70013", success: "#1B7431", warning: "#A64B00", info: "#0860C0", "muted-foreground": "rgba(60,60,67,0.76)", faint: "rgba(60,60,67,0.60)" });
+    expect(light).toMatchObject({ primary: "#C7370F", destructive: "#C70013", success: "#1B7431", warning: "#A64B00", info: "#0860C0", live: "#2A649E", "muted-foreground": "rgba(60,60,67,0.76)", faint: "rgba(60,60,67,0.60)" });
     expect(dark).toMatchObject({ primary: "#FF6B47", "primary-foreground": "#1D1D1F", faint: "rgba(235,235,245,0.44)", "muted-foreground": "rgba(235,235,245,0.6)" });
     expect(GLASS.faint).toBe("rgba(235,235,245,0.40)");
     expect(PAPER.muted).toBe("rgba(60,60,67,0.74)");
@@ -244,8 +244,8 @@ describe("contrast: text, large text and graphics, on the grounds they are drawn
         for (const name of ["foreground", "muted-foreground", "placeholder", "destructive", "success", "warning", "info"] as const)
           reach(`${scheme} ${name} on ${ground}`, TEXT, v(name), ...under);
       // The live blue is a data series that is also written (a connection's time, a chip): on the page, a card and a field
-      // on a card. (The light blue is 4.4 on a field on the bare page: it is a chart color, kept as it is.)
-      for (const ground of ["page", "card", "field on a card", "chosen cell on a card"] as const) reach(`${scheme} live on ${ground}`, TEXT, v("live"), ...grounds(scheme)[ground]);
+      // on the page or a card.
+      for (const ground of ["page", "card", "field on a card", "field on the page", "chosen cell on a card"] as const) reach(`${scheme} live on ${ground}`, TEXT, v("live"), ...grounds(scheme)[ground]);
       // The accent is a link and a text button: on the page, a card, a field on a card and a chosen cell. (A field on the
       // bare page, in the light, is the one ground it does not reach: 4.1; no page puts accent text there.)
       for (const ground of ["page", "card", "field on a card", "chosen cell on a card"] as const) reach(`${scheme} primary on ${ground}`, TEXT, v("primary"), ...grounds(scheme)[ground]);
@@ -298,14 +298,16 @@ describe("contrast: text, large text and graphics, on the grounds they are drawn
     }
   });
 
-  test("a chip written in the live blue, over its own 14% wash (`seriesInk`): 4.5:1 in the dark, 4.4 in the light", () => {
-    // The light blue is the chart's data color and the wash's alpha is the page's (`ui/heat`): 4.48, 0.02 short of 4.5.
-    // A page that wants the full ratio lowers the wash's alpha to 0.10 (4.7); the theme does not move a data color for it.
-    for (const [scheme, least] of [["light", 4.4], ["dark", TEXT]] as const) {
+  test("a chip written in the live blue, over its own 14% wash (`seriesInk`), is 4.5:1 on the page and a card in both appearances", () => {
+    // The phone draws the chip on the page (`background`), not on a card, with `seriesInk`'s `liveWash` (14% of `live`).
+    for (const scheme of SCHEMES) {
       const live = value(scheme, "live");
-      const [r, g, b] = rgba(live);
-      reach(`${scheme} chip`, least, live, value(scheme, "card"), `rgba(${r},${g},${b},0.14)`);
+      const wash = seriesInk(scheme === "dark").liveWash;
+      for (const ground of ["page", "card"] as const) reach(`${scheme} chip on ${ground}`, TEXT, live, ...grounds(scheme)[ground], wash);
     }
+    // The desktop flow page is still a fixed light sheet with a hard-coded 10% wash of the old blue; its chip must pass
+    // there too until that page moves onto the tokens.
+    reach("desktop flow chip", TEXT, value("light", "live"), "#F6F6F8", "rgba(47,109,168,0.10)");
   });
 
   test("glass and paper: the ink and the muted ink 4.5:1, the faint ink 3:1, each over the backdrop it is made for", () => {
