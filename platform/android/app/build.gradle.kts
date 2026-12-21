@@ -254,7 +254,12 @@ androidComponents {
             repo.set(repoRoot)
             sources.from(
                 repoTree("src", "locales", "assets", "ext/dingo-native", "crates"),
-                files(listOf("Mobile.tsx", "nsh.json", "nsh.lock", "tsconfig.json").map { repoRoot.resolve(it) }),
+                files(
+                    listOf(
+                        "Mobile.tsx", "nsh.json", "nsh.lock", "tsconfig.json",
+                        "scripts/capabilities-ci/verify-capabilities.py",
+                    ).map { repoRoot.resolve(it) },
+                ),
                 buildScript,
             )
             outputDir.set(gen.map { it.dir("assets") })
