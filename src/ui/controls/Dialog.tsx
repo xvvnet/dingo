@@ -13,6 +13,7 @@
 
 import { Text, View, type JSX } from "nsh";
 import { Button, Dialog } from "nsh/base";
+import { FONT_SIZE, LEADING, RADIUS, SPACE } from "../tokens";
 
 /** One of the dialog's two buttons. */
 export interface ConfirmAction {
@@ -77,13 +78,14 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
         style={{ pointerEvents: "box-none" }}
       >
         <View
-          class={`${props.size === "md" ? "w-[340px]" : "w-[260px]"} max-w-full gap-3 rounded-[14px] border border-border bg-popover px-[18px] pt-5 pb-3.5 shadow-xl`}
-          style={{ pointerEvents: "auto" }}
+          class={`${props.size === "md" ? "w-[340px]" : "w-[260px]"} max-w-full border border-border bg-popover pt-5 pb-3.5 shadow-xl`}
+          style={{ pointerEvents: "auto", gap: SPACE.control, borderRadius: RADIUS.control, paddingLeft: SPACE.card, paddingRight: SPACE.card }}
         >
           <Text
             testID={props.titleTestID}
             role="header"
-            class={`font-semibold text-center text-popover-foreground ${props.size === "md" ? "text-[17px]" : "text-[14px]"}`}
+            class="font-semibold text-center text-popover-foreground"
+            style={{ fontSize: props.size === "md" ? FONT_SIZE.headline : FONT_SIZE.notice }}
           >
             {props.title}
           </Text>
@@ -95,7 +97,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
               onPress={cancel}
               class={`${BUTTON} bg-secondary hover:bg-secondary/80`}
             >
-              <Text class="text-[13px] text-secondary-foreground">{props.cancel.text ?? props.cancel.label}</Text>
+              <Text style={{ fontSize: FONT_SIZE.caption }} class="text-secondary-foreground">{props.cancel.text ?? props.cancel.label}</Text>
             </Button>
             <Button
               testID={props.confirm.testID}
@@ -105,7 +107,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
               onPress={confirm}
               class={`${BUTTON} hover:opacity-90 disabled:opacity-50 ${props.confirm.tone === "danger" ? "bg-destructive" : "bg-primary"}`}
             >
-              <Text class="text-[13px] font-medium line-clamp-1 text-primary-foreground">
+              <Text style={{ fontSize: FONT_SIZE.caption }} class="font-medium line-clamp-1 text-primary-foreground">
                 {props.confirm.text ?? props.confirm.label}
               </Text>
             </Button>
@@ -131,7 +133,7 @@ export function DialogText(props: { testID?: string; tone?: "plain" | "muted" | 
     }
   };
   return (
-    <Text testID={props.testID} role={props.role} class={`text-[12px] leading-[18px] text-center ${color()}`}>
+    <Text testID={props.testID} role={props.role} class={`text-center ${color()}`} style={{ fontSize: FONT_SIZE.footnote, lineHeight: LEADING.help }}>
       {props.children}
     </Text>
   );

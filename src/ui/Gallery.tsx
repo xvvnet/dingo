@@ -5,11 +5,10 @@
 
 import { signal, Scroll, Text, View } from "nsh";
 import type { InputRef } from "nsh";
-import { Lucide } from "./icons/Icon";
-import { glass, paper } from "./tokens";
-import { SPACE } from "./tokens";
-import type { Surface } from "./controls/base";
-import { Button, IconButton } from "./controls/Button";
+import { Icon, Lucide } from "./icons/Icon";
+import { FONT_SIZE, glass, paper, SPACE, TOUCH } from "./tokens";
+import { inkOf, touchMin, type Surface } from "./controls/base";
+import { Button, ContentButton, IconButton } from "./controls/Button";
 import { Card, Section } from "./controls/Card";
 import { Row } from "./controls/Row";
 import { Segmented } from "./controls/Segmented";
@@ -97,6 +96,16 @@ function Showcase(props: { surface: Surface; note: (id: string) => void }) {
           <Button testID={id("danger")} label="Delete" variant="danger" surface={s} onPress={press("danger")} />
           <Button testID={id("text")} label="Learn more" variant="text" surface={s} onPress={press("text")} />
           <Button testID={id("with-icon")} label="Settings" icon={Lucide.Settings} surface={s} onPress={press("with-icon")} />
+          <ContentButton
+            testID={id("filter")}
+            accessibilityLabel="Remove filter"
+            onPress={press("filter")}
+            class="self-start flex-row items-center rounded-full bg-primary-soft"
+            style={{ gap: SPACE.compact, paddingLeft: SPACE.control, paddingRight: SPACE.control, minHeight: Math.max(TOUCH.segment, touchMin()) }}
+          >
+            <Text style={{ color: inkOf(s).ink, fontSize: FONT_SIZE.footnote }}>Filter</Text>
+            <Icon icon={Lucide.X} size={12} color={() => inkOf(s).ink} />
+          </ContentButton>
           <Button testID={id("disabled")} label="Disabled" disabled surface={s} onPress={press("disabled")} />
           <Button testID={id("loading")} label="Saving" loading surface={s} onPress={press("loading")} />
           <Button testID={id("focus-email")} label="Focus the email" variant="secondary" surface={s} onPress={() => emailInput?.focus()} />
