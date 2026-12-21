@@ -59,6 +59,8 @@ final class RootViewController: UIViewController {
         }
 
         do {
+            let grant = try DingoCapabilities.grant(for: bundleURL)
+            try nshApp.grantCapabilities(grant)
             try nshApp.loadBundle(at: bundleURL)
         } catch {
             handleFatalAppError(error.localizedDescription)

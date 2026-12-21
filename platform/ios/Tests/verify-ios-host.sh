@@ -206,6 +206,35 @@ if IOS_SDK="macos" "$REPO_ROOT/scripts/build-ios.sh" build >/dev/null 2>&1; then
     exit 1
 fi
 
+echo "==> Check the independent iOS grant against the shared NSH declaration"
+python3 "$REPO_ROOT/scripts/capabilities-ci/verify-capabilities.py" --target ios \
+    --nsh-json "$REPO_ROOT/nsh.json" "$REPO_ROOT/platform/ios/Tests/capabilities.json"
+cp "$REPO_ROOT/platform/ios/App/DingoCapabilities.swift" "$TMP_DIR/grant.swift"
+cat >>"$TMP_DIR/grant.swift" <<'SWIFT'
+let bundle = URL(fileURLWithPath: CommandLine.arguments[1])
+let path = bundle.deletingLastPathComponent().appendingPathComponent("capabilities.json")
+let approved = try String(contentsOfFile: CommandLine.arguments[2], encoding: .utf8)
+func requireRejection() {
+    do {
+        _ = try DingoCapabilities.grant(for: bundle)
+        fatalError("Unexpected capability declaration accepted")
+    } catch {}
+}
+requireRejection()
+for invalid in ["", "{", "null", "{}", approved.replacingOccurrences(of: "https", with: "http"),
+                approved.replacingOccurrences(of: #""clipboard": false"#, with: #""clipboard": true"#),
+                approved.replacingOccurrences(of: #""hosts": []"#, with: #""hosts": ["*"]"#),
+                approved.replacingOccurrences(of: "picker", with: "unknown")] {
+    try Data(invalid.utf8).write(to: path)
+    requireRejection()
+}
+try Data(approved.utf8).write(to: path)
+let grant = try DingoCapabilities.grant(for: bundle)
+assert(grant == #"{"openUrl":{"schemes":["https"]}}"#)
+SWIFT
+env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
+    xcrun --sdk macosx swift "$TMP_DIR/grant.swift" "$TMP_DIR/bundle.nshc" "$REPO_ROOT/platform/ios/Tests/capabilities.json"
+
 echo "==> 4. Verify DingoSetupQRValidator logic on macOS Swift runner"
 cp "$REPO_ROOT/platform/ios/App/DingoSetupQRValidator.swift" "$TMP_DIR/validator.swift"
 cat >>"$TMP_DIR/validator.swift" <<'SWIFT'

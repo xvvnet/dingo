@@ -1,0 +1,35 @@
+{
+  "network": {
+    "hosts": [],
+    "http": []
+  },
+  "process": {
+    "execute": [],
+    "exit": false,
+    "env": []
+  },
+  "fs": {
+    "read": [],
+    "write": []
+  },
+  "statusBar": true,
+  "clipboard": false,
+  "picker": false,
+  "application": true,
+  "openUrl": {
+    "schemes": [
+      "https"
+    ]
+  },
+  "windows": {
+    "kinds": [
+      "normal",
+      "popup"
+    ],
+    "levels": [
+      "floating",
+      "desktopIcon"
+    ],
+    "max": 3
+  }
+}

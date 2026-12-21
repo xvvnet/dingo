@@ -21,6 +21,7 @@
 		76921DBE3C2E9CB07FF145DC /* DingoHostProviderReply.m in Sources */ = {isa = PBXBuildFile; fileRef = 359105EA115C9348E829AFBB /* DingoHostProviderReply.m */; };
 		77EEF15A7083B73A9DBB37FF /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3D0C550BCAE47AB57228E23 /* AppDelegate.swift */; };
 		7841A541B9B45739D67C5CA4 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEC08AB9B8311503416FDD9F /* SceneDelegate.swift */; };
+		367A1AD8BFB24B03AA023134 /* DingoCapabilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AFB198A82494F76AFB147C1 /* DingoCapabilities.swift */; };
 		79A33E91304504E6245AFC5A /* RootViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60194DFF1D384D4571450EB8 /* RootViewController.swift */; };
 		7B113F3FCD72472D648F141C /* DingoPacketWriter.m in Sources */ = {isa = PBXBuildFile; fileRef = DD865748B76871334204CA2B /* DingoPacketWriter.m */; };
 		880A15AB1D72A87BC847F919 /* DingoSharedKeychain.m in Sources */ = {isa = PBXBuildFile; fileRef = 0670B260A4CC875EA7BDC160 /* DingoSharedKeychain.m */; };
@@ -90,6 +91,7 @@
 		55C014A4FCAD43A9FF15E449 /* App.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
 		59618D1CFDEA070C62BAE76A /* DingoTunnelEngine.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = DingoTunnelEngine.m; sourceTree = "<group>"; };
 		5B7C58D2F8EC8C3430C507EF /* DingoSmokeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DingoSmokeTests.swift; sourceTree = "<group>"; };
+		8AFB198A82494F76AFB147C1 /* DingoCapabilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DingoCapabilities.swift; sourceTree = "<group>"; };
 		60194DFF1D384D4571450EB8 /* RootViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
 		66977BD95579E7E457758457 /* DingoHostBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = DingoHostBridge.m; sourceTree = "<group>"; };
 		71A6AF2C92CCA0F03AB92694 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
@@ -173,6 +175,7 @@
 				A6554752A88826CE151FAB9D /* DingoHostTunnelCoordinator.m */,
 				09D17F24BE60C6F38F9F7054 /* DingoQRScannerComponent.swift */,
 				A18CDAD644525E1C8417DAAD /* DingoSetupQRValidator.swift */,
+				8AFB198A82494F76AFB147C1 /* DingoCapabilities.swift */,
 				60194DFF1D384D4571450EB8 /* RootViewController.swift */,
 				BEC08AB9B8311503416FDD9F /* SceneDelegate.swift */,
 				82DBE37ADFCE02AF291056E7 /* Resources */,
@@ -450,6 +453,7 @@
 				491A3EF1B9250577FAABAB48 /* DingoQRScannerComponent.swift in Sources */,
 				12841D1A40E569C752D45388 /* DingoSetupQRValidator.swift in Sources */,
 				880A15AB1D72A87BC847F919 /* DingoSharedKeychain.m in Sources */,
+				367A1AD8BFB24B03AA023134 /* DingoCapabilities.swift in Sources */,
 				79A33E91304504E6245AFC5A /* RootViewController.swift in Sources */,
 				7841A541B9B45739D67C5CA4 /* SceneDelegate.swift in Sources */,
 			);
