@@ -6,6 +6,7 @@
 
 import { describe, expect, open, test } from "nsh/test";
 import { inkFor } from "./src/ui/Wave";
+import { value } from "./src/ui/palette";
 import { fixed } from "./src/ui/tokens";
 import { atOf, bytesBetween, curveY, lines, MAX_POINTS, nearestAt, stepFrom, thin, trace, valueAt, xOf } from "./src/ui/waveMath";
 
@@ -442,7 +443,7 @@ describe("the chips over the chart follow the card", () => {
     expect(seen.light.fill?.toLowerCase().startsWith("#fbfaf8")).toBe(true);
     expect(seen.dark.fill?.toLowerCase().startsWith("#1c1c1e")).toBe(true);
     // The numbers keep their ember on both: deep on the white, light on the dark.
-    expect(seen.light.ink.toLowerCase()).toBe("#d9480fff");
+    expect(seen.light.ink.toLowerCase()).toBe("#c73f0bff");
     expect(seen.dark.ink.toLowerCase()).toBe("#ffc25eff");
   });
 });
@@ -467,18 +468,36 @@ describe("the chart's colors come from the theme", () => {
     }
   });
 
-  test("the axis text reads on its card: 3:1 or better on white and on the dark card, which the faint ink it replaces did not", () => {
-    const channels = (c: string) => (c.startsWith("#") ? [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)) : c.match(/[\d.]+/g)!.map(Number));
+  test("the axis and scale text read at 4.5:1 on the card they are drawn on, and the chips' text on the chip: both appearances, and the desktop's glass over its backdrops", () => {
+    const channels = (c: string) => (c.startsWith("#") ? [...[1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)), c.length > 7 ? parseInt(c.slice(7, 9), 16) / 255 : 1] : c.match(/[\d.]+/g)!.map(Number));
     const lin = (v: number) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
     const lum = (rgb: number[]) => 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
-    // `over` is the text's color composited over the card's, by the text's own opacity.
-    const over = (text: string, card: number[]) => {
-      const [r, g, b, a = 1] = channels(text);
-      return [r, g, b].map((v, i) => v * a + card[i] * (1 - a));
+    /** `layer` (any color form, with its opacity) laid over the opaque `base`. */
+    const over = (layer: string, base: number[]) => {
+      const [r, g, b, a = 1] = channels(layer);
+      return [r, g, b].map((v, i) => v * a + base[i] * (1 - a));
     };
-    const ratio = (a: number[], b: number[]) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
-    expect(ratio(over(inkFor(true).axis, [255, 255, 255]), [255, 255, 255])).toBeGreaterThanOrEqual(3);
-    expect(ratio(over(inkFor(false).axis, [30, 27, 31]), [30, 27, 31])).toBeGreaterThanOrEqual(3);
+    /** The ratio of `ink` over `ground`, each a stack of layers laid from an opaque bottom one. */
+    const ratio = (ink: string, ...ground: string[]) => {
+      let base = channels(ground[0]).slice(0, 3);
+      for (const layer of ground.slice(1)) base = over(layer, base);
+      const fg = over(ink, base);
+      return (Math.max(lum(fg), lum(base)) + 0.05) / (Math.min(lum(fg), lum(base)) + 0.05);
+    };
+    for (const scheme of ["light", "dark"] as const) {
+      const ink = inkFor(scheme === "light");
+      const card = value(scheme, "live-card");
+      expect(ratio(ink.axis, card)).toBeGreaterThanOrEqual(4.5);
+      expect(ratio(ink.scale, card)).toBeGreaterThanOrEqual(4.5);
+      // What the chip writes, on the chip's own fill over the card behind it.
+      for (const text of [ink.chip.ink, ink.chip.muted, ink.chip.down, ink.chip.up]) expect(ratio(text, card, ink.chip.fill)).toBeGreaterThanOrEqual(4.5);
+    }
+    // The desktop's glass is dark in either appearance, over the window's dark backdrops.
+    const dark = inkFor(false);
+    for (const backdrop of ["#000000", "#1C1C1E", "#48484A"]) {
+      expect(ratio(dark.axis, backdrop, fixed.glassDark().surface)).toBeGreaterThanOrEqual(4.5);
+      expect(ratio(dark.scale, backdrop, fixed.glassDark().surface)).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   test("a change of the system's appearance draws the canvases again and turns the chips over, with no touch", async () => {

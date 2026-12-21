@@ -11,7 +11,7 @@ import type { Bounds, CanvasRenderingContext2D, MouseEvent, PressEvent } from "n
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
-import { FUTURE_EDGE, heat, heatInk, tint } from "../ui/heat";
+import { FUTURE_EDGE, heat, heatInk, LIVE_WASH, tint } from "../ui/heat";
 import {
   aggregate,
   applyPath,
@@ -328,7 +328,7 @@ export function DayPage(props: { year: number; month: number; day: number }) {
   const rows = computed(() => dayHours(hourly(), props.year, props.month, props.day));
   const max = computed(() => Math.max(0, ...rows().map((r) => r.up + r.down)));
   const total = computed(() => rows().reduce((n, r) => n + r.up + r.down, 0));
-  const series = computed(() => ({ ...traffic(), liveWash: tint(traffic().live, 0.14) }));
+  const series = computed(() => ({ ...traffic(), liveWash: tint(traffic().live, LIVE_WASH) }));
   const box = useWidth(640);
   // With the room, each hour also reads its download and upload: the figures the bar's two colors stand for.
   const split = computed(() => box.width() >= 520);
@@ -570,7 +570,7 @@ export function ConnectionsPage() {
     current = null;
   });
 
-  const series = computed(() => ({ ...traffic(), liveWash: tint(traffic().live, 0.14) }));
+  const series = computed(() => ({ ...traffic(), liveWash: tint(traffic().live, LIVE_WASH) }));
   const live = () => series().live;
   const summary = () => `${partial() ? "≥ " : ""}${connections(agg().connections)} · ${formatBytes(agg().bytes)}`;
 
@@ -592,7 +592,7 @@ export function ConnectionsPage() {
               autoCapitalize="none"
               returnKeyType="search"
               class="flex-1 h-[38px] bg-transparent text-[16px]"
-              style={{ color: colors().ink, placeholderColor: colors().muted, caretColor: colors().accent }}
+              style={{ color: colors().ink, placeholderColor: colors().placeholder, caretColor: colors().accent }}
             />
             <If when={query() !== ""}>
               <Button
@@ -802,7 +802,7 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
               <Text class="flex-1 min-w-0 text-[15px] line-clamp-1" style={{ color: colors().ink }}>
                 {name()}
               </Text>
-              <Text class="text-[14px]" style={{ color: it().bytes > 0 ? colors().ink : colors().faint, fontVariant: ["tabular-nums"] }}>
+              <Text class="text-[14px]" style={{ color: it().bytes > 0 ? colors().ink : colors().muted, fontVariant: ["tabular-nums"] }}>
                 {traffic()}
               </Text>
             </View>
@@ -844,7 +844,7 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
               {formatSpan(it(), props.now)}
             </Text>
           </If>
-          <Text class="w-[80px] text-right text-[14px]" style={{ color: it().bytes > 0 ? colors().ink : colors().faint, fontVariant: ["tabular-nums"] }}>
+          <Text class="w-[80px] text-right text-[14px]" style={{ color: it().bytes > 0 ? colors().ink : colors().muted, fontVariant: ["tabular-nums"] }}>
             {traffic()}
           </Text>
         </View>

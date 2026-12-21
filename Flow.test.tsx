@@ -53,7 +53,8 @@ import {
   type Step,
 } from "./src/flow/model";
 import { DARK, describe as hitText, INK, LIGHT, nodeName, onSurface, paint, paintEmpty, rgba, summarize } from "./src/flow/paint";
-import { heat, heatInk, seriesInk } from "./src/ui/heat";
+import { heat, heatInk, LIVE_WASH, seriesInk } from "./src/ui/heat";
+import { value } from "./src/ui/palette";
 import { activeTcp, flowDetail, flows as telemetryFlows, record, resetTelemetry, type FlowNetwork, type FlowStatus } from "./src/telemetry";
 
 interface Row {
@@ -1591,6 +1592,11 @@ describe("graph on a dark card", () => {
   });
 });
 
+/** The red, green and blue of `#rrggbb`, `#rrggbbaa`, `rgb(...)` or `rgba(...)`. */
+function rgbOf(color: string): number[] {
+  return color.startsWith("#") ? [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16)) : color.match(/[\d.]+/g)!.slice(0, 3).map(Number);
+}
+
 describe("graph on a page's own surface", () => {
   const items = normalize(synthetic(NOW, { domains: 30, rules: 6, exits: 3, rows: 200 }));
   const lay = () => viewOf(items, "rule", 366, 220);
@@ -1639,17 +1645,19 @@ describe("graph on a page's own surface", () => {
     }
   });
 
-  test("a heat cell's number is white over the ramp's deep end and brown over its pale end, and none on an empty cell", () => {
+  test("a heat cell's number is white over the ramp's deep end and near-black brown over its pale end, and none on an empty cell", () => {
     expect(heatInk(null, 100)).toBeNull();
     expect(heatInk(0, 100)).toBeNull();
     expect(heatInk(10, 0)).toBeNull();
     expect(heatInk(100, 100)).toBe("#FFFFFF");
     expect(heatInk(60, 100)).toBe("#FFFFFF");
-    expect(heatInk(49, 100)).toBe("#2A1208");
-    expect(heatInk(35, 100)).toBe("#2A1208");
+    expect(heatInk(55, 100)).toBe("#FFFFFF");
+    expect(heatInk(49, 100)).toBe("#0A0402");
+    expect(heatInk(35, 100)).toBe("#0A0402");
+    expect(heatInk(1, 100)).toBe("#0A0402");
   });
 
-  test("whichever ink a cell takes reads on its own fill at 4.2:1 or better, along the whole ramp", () => {
+  test("whichever ink a cell takes reads on its own fill at 4.5:1 or better, as text must, along the whole ramp", () => {
     const lum = (rgb: number[]) => {
       const [r, g, b] = rgb.map((v) => ((v / 255) <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -1663,7 +1671,7 @@ describe("graph on a page's own surface", () => {
       const ratio = (Math.max(fill, ink) + 0.05) / (Math.min(fill, ink) + 0.05);
       worst = Math.min(worst, ratio);
     }
-    expect(worst).toBeGreaterThanOrEqual(4.2);
+    expect(worst).toBeGreaterThanOrEqual(4.5);
   });
 
   test("download, upload and an open connection each have a color for the light card and one for the dark", () => {
@@ -1672,7 +1680,30 @@ describe("graph on a page's own surface", () => {
     for (const k of ["down", "up", "live"] as const) expect(light[k]).not.toBe(dark[k]);
     expect(dark.up).toBe("#8FDCFF");
     expect(light.up).toBe("#0A6FD6");
-    expect(light.liveWash).toBe("rgba(42,100,158,0.14)");
-    expect(dark.liveWash).toBe("rgba(143,220,255,0.14)");
+    expect(light.live).toBe("#2A649E");
+    expect(light.liveWash).toBe(`rgba(42,100,158,${LIVE_WASH})`);
+    expect(dark.liveWash).toBe(`rgba(143,220,255,${LIVE_WASH})`);
+  });
+
+  test("a chip written in the live color reads at 4.5:1 on its own wash over the page and a card, in both appearances", () => {
+    for (const scheme of ["light", "dark"] as const) {
+      const live = seriesInk(scheme === "dark").live;
+      const wash = seriesInk(scheme === "dark").liveWash;
+      expect(live).toBe(value(scheme, "live"));
+      expect(wash).toBe(`rgba(${rgbOf(live).join(",")},${LIVE_WASH})`);
+      // The wash is laid over the ground it is really drawn on (the page and a card), then the ink over both.
+      const w = wash.match(/[\d.]+/g)!.map(Number);
+      const lum = (rgb: number[]) => {
+        const [r, g, b] = rgb.map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const a = lum(rgbOf(live));
+      for (const ground of ["background", "card"] as const) {
+        const base = rgbOf(value(scheme, ground));
+        const under = base.map((c, i) => c * (1 - w[3]) + w[i] * w[3]);
+        const b = lum(under);
+        expect((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   });
 });

@@ -66,8 +66,8 @@ export interface Ink {
  * colors of the chart without a token: the theme has no stop between its ember and a deep amber.
  */
 const AMBER_ON_LIGHT = ["#F07A22", "#E39A18"] as const;
-/** The download figure in the reading chip on a light sheet: `SERIES.down.light` darkened to 4.5:1 for 11-point text. */
-const DOWN_TEXT_ON_LIGHT = "#D9480F";
+/** The download figure in the reading chip on a light sheet: `SERIES.down.light` darkened to 4.8:1 on the chip (white card under the sheet) for 11-point text. */
+const DOWN_TEXT_ON_LIGHT = "#C73F0B";
 
 /**
  * The chart's ink on dark glass (`light` false) or on a light card (`light` true), from the theme's tokens: the glass

@@ -44,7 +44,7 @@ import {
   TABLE_LIMIT,
 } from "./model";
 import { PAPER, SERIES, value } from "../ui/palette";
-import { tint } from "../ui/heat";
+import { LIVE_WASH, tint } from "../ui/heat";
 import { INK, measureLabels, MUTED, paint, paintEmpty, summarize } from "./paint";
 
 // This page is always the light paper (the desktop's flow page does not follow the system's appearance), so it takes the
@@ -54,7 +54,7 @@ const CARD = value("light", "card");
 const LINE = PAPER.line;
 const ACCENT = value("light", "primary");
 const COLD = SERIES.live.light;
-/** The quiet text of the page (column heads, detail lines, the empty line, a placeholder): the paper's muted ink, 3.7:1 where the old grey was 2.7. */
+/** The quiet text of the page (column heads, detail lines, the empty line, a placeholder): the paper's muted ink, 5.0:1 on the card where the old grey was 2.7. */
 const FAINT = PAPER.muted;
 /** The accent as text on its own wash (a step's chip, a failed connection's detail): deep enough for 4.5:1, which `primary` is not on its wash. */
 const ACCENT_INK = "#B33A1C";
@@ -410,7 +410,7 @@ export function FlowView(props: FlowViewProps) {
           </If>
           <View class="flex-1" />
           <If when={props.partial()}>
-            <View testID="flow-partial" class="h-5 justify-center rounded-full px-2" style={{ backgroundColor: tint(COLD, 0.1) }}>
+            <View testID="flow-partial" class="h-5 justify-center rounded-full px-2" style={{ backgroundColor: tint(COLD, LIVE_WASH) }}>
               <Text class="text-[11px]" style={{ color: COLD }}>
                 {tr("flow.partial")}
               </Text>
