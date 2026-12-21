@@ -1007,6 +1007,31 @@ describe("floating tab bar", () => {
     expect(app.workCounts().ops - before).toBeLessThan(widths.length * 40);
   });
 
+  test("a change of the app's language relabels the overview's range segments in place: names follow, the selection stays, none is mounted again", async () => {
+    const { app } = await signedIn({}, { ...EN, colorScheme: "light" });
+    expect(app.accessibility("id:wave-range-5m")?.label).toBe("5 min");
+    await app.press("id:wave-range-5m");
+    expect(app.accessibility("id:wave-range-5m")?.selected).toBe(true);
+    const mounted: number[] = [];
+    for (const [languages, label, session] of [
+      [["zh-CN"], "5 分钟", "本次"],
+      [["en"], "5 min", "Session"],
+      [["zh-CN"], "5 分钟", "本次"],
+    ] as const) {
+      const before = app.workCounts().mountItems;
+      await app.setLocaleSettings({ languages: [...languages] });
+      await app.waitUntil(() => app.accessibility("id:wave-range-5m")?.label === label);
+      mounted.push(app.workCounts().mountItems - before);
+      expect(app.accessibility("id:wave-range-session")?.label).toBe(session);
+      expect(app.texts()).toContain(session);
+      // The chosen range is the same chosen one: its segment was relabeled, not made again.
+      expect(app.accessibility("id:wave-range-5m")?.selected).toBe(true);
+      expect(app.accessibility("id:wave-range-1m")?.selected).toBe(false);
+    }
+    // Measured: 294 mount items for each of the three changes with the segments kept, 328 when each change made the three again (the rest is the page's other words).
+    for (const n of mounted) expect(n).toBeLessThan(310);
+  });
+
   test("a window crossing the overview's one- and two-column breakpoint keeps its range, place and bar", async () => {
     const { app } = await signedIn({}, { ...ZH, width: 1024, height: 360 });
     const selected = () => app.accessibility("id:wave-range-5m")?.selected;

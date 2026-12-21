@@ -177,6 +177,43 @@ describe("the glass follows the system's appearance", () => {
     });
   }
 
+  test("a change of the app's language relabels the overview's range segments in place: names follow, the selection and the keyboard's focus stay, none is mounted again", async () => {
+    const { app } = await desktop({ state: "connected", connectedAt: Date.now() }, { colorScheme: "light" });
+    expect(app.accessibility("id:wave-range-5m")?.label).toBe("5 min");
+    // Tab reaches the selected segment of the range control (End selects the last one from it); then the arrows move on from 1 min to 5 min.
+    for (let i = 0; i < 16 && app.accessibility("id:wave-range-session")?.selected !== true; i += 1) {
+      await app.keyboard.press("tab");
+      await app.keyboard.press("end");
+      // The page tabs came first: End took the focused one to Flow, and Home brings it back to Overview.
+      if (app.accessibility("id:tab-flow")?.selected === true) await app.keyboard.press("home");
+    }
+    expect(app.accessibility("id:wave-range-session")?.selected).toBe(true);
+    await app.keyboard.press("home");
+    await app.keyboard.press("right");
+    expect(app.accessibility("id:wave-range-5m")?.selected).toBe(true);
+    const mounted: number[] = [];
+    for (const [languages, label, session] of [
+      [["zh-CN"], "5 分钟", "本次"],
+      [["en"], "5 min", "Session"],
+      [["zh-CN"], "5 分钟", "本次"],
+    ] as const) {
+      const before = app.workCounts().mountItems;
+      await app.setLocaleSettings({ languages: [...languages] });
+      await app.waitUntil(() => app.accessibility("id:wave-range-5m")?.label === label);
+      mounted.push(app.workCounts().mountItems - before);
+      expect(app.accessibility("id:wave-range-session")?.label).toBe(session);
+      expect(app.texts()).toContain(session);
+      expect(app.accessibility("id:wave-range-5m")?.selected).toBe(true);
+      // Still the same views, so the focus is where it was: the arrow keys go on from the segment chosen.
+      await app.keyboard.press("right");
+      expect(app.accessibility("id:wave-range-session")?.selected).toBe(true);
+      await app.keyboard.press("left");
+      expect(app.accessibility("id:wave-range-5m")?.selected).toBe(true);
+    }
+    // Measured: 68, 70 and 68 mount items for the three changes with the segments kept, 103, 103 and 101 when each change made them again.
+    for (const n of mounted) expect(n).toBeLessThan(85);
+  });
+
   test("on Windows, where no material sits behind the window, the surface is the card of the appearance", async () => {
     for (const scheme of ["light", "dark"] as const) {
       const { app } = await desktop({}, { colorScheme: scheme, platform: "windows" });

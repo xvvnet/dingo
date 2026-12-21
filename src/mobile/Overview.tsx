@@ -158,7 +158,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
           testID="wave-range"
           label={t("overview.timeRange")}
           surface={isDark() ? "glass" : "paper"}
-          options={RANGES.map((r) => ({ id: r.id, label: r.label }))}
+          options={RANGES}
           value={props.range()}
           onChange={(next) => props.range.set(next)}
         />
