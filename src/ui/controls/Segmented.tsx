@@ -65,7 +65,8 @@ export function Segmented<T extends string>(props: SegmentedProps<T>) {
             >
               <Text
                 class={`line-clamp-1 ${on() ? "font-semibold" : ""}`}
-                style={{ color: on() ? segment().thumbInk : surface() === "card" ? inkOf(surface()).ink : inkOf(surface()).muted, fontSize: mobile ? FONT_SIZE.caption : FONT_SIZE.footnote }}
+                // An unchosen label is still text: the surface's ink holds 4.5:1 on the track (glass/paper's muted ink is 4.34 on dark glass).
+                style={{ color: on() ? segment().thumbInk : inkOf(surface()).ink, fontSize: mobile ? FONT_SIZE.caption : FONT_SIZE.footnote }}
               >
                 {o().label}
               </Text>

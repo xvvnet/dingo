@@ -20,12 +20,15 @@ export const WELL: Record<Surface, string> = { card: "bg-fill", glass: "bg-glass
 export const LINE: Record<Surface, string> = { card: "border-border", glass: "border-glass-line", paper: "border-paper-line" };
 export const FILL: Record<Surface, string> = { card: "bg-card", glass: "bg-glass-well", paper: "bg-paper-well" };
 
-/** What a surface writes with, in the appearance shown (reactive: read it where a change should show). */
+/**
+ * What a surface writes with, in the appearance shown (reactive: read it where a change should show). `placeholder` is
+ * text, so it holds 4.5:1: the page's own placeholder token, or glass/paper's muted ink, which is their 4.5:1 text ink.
+ */
 export function inkOf(surface: Surface) {
   const s = surface === "glass" ? glass() : surface === "paper" ? paper() : null;
   return s
-    ? { ink: s.ink, muted: s.muted, faint: s.faint }
-    : { ink: colors().ink, muted: colors().muted, faint: colors().faint };
+    ? { ink: s.ink, muted: s.muted, faint: s.faint, placeholder: s.muted }
+    : { ink: colors().ink, muted: colors().muted, faint: colors().faint, placeholder: colors().placeholder };
 }
 
 /** The ink of an action that is the accent (a link), and of one that destroys. */

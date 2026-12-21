@@ -84,7 +84,7 @@ export function TextInput(props: TextInputProps) {
           class="flex-1 min-w-0 self-stretch"
           style={{
             color: ink().ink,
-            placeholderColor: ink().faint,
+            placeholderColor: ink().placeholder,
             caretColor: colors().accent,
             fontSize: isMobile() ? FONT_SIZE.body : FONT_SIZE.caption,
             paddingLeft: SPACE.control,

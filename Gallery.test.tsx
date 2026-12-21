@@ -256,8 +256,11 @@ for (const platform of PLATFORMS) {
             seen(s, "primary"),
           ];
           expect(readings()).toEqual(expected(scheme));
-          // The primary is the ember in both appearances; what it says is white on it.
-          expect(background(app, `${surface}-primary`)).toBe("#ff5a36ff");
+          // The primary is the brand fill: the deep orange under white in the light, the ember under dark ink in the dark.
+          expect(background(app, `${surface}-primary`)).toBe(seen(scheme, "brand"));
+          expect(ink(app, `${surface}-primary`, "Save")).toBe(seen(scheme, "primary-foreground"));
+          // An unchosen segment is text: the surface's ink, not the weaker muted ink, on every surface.
+          expect(ink(app, `${surface}-seg-zh`, "简体中文")).toBe(seen(scheme, surface === "card" ? "foreground" : `${surface}-ink`));
           expect(app.viewStyle(`id:${surface}-primary`)?.cornerRadii).toEqual([999, 999, 999, 999]);
           const other: Scheme = scheme === "light" ? "dark" : "light";
           await app.setColorScheme(other);
