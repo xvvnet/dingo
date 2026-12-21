@@ -50,7 +50,8 @@ export function Row(props: RowProps) {
   const mobile = isMobile();
   // On a phone the row's text starts a card's padding in and its divider with it; on a desktop the divider runs edge to edge.
   const stacked = () => !!props.value && (props.stacked === true || (mobile && fontScale() > STACK_SCALE));
-  const part = (name: string) => (props.testID ? `${props.testID}-${name}` : undefined);
+  // Only a row with a value can stack; name its parts so tests can measure the stacked label and value.
+  const part = (name: string) => (props.testID && props.value ? `${props.testID}-${name}` : undefined);
   const edge = mobile ? SPACE.card : SPACE.control;
   const body = (
     <View
