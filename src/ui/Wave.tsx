@@ -9,6 +9,13 @@
 //   - A tap reads one moment and keeps it; tapping that moment again puts it away.
 //   - Lifting keeps a scrubbed span (its totals stay, with the button that clears it) and puts away the line; the
 //     system taking the touch away (a back swipe, a call) puts everything back as it was.
+// The page's scrolling and the chart share a finger by one rule, decided twice: natively on a phone (`panActivation`: the
+// pan wakes only past a sideways offset and fails past a vertical one, so the page keeps a vertical drag with no round
+// trip through JS) and in the touches themselves (`sideways`, read from the finger's own moves and by the responder
+// handlers below), for the finger the platform's pan was not given, and where there is no such pan to set.
+// The keys: Left and Right read one sample at a time, Page Up and Page Down ten, Home the oldest and End the newest; Shift
+// extends the span; Escape puts it all away. A screen reader's increment and decrement step the same way (the chart is an
+// `adjustable` element whose value is the moment read).
 // While a finger or the mouse drags, the window of time is held still, so the chart does not slide under it.
 // The chart is three canvases so that a drag redraws only the small ones: the selection behind, the lines in the
 // middle (drawn when the data or the window change), and the live head and the reading in front.
@@ -22,7 +29,7 @@ import { series } from "../telemetry";
 import { tunnel } from "./connection";
 import { formatAgo, formatRate, formatSpan } from "./format";
 import { reduced, useTicker } from "./motion";
-import { COLD, EMBER, fixed, SERIES } from "./tokens";
+import { COLD, EMBER, fixed, SERIES, touchSlop } from "./tokens";
 import { tint } from "./heat";
 import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, trace, valueAt, xOf } from "./waveMath";
 
@@ -150,6 +157,69 @@ const SLOP = 4;
 const TAP_SLOP = 10;
 /** The reading's guessed width, until it has been laid out (points). */
 const TIP_WIDTH = 190;
+/**
+ * How far a pan must go sideways before the chart takes it from the page, and how far up or down first leaves it to
+ * the page (points): the platform's own rule (`panActivation`), decided natively as the finger moves. The sideways
+ * offset is above a finger's own wobble on a vertical scroll; the vertical one is a deliberate scroll's first move.
+ */
+const PAN_ACTIVE_X = 6;
+const PAN_FAIL_Y = 10;
+
+/** The clear button's face (points); a finger's reach beyond it is `touchSlop`'s, a pointer's a few points. */
+const CLEAR_SIZE = 18;
+const CLEAR_SLOP_POINTER = 3;
+
+/** Whether a finger that has moved `dx` across and `dy` down since it landed has gone sideways: the chart's, not the page's. */
+export function sideways(dx: number, dy: number): boolean {
+  return Math.abs(dx) >= SLOP && Math.abs(dx) > Math.abs(dy);
+}
+
+/** What a key does to the reading: step it by samples, or go to an end of the window; `extend` grows the span with it. */
+export type KeyCommand = { kind: "step"; by: number; extend: boolean } | { kind: "clear" };
+
+/** The command a key (with or without Shift) is, or `null` for a key the chart leaves alone. */
+export function keyCommand(key: string, shift: boolean): KeyCommand | null {
+  switch (key) {
+    case "ArrowLeft":
+      return { kind: "step", by: -1, extend: shift };
+    case "ArrowRight":
+      return { kind: "step", by: 1, extend: shift };
+    case "PageUp":
+      return { kind: "step", by: -10, extend: shift };
+    case "PageDown":
+      return { kind: "step", by: 10, extend: shift };
+    case "Home":
+      return { kind: "step", by: Number.NEGATIVE_INFINITY, extend: shift };
+    case "End":
+      return { kind: "step", by: Number.POSITIVE_INFINITY, extend: shift };
+    case "Escape":
+      return { kind: "clear" };
+    default:
+      return null;
+  }
+}
+
+/**
+ * What a step does: the moment it reads and, when it `extend`s, the span from the moment read (or the newest, with
+ * nothing read) to the one reached. `null` without any samples. `by` of plus or minus infinity goes to an end of the
+ * window.
+ */
+export function stepReading(
+  points: Domain["points"],
+  from: number,
+  at: number | null,
+  selection: { a: number; b: number } | null,
+  by: number,
+  extend: boolean,
+): { at: number; span: { a: number; b: number } | null } | null {
+  const s = stepFrom(points, from, at, by);
+  if (!s) return null;
+  const reached = points[s.next].at;
+  return { at: reached, span: extend ? { a: selection ? selection.a : points[s.current].at, b: reached } : null };
+}
+
+/** The keys the chart takes while it has the focus, so the page does not scroll under them (Escape is left to go back). */
+const CAPTURED_KEYS = ["ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End"].flatMap((k) => [k, `shift+${k}`]);
 
 type Selection = { range: Range; a: number; b: number } | null;
 /** Where the reading is: a fraction of the chart's width (it follows a pointer over a moving chart), or an instant (it stays on the data). */
@@ -612,16 +682,21 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
 
   // --- The keyboard. ---
 
+  /** What a screen reader hears as the chart's value: the moment being read, as the reading beside the line says it. */
+  const valueText = computed(() => {
+    const r = reading();
+    return r ? `${formatAgo(r.d.to - r.at)}, ↓ ${formatRate(r.down)}, ↑ ${formatRate(r.up)}` : undefined;
+  });
+
   const step = (by: number, extend: boolean) => {
     const d = untracked(view);
     const r = untracked(reading);
-    const s = stepFrom(d.points, d.from, r ? r.at : null, by);
-    if (!s) return;
-    if (extend) {
-      const sel = untracked(selection);
-      selection.set({ a: sel ? sel.a : d.points[s.current].at, b: d.points[s.next].at });
-    }
-    cursorAt.set({ range: untracked(props.range), at: d.points[s.next].at });
+    const next = stepReading(d.points, d.from, r ? r.at : null, untracked(selection), by, extend);
+    if (!next) return;
+    batch(() => {
+      if (next.span) selection.set(next.span);
+      cursorAt.set({ range: untracked(props.range), at: next.at });
+    });
   };
 
   return (
@@ -630,8 +705,16 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
         testID="rate-wave"
         class="flex-1 relative rounded-lg focus-visible:ring-2 focus-visible:ring-ring"
         focusable
-        role="image"
+        role="adjustable"
         accessibilityLabel={label()}
+        accessibilityValue={valueText() === undefined ? undefined : { text: valueText() }}
+        accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+        onAccessibilityAction={(e) => {
+          if (e.actionName === "increment") step(1, false);
+          else if (e.actionName === "decrement") step(-1, false);
+        }}
+        captureKeys={CAPTURED_KEYS}
+        panActivation={platform.os === "ios" || platform.os === "android" ? { activeOffsetX: PAN_ACTIVE_X, failOffsetY: PAN_FAIL_Y } : undefined}
         accessibilityHint={platform.os === "ios" || platform.os === "android" ? t("wave.touchHint") : t("wave.hint")}
         ref={(r: ViewRef) => (node = r)}
         onLayout={(e) => {
@@ -706,7 +789,7 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
         onMoveShouldSetResponder={(e, g) => {
           if (e.pointerType === "mouse" || !finger) return false;
           // Sideways takes the touch from the page; a finger that has read a moment keeps it whichever way it goes.
-          return finger.mode !== "pending" || (Math.abs(g.dx) >= SLOP && Math.abs(g.dx) > Math.abs(g.dy));
+          return finger.mode !== "pending" || sideways(g.dx, g.dy);
         }}
         onResponderGrant={(e) => {
           if (finger && e.pointerType !== "mouse") {
@@ -734,6 +817,11 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
               scrub();
               moveDrag(f.x);
             } else setCursorX(f.x);
+          } else if (sideways(f.x - f.x0, f.y - f.y0)) {
+            // The finger has gone sideways: it is the chart's. (The page's scroll view lets go of it by `panActivation` on a
+            // phone; the responder below says the same where the platform's pan is not there to.)
+            scrub();
+            moveDrag(f.x);
           } else if (Math.hypot(f.x - f.x0, f.y - f.y0) > TAP_SLOP) stopTimer(f);
         }}
         onTouchEnd={(e) => {
@@ -748,9 +836,10 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
         }}
         onResponderTerminate={() => lift(true)}
         onKeyDown={(e) => {
-          if (e.key === "ArrowLeft") step(-1, e.modifiers.shift);
-          else if (e.key === "ArrowRight") step(1, e.modifiers.shift);
-          else if (e.key === "Escape") {
+          const command = keyCommand(e.key, e.modifiers.shift);
+          if (!command) return;
+          if (command.kind === "step") step(command.by, command.extend);
+          else {
             cancelAll();
             selection.set(null);
             cursorAt.set(null);
@@ -825,6 +914,7 @@ function SelectionBar(props: { summary: () => { span: number; up: number; down: 
             testID="wave-selection-clear"
             accessibilityLabel={t("wave.clear")}
             onPress={props.clear}
+            hitSlop={platform.os === "ios" || platform.os === "android" ? touchSlop(CLEAR_SIZE, CLEAR_SIZE) : CLEAR_SLOP_POINTER}
             class="w-[18px] h-[18px] rounded-full items-center justify-center active:opacity-60"
             style={{ backgroundColor: props.chip().close }}
           >
