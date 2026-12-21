@@ -2,97 +2,65 @@
 // The live card follows the appearance as every other card does: the desktop's dark glass in the dark, a light card
 // with the same ember waveform in the light (`live`, and the waveform's own light ink in `ui/Wave`).
 //
-// One table of roles (`LIGHT`, `DARK`) is the only place a color is written. NSH's own tokens (`bg-card`,
-// `text-foreground`, `text-muted-foreground`, `border-border`, `text-destructive`, `text-primary`, ...) are
-// published from it by `applyMobileTheme`, so the pages' classes and NSH's controls follow the same values; the
-// roles with no NSH token (the faint ink, the live card, a segmented control's thumb) are read from `palette()`.
+// `ui/theme.json` is the only place a color is written. NSH's own tokens (`bg-card`, `text-foreground`,
+// `text-muted-foreground`, `border-border`, `text-destructive`, `text-primary`, ...) are published from it
+// (`nsh.json`'s `"theme"`, repeated by `applyMobileTheme`), so the pages' classes and NSH's controls follow the same
+// values; the roles with no NSH color class (the live card, a segmented control's thumb) are read from `palette()`.
 
 import { colorScheme, computed, horizontalSizeClass, setTheme, windowSize } from "nsh";
 import type { Theme } from "nsh";
 
-import { COLD, EMBER, GLASS, SERIES } from "../ui/palette";
+import { COLD, EMBER, GLASS, SERIES, values } from "../ui/palette";
+import type { Scheme } from "../ui/palette";
+import { COLUMN_MAX, concentric, HAIRLINE, isDark, RADIUS, SPACE, THEME, TRACK_PADDING } from "../ui/tokens";
 
 export { COLD, EMBER, GLASS };
+export { concentric, HAIRLINE, isDark, RADIUS, SPACE, TRACK_PADDING };
 
-const LIGHT = {
-  page: "#F2F2F7",
-  card: "#FFFFFF",
-  ink: "#1D1D1F",
-  muted: "rgba(60,60,67,0.62)",
-  faint: "rgba(60,60,67,0.32)",
-  line: "rgba(60,60,67,0.18)",
-  fill: "rgba(118,118,128,0.12)",
-  accent: SERIES.down.light,
-  danger: "#D70015",
-  good: "#248A3D",
-  /** The live card: a light card, as the grouped cards below it. */
-  live: "#FFFFFF",
+/** The roles of a page, each the token of `theme.json` that holds it. */
+const ROLES = {
+  page: "background",
+  card: "card",
+  ink: "foreground",
+  muted: "muted-foreground",
+  faint: "faint",
+  line: "border",
+  fill: "fill",
+  accent: "primary",
+  danger: "destructive",
+  good: "success",
+  /** The live card: a light card, as the grouped cards below it, and the desktop's dark glass in the dark. */
+  live: "live-card",
   /** The ember of the main button and the account's initial, the same in both appearances. */
-  brand: EMBER.deep,
+  brand: "brand",
   /** What is written on the accent and the ember: white. */
-  onAccent: "#FFFFFF",
+  onAccent: "primary-foreground",
   /** A chosen cell's wash, behind its accent edge. */
-  accentSoft: "rgba(255,90,54,0.10)",
+  accentSoft: "primary-soft",
   /** A segmented control's track, its selected segment and that segment's edge and ink. */
-  track: "rgba(118,118,128,0.12)",
-  thumb: "#FFFFFF",
-  thumbEdge: "transparent",
-  thumbInk: "#000000",
+  track: "track",
+  thumb: "thumb",
+  thumbEdge: "thumb-edge",
+  thumbInk: "thumb-ink",
   /** The soft shadow under a notice. */
-  shadow: "#0000002e",
+  shadow: "shadow",
 } as const;
 
-const DARK = {
-  page: "#000000",
-  card: "#1C1C1E",
-  ink: "rgba(255,255,255,0.92)",
-  muted: "rgba(235,235,245,0.6)",
-  faint: "rgba(235,235,245,0.3)",
-  line: "rgba(84,84,88,0.6)",
-  fill: "rgba(118,118,128,0.24)",
-  accent: EMBER.deep,
-  danger: "#FF6961",
-  good: "#30D158",
-  live: "#1E1B1F",
-  brand: EMBER.deep,
-  onAccent: "#FFFFFF",
-  accentSoft: "rgba(255,90,54,0.10)",
-  // A fill as dark as the card would not show which segment is selected: the track is stronger, the thumb lifted.
-  track: "rgba(118,118,128,0.30)",
-  thumb: "#636366",
-  thumbEdge: "rgba(255,255,255,0.16)",
-  thumbInk: "#FFFFFF",
-  shadow: "#0000002e",
-} as const;
+export type Palette = { readonly [K in keyof typeof ROLES]: string };
 
-export type Palette = { readonly [K in keyof typeof LIGHT]: string };
+function table(scheme: Scheme): Palette {
+  const all = values(scheme);
+  return Object.fromEntries(Object.entries(ROLES).map(([role, token]) => [role, all[token]])) as unknown as Palette;
+}
+
+const LIGHT = table("light");
+const DARK = table("dark");
 
 /** The colors of the appearance shown (reactive). */
 export const palette = computed<Palette>(() => (colorScheme() === "dark" ? DARK : LIGHT));
 
-/** Whether the dark appearance is shown (reactive). */
-export const isDark = computed(() => colorScheme() === "dark");
-
-/** The roles NSH's tokens name, in one appearance's values (what `bg-card`, `text-muted-foreground`, ... read). */
-function tokens(p: Palette): Record<string, string> {
-  return {
-    background: p.page,
-    foreground: p.ink,
-    card: p.card,
-    "card-foreground": p.ink,
-    popover: p.card,
-    "popover-foreground": p.ink,
-    "muted-foreground": p.muted,
-    border: p.line,
-    primary: p.accent,
-    "primary-foreground": p.onAccent,
-    ring: p.brand,
-    destructive: p.danger,
-  };
-}
-
 /** The mobile theme: Dingo's ember over the system's grouped surfaces, as NSH reads a theme (`setTheme`). */
-export const mobileTheme: Theme = { cssVars: { light: tokens(LIGHT), dark: tokens(DARK) } };
+export const mobileTheme: Theme = THEME;
 
 let applied = false;
 
@@ -128,9 +96,6 @@ export const TYPE = {
   notice: "text-[14px] leading-5",
   action: "text-[14px] font-medium",
 } as const;
-
-/** The hairline between two rows of a card, inset to where their text starts: a width, its color is `border-border`. */
-export const HAIRLINE = 0.5;
 
 /** What is written and drawn on the live card, in the appearance shown. */
 export interface LiveInk {
@@ -175,51 +140,4 @@ export const liveInk = computed<LiveInk>(() => (isDark() ? LIVE_DARK : LIVE_LIGH
 export const wide = computed(() => horizontalSizeClass() === "regular" && windowSize().width >= 700);
 
 /** The widest a column of cards grows to, so lines stay readable on an iPad. */
-export const MAX_COLUMN = 640;
-
-/**
- * Spacing in points, on the system's 4-point grid. Every margin, padding and gap of the mobile pages is one of
- * these, so the screen edge, the card edge and the content inside it keep the same distances on every page.
- */
-export const SPACE = {
-  /** Screen edge to card, left and right (the system's inset-grouped margin); also the safe area's least. */
-  page: 16,
-  /** Card edge to its content, and where a row's text, a divider and a section's title start. */
-  card: 16,
-  /** Between two sections or cards on a page, and the room left between the last one and the tab bar. */
-  section: 24,
-  /** Between the controls and rows inside a card. */
-  control: 12,
-  /** Between a title or caption and what it names; small gaps. */
-  compact: 8,
-} as const;
-
-/** The padding of a segmented track around its thumb. */
-export const TRACK_PADDING = 2;
-
-/** The radius of a shape inset by `inset` inside one of radius `outer`: both corners then share a center. */
-export function concentric(outer: number, inset: number): number {
-  return Math.max(0, outer - inset);
-}
-
-const CARD_RADIUS = 28;
-
-/**
- * Corner radii in points, in iOS 26's large, concentric style. A shape that sits `SPACE.card` inside a card takes
- * `control`, and one that sits a segmented track's padding inside that takes `thumb`, so nested corners are
- * concentric by construction. Buttons and badges are capsules (`pill`), as the system's are.
- */
-export const RADIUS = {
-  /** A whole card: the live card, a grouped section, the graph. */
-  card: CARD_RADIUS,
-  /** A field, a segmented track or a choice cell: the card's corner inset by the card's padding. */
-  control: concentric(CARD_RADIUS, SPACE.card),
-  /** A segment's thumb inside its track: the control's corner inset by the track's padding. */
-  thumb: concentric(concentric(CARD_RADIUS, SPACE.card), TRACK_PADDING),
-  /** A small tile on a card, such as a day of the month. */
-  compact: SPACE.compact,
-  /** A cell of the week's heat map, too small for more than a soft edge. */
-  cell: SPACE.compact / 2,
-  /** A capsule: a button, a chip, a badge, a dot. Any value over half the shape's height rounds it fully. */
-  pill: 999,
-} as const;
+export const MAX_COLUMN = COLUMN_MAX;

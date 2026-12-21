@@ -7,6 +7,7 @@
   "build": 18,
   "singleInstance": true,
   "schemes": ["dingo"],
+  "theme": "src/ui/theme.json",
   "dependencies": {
     "dingo-native": {
       "path": "ext/dingo-native"
