@@ -16,7 +16,8 @@ import { closeSetup, listenForLinks, setupOpen } from "./src/setup";
 import { Setup } from "./src/ui/Setup";
 import { Loading } from "./src/ui/Status";
 import { UpdateNotice } from "./src/ui/UpdateNotice";
-import { applyTheme, GLASS, PAPER } from "./src/ui/theme";
+import { applyTheme, PAPER } from "./src/ui/theme";
+import { colors, FONT_SIZE, glass, SPACE, STATUS } from "./src/ui/tokens";
 import { Toolbar, TOOLBAR_HEIGHT, type Page } from "./src/ui/Toolbar";
 import { startAutoUpdate } from "./src/update";
 import { startMobile } from "./src/mobile/App";
@@ -28,10 +29,13 @@ const page = signal<Page>("overview");
 /** The page Settings goes back to. */
 let home: Page = "overview";
 
-/** The light surface the flow page draws on; the toolbar above it matches. */
+/** The light paper the flow page draws on (its own page is not themed: it is light in both appearances); the toolbar above it matches. */
 const FLOW_SURFACE = "#F6F6F8";
-/** The dark glass: on Windows nearly opaque, as Windows 10 has no material behind it and Windows 11's is lighter. */
-const GLASS_SURFACE = IS_WINDOWS ? "rgba(30,27,31,0.94)" : GLASS.surface;
+/**
+ * The window's own surface: glass that follows the system's appearance (dark glass in the dark, frosted white in the
+ * light, reactive). On Windows, where Windows 10 has no material behind it and Windows 11's is lighter, a solid card.
+ */
+const windowSurface = () => (IS_WINDOWS ? colors().card : glass().surface);
 
 /** Overview, settings and login: a compact panel. The flow page: a wide one that fits its graph. */
 const COMPACT = { size: { width: 380, height: 490 }, min: { width: 360, height: 460 }, max: { width: 520, height: 780 } };
@@ -161,7 +165,7 @@ function Root() {
   });
 
   return (
-    <View class="flex-1" style={{ backgroundColor: wide() ? FLOW_SURFACE : GLASS_SURFACE }}>
+    <View testID="window" class="flex-1" style={{ backgroundColor: wide() ? FLOW_SURFACE : windowSurface() }}>
       <Toolbar
         surface={wide() ? "paper" : "glass"}
         page={mainPage()}
@@ -201,15 +205,16 @@ function Root() {
 function FlowStatus() {
   const now = useClock();
   return (
-    <View class="flex-row items-center gap-2" accessibilityLiveRegion="polite">
-      <StatusLight size={6} />
-      <Text testID="status-title" class="text-[13px] font-semibold" style={{ color: tunnel.failed() ? "#D70015" : PAPER.ink }}>
+    <View class="flex-row items-center" style={{ gap: SPACE.compact }} accessibilityLiveRegion="polite">
+      <StatusLight size={6} paper />
+      {/* The flow page is light paper in both appearances: its inks are the light ones. */}
+      <Text testID="status-title" class="font-semibold" style={{ color: tunnel.failed() ? STATUS.danger.light : PAPER.ink, fontSize: FONT_SIZE.caption }}>
         {tunnel.label()}
       </Text>
-      <Text class="text-[11.5px] font-mono min-w-[44px]" style={{ color: PAPER.muted, fontVariant: ["tabular-nums"] }}>
+      <Text class="font-mono min-w-[44px]" style={{ color: PAPER.muted, fontSize: FONT_SIZE.footnote, fontVariant: ["tabular-nums"] }}>
         {elapsedText(now)}
       </Text>
-      <ConnectSwitch surface="paper" />
+      <ConnectSwitch />
     </View>
   );
 }
@@ -269,7 +274,7 @@ function mountDesktop() {
         id="main"
         title="Dingo"
         titleBar={IS_WINDOWS ? { style: "hidden", height: TOOLBAR_HEIGHT, controls: "app" } : { style: "hidden", height: TOOLBAR_HEIGHT }}
-        backdrop="hud"
+        backdrop="popover"
         defaultSize={COMPACT.size}
         minSize={COMPACT.min}
         maxSize={COMPACT.max}
