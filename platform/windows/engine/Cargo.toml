@@ -5,21 +5,19 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Thin Windows adapter over the shared platform-independent engine crate
+# (`crates/dingo-engine`, package `dingo-engine-shared`). The package name stays
+# `dingo-engine` so `cargo test -p dingo-engine` and `dingo-service`'s dependency
+# keep working; the shared crate has a different package name to avoid a
+# same-name clash in this workspace's resolve graph.
 [lib]
 name = "dingo_engine"
 
 [dependencies]
-anyhow = "1"
-futures = "0.3"
-indexmap = { version = "2.14", features = ["serde"] }
-ipnet = "2"
+dingo-engine-shared.workspace = true
 parking_lot = "0.12"
-rand = "0.9"
-serde.workspace = true
 serde_json.workspace = true
-smol_str = "0.3"
 tokio = { version = "1", features = [
-    "io-util",
     "macros",
     "net",
     "rt-multi-thread",
@@ -27,27 +25,13 @@ tokio = { version = "1", features = [
     "time",
 ] }
 tracing = "0.1"
-url.workspace = true
-uuid.workspace = true
 
-# Pinned upstream meow-rs v0.29.0 (see workspace Cargo.toml for security boundary).
-lwip.workspace = true
+# Pinned upstream meow-rs v0.32.0 (see workspace Cargo.toml for security boundary).
 meow-common.workspace = true
-meow-config = { workspace = true, features = [
-    "anytls",
-    "hysteria2",
-    "mux",
-    "ss",
-    "trojan",
-    "vless",
-    "vless-vision",
-    "vmess",
-] }
-meow-dns = { workspace = true, features = ["encrypted"] }
-meow-proxy.workspace = true
 meow-tunnel.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+ipnet = "2"
 route_manager = "0.2"
 tun-rs = { version = "2.8", features = ["async_tokio"] }
 windows-sys = { workspace = true, features = [
@@ -61,8 +45,3 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
-
-[dev-dependencies]
-hickory-proto = "0.26"
-meow-rules.workspace = true
-meow-trie.workspace = true

@@ -1,8 +1,9 @@
 //! In-TUN DNS hijack for UDP `:53` and TCP `:53`.
 //!
-//! Answers all DNS traffic arriving on the `"Dingo"` Wintun netstack directly
-//! in-process via `meow_dns::DnsServer`, with zero host socket bindings (no
-//! `127.0.0.1:53` / `[::1]:53`) and zero global OS DNS mutations.
+//! Answers all DNS traffic arriving on the Dingo TUN netstack (Wintun on
+//! Windows, the `VpnService` fd on Android) directly in-process via
+//! `meow_dns::DnsServer`, with zero host socket bindings (no `127.0.0.1:53` /
+//! `[::1]:53`) and zero global OS DNS mutations.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use meow_dns::Resolver;
-use meow_dns::server::{DnsServer, LocalAnswer};
+use meow_dns::server::{DnsServer, LocalAnswer, LocalResponse};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
@@ -57,7 +58,12 @@ pub fn dispatch_udp_dns_query(
     dropped: &AtomicU64,
 ) {
     match DnsServer::try_answer_local(&data, &resolver) {
-        LocalAnswer::Answer(response) => {
+        LocalAnswer::Answer(LocalResponse { response, hook }) => {
+            // Dingo never installs a `dns.nftset` answer hook, so there is no
+            // deferred work to run; an installed one would need the blocking
+            // pool and is dropped, never silently executed on this task.
+            debug_assert!(hook.is_none(), "dns answer hooks are never installed");
+            drop(hook);
             if reply_tx.try_send((response, dst, src)).is_err() {
                 note_hijack_drop(dropped);
             }
@@ -140,7 +146,11 @@ where
         }
 
         let response = match DnsServer::try_answer_local(&query, &resolver) {
-            LocalAnswer::Answer(resp) => Some(resp),
+            LocalAnswer::Answer(LocalResponse { response, hook }) => {
+                debug_assert!(hook.is_none(), "dns answer hooks are never installed");
+                drop(hook);
+                Some(response)
+            }
             LocalAnswer::Drop => None,
             LocalAnswer::Upstream => {
                 match AssertUnwindSafe(timeout(

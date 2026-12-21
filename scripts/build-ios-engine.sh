@@ -368,6 +368,8 @@ OVERLAY_WIRING_SPEC="ios-overlay-v2:mod=dingo_diagnostics:cbindgen-exclude=dingo
 compute_base_input_hash() {
     {
         printf 'commit:%s\n' "$MEOW_IOS_COMMIT"
+        printf 'meow_rs_tag:%s\n' "$MEOW_RS_TAG"
+        printf 'meow_rs_commit:%s\n' "$MEOW_RS_COMMIT"
         printf 'wiring:%s\n' "$OVERLAY_WIRING_SPEC"
         for p in "${PATCH_FILES[@]}"; do
             printf 'patch:%s\n' "$p"
@@ -442,10 +444,38 @@ case "$SYNC_MODE" in
         ;;
 esac
 
-if ! git -C "$SRC_DIR" diff --quiet -- core/rust/meow-ios-ffi/Cargo.lock; then
-    echo "error: upstream Cargo.lock was unexpectedly modified" >&2
-    exit 1
-fi
+verify_patched_cargo_lock() {
+    python3 - "$CRATE_DIR/Cargo.lock" "$MEOW_RS_REPO" "$MEOW_RS_TAG" "$MEOW_RS_COMMIT" <<'PY'
+import re, sys
+from pathlib import Path
+
+lock_path, repo, tag, commit = sys.argv[1:5]
+expected_version = tag.lstrip("v")
+repo_prefix = f"git+{repo.rstrip('/')}"
+text = Path(lock_path).read_text(encoding="utf-8")
+found = []
+for block in text.split("[[package]]")[1:]:
+    m_name = re.search(r'^name = "([^"]+)"', block, re.M)
+    m_ver = re.search(r'^version = "([^"]+)"', block, re.M)
+    m_src = re.search(r'^source = "([^"]+)"', block, re.M)
+    if not m_name or not m_src:
+        continue
+    name = m_name.group(1)
+    ver = m_ver.group(1) if m_ver else ""
+    src = m_src.group(1)
+    if src.startswith(repo_prefix):
+        found.append((name, ver, src))
+        if ver != expected_version or not src.endswith(f"#{commit}"):
+            raise SystemExit(
+                f"error: Cargo.lock pins {name} {ver} ({src}); expected {expected_version} @ {commit}"
+            )
+if not found:
+    raise SystemExit(f"error: no {repo} packages found in {lock_path}")
+PY
+}
+
+verify_patched_cargo_lock
+LOCK_HASH_BEFORE="$(shasum -a 256 "$CRATE_DIR/Cargo.lock" | awk '{print $1}')"
 
 build_one_sdk() {
     local sdk="$1"
@@ -496,6 +526,11 @@ build_one_sdk() {
     local build_log
     build_log="$(mktemp)"
 
+    local cargo_jobs_args=()
+    if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
+        cargo_jobs_args=(-j "$CARGO_BUILD_JOBS")
+    fi
+
     (
         cd "$CRATE_DIR"
         env \
@@ -505,6 +540,7 @@ build_one_sdk() {
             "$ar_var=$sdk_ar" \
             "$linker_var=$sdk_clang" \
             cargo rustc \
+                "${cargo_jobs_args[@]}" \
                 --lib \
                 --release \
                 --locked \
@@ -512,6 +548,14 @@ build_one_sdk() {
                 --crate-type staticlib \
                 -- --print native-static-libs
     ) 2>&1 | tee "$build_log"
+
+    local lock_hash_after
+    lock_hash_after="$(shasum -a 256 "$CRATE_DIR/Cargo.lock" | awk '{print $1}')"
+    if [[ "$LOCK_HASH_BEFORE" != "$lock_hash_after" ]]; then
+        rm -f "$build_log"
+        echo "error: Cargo.lock was unexpectedly modified during iOS build ($rust_target)" >&2
+        exit 1
+    fi
 
     local raw_lib="$CARGO_TARGET_DIR/$rust_target/release/libmeow_ios_ffi.a"
     if [[ ! -f "$raw_lib" ]]; then

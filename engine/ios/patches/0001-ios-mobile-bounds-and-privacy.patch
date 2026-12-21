@@ -1,5 +1,5 @@
 diff --git a/core/rust/meow-ios-ffi/src/engine.rs b/core/rust/meow-ios-ffi/src/engine.rs
-index fa1d5cd..ba25c48 100644
+index f2f4491..a043a2d 100644
 --- a/core/rust/meow-ios-ffi/src/engine.rs
 +++ b/core/rust/meow-ios-ffi/src/engine.rs
 @@ -15,8 +15,6 @@
@@ -105,7 +105,7 @@ index fa1d5cd..ba25c48 100644
  
      let cfg = load_stripped_config(config_path)?;
      let raw_config = Arc::new(RwLock::new(cfg.raw.clone()));
-@@ -590,52 +551,15 @@ pub fn start(config_path: &str) -> Result<()> {
+@@ -602,56 +563,15 @@ pub fn start(config_path: &str) -> Result<()> {
          proxy_provider_refresh,
          provider_dialer_registry: cfg.provider_dialer_registry,
      };
@@ -120,10 +120,12 @@ index fa1d5cd..ba25c48 100644
 -    let api_task = cfg.api.external_controller.map(|addr| {
 -        let api_server = ApiServer::new(
 -            tunnel.clone(),
--            addr,
+-            Some(addr),
 -            cfg.api.secret.clone(),
+-            cfg.api.cors.clone(),
 -            Some(config_path.to_string()),
 -            Arc::clone(&live.raw_config),
+-            Arc::new(meow_config::DiskConfigBaseline::new()),
 -            log_tx,
 -            Arc::clone(&live.proxy_providers),
 -            Arc::clone(&live.rule_providers),
@@ -133,6 +135,7 @@ index fa1d5cd..ba25c48 100644
 -            // external_ui (0.16.0): directory for the /ui web frontend.
 -            // The NE serves no web UI — the iOS app is the frontend.
 -            None,
+-            None,
 -            // No DNS server handle: the DNS listener task is owned by
 -            // `listener_tasks` (engine runtime, aborted by `stop`). The host
 -            // app's only config mutation is `PATCH /configs` with `mode`, never
@@ -140,6 +143,7 @@ index fa1d5cd..ba25c48 100644
 -            // resolver or rebind it.
 -            Arc::new(RwLock::new(None)),
 -            live.provider_dialer_registry.clone(),
+-            None,
 -        );
 -        // Spawn on the dedicated API runtime, NOT the engine runtime: a burst
 -        // of REST calls (e.g. the host app's per-stage `/proxies` + `/configs`
@@ -162,7 +166,7 @@ index fa1d5cd..ba25c48 100644
  
      *slot().lock() = Some(EngineState {
          stats,
-@@ -807,11 +731,12 @@ pub fn reload(config_path: &str) -> Result<()> {
+@@ -828,11 +748,12 @@ pub fn reload(config_path: &str) -> Result<()> {
          );
          live.tunnel.reconcile_health_checks(&health_specs);
          dropped_providers.record();

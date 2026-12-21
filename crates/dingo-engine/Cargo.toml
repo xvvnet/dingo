@@ -1,0 +1,79 @@
+# Shared, platform-independent Dingo engine core.
+#
+# Owns the pieces that are identical on every packet-level TUN host:
+# - restricted YAML allowlist (`config`),
+# - `EngineCore` (meow-rs tunnel + DNS + hot reload + rule providers),
+# - local flow telemetry (`stats`),
+# - in-TUN DNS hijack, lwIP TCP/UDP relay (`netstack`),
+# - the Android fd data channel (`android`, unix only).
+#
+# The package is deliberately NOT called `dingo-engine`: the Windows adapter
+# crate (`platform/windows/engine`) keeps that name so `cargo test -p
+# dingo-engine` keeps working there. Embedders alias this package:
+#
+#   dingo_engine = { package = "dingo-engine-shared", path = "<repo>/crates/dingo-engine" }
+#
+# It has its own `[workspace]` so it never joins `crates/Cargo.toml`.
+[package]
+name = "dingo-engine-shared"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Platform-independent Dingo engine core and Android TUN fd data channel."
+
+[lib]
+name = "dingo_engine_shared"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+indexmap = { version = "2.14", features = ["serde"] }
+ipnet = "2"
+parking_lot = "0.12"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol_str = "0.3"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tracing = "0.1"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+# Pinned upstream meow-rs v0.32.0 (1409ded27b5c4c61ef68e96b4387102c9fc995d8).
+# Deliberately omits meow-listener/listener-tun (upstream tun/dns.rs mutates
+# DNS on all adapters and tun/local_dns.rs binds host port 53), omits meow-api
+# (no local REST controller), and omits external-ui-download. Keep this rev in
+# lockstep with `platform/windows/Cargo.toml`.
+lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
+meow-common = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
+meow-config = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8", default-features = false, features = [
+    "anytls",
+    "hysteria2",
+    "mux",
+    "ss",
+    "trojan",
+    "vless",
+    "vless-vision",
+    "vmess",
+] }
+meow-dns = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8", features = ["encrypted"] }
+meow-proxy = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8", default-features = false }
+meow-tunnel = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+hickory-proto = "0.26"
+meow-rules = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
+meow-trie = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }

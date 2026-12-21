@@ -48,6 +48,32 @@ def product_build(repo_root=Path(__file__).resolve().parents[2]):
     return build
 
 
+def pinned_engine_config(repo_root=Path(__file__).resolve().parents[2]):
+    """Read immutable upstream meow-ios / meow-rs pins from engine/pin.env."""
+    path = _repo_root(repo_root) / "engine/pin.env"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Unable to read {path}: {exc}") from exc
+    pins = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        pins[key.strip()] = val.strip().strip('"').strip("'")
+    for key in ("MEOW_IOS_REPO", "MEOW_IOS_COMMIT", "MEOW_RS_REPO", "MEOW_RS_TAG", "MEOW_RS_COMMIT"):
+        if not pins.get(key):
+            raise ValueError(f"Missing required pin {key!r} in {path}")
+    for key in ("MEOW_IOS_COMMIT", "MEOW_RS_COMMIT"):
+        if not re.fullmatch(r"[0-9a-f]{40}", pins[key]):
+            raise ValueError(f"Invalid commit SHA for {key} in {path}: {pins[key]!r}")
+    if not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", pins["MEOW_RS_TAG"]):
+        raise ValueError(f"Invalid MEOW_RS_TAG in {path}: {pins['MEOW_RS_TAG']!r}")
+    pins["MEOW_RS_VERSION"] = pins["MEOW_RS_TAG"].lstrip("v")
+    return pins
+
+
 def marketing_version(repo_root=Path(__file__).resolve().parents[2]):
     config = _repo_root(repo_root) / "platform/ios/Config/Shared.xcconfig"
     values = re.findall(r"(?m)^[ \t]*MARKETING_VERSION[ \t]*=(.*)$", config.read_text(encoding="utf-8"))

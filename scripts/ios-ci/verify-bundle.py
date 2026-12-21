@@ -12,7 +12,7 @@ import sys
 import xml.parsers.expat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ios_config import marketing_version, pinned_nsh_version
+from ios_config import marketing_version, pinned_engine_config, pinned_nsh_version
 
 
 EXPECTED_APP_ID = "net.xvv.dingo.ios"
@@ -492,6 +492,11 @@ def verify_bundle(
                 errors.append(f"iOS nsh/app.json contains forbidden desktop/updater key {key!r}")
 
     # Verify required license and third-party notices in the main app bundle.
+    try:
+        engine_pins = pinned_engine_config(repo_root)
+    except ValueError as exc:
+        errors.append(str(exc))
+        engine_pins = None
     for notice_file in REQUIRED_MAIN_BUNDLE_NOTICES:
         notice_path = app_path / notice_file
         if not notice_path.is_file() or notice_path.stat().st_size == 0:
@@ -501,6 +506,19 @@ def verify_bundle(
         for marker in NOTICE_MARKERS[notice_file]:
             if marker not in notice_text:
                 errors.append(f"App {notice_file} missing expected attribution marker {marker!r}")
+        if notice_file == "EngineNotices.txt" and engine_pins is not None:
+            expected_commit = engine_pins["MEOW_RS_COMMIT"]
+            expected_version = engine_pins["MEOW_RS_VERSION"]
+            expected_repo = engine_pins["MEOW_RS_REPO"].rstrip("/")
+            if f"meow-tunnel {expected_version}" not in notice_text or f"#{expected_commit}" not in notice_text:
+                errors.append(
+                    f"App EngineNotices.txt does not match pinned meow-rs {expected_version} ({expected_commit})"
+                )
+            for line in notice_text.splitlines():
+                if f"git+{expected_repo}" in line and not line.rstrip().endswith(f"#{expected_commit}"):
+                    errors.append(
+                        f"App EngineNotices.txt references stale meow-rs revision: {line.strip()}"
+                    )
 
     # Verify App PrivacyInfo.xcprivacy manifest.
     errors.extend(

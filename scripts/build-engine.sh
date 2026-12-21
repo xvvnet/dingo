@@ -25,7 +25,7 @@ if [[ -d "${HOME:-}/.cargo/bin" ]]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-for cmd in git cargo rustc xcrun cmake; do
+for cmd in git cargo rustc xcrun cmake python3; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "error: required tool not found in PATH: $cmd" >&2
         exit 1
@@ -315,6 +315,8 @@ OVERLAY_WIRING_SPEC="overlay-v2:mod=dingo_diagnostics:cbindgen-exclude=dingo_ena
 compute_base_input_hash() {
     {
         printf 'commit:%s\n' "$MEOW_IOS_COMMIT"
+        printf 'meow_rs_tag:%s\n' "$MEOW_RS_TAG"
+        printf 'meow_rs_commit:%s\n' "$MEOW_RS_COMMIT"
         printf 'wiring:%s\n' "$OVERLAY_WIRING_SPEC"
         for p in "${PATCH_FILES[@]}"; do
             printf 'patch:%s\n' "$(basename "$p")"
@@ -380,10 +382,45 @@ case "$SYNC_MODE" in
         ;;
 esac
 
-# Verify Cargo.lock is still locked and untouched.
-if ! git -C "$SRC_DIR" diff --quiet -- core/rust/meow-ios-ffi/Cargo.lock; then
-    echo "error: upstream Cargo.lock was unexpectedly modified" >&2
-    exit 1
+# Verify patched Cargo.lock pins every meow-rs crate to the exact MEOW_RS_COMMIT
+# and MEOW_RS_TAG declared in engine/pin.env before building with --locked.
+verify_patched_cargo_lock() {
+    python3 - "$CRATE_DIR/Cargo.lock" "$MEOW_RS_REPO" "$MEOW_RS_TAG" "$MEOW_RS_COMMIT" <<'PY'
+import re, sys
+from pathlib import Path
+
+lock_path, repo, tag, commit = sys.argv[1:5]
+expected_version = tag.lstrip("v")
+repo_prefix = f"git+{repo.rstrip('/')}"
+text = Path(lock_path).read_text(encoding="utf-8")
+found = []
+for block in text.split("[[package]]")[1:]:
+    m_name = re.search(r'^name = "([^"]+)"', block, re.M)
+    m_ver = re.search(r'^version = "([^"]+)"', block, re.M)
+    m_src = re.search(r'^source = "([^"]+)"', block, re.M)
+    if not m_name or not m_src:
+        continue
+    name = m_name.group(1)
+    ver = m_ver.group(1) if m_ver else ""
+    src = m_src.group(1)
+    if src.startswith(repo_prefix):
+        found.append((name, ver, src))
+        if ver != expected_version or not src.endswith(f"#{commit}"):
+            raise SystemExit(
+                f"error: Cargo.lock pins {name} {ver} ({src}); expected {expected_version} @ {commit}"
+            )
+if not found:
+    raise SystemExit(f"error: no {repo} packages found in {lock_path}")
+PY
+}
+
+verify_patched_cargo_lock
+
+LOCK_HASH_BEFORE="$(shasum -a 256 "$CRATE_DIR/Cargo.lock" | awk '{print $1}')"
+
+CARGO_JOBS_ARGS=()
+if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
+    CARGO_JOBS_ARGS=(-j "$CARGO_BUILD_JOBS")
 fi
 
 echo "==> Building meow-ios-ffi staticlib ($RUST_TARGET, macOS >= $MACOSX_DEPLOYMENT_TARGET)"
@@ -395,6 +432,7 @@ trap 'rm -f "$BUILD_LOG"' EXIT
 (
     cd "$CRATE_DIR"
     cargo rustc \
+        "${CARGO_JOBS_ARGS[@]}" \
         --lib \
         --release \
         --locked \
@@ -402,6 +440,12 @@ trap 'rm -f "$BUILD_LOG"' EXIT
         --crate-type staticlib \
         -- --print native-static-libs
 ) 2>&1 | tee "$BUILD_LOG"
+
+LOCK_HASH_AFTER="$(shasum -a 256 "$CRATE_DIR/Cargo.lock" | awk '{print $1}')"
+if [[ "$LOCK_HASH_BEFORE" != "$LOCK_HASH_AFTER" ]]; then
+    echo "error: Cargo.lock was unexpectedly modified during build" >&2
+    exit 1
+fi
 
 RAW_LIB="$CARGO_TARGET_DIR/$RUST_TARGET/release/libmeow_ios_ffi.a"
 if [[ ! -f "$RAW_LIB" ]]; then

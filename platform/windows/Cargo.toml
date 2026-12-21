@@ -15,6 +15,8 @@ publish = false
 
 [workspace.dependencies]
 dingo-engine = { path = "engine" }
+# Shared platform-independent core + Android fd channel (own [workspace]).
+dingo-engine-shared = { path = "../../crates/dingo-engine" }
 dingo-recovery = { path = "recovery" }
 
 serde = { version = "1", features = ["derive"] }
@@ -23,15 +25,11 @@ url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 windows-sys = "0.60"
 
-# Pinned upstream meow-rs v0.29.0 (de176935fedf00c98c6580109cd0034bf67801a8).
-# Deliberately omits meow-listener/listener-tun (upstream tun/dns.rs mutates
-# DNS on all adapters via PowerShell and tun/local_dns.rs binds host port 53),
-# omits meow-api (no local REST controller), and omits external-ui-download.
-lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
-meow-common = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
-meow-config = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8", default-features = false }
-meow-dns = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
-meow-proxy = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8", default-features = false }
-meow-rules = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
-meow-trie = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
-meow-tunnel = { git = "https://github.com/meow-rs/meow-rs", rev = "de176935fedf00c98c6580109cd0034bf67801a8" }
+# Pinned upstream meow-rs v0.32.0 (1409ded27b5c4c61ef68e96b4387102c9fc995d8).
+# The full engine dependency set (lwip, meow-config, meow-dns, meow-proxy, ...)
+# and its security boundary (no meow-listener/listener-tun, no meow-api, no
+# external-ui-download) live in `crates/dingo-engine/Cargo.toml`; keep the rev
+# there in lockstep with the two entries below. Only the crates the Windows
+# adapter itself calls (outbound interface binding, tunnel flush) are listed.
+meow-common = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
+meow-tunnel = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }

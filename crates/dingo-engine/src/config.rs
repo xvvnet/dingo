@@ -1,8 +1,8 @@
 //! Restricted, allowlist-based configuration conversion for signed Dingo YAML.
 //!
-//! `dingo-engine` runs inside the privileged `LocalSystem` Windows service
-//! (`DingoService.exe`). Incoming YAML is therefore treated as an untrusted
-//! privileged boundary:
+//! The engine runs inside privileged hosts (the `LocalSystem` Windows service
+//! `DingoService.exe`, the Android `VpnService` process). Incoming YAML is
+//! therefore treated as an untrusted privileged boundary:
 //! - Input size, collection cardinalities, and scalar lengths are strictly
 //!   bounded before constructing runtime objects.
 //! - Host-facing listeners (`port`, `socks-port`, `mixed-port`, `tproxy-port`,
@@ -17,7 +17,7 @@
 //!   `interface-name`, `routing-mark`, `ech-opts`) are hard-rejected.
 //! - Error messages never echo raw YAML contents or proxy credentials.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use ipnet::Ipv4Net;
@@ -247,11 +247,15 @@ fn sanitize_raw_config(src: RawConfig) -> Result<SanitizedConfig, String> {
         routing_mark: None,
         tcp_connect_timeout,
         connection_notes: Some(true),
-        logbook: Some(RawLogbook { enable: Some(false) }),
+        logbook: Some(RawLogbook {
+            enable: Some(false),
+            ..RawLogbook::default()
+        }),
         traffic_ledger: Some(RawTrafficLedger {
             enable: Some(false),
             hosts: Some(false),
             apps: Some(false),
+            ..RawTrafficLedger::default()
         }),
         hosts,
         sniffer: None,
@@ -273,6 +277,11 @@ fn sanitize_raw_config(src: RawConfig) -> Result<SanitizedConfig, String> {
         keep_alive_idle: None,
         keep_alive_interval: None,
         disable_keep_alive: None,
+        // Every field upstream adds later (controller TLS/CORS/pipe, listener
+        // tuning, ...) stays unset: this struct is built from scratch so a new
+        // upstream key can never be enabled by signed YAML without an explicit
+        // allowlist edit here.
+        ..RawConfig::default()
     };
 
     Ok(SanitizedConfig {
@@ -504,6 +513,7 @@ fn sanitize_rule_providers(
                     proxy: None,
                     header: None,
                     payload: Some(sanitized_payload),
+                    extra: BTreeMap::new(),
                 }
             }
             "http" => {
@@ -556,6 +566,7 @@ fn sanitize_rule_providers(
                     proxy,
                     header,
                     payload: None,
+                    extra: BTreeMap::new(),
                 }
             }
             "file" => {
@@ -835,24 +846,14 @@ fn sanitize_dns(
     raw: Option<RawDns>,
     provider_names: &HashSet<String>,
 ) -> Result<(RawDns, Ipv4Net), String> {
-    let src = raw.unwrap_or(RawDns {
+    let src = raw.unwrap_or_else(|| RawDns {
         enable: Some(true),
-        listen: None,
         enhanced_mode: Some("fake-ip".to_string()),
         fake_ip_range: Some(DEFAULT_FAKE_IP_RANGE.to_string()),
-        fake_ip_filter_mode: None,
         store_fake_ip: Some(false),
-        default_nameserver: None,
-        nameserver: None,
-        fallback: None,
-        proxy_server_nameserver: None,
-        direct_nameserver: None,
-        direct_nameserver_follow_policy: None,
-        fake_ip_filter: None,
         use_hosts: Some(true),
         use_system_hosts: Some(true),
-        nameserver_policy: None,
-        fallback_filter: None,
+        ..empty_raw_dns()
     });
 
     let fake_ip_str = src
@@ -930,7 +931,7 @@ fn sanitize_dns(
         RawDns {
             enable: Some(true),
             // Never open a host UDP/TCP DNS listener socket; all DNS is
-            // answered in-TUN on the fixed `"Dingo"` Wintun device.
+            // answered in-TUN on the Dingo TUN device (Wintun / Android fd).
             listen: None,
             // Dingo always operates in Fake-IP mode for domain-rule fidelity.
             enhanced_mode: Some("fake-ip".to_string()),
@@ -949,9 +950,49 @@ fn sanitize_dns(
             use_system_hosts: Some(src.use_system_hosts.unwrap_or(true)),
             nameserver_policy,
             fallback_filter,
+            // Explicitly disabled upstream DNS features (allowlist, not
+            // passthrough): `nftset` drives host netlink, `respect-rules` and
+            // `response-rules` add rule-routed/forged DNS paths, the policy
+            // variants and `prefer-h3` are not part of the Dingo contract, and
+            // `fake-ip-range6` would widen the fake pool beyond the signed
+            // IPv4 range this boundary validates.
+            ..empty_raw_dns()
         },
         fake_ip_range,
     ))
+}
+
+/// A `RawDns` with every field unset. `RawDns` has no `Default`, and spelling
+/// every upstream field at each construction site would silently drift when
+/// upstream adds one; unset == feature off for every field.
+fn empty_raw_dns() -> RawDns {
+    RawDns {
+        enable: None,
+        nftset: None,
+        listen: None,
+        enhanced_mode: None,
+        fake_ip_range: None,
+        fake_ip_range6: None,
+        fake_ip_filter_mode: None,
+        store_fake_ip: None,
+        default_nameserver: None,
+        nameserver: None,
+        fallback: None,
+        proxy_server_nameserver: None,
+        proxy_server_nameserver_policy: None,
+        direct_nameserver: None,
+        direct_nameserver_follow_policy: None,
+        respect_rules: None,
+        fake_ip_filter: None,
+        use_hosts: None,
+        use_system_hosts: None,
+        nameserver_policy: None,
+        response_rules: None,
+        nameserver_policy_exclusive: None,
+        fallback_filter: None,
+        prefer_h3: None,
+        extra: BTreeMap::new(),
+    }
 }
 
 fn sanitize_nameserver_policy(
@@ -1038,6 +1079,7 @@ fn sanitize_fallback_filter(
         geoip_code: None,
         ipcidr: filter.ipcidr,
         domain: filter.domain,
+        extra: BTreeMap::new(),
     }))
 }
 

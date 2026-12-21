@@ -1,6 +1,6 @@
 /*
  * Real-kernel regression test for HTTP remote `rule-providers` with `format: mrs`
- * on Dingo's embedded meow-rs v0.29.0 + pinned meow-ios Apple FFI.
+ * on Dingo's embedded meow-rs v0.32.0 + pinned meow-ios Apple FFI.
  *
  * Links directly against target/engine/libmeow_core.a using
  * target/engine/meow_core.h and target/engine/link-flags.txt to verify:

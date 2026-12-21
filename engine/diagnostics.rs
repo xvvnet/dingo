@@ -1339,6 +1339,7 @@ async fn handle_mixed_connection(
             auth.as_deref(),
             &name,
             port,
+            None,
         )
         .await;
     }
@@ -2894,7 +2895,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             meow_common::DnsMode::Normal,
-            Default::default(),
+            Arc::default(),
             false,
             false,
         )))

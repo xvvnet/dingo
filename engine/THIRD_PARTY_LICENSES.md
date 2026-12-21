@@ -35,7 +35,7 @@ SOFTWARE.
 ## meow-rs/meow-rs
 
 - Repository: https://github.com/meow-rs/meow-rs
-- Pinned tag / commit: `v0.29.0` (`de176935fedf00c98c6580109cd0034bf67801a8`)
+- Pinned tag / commit: `v0.32.0` (`1409ded27b5c4c61ef68e96b4387102c9fc995d8`)
 - License: MIT
 
 ```text
