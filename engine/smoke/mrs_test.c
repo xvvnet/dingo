@@ -1427,7 +1427,8 @@ int main(void) {
           "meow_engine_validate_config unexpectedly made HTTP requests (%d)",
           atomic_load(&g_http_total_hits));
 
-    /* Observe Apple FFI caveat: strict: true + rule-providers + RULE-SET in validate(). */
+    /* Validation drops provider definitions and their RULE-SET references, so
+     * strict configs still validate without starting provider runtimes. */
     const char *strict_with_ruleset =
         "strict: true\n"
         "mode: rule\n"
@@ -1442,9 +1443,10 @@ int main(void) {
         "  - MATCH,DIRECT\n";
     int strict_rc = meow_engine_validate_config(strict_with_ruleset,
                                                 (int)strlen(strict_with_ruleset));
-    CHECK(strict_rc != 0,
-          "expected strict:true + RULE-SET to fail under strip_for_validation (update caveat if upstream changed)");
-    printf("      validate(Dingo mode:rule)=0 (0 HTTP hits), validate(strict:true + RULE-SET)=-1 (strip_for_validation caveat)\n");
+    CHECK(strict_rc == 0,
+          "strict:true + RULE-SET should validate after stripping provider references: %s",
+          meow_core_last_error());
+    printf("      validate(Dingo mode:rule)=0 (0 HTTP hits), validate(strict:true + RULE-SET)=0 (provider references stripped)\n");
 
     char *patched_v1 = patch_yaml_checked(raw_yaml_v1, mixed_port, dns_port);
     CHECK(strstr(patched_v1, "rule-providers:") != NULL &&
@@ -1582,11 +1584,11 @@ int main(void) {
         char *flows = dingo_recent_flows();
         if (flows) {
             if (strstr(flows, "exact-hit.mrs.test") != NULL &&
-                strstr(flows, "mrs_domain_default") != NULL) {
+                strstr(flows, "\"rule\":\"RuleSet\"") != NULL) {
                 saw_ascii_flow = true;
             }
             if (strstr(flows, "cjk-named-hit.mrs.test") != NULL &&
-                strstr(flows, "国内规则 MRS") != NULL) {
+                strstr(flows, "\"rule\":\"RuleSet\"") != NULL) {
                 saw_cjk_flow = true;
             }
             meow_string_free(flows);

@@ -1,0 +1,22 @@
+--- a/core/rust/meow-ios-ffi/src/engine.rs
++++ b/core/rust/meow-ios-ffi/src/engine.rs
+@@ -305,6 +305,19 @@
+         serde_yaml::from_str(&listener_stripped).context("parsing stripped YAML for validation")?;
+     if let serde_yaml::Value::Mapping(m) = &mut doc {
+         m.remove(serde_yaml::Value::String("rule-providers".into()));
++        // Provider definitions are removed to avoid nested runtimes during
++        // editor validation. Drop the corresponding RULE-SET entries too,
++        // otherwise the remaining rules refer to missing providers.
++        if let Some(serde_yaml::Value::Sequence(rules)) =
++            m.get_mut(serde_yaml::Value::String("rules".into()))
++        {
++            rules.retain(|rule| match rule {
++                serde_yaml::Value::String(value) => {
++                    !value.to_ascii_uppercase().starts_with("RULE-SET,")
++                }
++                _ => true,
++            });
++        }
+     }
+     serde_yaml::to_string(&doc).context("serializing validation YAML")
+ }
