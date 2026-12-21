@@ -7,7 +7,7 @@
 
 import { Canvas, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import type { CanvasRenderingContext2D, MouseEvent, PressEvent } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Button as Pressable } from "nsh/base";
 import { formatBytes, tr } from "../format";
 import { flows, partial } from "../telemetry";
 import type { FlowRow } from "../telemetry";
@@ -43,30 +43,24 @@ import {
   type Step,
   TABLE_LIMIT,
 } from "./model";
-import { PAPER, SERIES, value } from "../ui/palette";
 import { LIVE_WASH, tint } from "../ui/heat";
-import { INK, measureLabels, MUTED, paint, paintEmpty, summarize } from "./paint";
+import { RING } from "../ui/controls/base";
+import { Button } from "../ui/controls/Button";
+import { Segmented } from "../ui/controls/Segmented";
+import { TextInput } from "../ui/controls/TextInput";
+import { colors, isDark, paper, RADIUS, status, traffic } from "../ui/tokens";
+import { DARK, LIGHT, measureLabels, onSurface, paint, paintEmpty, summarize } from "./paint";
 
-// This page is always the light paper (the desktop's flow page does not follow the system's appearance), so it takes the
-// light tables of `theme.json`, not the appearance shown.
-const SURFACE = value("light", "background");
-const CARD = value("light", "card");
-const LINE = PAPER.line;
-const ACCENT = value("light", "primary");
-const COLD = SERIES.live.light;
-/** The quiet text of the page (column heads, detail lines, the empty line, a placeholder): the paper's muted ink, 5.0:1 on the card where the old grey was 2.7. */
-const FAINT = PAPER.muted;
-/** The accent as text on its own wash (a step's chip, a failed connection's detail): deep enough for 4.5:1, which `primary` is not on its wash. */
-const ACCENT_INK = "#B33A1C";
+// This page follows the system's light or dark appearance, live, as the window, the overview and the phone's pages do. It
+// takes its fills from the page's colors (`colors().page`, `.card`), its inks from the paper family (`paper()`: 4.5:1 on
+// both) and the live blue from the traffic series; each is read where it is painted, so a change of appearance repaints
+// it. The canvas draws from the same inks (`graphTheme`).
+
+/** What the graph is drawn in on the card of the appearance shown: its strengths and lifted bars, with the page's own inks and card. */
+const graphTheme = computed(() => onSurface(isDark() ? DARK : LIGHT, { ink: paper().ink, muted: paper().muted, card: colors().card }));
 
 // Defined with the model, which the phone's page shares; kept exported from here for the importers that have it from this page.
 export { TABLE_LIMIT };
-
-/**
- * The search field sits on this view's own light card, whatever the app's theme: its ink and placeholder are set
- * for both appearances, or the dark theme's white text would vanish on the card.
- */
-const FIELD = "h-8 flex-1 bg-transparent text-paper-light-ink dark:text-paper-light-ink placeholder:text-paper-light-muted dark:placeholder:text-paper-light-muted";
 
 // Labels are getters: read where they are shown, they follow the language.
 const DIMS: readonly { id: LeftDim; readonly label: string }[] = [
@@ -127,37 +121,13 @@ function resolve(h: Hover | null, lay: Layout): Hit | null {
   return l ? { kind: "link", link: l } : null;
 }
 
-/** A small segmented control: one selected pill on a grey track. */
-function Seg<T extends string>(props: { id: string; label: string; items: readonly { id: T; readonly label: string }[]; value: () => T; onChange: (id: T) => void }) {
-  return (
-    <View role="tablist" accessibilityLabel={props.label} class="flex-row rounded-lg p-0.5" style={{ backgroundColor: PAPER.well }}>
-      <Each of={props.items} key={(it) => it.id}>
-        {(item) => (
-          <Button
-            testID={`${props.id}-${item().id}`}
-            accessibilityLabel={item().label}
-            accessibilityState={{ selected: props.value() === item().id }}
-            onPress={() => props.onChange(item().id)}
-            class="h-6 items-center justify-center rounded-md px-2.5"
-            style={{ backgroundColor: props.value() === item().id ? CARD : "transparent", boxShadow: props.value() === item().id ? `0 1px 2px ${PAPER.line}` : "none" }}
-          >
-            <Text class="text-[12px]" style={{ color: props.value() === item().id ? INK : MUTED, fontWeight: props.value() === item().id ? 500 : 400 }}>
-              {item().label}
-            </Text>
-          </Button>
-        )}
-      </Each>
-    </View>
-  );
-}
-
 function Cell(props: { width?: number; grow?: boolean; align?: "left" | "right"; mono?: boolean; color?: string; children: string }) {
   return (
     <View style={{ width: props.width, flexGrow: props.grow ? 1 : 0, flexShrink: props.grow ? 1 : 0, flexBasis: props.grow ? 0 : undefined, minWidth: 0 }}>
       <Text
         class="line-clamp-1 text-[12px]"
         style={{
-          color: props.color ?? INK,
+          color: props.color ?? paper().ink,
           textAlign: props.align ?? "left",
           fontVariant: props.mono ? "tabular-nums" : undefined,
         }}
@@ -167,9 +137,6 @@ function Cell(props: { width?: number; grow?: boolean; align?: "left" | "right";
     </View>
   );
 }
-
-/** A status that did not go through: its detail reads in the accent, the rest in the muted ink. */
-const TROUBLE = ACCENT_INK;
 
 /**
  * The domain, and under it, only when native 1.3 gave them, the connection's network, status and latency
@@ -181,11 +148,11 @@ function DomainCell(props: { item: Item }) {
   const bad = () => props.item.status === "failed" || props.item.status === "timeout" || props.item.status === "blocked";
   return (
     <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 }}>
-      <Text class="line-clamp-1 text-[12px]" style={{ color: INK }}>
+      <Text class="line-clamp-1 text-[12px]" style={{ color: paper().ink }}>
         {name()}
       </Text>
       <If when={detail() !== ""}>
-        <Text testID={`flow-detail-${props.item.id}`} class="line-clamp-1 text-[10.5px]" style={{ color: bad() ? TROUBLE : FAINT, fontVariant: "tabular-nums" }}>
+        <Text testID={`flow-detail-${props.item.id}`} class="line-clamp-1 text-[10.5px]" style={{ color: bad() ? status().danger : paper().muted, fontVariant: "tabular-nums" }}>
           {detail()}
         </Text>
       </If>
@@ -259,10 +226,12 @@ export function FlowView(props: FlowViewProps) {
     const a = agg();
     const hov = hover();
     const ptr = pointer();
+    // Read first: the canvas draws again when the appearance changes, whatever it shows.
+    const theme = graphTheme();
     if (a.total <= 0) {
       current = null;
       cached = null;
-      paintEmpty(cx, size.width, size.height, emptyText());
+      paintEmpty(cx, size.width, size.height, emptyText(), theme);
       queueMicrotask(() => outline.set(""));
       return;
     }
@@ -280,7 +249,7 @@ export function FlowView(props: FlowViewProps) {
       order = lay.order;
     }
     current = lay;
-    paint(cx, lay, { hit: resolve(hov, lay), pointer: ptr });
+    paint(cx, lay, { hit: resolve(hov, lay), pointer: ptr, theme });
     const text = summarize(lay);
     queueMicrotask(() => {
       if (outline() !== text) outline.set(text);
@@ -350,7 +319,7 @@ export function FlowView(props: FlowViewProps) {
     <View
       testID="flow"
       class="flex-1"
-      style={{ backgroundColor: SURFACE, minWidth: 0 }}
+      style={{ backgroundColor: colors().page, minWidth: 0 }}
       onLayout={(e) => {
         const { width, height } = e.bounds.size;
         if (Math.abs(width - box().width) > 0.5 || Math.abs(height - box().height) > 0.5) box.set({ width, height });
@@ -358,72 +327,64 @@ export function FlowView(props: FlowViewProps) {
     >
       <View class="gap-2 px-4 pb-2 pt-3">
         <View class="flex-row items-center gap-2">
-          <View class="h-8 flex-1 flex-row items-center rounded-lg px-2.5" style={{ backgroundColor: CARD, borderWidth: 1, borderColor: LINE, minWidth: 0 }}>
-            <Input
+          {/* The field's well sits on a plate of the card's color: its placeholder (the paper's muted ink) is 4.5:1 there, a hair under on the bare page in the light. */}
+          <View class="flex-1 min-w-0" style={{ backgroundColor: colors().card, borderRadius: RADIUS.control }}>
+            <TextInput
               testID="flow-search"
-              accessibilityLabel={tr("flow.a11y.search")}
+              label={tr("flow.a11y.search")}
               placeholder={tr("flow.search.placeholder")}
               value={query()}
-              onChange={(e) => query.set(e.value)}
-              autoCorrect={false}
-              autoCapitalize="none"
-              class={FIELD}
-              style={{ color: INK, fontSize: 12.5, placeholderColor: FAINT, caretColor: ACCENT, selectionColor: tint(ACCENT, 0.22) }}
+              onChange={(v) => query.set(v)}
+              kind="search"
+              surface="paper"
             />
           </View>
-          <Seg id="flow-range" label={tr("flow.a11y.range")} items={RANGES} value={range} onChange={(id) => range.set(id)} />
-          <Seg id="flow-dim" label={tr("flow.a11y.dim")} items={DIMS} value={dim} onChange={chooseDim} />
+          <Segmented testID="flow-range" label={tr("flow.a11y.range")} options={RANGES} value={range()} onChange={(id) => range.set(id)} surface="paper" />
+          <Segmented testID="flow-dim" label={tr("flow.a11y.dim")} options={DIMS} value={dim()} onChange={chooseDim} surface="paper" />
         </View>
 
         <View class="min-h-6 flex-row flex-wrap items-center gap-1.5">
           <Each of={path()} key={(s, i) => `${i}:${s.dim}:${s.label}`}>
             {(step, index) => (
-              <Button
+              <Pressable
                 testID={`flow-step-${index()}`}
                 accessibilityLabel={tr("flow.a11y.step", { dim: DIM_LABEL[step().dim], label: stepText(step()) })}
                 onPress={() => path.set(path().slice(0, index()))}
-                class="h-6 flex-row items-center gap-1.5 rounded-full pl-2.5 pr-1.5"
-                style={{ backgroundColor: value("light", "primary-soft") }}
+                class={`h-6 flex-row items-center gap-1.5 rounded-full pl-2.5 pr-1.5 hover:opacity-90 active:opacity-70 ${RING}`}
+                style={{ backgroundColor: colors().accentSoft }}
               >
-                <Text class="line-clamp-1 text-[11.5px]" style={{ color: ACCENT_INK, maxWidth: 220 }}>
+                {/* The label is text, 4.5:1 on the chip's wash in both appearances (the accent is not on the light one); the cross is a mark, 3:1. */}
+                <Text class="line-clamp-1 text-[11.5px]" style={{ color: paper().ink, maxWidth: 220 }}>
                   {`${DIM_LABEL[step().dim]} · ${stepText(step())}`}
                 </Text>
-                <Text class="text-[10px]" style={{ color: ACCENT_INK }}>
+                <Text class="text-[10px]" style={{ color: colors().accent }}>
                   ✕
                 </Text>
-              </Button>
+              </Pressable>
             )}
           </Each>
           <If when={path().length > 0}>
-            <Button testID="flow-back" onPress={back} class="h-6 items-center justify-center rounded-md px-2">
-              <Text class="text-[12px]" style={{ color: COLD }}>
-                {tr("flow.back")}
-              </Text>
-            </Button>
+            <Button testID="flow-back" label={tr("flow.back")} onPress={back} variant="text" size="compact" surface="paper" />
           </If>
           <If when={dirty()}>
-            <Button testID="flow-clear" onPress={clear} class="h-6 items-center justify-center rounded-md px-2">
-              <Text class="text-[12px]" style={{ color: COLD }}>
-                {tr("flow.clear")}
-              </Text>
-            </Button>
+            <Button testID="flow-clear" label={tr("flow.clear")} onPress={clear} variant="text" size="compact" surface="paper" />
           </If>
           <View class="flex-1" />
           <If when={props.partial()}>
-            <View testID="flow-partial" class="h-5 justify-center rounded-full px-2" style={{ backgroundColor: tint(COLD, LIVE_WASH) }}>
-              <Text class="text-[11px]" style={{ color: COLD }}>
+            <View testID="flow-partial" class="h-5 justify-center rounded-full px-2" style={{ backgroundColor: tint(traffic().live, LIVE_WASH) }}>
+              <Text class="text-[11px]" style={{ color: traffic().live }}>
                 {tr("flow.partial")}
               </Text>
             </View>
           </If>
-          <Seg id="flow-metric" label={tr("flow.a11y.metric")} items={METRICS} value={metric} onChange={(id) => metric.set(id)} />
-          <Text testID="flow-summary" class="text-[12px]" style={{ color: MUTED, fontVariant: "tabular-nums" }}>
+          <Segmented testID="flow-metric" label={tr("flow.a11y.metric")} options={METRICS} value={metric()} onChange={(id) => metric.set(id)} surface="paper" />
+          <Text testID="flow-summary" class="text-[12px]" style={{ color: paper().muted, fontVariant: "tabular-nums" }}>
             {`${props.partial() ? "≥ " : ""}${connections(agg().connections)} · ${formatBytes(agg().bytes)}`}
           </Text>
         </View>
       </View>
 
-      <View class="mx-4 overflow-hidden rounded-[10px]" style={{ backgroundColor: CARD, borderWidth: 1, borderColor: LINE }}>
+      <View testID="flow-graph" class="mx-4 overflow-hidden rounded-[10px]" style={{ backgroundColor: colors().card, borderWidth: 1, borderColor: paper().line }}>
         <Canvas
           testID="flow-canvas"
           accessibilityLabel={tr("flow.a11y.canvas", { dim: DIM_LABEL[dim()], total: formatWeight(metric(), agg().total) })}
@@ -436,28 +397,28 @@ export function FlowView(props: FlowViewProps) {
         />
       </View>
 
-      <View class="mx-4 mb-3 mt-2.5 flex-1 overflow-hidden rounded-[10px]" style={{ backgroundColor: CARD, borderWidth: 1, borderColor: LINE }}>
-        <View class="flex-row items-center gap-3 px-3 py-1.5" style={{ borderBottomWidth: 1, borderColor: LINE }}>
-          <Cell width={wide() ? 76 : 62} color={FAINT}>
+      <View testID="flow-table" class="mx-4 mb-3 mt-2.5 flex-1 overflow-hidden rounded-[10px]" style={{ backgroundColor: colors().card, borderWidth: 1, borderColor: paper().line }}>
+        <View class="flex-row items-center gap-3 px-3 py-1.5" style={{ borderBottomWidth: 1, borderColor: paper().line }}>
+          <Cell width={wide() ? 76 : 62} color={paper().muted}>
             {tr("flow.col.ended")}
           </Cell>
-          <Cell grow color={FAINT}>
+          <Cell grow color={paper().muted}>
             {tr("flow.col.domain")}
           </Cell>
           <If when={medium()}>
-            <Cell width={110} color={FAINT}>
+            <Cell width={110} color={paper().muted}>
               {tr("flow.col.rule")}
             </Cell>
           </If>
-          <Cell width={96} color={FAINT}>
+          <Cell width={96} color={paper().muted}>
             {tr("flow.col.exit")}
           </Cell>
           <If when={wide()}>
-            <Cell width={72} align="right" color={FAINT}>
+            <Cell width={72} align="right" color={paper().muted}>
               {tr("flow.col.duration")}
             </Cell>
           </If>
-          <Cell width={72} align="right" color={FAINT}>
+          <Cell width={72} align="right" color={paper().muted}>
             {tr("flow.col.traffic")}
           </Cell>
         </View>
@@ -465,7 +426,7 @@ export function FlowView(props: FlowViewProps) {
           when={table().length > 0}
           else={
             <View class="flex-1 items-center justify-center py-6">
-              <Text testID="flow-empty" class="text-[12.5px]" style={{ color: FAINT }}>
+              <Text testID="flow-empty" class="text-[12.5px]" style={{ color: paper().muted }}>
                 {emptyText()}
               </Text>
             </View>
@@ -474,23 +435,23 @@ export function FlowView(props: FlowViewProps) {
           <Scroll class="flex-1">
             <Each of={table()} key={(r) => r.id}>
               {(row) => (
-                <View testID={`flow-row-${row().id}`} class="flex-row items-center gap-3 px-3 py-1.5" style={{ borderBottomWidth: 0.5, borderColor: PAPER.line }}>
-                  <Cell width={wide() ? 76 : 62} mono color={row().active ? COLD : MUTED}>
+                <View testID={`flow-row-${row().id}`} class="flex-row items-center gap-3 px-3 py-1.5" style={{ borderBottomWidth: 0.5, borderColor: paper().line }}>
+                  <Cell width={wide() ? 76 : 62} mono color={row().active ? traffic().live : paper().muted}>
                     {row().active ? tr("flow.row.active") : formatClock(row().endedAt, clockNow())}
                   </Cell>
                   <DomainCell item={row()} />
                   <If when={medium()}>
-                    <Cell width={110} color={MUTED}>
+                    <Cell width={110} color={paper().muted}>
                       {displayLabel("rule", row().rule)}
                     </Cell>
                   </If>
                   <Cell width={96}>{displayLabel("outbound", row().outbound)}</Cell>
                   <If when={wide()}>
-                    <Cell width={72} align="right" mono color={row().active ? COLD : MUTED}>
+                    <Cell width={72} align="right" mono color={row().active ? traffic().live : paper().muted}>
                       {formatSpan(row(), clockNow())}
                     </Cell>
                   </If>
-                  <Cell width={72} align="right" mono color={row().bytes > 0 ? INK : FAINT}>
+                  <Cell width={72} align="right" mono color={row().bytes > 0 ? paper().ink : paper().muted}>
                     {row().bytes > 0 ? formatBytes(row().bytes) : "—"}
                   </Cell>
                 </View>
@@ -498,7 +459,7 @@ export function FlowView(props: FlowViewProps) {
             </Each>
             <If when={scoped().length > TABLE_LIMIT}>
               <View class="items-center py-2">
-                <Text testID="flow-more" class="text-[11.5px]" style={{ color: FAINT }}>
+                <Text testID="flow-more" class="text-[11.5px]" style={{ color: paper().muted }}>
                   {tr("flow.more", { limit: TABLE_LIMIT, total: scoped().length })}
                 </Text>
               </View>

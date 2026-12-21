@@ -14,9 +14,9 @@ import { Card } from "./controls/Card";
 import { FONT_SIZE, LEADING, SPACE } from "./tokens";
 
 /**
- * `surface` is the window's: `glass` on the overview, settings and sign-in; `paper` on the flow page. The flow page is
- * light in both appearances while the paper follows the system's, so on it the notice is a card of its own: the paper's
- * opaque surface under its ink, legible on that page in either appearance.
+ * `surface` is the window's: `glass` on the overview, settings and sign-in; `paper` on the flow page. Both follow the
+ * system's appearance; over the flow page's sheet the notice is a card of its own, the paper's surface under its ink,
+ * legible on that page in either appearance.
  */
 export function UpdateNotice(props: { surface: "glass" | "paper" }) {
   const notice = () => updateNotice();

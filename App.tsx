@@ -16,8 +16,8 @@ import { closeSetup, listenForLinks, setupOpen } from "./src/setup";
 import { Setup } from "./src/ui/Setup";
 import { Loading } from "./src/ui/Status";
 import { UpdateNotice } from "./src/ui/UpdateNotice";
-import { applyTheme, PAPER } from "./src/ui/theme";
-import { colors, FONT_SIZE, glass, SPACE, STATUS } from "./src/ui/tokens";
+import { applyTheme } from "./src/ui/theme";
+import { colors, FONT_SIZE, glass, paper, SPACE, status } from "./src/ui/tokens";
 import { Toolbar, TOOLBAR_HEIGHT, type Page } from "./src/ui/Toolbar";
 import { startAutoUpdate } from "./src/update";
 import { startMobile } from "./src/mobile/App";
@@ -29,8 +29,8 @@ const page = signal<Page>("overview");
 /** The page Settings goes back to. */
 let home: Page = "overview";
 
-/** The light paper the flow page draws on (its own page is not themed: it is light in both appearances); the toolbar above it matches. */
-const FLOW_SURFACE = "#F6F6F8";
+/** The flow page's sheet follows the system's appearance as the glass does: the page's own color, which the paper family's inks are written for. */
+const flowSurface = () => colors().page;
 /**
  * The window's own surface: glass that follows the system's appearance (dark glass in the dark, frosted white in the
  * light, reactive). On Windows, where Windows 10 has no material behind it and Windows 11's is lighter, a solid card.
@@ -165,7 +165,7 @@ function Root() {
   });
 
   return (
-    <View testID="window" class="flex-1" style={{ backgroundColor: wide() ? FLOW_SURFACE : windowSurface() }}>
+    <View testID="window" class="flex-1" style={{ backgroundColor: wide() ? flowSurface() : windowSurface() }}>
       <Toolbar
         surface={wide() ? "paper" : "glass"}
         page={mainPage()}
@@ -206,15 +206,15 @@ function FlowStatus() {
   const now = useClock();
   return (
     <View class="flex-row items-center" style={{ gap: SPACE.compact }} accessibilityLiveRegion="polite">
-      <StatusLight size={6} paper />
-      {/* The flow page is light paper in both appearances: its inks are the light ones. */}
-      <Text testID="status-title" class="font-semibold" style={{ color: tunnel.failed() ? STATUS.danger.light : PAPER.ink, fontSize: FONT_SIZE.caption }}>
+      <StatusLight size={6} />
+      {/* The toolbar's inks are the paper family's: they follow the system's appearance with the page under them. */}
+      <Text testID="status-title" class="font-semibold" style={{ color: tunnel.failed() ? status().danger : paper().ink, fontSize: FONT_SIZE.caption }}>
         {tunnel.label()}
       </Text>
-      <Text class="font-mono min-w-[44px]" style={{ color: PAPER.muted, fontSize: FONT_SIZE.footnote, fontVariant: ["tabular-nums"] }}>
+      <Text class="font-mono min-w-[44px]" style={{ color: paper().muted, fontSize: FONT_SIZE.footnote, fontVariant: ["tabular-nums"] }}>
         {elapsedText(now)}
       </Text>
-      <ConnectSwitch />
+      <ConnectSwitch surface="paper" />
     </View>
   );
 }

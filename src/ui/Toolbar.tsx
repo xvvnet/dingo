@@ -4,7 +4,7 @@
 // (minimize, maximize where the page allows it, close), which the system hit-tests as its own.
 
 import { Text, token, View, type JSX } from "nsh";
-import { Button, Tab, Tabs, TitleBar } from "nsh/base";
+import { Tab, Tabs, TitleBar } from "nsh/base";
 import { currentWindow } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { IS_WINDOWS, shortcutLabel } from "../platform";
@@ -12,7 +12,7 @@ import { RING } from "./controls/base";
 import { IconButton } from "./controls/Button";
 import { Icon, Lucide } from "./icons/Icon";
 import { MOTION } from "./motion";
-import { FONT_SIZE, HAIRLINE, RADIUS, SPACE, TRACK_PADDING, value } from "./tokens";
+import { FONT_SIZE, HAIRLINE, RADIUS, SPACE, TRACK_PADDING } from "./tokens";
 
 export type Page = "overview" | "flow" | "settings";
 
@@ -21,16 +21,16 @@ export const TOOLBAR_HEIGHT = 52;
 
 /**
  * What the bar writes with, on the surface under it. `glass` (the overview, settings, sign-in and setup) is the system's
- * glass and follows its appearance live; `paper` is the flow page's, which is light paper whatever the appearance, so
- * it takes the light appearance's inks (reactive on `glass`: the tokens are read where they are painted).
+ * glass and `paper` the flow page's sheet; both follow the system's appearance live (the tokens are read where they are
+ * painted, so a change of appearance repaints them).
  */
 function part(paper: boolean, name: "ink" | "muted" | "faint" | "line" | "well"): string {
-  return paper ? value("light", `paper-light-${name}`) : token(`glass-${name}`);
+  return token(`${paper ? "paper" : "glass"}-${name}`);
 }
 
-/** The switcher's track and thumb on the surface, as the segmented control's tokens give them. */
-function segmentPart(paper: boolean, name: "track" | "thumb" | "thumb-edge" | "thumb-ink"): string {
-  return paper ? value("light", name) : token(name);
+/** The switcher's track and thumb, as the segmented control's tokens give them: the same on either surface. */
+function segmentPart(name: "track" | "thumb" | "thumb-edge" | "thumb-ink"): string {
+  return token(name);
 }
 
 export function Toolbar(props: {
@@ -94,7 +94,7 @@ export function Toolbar(props: {
             orientation="horizontal"
             class="flex-row"
             style={{
-              backgroundColor: segmentPart(paper(), "track"),
+              backgroundColor: segmentPart("track"),
               padding: TRACK_PADDING,
               borderRadius: RADIUS.control,
               borderWidth: HAIRLINE,
@@ -105,9 +105,9 @@ export function Toolbar(props: {
               top: TRACK_PADDING,
               bottom: TRACK_PADDING,
               borderRadius: RADIUS.thumb,
-              backgroundColor: segmentPart(paper(), "thumb"),
+              backgroundColor: segmentPart("thumb"),
               borderWidth: HAIRLINE,
-              borderColor: segmentPart(paper(), "thumb-edge"),
+              borderColor: segmentPart("thumb-edge"),
             }}
           >
             <PageTab id="overview" label={t("toolbar.overview")} icon={Lucide.Activity} {...props} />
@@ -120,35 +120,9 @@ export function Toolbar(props: {
   );
 }
 
-/**
- * A round icon button of the bar: the controls' `IconButton` on the glass. On the flow page's fixed light paper it is the
- * same capsule written from the light paper's tokens (the controls' own `paper` surface follows the system's appearance,
- * and this page does not).
- */
+/** A round icon button of the bar: the controls' `IconButton` on the glass, or on the flow page's paper. */
 function BarButton(props: { testID: string; label: string; icon: string; onPress: () => void; paper: boolean }) {
-  return (
-    <If
-      when={props.paper}
-      else={<IconButton testID={props.testID} label={props.label} icon={props.icon} onPress={props.onPress} surface="glass" />}
-    >
-      <Button
-        testID={props.testID}
-        accessibilityLabel={props.label}
-        tooltip={props.label}
-        onPress={props.onPress}
-        class={`items-center justify-center shrink-0 border hover:opacity-80 active:opacity-60 ${RING}`}
-        style={{
-          width: 28,
-          height: 28,
-          borderRadius: RADIUS.pill,
-          backgroundColor: part(true, "well"),
-          borderColor: part(true, "line"),
-        }}
-      >
-        <Icon icon={props.icon} size={14} strokeWidth={2.2} color={part(true, "ink")} />
-      </Button>
-    </If>
-  );
+  return <IconButton testID={props.testID} label={props.label} icon={props.icon} onPress={props.onPress} surface={props.paper ? "paper" : "glass"} />;
 }
 
 function SettingsButton(props: { open: () => void; paper: boolean }) {
@@ -218,7 +192,7 @@ function Caption(props: { control: "minimize" | "maximize" | "close"; icon: stri
 function PageTab(props: { id: Page; label: string; icon: string; surface: "glass" | "paper"; page?: Page; onPage?: (page: Page) => void }) {
   const paper = () => props.surface === "paper";
   const selected = () => props.page === props.id;
-  const color = () => (selected() ? segmentPart(paper(), "thumb-ink") : part(paper(), "muted"));
+  const color = () => (selected() ? segmentPart("thumb-ink") : part(paper(), "muted"));
   return (
     <Tab
       testID={`tab-${props.id}`}

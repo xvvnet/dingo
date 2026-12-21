@@ -10,8 +10,9 @@ import { inkOf, isMobile, LINE, touchMin, WELL, type Surface } from "./base";
 /**
  * What the field holds: it picks the keyboard, the autofill, and turns capitalization and correction off where they do
  * harm. A `key` is a public key or a code: typed as it is (no capitals, corrections or autofill) and in a monospaced face.
+ * A `search` is what narrows a list (the flow page's): typed as it is too, in the page's own face.
  */
-export type TextKind = "text" | "email" | "url" | "password" | "key";
+export type TextKind = "text" | "email" | "url" | "password" | "key" | "search";
 
 /** What return does: `next` moves on (the keyboard stays), `go` and `done` finish and close the keyboard. */
 export type ReturnKey = "next" | "go" | "done";
@@ -50,6 +51,7 @@ const KIND = {
   url: { keyboardType: "url", autoComplete: "url", autoCapitalize: "none", autoCorrect: false, masked: false, mono: false },
   password: { keyboardType: undefined, autoComplete: "current-password", autoCapitalize: "none", autoCorrect: false, masked: true, mono: false },
   key: { keyboardType: undefined, autoComplete: "off", autoCapitalize: "none", autoCorrect: false, masked: false, mono: true },
+  search: { keyboardType: undefined, autoComplete: "off", autoCapitalize: "none", autoCorrect: false, masked: false, mono: false },
 } as const;
 
 export function TextInput(props: TextInputProps) {
