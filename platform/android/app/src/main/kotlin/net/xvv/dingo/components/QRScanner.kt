@@ -1,61 +1,36 @@
 package net.xvv.dingo.components
 
 import android.Manifest
-import android.content.Context
-import android.content.ContextWrapper
+import android.content.ContentResolver
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.RectF
+import android.graphics.ImageDecoder
+import android.net.Uri
 import android.os.Build
-import android.util.Size
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExperimentalGetImage
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.barcode.BarcodeScanner
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.common.InputImage
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import com.longbridge.nsh.NshComponent
 import com.longbridge.nsh.NshComponentContext
 import com.longbridge.nsh.NshView
-import java.util.concurrent.ExecutorService
+import java.util.UUID
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * The setup-code scanner the mobile UI mounts as `nativeComponent("dingo.qr-scanner")`: the same name, props
- * (`active`) and events (`scan { link }`, `invalid`, `error { reason: "permission" | "unavailable" }`) as the iOS one.
- *
- * Everything is local: CameraX previews the back camera, bundled ML Kit reads QR codes on the device, and a code
- * is handed to the UI only when it is a Dingo setup link. No network, no Play services, no image leaves the component,
- * and the scanned text is never logged.
- */
+/** The activity owns this NshView and destroys it with its components on recreation. */
 object QRScanner {
     const val NAME = "dingo.qr-scanner"
 
-    /**
-     * Registers the component on the app's [NshView]; once per view, before the app that mounts it starts. NSH
-     * registers components per view (there is no global registry on Android), so the activity that makes the view calls this.
-     */
-    @JvmStatic
-    fun register(view: NshView) {
-        view.registerComponent(NAME) { context -> QRScannerComponent(context) }
+    fun register(view: NshView, activity: ComponentActivity) {
+        view.registerComponent(NAME) { context -> QRScannerComponent(context, activity) }
     }
 
     /** A Dingo setup link as the iOS scanner accepts one, or null: same prefix, same size limit. */
@@ -68,245 +43,208 @@ object QRScanner {
     }
 }
 
-private enum class Failure(val reason: String) { PERMISSION("permission"), UNAVAILABLE("unavailable") }
-
-/** One camera session per mounted scanner. The NSH dialog owns presentation, cancellation and the setup confirmation. */
-internal class QRScannerComponent(private val host: NshComponentContext) : NshComponent {
-    private val context: Context = host.context
-    private val mainExecutor = ContextCompat.getMainExecutor(context)
-    private val preview = PreviewView(context).apply {
-        // A texture, not a surface: the scanner sits in NSH's clipped, moved and layered boxes.
-        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        scaleType = PreviewView.ScaleType.FILL_CENTER
-    }
-    private val root = FrameLayout(context).apply {
-        setBackgroundColor(0xFF000000.toInt())
-        addView(preview, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        addView(GuideView(context), ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-    }
-
-    private var analysisExecutor: ExecutorService? = null
-    private var scanner: BarcodeScanner? = null
-    private var provider: ProcessCameraProvider? = null
-    private var previewCase: Preview? = null
-    private var analysisCase: ImageAnalysis? = null
-    private var launcher: ActivityResultLauncher<String>? = null
-
+/**
+ * One scan per dialog. Only a setup link crosses into NSH, where readLink validates it and fills the
+ * form for confirmation. A denied or unavailable camera leaves the system image picker usable.
+ */
+internal class QRScannerComponent(
+    private val host: NshComponentContext,
+    private val activity: ComponentActivity,
+) : NshComponent, DefaultLifecycleObserver {
+    private val main = ContextCompat.getMainExecutor(activity)
+    private val worker = Executors.newSingleThreadExecutor()
+    private val decoder = QRDecoder()
+    private val camera = QRCamera(activity, worker, decoder)
     private var active = false
-    private var starting = false
     private var finished = false
-    private var destroyed = false
     private var reportedInvalid = false
+    private var denied = false
+    private var launcher: ActivityResultLauncher<*>? = null
+    private var reading = false
+    private var photoResult: List<String>? = null
 
     init {
-        // NSH moves a view between parents without telling the component: a move is a detach and an attach, so the
-        // camera pauses on the first and resumes on the second, and only a result or an error ends the scan for good.
-        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) = startIfVisible()
-            override fun onViewDetachedFromWindow(v: View) = release()
+        camera.view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = resume()
+            override fun onViewDetachedFromWindow(v: View) = camera.stop()
         })
+        activity.lifecycle.addObserver(this)
     }
 
-    override fun view(): View = root
+    override fun view(): View = camera.view
 
     override fun setProp(name: String, value: Any?) {
         if (name != "active") return
         active = value == true
-        if (active) startIfVisible() else release()
+        if (active) resume() else camera.stop()
     }
+
+    override fun onResume(owner: LifecycleOwner) = resume()
+
+    override fun onPause(owner: LifecycleOwner) = camera.stop()
 
     override fun destroy() {
-        destroyed = true
         finished = true
-        release()
+        activity.lifecycle.removeObserver(this)
         launcher?.unregister()
         launcher = null
-        scanner?.close()
-        scanner = null
-        analysisExecutor?.shutdown()
-        analysisExecutor = null
+        photoResult = null
+        camera.stop()
+        worker.shutdown()
     }
 
-    private fun startIfVisible() {
-        if (!active || starting || finished || destroyed || !root.isAttachedToWindow) return
-        starting = true
-        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
-            fail(Failure.UNAVAILABLE)
-            return
-        }
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            bindCamera()
-        } else {
-            askPermission()
+    private fun visible() = active && !finished && camera.view.isAttachedToWindow &&
+        activity.lifecycle.currentState == Lifecycle.State.RESUMED
+
+    override fun command(name: String, args: Any?) {
+        if (!visible() || launcher != null || reading) return
+        when (name) {
+            "pickImage" -> launch(
+                ActivityResultContracts.PickVisualMedia(),
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                onFailure = {
+                    imageStatus("unavailable")
+                    resume()
+                },
+            ) { uri ->
+                if (uri == null) imageStatus("cancelled") else readPhoto(uri)
+            }
+            "requestCamera" -> launch(
+                ActivityResultContracts.RequestPermission(),
+                Manifest.permission.CAMERA,
+                onFailure = { error("unavailable") },
+            ) { granted -> denied = !granted }
+            "openSettings" -> launch(
+                ActivityResultContracts.StartActivityForResult(),
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", activity.packageName, null)),
+                onFailure = { error("blocked") },
+            ) { /* Recheck the permission on return, regardless of the result code. */ }
+            "retry" -> resume()
         }
     }
 
-    /** Asks the foreground activity for the camera, once; the answer comes back through its result registry. */
-    private fun askPermission() {
-        val activity = activityOf(context)
-        if (activity == null) {
-            fail(Failure.UNAVAILABLE)
-            return
-        }
-        launcher?.unregister()
-        launcher = activity.activityResultRegistry.register(
-            "net.xvv.dingo.qr.camera.${KEYS.incrementAndGet()}",
-            ActivityResultContracts.RequestPermission(),
-        ) { granted ->
+    // The dialog mounts after STARTED. Register directly on the registry and unregister on result or destruction.
+    private fun <I, O> launch(
+        contract: ActivityResultContract<I, O>,
+        input: I,
+        onFailure: () -> Unit,
+        receive: (O) -> Unit,
+    ) {
+        camera.stop()
+        try {
+            // A result restored by Android after process death must never go to a newly opened scanner.
+            val key = "net.xvv.dingo.qr.${UUID.randomUUID()}"
+            val request = activity.activityResultRegistry.register(key, contract) { result ->
+                launcher?.unregister()
+                launcher = null
+                if (finished) return@register
+                receive(result)
+                resume()
+            }
+            launcher = request
+            request.launch(input)
+        } catch (_: Exception) {
             launcher?.unregister()
             launcher = null
-            if (finished || destroyed) return@register
-            if (granted) bindCamera() else fail(Failure.PERMISSION)
+            onFailure()
         }
-        launcher?.launch(Manifest.permission.CAMERA)
     }
 
-    private fun bindCamera() {
-        val activity = activityOf(context)
-        if (activity == null) {
-            fail(Failure.UNAVAILABLE)
+    private fun readPhoto(uri: Uri) {
+        reading = true
+        imageStatus("reading")
+        worker.execute {
+            val payloads = try {
+                decodePhoto(activity.contentResolver, uri, decoder)
+            } catch (_: Exception) {
+                // Revoked grants, unreadable streams and malformed images are ordinary invalid selections.
+                emptyList()
+            } catch (_: OutOfMemoryError) {
+                emptyList()
+            }
+            main.execute deliver@{
+                if (finished) return@deliver
+                reading = false
+                photoResult = payloads
+                resume()
+            }
+        }
+    }
+
+    private fun resume() {
+        if (!visible() || launcher != null || reading) return
+        // A picker result can arrive before onResume. Never deliver a link to a hidden dialog.
+        photoResult?.let { payloads ->
+            photoResult = null
+            if (accept(payloads)) return
+            imageStatus("invalid")
+        }
+
+        if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            error("unavailable")
             return
         }
-        val future = ProcessCameraProvider.getInstance(context)
-        future.addListener({
-            if (finished || destroyed || !active) {
-                starting = false
-                return@addListener
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            when {
+                activity.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) -> error("permission")
+                denied -> error("blocked")
+                else -> cameraStatus("prompt")
             }
-            val camera = try {
-                future.get()
-            } catch (_: Exception) {
-                fail(Failure.UNAVAILABLE)
-                return@addListener
-            }
-            val selector = CameraSelector.DEFAULT_BACK_CAMERA
-            if (!camera.hasCamera(selector)) {
-                fail(Failure.UNAVAILABLE)
-                return@addListener
-            }
-            val executor = analysisExecutor ?: Executors.newSingleThreadExecutor().also { analysisExecutor = it }
-            val reader = scanner ?: BarcodeScanning.getClient(
-                BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build(),
-            ).also { scanner = it }
-            val previewUse = Preview.Builder().build().also { it.surfaceProvider = preview.surfaceProvider }
-            val analysis = ImageAnalysis.Builder()
-                .setResolutionSelector(
-                    ResolutionSelector.Builder()
-                        .setResolutionStrategy(
-                            ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER),
-                        )
-                        .build(),
-                )
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-            analysis.setAnalyzer(executor) { proxy -> analyze(reader, proxy) }
-            try {
-                camera.bindToLifecycle(activity, selector, previewUse, analysis)
-            } catch (_: Exception) {
-                fail(Failure.UNAVAILABLE)
-                return@addListener
-            }
-            provider = camera
-            previewCase = previewUse
-            analysisCase = analysis
-        }, mainExecutor)
-    }
-
-    @androidx.annotation.OptIn(markerClass = [ExperimentalGetImage::class])
-    private fun analyze(reader: BarcodeScanner, proxy: ImageProxy) {
-        val media = proxy.image
-        if (media == null || finished) {
-            proxy.close()
             return
         }
-        val image = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
-        reader.process(image)
-            .addOnSuccessListener(mainExecutor) { codes -> handle(codes.mapNotNull { it.rawValue }) }
-            .addOnCompleteListener { proxy.close() }
-    }
-
-    private fun handle(payloads: List<String>) {
-        if (finished || destroyed || payloads.isEmpty()) return
-        for (raw in payloads) {
-            val link = QRScanner.normalizedSetupLink(raw) ?: continue
-            finished = true
-            release()
-            root.performHapticFeedback(
-                if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK,
-            )
-            host.emit("scan", mapOf("link" to link))
-            return
-        }
-        if (!reportedInvalid) {
-            reportedInvalid = true
-            host.emit("invalid", null)
-        }
-    }
-
-    private fun fail(reason: Failure) {
-        if (finished) return
-        finished = true
-        starting = false
-        release()
-        host.emit("error", mapOf("reason" to reason.reason))
-    }
-
-    /** Stops the camera and the reading; the session can start again unless the scan is over. */
-    private fun release() {
-        starting = false
-        val camera = provider
-        val cases = listOfNotNull(previewCase, analysisCase)
-        if (camera != null && cases.isNotEmpty()) {
-            try {
-                camera.unbind(*cases.toTypedArray())
-            } catch (_: Exception) {
-                // Already unbound with the activity.
-            }
-        }
-        analysisCase?.clearAnalyzer()
-        provider = null
-        previewCase = null
-        analysisCase = null
-    }
-
-    private companion object {
-        val KEYS = AtomicInteger()
-
-        /** NSH's context wraps its activity (and the activity changes with a configuration change): found each time, never kept. */
-        fun activityOf(start: Context): ComponentActivity? {
-            var current: Context? = start
-            while (current is ContextWrapper) {
-                if (current is ComponentActivity) return current
-                current = current.baseContext
-            }
-            return null
-        }
-    }
-}
-
-/** The square the code belongs in: a white rounded outline over the preview, about 240 dp (80% of the smaller side at most). */
-private class GuideView(context: Context) : View(context) {
-    private val density = context.resources.displayMetrics.density
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xD9FFFFFF.toInt()
-        strokeWidth = 2 * density
-    }
-    private val box = RectF()
-
-    init {
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val side = minOf(240 * density, minOf(width, height) * 0.8f)
-        box.set(
-            (width - side) / 2f,
-            (height - side) / 2f,
-            (width + side) / 2f,
-            (height + side) / 2f,
+        denied = false
+        camera.start(
+            onReady = { cameraStatus("ready") },
+            onFailure = { error("unavailable") },
+            onCodes = { payloads ->
+                if (!accept(payloads) && !reportedInvalid) {
+                    reportedInvalid = true
+                    host.emit("invalid", null)
+                }
+            },
         )
-        canvas.drawRoundRect(box, 16 * density, 16 * density, paint)
     }
+
+    private fun accept(payloads: List<String>): Boolean {
+        val link = payloads.firstNotNullOfOrNull(QRScanner::normalizedSetupLink) ?: return false
+        finished = true
+        camera.stop()
+        camera.view.performHapticFeedback(
+            if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK,
+        )
+        host.emit("scan", mapOf("link" to link))
+        return true
+    }
+
+    private fun error(reason: String) = host.emit("error", mapOf("reason" to reason))
+
+    private fun cameraStatus(state: String) = host.emit("camera", mapOf("state" to state))
+
+    private fun imageStatus(state: String) = host.emit("image", mapOf("state" to state))
 }
+
+// Decode the temporary picker grant directly, off the UI thread. ImageDecoder applies EXIF orientation.
+// Limit both the software bitmap and the pixel copy even for full-resolution camera photos.
+private fun decodePhoto(resolver: ContentResolver, uri: Uri, reader: QRDecoder): List<String> {
+    require(uri.scheme == ContentResolver.SCHEME_CONTENT)
+    val source = ImageDecoder.createSource(resolver, uri)
+    val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        val size = info.size
+        val longest = maxOf(size.width, size.height)
+        if (longest > MAX_PHOTO_SIDE) {
+            val scale = MAX_PHOTO_SIDE.toDouble() / longest
+            decoder.setTargetSize(maxOf(1, (size.width * scale).toInt()), maxOf(1, (size.height * scale).toInt()))
+        }
+    }
+    val width = bitmap.width
+    val height = bitmap.height
+    val pixels = try {
+        IntArray(width * height).also { bitmap.getPixels(it, 0, width, 0, 0, width, height) }
+    } finally {
+        bitmap.recycle()
+    }
+    return reader.photo(pixels, width, height)
+}
+
+private const val MAX_PHOTO_SIDE = 2048

@@ -33,12 +33,14 @@ function fakeNative(initial: Record<string, unknown> = {}) {
     ...initial,
   };
   const steps: string[] = [];
+  const actions: unknown[] = [];
   const update: { now: Reply; failNext: string | null; onStep: (step: string) => Reply | void } = {
     now: { state: "idle" },
     failNext: null,
     onStep: () => {},
   };
   const request = (req: Record<string, unknown>) => {
+    actions.push(req.action);
     if (req.action === "productInfo") return { kind: "productInfo", version: "1.6.5", build: "17" };
     if (req.action === "discoverServer") return { kind: "error", error: "offline" };
     return { kind: "snapshot", snapshot: wire };
@@ -53,7 +55,7 @@ function fakeNative(initial: Record<string, unknown> = {}) {
     if (next) update.now = next;
     return update.now;
   };
-  return { wire, update, steps, modules: { "dingo-native": { "Dingo.request": request, "Dingo.androidUpdate": androidUpdate } } };
+  return { wire, update, steps, actions, modules: { "dingo-native": { "Dingo.request": request, "Dingo.androidUpdate": androidUpdate } } };
 }
 
 async function signedIn(options: Record<string, unknown> = PHONE, initial: Record<string, unknown> = {}) {
@@ -111,23 +113,113 @@ describe("scanner", () => {
     expect(app.value("id:login-server")).toBe("vpn.example.net");
     expect(app.value("id:login-key")).toBe(KEY_A);
     expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
+    expect(native.actions).not.toContain("setServer");
   });
 
-  test("a denied camera is told in Android's words, in both languages", async () => {
-    for (const [options, expected] of [
-      [PHONE, "Allow camera access for Dingo in system settings or paste the setup link."],
-      [PHONE_ZH, "请在系统设置中允许 Dingo 使用相机，或粘贴设置链接。"],
+  test("denial allows retry, a blocked camera opens settings, and photos stay accessible in both languages", async () => {
+    for (const [options, allow, settings, photo, denied] of [
+      [PHONE, "Allow camera access", "Open settings", "Choose a photo", "Camera access was denied."],
+      [PHONE_ZH, "允许使用相机", "打开系统设置", "从相册选图", "相机权限已被拒绝。"],
     ] as const) {
       const native = fakeNative({ account: null });
       const app = await open("./App.tsx", { ...options, host: SCANNER, modules: native.modules });
       await app.waitFor("id:login-scan");
       await app.press("id:login-scan");
       await app.waitFor("id:login-qr-scanner");
+      await app.nativeEvent("id:login-qr-scanner", "camera", { state: "prompt" });
+      expect(app.accessibility("id:scan-camera")?.label).toBe(allow);
+      expect(app.accessibility("id:scan-photo")?.label).toBe(photo);
+      expect(app.layout("id:scan-photo")!.height).toBeGreaterThanOrEqual(48);
+      await app.press("id:scan-camera");
+      await app.setLifecycle("inactive");
+      expect(app.nativeProps("id:login-qr-scanner")?.props).toEqual({ active: false });
+      await app.setLifecycle("active");
       await app.nativeEvent("id:login-qr-scanner", "error", { reason: "permission" });
-      await app.waitFor("id:login-error");
-      expect(app.texts()).toContain(expected);
+      expect(app.texts().join(" ")).toContain(denied);
+      expect(app.accessibility("id:scan-camera")?.label).toBe(allow);
+      await app.press("id:scan-camera");
+      await app.nativeEvent("id:login-qr-scanner", "error", { reason: "blocked" });
+      expect(app.accessibility("id:scan-camera")?.label).toBe(settings);
+      expect(app.accessibility("id:scan-photo")?.label).toBe(photo);
       expect(app.texts().join(" ")).not.toContain("iOS");
+      await app.press("id:scan-camera");
+      await app.setLifecycle("background");
+      expect(app.nativeProps("id:login-qr-scanner")?.props).toEqual({ active: false });
+      await app.setLifecycle("active");
+      expect(app.nativeProps("id:login-qr-scanner")?.props).toEqual({ active: true });
+      await app.nativeEvent("id:login-qr-scanner", "camera", { state: "ready" });
+      expect(app.shows("id:scan-camera")).toBe(false);
+      await app.back();
+      expect(app.shows("id:login-error")).toBe(false);
     }
+  });
+
+  test("photo selection survives background, cancellation and unreadable images without a camera", async () => {
+    const { app, native } = await signedIn({ ...TABLET, host: SCANNER });
+    await toSettings(app);
+    await app.press("id:service-change");
+    await app.waitFor("id:service-scan");
+    await app.press("id:service-scan");
+    await app.waitFor("id:service-qr-scanner");
+    await app.nativeEvent("id:service-qr-scanner", "error", { reason: "unavailable" });
+    expect(app.accessibility("id:scan-camera")?.label).toBe("Retry camera");
+    await app.press("id:scan-photo");
+    await app.setLifecycle("background");
+    await app.setLifecycle("active");
+    await app.nativeEvent("id:service-qr-scanner", "image", { state: "cancelled" });
+    expect(app.shows("id:scan-instruction")).toBe(false);
+    await app.press("id:scan-photo");
+    await app.nativeEvent("id:service-qr-scanner", "image", { state: "unavailable" });
+    expect(app.texts().join(" ")).toContain("Couldn't open the photo picker.");
+    await app.press("id:scan-photo");
+    await app.nativeEvent("id:service-qr-scanner", "image", { state: "reading" });
+    expect(app.accessibility("id:scan-photo")?.disabled).toBe(true);
+    await app.nativeEvent("id:service-qr-scanner", "image", { state: "invalid" });
+    expect(app.texts().join(" ")).toContain("Couldn't read a Dingo setup QR code");
+    expect(app.accessibility("id:scan-photo")?.disabled).toBe(false);
+    await app.press("id:scan-photo");
+    await app.nativeEvent("id:service-qr-scanner", "scan", { link: link("https://vpn.example.net", KEY_A) });
+    await app.waitFor("id:service-key");
+    expect(app.value("id:service-server")).toBe("vpn.example.net");
+    expect(app.value("id:service-key")).toBe(KEY_A);
+    expect(app.shows("id:service-qr-scanner")).toBe(false);
+    expect(native.actions).not.toContain("setServer");
+  });
+
+  test("the shared setup parser rejects a malformed scan and preserves the typed address", async () => {
+    const native = fakeNative({ account: null });
+    const app = await open("./App.tsx", { ...PHONE, host: SCANNER, modules: native.modules });
+    await app.waitFor("id:login-scan");
+    await app.clear("id:login-server");
+    await app.type("id:login-server", "typed.example.net");
+    await app.press("id:login-scan");
+    await app.waitFor("id:login-qr-scanner");
+    await app.nativeEvent("id:login-qr-scanner", "invalid", null);
+    expect(app.texts()).toContain("Scan the setup QR code shown by your Dingo server.");
+    await app.nativeEvent("id:login-qr-scanner", "scan", { link: link("https://vpn.example.net", "bad") });
+    await app.waitFor("id:login-error");
+    expect(app.texts()).toContain("Invalid public key. It should be 44 Base64 characters.");
+    expect(app.value("id:login-server")).toBe("typed.example.net");
+    expect(app.shows("id:login-key")).toBe(false);
+  });
+
+  test("large text keeps the camera and photo actions reachable on a narrow screen", async () => {
+    const native = fakeNative({ account: null });
+    const options = { ...PHONE, width: 320, height: 568, fontScale: 1.6 };
+    const app = await open("./App.tsx", { ...options, host: SCANNER, modules: native.modules });
+    await app.waitFor("id:login-scan");
+    await app.press("id:login-scan");
+    await app.waitFor("id:login-qr-scanner");
+    await app.nativeEvent("id:login-qr-scanner", "error", { reason: "blocked" });
+    for (const id of ["scan-cancel", "scan-camera", "scan-photo"]) {
+      const box = app.layout(`id:${id}`)!;
+      expect(box.height).toBeGreaterThanOrEqual(48);
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(options.width);
+      expect(box.y + box.height).toBeLessThanOrEqual(options.height - options.safeArea.bottom);
+    }
+    await app.press("id:scan-cancel");
+    expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
   });
 
   test("without the capability the button says so and no camera is mounted", async () => {

@@ -40,7 +40,8 @@ class MainActivity : ComponentActivity() {
         nsh = view
         view.setErrorListener { message -> Log.e(TAG, "NSH error: ${message.take(MAX_LOGGED_ERROR)}") }
         // Component names are registered per NshView and must exist before the app that mounts them starts.
-        QRScanner.register(view)
+        QRScanner.register(view, this)
+        view.setParams(mapOf("qrScanner" to true))
         setContentView(view)
 
         // A cold start by a setup link: queued until the app listens (`UrlScheme.on("open")`).

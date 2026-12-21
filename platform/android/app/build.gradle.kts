@@ -211,7 +211,7 @@ dependencies {
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
-    implementation(libs.mlkit.barcode.scanning)
+    implementation(libs.zxing.core)
     // Ed25519 verification of the signed update feed on API 29-32 (the platform has Ed25519 only from API 33).
     implementation(libs.bouncycastle.bcprov)
 

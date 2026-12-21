@@ -5,7 +5,7 @@
 import { cleanup, computed, lifecycle, linkedSignal, signal, Text, untracked, View, type InputRef, type Signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
-import { scannerAvailable } from "./capability";
+import { isAndroid, scannerAvailable } from "./capability";
 import { ScanDialog } from "./ScanDialog";
 import { fingerprint } from "../setupLink";
 import { palette, RADIUS, SPACE } from "./theme";
@@ -59,9 +59,9 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
   const toKey = () => {
     if (untracked(f.showKey) && keyInput && !props.disabled) keyInput.focus();
   };
-  // The scanner closes when the app goes to the background (and again on its return). Camera permission only makes the
-  // scene inactive: that is not a change of `away`, so a prompt leaves the scanner as it is.
-  const away = computed(() => lifecycle() === "background");
+  // Android pauses the camera natively. Keep the dialog mounted across the system picker and app settings
+  // so their results reach the same scanner. iOS dismisses on background, but keeps a permission prompt.
+  const away = computed(() => !isAndroid() && lifecycle() === "background");
   const scanning = linkedSignal(() => {
     away();
     return false;
