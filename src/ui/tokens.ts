@@ -12,7 +12,7 @@
 // The system's appearance is followed live on the phone, the desktop window and the menu bar panel alike: nothing here
 // sets `setColorScheme`, so `colorScheme()` is the system's until a user or a test says otherwise.
 
-import { colorScheme, computed, token } from "nsh";
+import { colorScheme, computed, platform, token } from "nsh";
 import type { Theme } from "nsh";
 
 import { length, type Surface } from "./palette";
@@ -99,6 +99,16 @@ export const FONT_SIZE = {
   display: length("type-display"),
 } as const;
 
+/** The line heights of the type roles that set one, in points (`TYPE` in `mobile/theme` pairs them with `FONT_SIZE`). */
+export const LEADING = {
+  /** A footnote under a section. */
+  footnote: length("type-footnote-leading"),
+  /** A line of help above a form. */
+  help: length("type-help-leading"),
+  /** The message of a notice. */
+  notice: length("type-notice-leading"),
+} as const;
+
 /** The least size of what is pressed or touched, in points. */
 export const TOUCH = {
   /** A row, a tab, an icon button: the system's minimum target. */
@@ -108,6 +118,46 @@ export const TOUCH = {
   /** A segment of a segmented control (the track around it is as tall as the hit area). */
   segment: length("segment-height"),
 } as const;
+
+// ── Touch targets: what a finger can hit, by platform ──────────────────────────────────────────────────────────────
+
+/**
+ * The least size of a pressable area, by platform: 44 pt on iOS (the Human Interface Guidelines), 48 dp on Android
+ * (Material). `TOUCH.min` stays the iOS figure, as before; a page that runs on both reads `touchTarget()`.
+ */
+export const TOUCH_TARGET = { ios: length("touch-ios"), android: length("touch-android") } as const;
+
+/** The pressed area's least side on `os` (default: the platform running): 48 on Android, 44 everywhere else. */
+export function touchTarget(os: string = platform.os): number {
+  return os === "android" ? TOUCH_TARGET.android : TOUCH_TARGET.ios;
+}
+
+/** The sides a press may land past a view's bounds, as a view's `hitSlop` takes them. */
+export interface Slop {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+}
+
+/**
+ * `hitSlop` for a view drawn `width` by `height` that must still take a finger: what is missing from the platform's
+ * target, split evenly over both sides of the short axis, and `undefined` when the view is big enough already. The look
+ * and the layout do not change, only where presses count. Slops of neighboring controls may overlap; keep their
+ * visible edges at least `SPACE.compact` apart.
+ */
+export function touchSlop(width: number, height: number, os?: string): Slop | undefined {
+  const target = touchTarget(os);
+  const x = Math.max(0, target - width) / 2;
+  const y = Math.max(0, target - height) / 2;
+  return x > 0 || y > 0 ? { left: x, right: x, top: y, bottom: y } : undefined;
+}
+
+/** The least size of a pressed area as a style (`minWidth`, `minHeight`) on `os`, for a view that grows with its content. */
+export function touchBox(os?: string): { minWidth: number; minHeight: number } {
+  const size = touchTarget(os);
+  return { minWidth: size, minHeight: size };
+}
 
 /** The widest a column of cards grows to, so lines stay readable on an iPad. */
 export const COLUMN_MAX = length("column-max");
@@ -124,19 +174,27 @@ export interface Colors {
   ink: string;
   /** Secondary text (`text-muted-foreground`). */
   muted: string;
-  /** Tertiary text: a hint, a disabled mark (`text-faint`). */
+  /**
+   * What is not text: a chevron, an unchosen radio's ring, a disabled mark (`text-faint`). 3:1 on the page and its cards.
+   * Text, a hint included, is `muted`; a field's placeholder is `placeholder`.
+   */
   faint: string;
+  /** A field's placeholder (`text-placeholder`): 4.5:1, as text is. */
+  placeholder: string;
   /** A hairline or a border (`border-border`). */
   line: string;
   /** The fill of a field, a track or a chip (`bg-fill`, `bg-muted`). */
   fill: string;
-  /** The color of a link, a chosen item and a focused control: orange in the light, ember in the dark (`text-primary`). */
+  /** The color of a link, a chosen item and a focused control: a deep orange in the light, a lighter coral in the dark, each 4.5:1 as text (`text-primary`). */
   accent: string;
-  /** What is written on the accent (`text-primary-foreground`). */
+  /** What is written on the accent and on the ember fill (`text-primary-foreground`): white in the light, dark ink in the dark. */
   onAccent: string;
   /** A chosen cell's wash behind its accent edge (`bg-primary-soft`). */
   accentSoft: string;
-  /** The ember of the main button and the account's initial, the same in both appearances (`bg-brand`). */
+  /**
+   * The ember fill of the main button and the account's initial (`bg-brand`), under `onAccent`: a deeper orange under
+   * white in the light, the ember itself under dark ink in the dark. The decorative ember is `EMBER`.
+   */
   brand: string;
   /** The focus ring (`ring-ring`). */
   ring: string;
@@ -151,6 +209,7 @@ export const colors = computed<Colors>(() => ({
   ink: token("foreground"),
   muted: token("muted-foreground"),
   faint: token("faint"),
+  placeholder: token("placeholder"),
   line: token("border"),
   fill: token("fill"),
   accent: token("primary"),

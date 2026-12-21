@@ -10,9 +10,9 @@
 import { colorScheme, computed, horizontalSizeClass, setTheme, windowSize } from "nsh";
 import type { Theme } from "nsh";
 
-import { COLD, EMBER, GLASS, SERIES, values } from "../ui/palette";
+import { COLD, EMBER, GLASS, values } from "../ui/palette";
 import type { Scheme } from "../ui/palette";
-import { COLUMN_MAX, concentric, HAIRLINE, isDark, RADIUS, SPACE, THEME, TRACK_PADDING } from "../ui/tokens";
+import { COLUMN_MAX, concentric, FONT_SIZE, HAIRLINE, isDark, LEADING, RADIUS, SPACE, THEME, TRACK_PADDING } from "../ui/tokens";
 
 export { COLD, EMBER, GLASS };
 export { concentric, HAIRLINE, isDark, RADIUS, SPACE, TRACK_PADDING };
@@ -24,6 +24,8 @@ const ROLES = {
   ink: "foreground",
   muted: "muted-foreground",
   faint: "faint",
+  /** A field's placeholder: text, so 4.5:1 (`faint` is for what is not text). */
+  placeholder: "placeholder",
   line: "border",
   fill: "fill",
   accent: "primary",
@@ -31,9 +33,9 @@ const ROLES = {
   good: "success",
   /** The live card: a light card, as the grouped cards below it, and the desktop's dark glass in the dark. */
   live: "live-card",
-  /** The ember of the main button and the account's initial, the same in both appearances. */
+  /** The ember fill of the main button and the account's initial, under `onAccent` (`EMBER` is the decorative ember). */
   brand: "brand",
-  /** What is written on the accent and the ember: white. */
+  /** What is written on the accent and the ember fill: white in the light, dark ink in the dark. */
   onAccent: "primary-foreground",
   /** A chosen cell's wash, behind its accent edge. */
   accentSoft: "primary-soft",
@@ -75,33 +77,37 @@ export function applyMobileTheme(): void {
   }
 }
 
+/** A size and, where the role sets one, its line height, as the NSH classes that carry them. */
+const size = (points: number, leading?: number) => (leading === undefined ? `text-[${points}px]` : `text-[${points}px] leading-[${leading}px]`);
+
 /**
- * The type of the mobile pages, by role, as NSH classes. The sizes are the system's (13 for a caption, 17 for a
- * headline), so a page names a role rather than a number. Colors come from the tokens beside them.
+ * The type of the mobile pages, by role, as NSH classes. The sizes are `FONT_SIZE` and `LEADING` (`theme.json`'s
+ * `type-*`: 13 for a caption, 17 for a headline), so a page names a role rather than a number. Colors come from the
+ * tokens beside them. Text under 18 points is not large text: it keeps 4.5:1 against what it sits on.
  */
 export const TYPE = {
   /** A section's title and a caption beside a figure. */
-  caption: "text-[13px]",
+  caption: size(FONT_SIZE.caption),
   /** A footnote under a section. */
-  footnote: "text-[12px] leading-4",
+  footnote: size(FONT_SIZE.footnote, LEADING.footnote),
   /** A line of help above a form. */
-  help: "text-[13px] leading-[18px]",
+  help: size(FONT_SIZE.caption, LEADING.help),
   /** A row's value, on its right. */
-  value: "text-[15px]",
+  value: size(FONT_SIZE.value),
   /** A row's label. */
-  body: "text-[16px]",
+  body: size(FONT_SIZE.body),
   /** A title, a chevron or a check, an initial. */
-  headline: "text-[17px]",
+  headline: size(FONT_SIZE.headline),
   /** The message of a notice, and the action beside it. */
-  notice: "text-[14px] leading-5",
-  action: "text-[14px] font-medium",
+  notice: size(FONT_SIZE.notice, LEADING.notice),
+  action: `${size(FONT_SIZE.notice)} font-medium`,
 } as const;
 
 /** What is written and drawn on the live card, in the appearance shown. */
 export interface LiveInk {
   ink: string;
   muted: string;
-  /** The big download rate, lit while the tunnel is up and dimmed while it is not. */
+  /** The big download rate, lit while the tunnel is up and dimmed while it is not. It is large text: 3:1 at least. */
   rate: string;
   rateOff: string;
   /** Its unit, and the upload figure (cold blue, deep enough for white and light enough for the glass). */
@@ -111,27 +117,26 @@ export interface LiveInk {
   failed: string;
 }
 
-const LIVE_LIGHT: LiveInk = {
-  ink: "#1D1D1F",
-  muted: "rgba(60,60,67,0.62)",
-  rate: "#1D1D1F",
-  rateOff: "rgba(60,60,67,0.3)",
-  unit: "rgba(60,60,67,0.6)",
-  up: SERIES.up.light,
-  peak: "rgba(29,29,31,0.88)",
-  failed: "#D70015",
-};
+/** Each field of `LiveInk`, the `live-*` token of `theme.json` that holds it (most are aliases of the page's own tokens). */
+const LIVE_ROLES = {
+  ink: "live-ink",
+  muted: "live-muted",
+  rate: "live-rate",
+  rateOff: "live-rate-off",
+  unit: "live-unit",
+  up: "live-up",
+  peak: "live-peak",
+  failed: "live-failed",
+} as const satisfies Record<keyof LiveInk, string>;
 
-export const LIVE_DARK: LiveInk = {
-  ink: GLASS.ink,
-  muted: GLASS.muted,
-  rate: "#FFE9DC",
-  rateOff: "rgba(255,255,255,0.35)",
-  unit: "rgba(255,255,255,0.6)",
-  up: COLD,
-  peak: "rgba(255,255,255,0.88)",
-  failed: "#FF6B5E",
-};
+function liveTable(scheme: Scheme): LiveInk {
+  const all = values(scheme);
+  return Object.fromEntries(Object.entries(LIVE_ROLES).map(([role, token]) => [role, all[token]])) as unknown as LiveInk;
+}
+
+/** The live card's ink on its light card and on the desktop's dark glass. */
+export const LIVE_LIGHT: LiveInk = liveTable("light");
+export const LIVE_DARK: LiveInk = liveTable("dark");
 
 /** The ink of the live card in the appearance shown (reactive). */
 export const liveInk = computed<LiveInk>(() => (isDark() ? LIVE_DARK : LIVE_LIGHT));

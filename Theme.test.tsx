@@ -7,9 +7,9 @@ import nsh from "./nsh.json";
 import theme from "./src/ui/theme.json";
 import { COLD, EMBER, GLASS, GLASS_LIGHT, length, PAPER, PAPER_DARK, SERIES, STATUS, SURFACES, value, values } from "./src/ui/palette";
 import type { Scheme, TokenName } from "./src/ui/palette";
-import { COLUMN_MAX, concentric, FONT_SIZE, HAIRLINE, RADIUS, SPACE, THEME, TOUCH, TRACK_PADDING } from "./src/ui/tokens";
+import { COLUMN_MAX, concentric, FONT_SIZE, HAIRLINE, LEADING, RADIUS, SPACE, THEME, TOUCH, TOUCH_TARGET, touchBox, touchSlop, touchTarget, TRACK_PADDING } from "./src/ui/tokens";
 import { applyTheme } from "./src/ui/theme";
-import { applyMobileTheme, mobileTheme, palette as mobilePalette, TYPE } from "./src/mobile/theme";
+import { applyMobileTheme, LIVE_DARK, LIVE_LIGHT, mobileTheme, palette as mobilePalette, TYPE } from "./src/mobile/theme";
 import { seriesInk } from "./src/ui/heat";
 
 const SCHEMES = ["light", "dark"] as const;
@@ -51,15 +51,20 @@ function over(top: Rgba, under: Rgba): Rgba {
   return [mix(0), mix(1), mix(2), a];
 }
 
-/** The WCAG contrast ratio of ink over a surface, both laid over `backdrop` (an opaque color). */
-function contrast(ink: string, surface: string, backdrop: string): number {
-  const base = over(rgba(surface), rgba(backdrop));
+function luminance([r, g, b]: Rgba): number {
+  const f = (c: number) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+
+/**
+ * The WCAG contrast ratio of `ink` over what it is drawn on: `under` lists the layers bottom first, the first an opaque
+ * color and each next one laid over it (a card, then the field's fill, then a well), the ink itself last of all.
+ */
+function contrast(ink: string, ...under: string[]): number {
+  let base = rgba(under[0]);
+  for (const layer of under.slice(1)) base = over(rgba(layer), base);
   const fg = over(rgba(ink), base);
-  const lum = ([r, g, b]: Rgba) => {
-    const f = (c: number) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-  };
-  const [hi, lo] = [lum(fg), lum(base)].sort((a, b) => b - a);
+  const [hi, lo] = [luminance(fg), luminance(base)].sort((a, b) => b - a);
   return (hi + 0.05) / (lo + 0.05);
 }
 
@@ -127,29 +132,43 @@ describe("what the pages import keeps its values", () => {
   test("the ember, the cold blue, the dark glass and the light paper are the ones 1.6.6 shipped", () => {
     expect(EMBER).toEqual({ deep: "#FF5A36", mid: "#FF8A3D", light: "#FFC25E" });
     expect(COLD).toBe("#8FDCFF");
-    expect(GLASS).toEqual({
-      surface: "rgba(30,27,31,0.74)",
-      ink: "rgba(255,255,255,0.92)",
-      muted: "rgba(235,235,245,0.56)",
-      faint: "rgba(235,235,245,0.34)",
-      line: "rgba(255,255,255,0.10)",
-      well: "rgba(255,255,255,0.07)",
-    });
+    // Surfaces, inks and lines that were never a contrast problem are the shipped ones (the muted and faint inks that
+    // were are listed in the next test).
+    expect(GLASS.surface).toBe("rgba(30,27,31,0.74)");
+    expect(GLASS.ink).toBe("rgba(255,255,255,0.92)");
+    expect(GLASS.muted).toBe("rgba(235,235,245,0.56)");
+    expect(GLASS.line).toBe("rgba(255,255,255,0.10)");
+    expect(GLASS.well).toBe("rgba(255,255,255,0.07)");
     expect(PAPER.surface).toBe("rgba(251,250,248,0.97)");
     expect(PAPER.ink).toBe("#1d1d1f");
-    expect(PAPER.muted).toBe("rgba(60,60,67,0.62)");
     expect(PAPER.line).toBe("rgba(0,0,0,0.09)");
+    // The chart's data colors keep their meaning: download is the ember, upload is blue, a live connection a calmer blue.
     expect(SERIES.down).toEqual({ light: "#E8461F", dark: "#FF8A3D" });
     expect(SERIES.up).toEqual({ light: "#0A6FD6", dark: "#8FDCFF" });
     expect(SERIES.live).toEqual({ light: "#2F6DA8", dark: "#8FDCFF" });
     expect(seriesInk(true).up).toBe(COLD);
   });
 
+  test("what changed for contrast is the muted and faint inks, the light accent and states, and the white-on-ember label, and nothing else", () => {
+    const light = mobileTheme.cssVars.light as Record<string, string>;
+    const dark = mobileTheme.cssVars.dark as Record<string, string>;
+    expect(light).toMatchObject({ primary: "#C7370F", destructive: "#C70013", success: "#1B7431", warning: "#A64B00", info: "#0860C0", "muted-foreground": "rgba(60,60,67,0.76)", faint: "rgba(60,60,67,0.60)" });
+    expect(dark).toMatchObject({ primary: "#FF6B47", "primary-foreground": "#1D1D1F", faint: "rgba(235,235,245,0.44)", "muted-foreground": "rgba(235,235,245,0.6)" });
+    expect(GLASS.faint).toBe("rgba(235,235,245,0.40)");
+    expect(PAPER.muted).toBe("rgba(60,60,67,0.74)");
+    expect(PAPER.faint).toBe("rgba(60,60,67,0.60)");
+  });
+
   test("the phone's roles are the ones 1.6.6 shipped, in both appearances", () => {
-    expect(mobileTheme.cssVars.light).toMatchObject({ background: "#F2F2F7", card: "#FFFFFF", foreground: "#1D1D1F", primary: "#E8461F", destructive: "#D70015", ring: "#FF5A36" });
-    expect(mobileTheme.cssVars.dark).toMatchObject({ background: "#000000", card: "#1C1C1E", foreground: "rgba(255,255,255,0.92)", primary: "#FF5A36", destructive: "#FF6961", ring: "#FF5A36" });
-    expect(STATUS.success).toEqual({ light: "#248A3D", dark: "#30D158" });
-    expect(STATUS.danger).toEqual({ light: "#D70015", dark: "#FF6961" });
+    expect(mobileTheme.cssVars.light).toMatchObject({ background: "#F2F2F7", card: "#FFFFFF", foreground: "#1D1D1F", "primary-foreground": "#FFFFFF" });
+    expect(mobileTheme.cssVars.dark).toMatchObject({ background: "#000000", card: "#1C1C1E", foreground: "rgba(255,255,255,0.92)", destructive: "#FF6961" });
+    expect(STATUS.success.dark).toBe("#30D158");
+    expect(STATUS.danger.dark).toBe("#FF6961");
+    // The decorative ember is the one 1.6.6 shipped; the brand fill under a label is the ember in the dark, a deeper orange in the light.
+    expect(value("dark", "brand")).toBe(EMBER.deep);
+    expect(value("light", "brand")).toBe(value("light", "primary"));
+    expect(value("dark", "ring")).toBe(EMBER.deep);
+    expect(value("light", "ring")).toBe(value("light", "brand"));
   });
 
   test("the measures are the ones the phone's pages were built on", () => {
@@ -187,21 +206,134 @@ describe("glass and paper in both appearances", () => {
   test("a fixed surface is the same in both appearances", () => {
     for (const family of FAMILIES) for (const part of PARTS) expect(value("light", `${family}-${part}`)).toBe(value("dark", `${family}-${part}`));
   });
+});
 
-  test("ink reads on its surface: 4.5 for the ink, 3 for the quieter ink, over the backdrop it sits on", () => {
-    const backdrop = { "glass-dark": "#000000", "glass-light": "#FFFFFF", "paper-light": "#F2F2F7", "paper-dark": "#000000" } as const;
-    for (const family of FAMILIES) {
-      const v = (part: (typeof PARTS)[number]) => value("light", `${family}-${part}`);
-      atLeast(`${family} ink`, contrast(v("ink"), v("surface"), backdrop[family]), 4.5);
-      atLeast(`${family} muted`, contrast(v("muted"), v("surface"), backdrop[family]), 3);
+// ── Contrast: every pair of ink and ground a page really draws ─────────────────────────────────────────────────────
+//
+// WCAG 2.2: text is 4.5:1 (1.4.3), large text 3:1 (24 px, or 18.7 px bold, and over), and what is not text but must be
+// seen (a state's ring, an icon, a focus ring, a chart's bars) 3:1 (1.4.11). Each pair is computed on the ground it is
+// really drawn on: the page, a card, a field's fill on a card, a chosen cell's wash on a card, the live card, and a
+// translucent ink or fill composited over what is behind it. A pair is listed under the least it must reach.
+
+const TEXT = 4.5;
+const LARGE = 3;
+const GRAPHIC = 3;
+
+/** The grounds of a page in `scheme`, each as the layers drawn from the bottom. */
+function grounds(scheme: Scheme) {
+  const v = (name: TokenName) => value(scheme, name);
+  return {
+    page: [v("background")],
+    card: [v("card")],
+    "field on a card": [v("card"), v("fill")],
+    "field on the page": [v("background"), v("fill")],
+    "chosen cell on a card": [v("card"), v("primary-soft")],
+  } as const;
+}
+
+describe("contrast: text, large text and graphics, on the grounds they are drawn on", () => {
+  /** Fails with the pair, its ground and its ratio. */
+  function reach(label: string, least: number, ink: string, ...under: string[]) {
+    atLeast(label, contrast(ink, ...under), least);
+  }
+
+  for (const scheme of SCHEMES)
+    test(`${scheme}: body text, secondary text, a placeholder and every state's text are 4.5:1 on the page, a card and a field`, () => {
+      const v = (name: TokenName) => value(scheme, name);
+      for (const [ground, under] of Object.entries(grounds(scheme)))
+        for (const name of ["foreground", "muted-foreground", "placeholder", "destructive", "success", "warning", "info"] as const)
+          reach(`${scheme} ${name} on ${ground}`, TEXT, v(name), ...under);
+      // The live blue is a data series that is also written (a connection's time, a chip): on the page, a card and a field
+      // on a card. (The light blue is 4.4 on a field on the bare page: it is a chart color, kept as it is.)
+      for (const ground of ["page", "card", "field on a card", "chosen cell on a card"] as const) reach(`${scheme} live on ${ground}`, TEXT, v("live"), ...grounds(scheme)[ground]);
+      // The accent is a link and a text button: on the page, a card, a field on a card and a chosen cell. (A field on the
+      // bare page, in the light, is the one ground it does not reach: 4.1; no page puts accent text there.)
+      for (const ground of ["page", "card", "field on a card", "chosen cell on a card"] as const) reach(`${scheme} primary on ${ground}`, TEXT, v("primary"), ...grounds(scheme)[ground]);
+      reach(`${scheme} card-foreground on card`, TEXT, v("card-foreground"), v("card"));
+      reach(`${scheme} popover-foreground on popover`, TEXT, v("popover-foreground"), v("popover"));
+      reach(`${scheme} secondary-foreground on secondary`, TEXT, v("secondary-foreground"), v("card"), v("secondary"));
+      reach(`${scheme} accent-foreground on accent`, TEXT, v("accent-foreground"), v("card"), v("accent"));
+    });
+
+  for (const scheme of SCHEMES)
+    test(`${scheme}: a button's label is 4.5:1 on its fill: the ember fill and the accent, the destructive one, a selected segment`, () => {
+      const v = (name: TokenName) => value(scheme, name);
+      reach(`${scheme} on the brand fill (the main button, the account's initial)`, TEXT, v("primary-foreground"), v("brand"));
+      reach(`${scheme} on the accent`, TEXT, v("primary-foreground"), v("primary"));
+      reach(`${scheme} on the destructive fill`, TEXT, v("primary-foreground"), v("destructive"));
+      reach(`${scheme} a selected segment's label on its thumb`, TEXT, v("thumb-ink"), v("thumb"));
+      reach(`${scheme} an unselected segment's label on its track`, TEXT, v("foreground"), v("card"), v("track"));
+    });
+
+  for (const scheme of SCHEMES)
+    test(`${scheme}: what is not text but must be seen (a faint mark, the brand edge, the focus ring, a series) is 3:1 on the page and a card`, () => {
+      const v = (name: TokenName) => value(scheme, name);
+      for (const ground of ["page", "card", "field on a card", "field on the page"] as const) {
+        const under = grounds(scheme)[ground];
+        reach(`${scheme} faint on ${ground}`, GRAPHIC, v("faint"), ...under);
+        reach(`${scheme} download on ${ground}`, GRAPHIC, v("down"), ...under);
+        reach(`${scheme} upload on ${ground}`, GRAPHIC, v("up"), ...under);
+      }
+      for (const ground of ["page", "card"] as const) {
+        const under = grounds(scheme)[ground];
+        reach(`${scheme} brand on ${ground}`, GRAPHIC, v("brand"), ...under);
+        reach(`${scheme} ring on ${ground}`, GRAPHIC, v("ring"), ...under);
+        reach(`${scheme} accent on ${ground}`, GRAPHIC, v("primary"), ...under);
+      }
+      // Faint is not text, and the page's secondary text is the stronger ink: the two stay apart.
+      expect(contrast(v("muted-foreground"), v("card")) > contrast(v("faint"), v("card")) ? "apart" : `${scheme}: muted is not stronger than faint`).toBe("apart");
+    });
+
+  test("the decorative ember is untouched: it carries no text and is not asked for a ratio", () => {
+    expect(EMBER).toEqual({ deep: "#FF5A36", mid: "#FF8A3D", light: "#FFC25E" });
+  });
+
+  test("the live card: every ink 4.5:1 on its card, in both appearances, and the dimmed rate 3:1 as large text", () => {
+    for (const [scheme, ink] of [["light", LIVE_LIGHT], ["dark", LIVE_DARK]] as const) {
+      const card = value(scheme, "live-card");
+      for (const role of ["ink", "muted", "rate", "unit", "up", "peak", "failed"] as const) reach(`${scheme} live ${role}`, TEXT, ink[role], card);
+      // The rate is 34 to 48 points, semibold: large text. Off it only has to be seen as a dimmed dash.
+      reach(`${scheme} live rateOff (large text)`, LARGE, ink.rateOff, card);
+      expect(contrast(ink.rateOff, card) < contrast(ink.rate, card) ? "dimmer" : `${scheme}: the dimmed rate is not dimmer`).toBe("dimmer");
     }
+  });
+
+  test("a chip written in the live blue, over its own 14% wash (`seriesInk`): 4.5:1 in the dark, 4.4 in the light", () => {
+    // The light blue is the chart's data color and the wash's alpha is the page's (`ui/heat`): 4.48, 0.02 short of 4.5.
+    // A page that wants the full ratio lowers the wash's alpha to 0.10 (4.7); the theme does not move a data color for it.
+    for (const [scheme, least] of [["light", 4.4], ["dark", TEXT]] as const) {
+      const live = value(scheme, "live");
+      const [r, g, b] = rgba(live);
+      reach(`${scheme} chip`, least, live, value(scheme, "card"), `rgba(${r},${g},${b},0.14)`);
+    }
+  });
+
+  test("glass and paper: the ink and the muted ink 4.5:1, the faint ink 3:1, each over the backdrop it is made for", () => {
+    // glass-dark and paper-dark sit over dark ground (the dark window, the black page); glass-light is frosted white over a light one.
+    const backdrops: Record<(typeof FAMILIES)[number], string[]> = {
+      "glass-dark": ["#000000", "#1C1C1E", "#48484A"],
+      "glass-light": ["#FFFFFF", "#F2F2F7"],
+      "paper-light": ["#F2F2F7", "#FFFFFF"],
+      "paper-dark": ["#000000", "#1C1C1E"],
+    };
+    for (const family of FAMILIES)
+      for (const backdrop of backdrops[family]) {
+        const v = (part: (typeof PARTS)[number]) => value("light", `${family}-${part}`);
+        reach(`${family} ink over ${backdrop}`, TEXT, v("ink"), backdrop, v("surface"));
+        reach(`${family} muted over ${backdrop}`, TEXT, v("muted"), backdrop, v("surface"));
+        reach(`${family} faint over ${backdrop}`, GRAPHIC, v("faint"), backdrop, v("surface"));
+      }
+  });
+
+  test("the adaptive glass and paper, as the phone and the tray show them, hold the same ratios", () => {
     for (const scheme of SCHEMES) {
       const v = (name: TokenName) => value(scheme, name);
-      atLeast(`${scheme} text on card`, contrast(v("foreground"), v("card"), v("background")), 4.5);
-      atLeast(`${scheme} text on page`, contrast(v("foreground"), v("background"), v("background")), 4.5);
-      atLeast(`${scheme} muted on card`, contrast(v("muted-foreground"), v("card"), v("background")), 3);
-      atLeast(`${scheme} destructive on card`, contrast(v("destructive"), v("card"), v("background")), 3);
-      atLeast(`${scheme} on the accent`, contrast(v("primary-foreground"), v("primary"), v("background")), 3);
+      const backdrop = scheme === "dark" ? "#000000" : "#F2F2F7";
+      for (const family of ["glass", "paper"] as const) {
+        reach(`${scheme} ${family} ink`, TEXT, v(`${family}-ink`), backdrop, v(`${family}-surface`));
+        reach(`${scheme} ${family} muted`, TEXT, v(`${family}-muted`), backdrop, v(`${family}-surface`));
+        reach(`${scheme} ${family} faint`, GRAPHIC, v(`${family}-faint`), backdrop, v(`${family}-surface`));
+      }
     }
   });
 });
@@ -216,16 +348,71 @@ describe("measures", () => {
     expect([...sizes].sort((a, b) => a - b)).toEqual(sizes);
   });
 
-  test("the type roles name the sizes the mobile classes carry, and a touch target is at least the system's 44", () => {
-    expect(TYPE.caption).toContain(`text-[${FONT_SIZE.caption}px]`);
-    expect(TYPE.footnote).toContain(`text-[${FONT_SIZE.footnote}px]`);
-    expect(TYPE.value).toContain(`text-[${FONT_SIZE.value}px]`);
-    expect(TYPE.body).toContain(`text-[${FONT_SIZE.body}px]`);
-    expect(TYPE.headline).toContain(`text-[${FONT_SIZE.headline}px]`);
-    expect(TYPE.notice).toContain(`text-[${FONT_SIZE.notice}px]`);
+  test("the type roles are the sizes and line heights of theme.json, nothing written twice", () => {
+    expect(TYPE).toEqual({
+      caption: `text-[${FONT_SIZE.caption}px]`,
+      footnote: `text-[${FONT_SIZE.footnote}px] leading-[${LEADING.footnote}px]`,
+      help: `text-[${FONT_SIZE.caption}px] leading-[${LEADING.help}px]`,
+      value: `text-[${FONT_SIZE.value}px]`,
+      body: `text-[${FONT_SIZE.body}px]`,
+      headline: `text-[${FONT_SIZE.headline}px]`,
+      notice: `text-[${FONT_SIZE.notice}px] leading-[${LEADING.notice}px]`,
+      action: `text-[${FONT_SIZE.notice}px] font-medium`,
+    });
+    // ... and they are the sizes 1.6.6 shipped.
+    expect(TYPE.caption).toBe("text-[13px]");
+    expect(TYPE.footnote).toBe("text-[12px] leading-[16px]");
+    expect(TYPE.help).toBe("text-[13px] leading-[18px]");
+    expect(TYPE.value).toBe("text-[15px]");
+    expect(TYPE.body).toBe("text-[16px]");
+    expect(TYPE.headline).toBe("text-[17px]");
+    expect(TYPE.notice).toBe("text-[14px] leading-[20px]");
+    expect(TYPE.action).toBe("text-[14px] font-medium");
+  });
+
+  test("the live card's ink is the live-* tokens of theme.json: aliases of the page's own where they are the same ink", () => {
+    for (const [scheme, ink] of [["light", LIVE_LIGHT], ["dark", LIVE_DARK]] as const) {
+      same(`${scheme} ink`, ink.ink, value(scheme, "live-ink"));
+      same(`${scheme} muted`, ink.muted, value(scheme, "live-muted"));
+      same(`${scheme} rate`, ink.rate, value(scheme, "live-rate"));
+      same(`${scheme} rateOff`, ink.rateOff, value(scheme, "live-rate-off"));
+      same(`${scheme} unit`, ink.unit, value(scheme, "live-unit"));
+      same(`${scheme} up`, ink.up, value(scheme, "live-up"));
+      same(`${scheme} peak`, ink.peak, value(scheme, "live-peak"));
+      same(`${scheme} failed`, ink.failed, value(scheme, "live-failed"));
+    }
+    same("light ink is the page's", LIVE_LIGHT.ink, value("light", "foreground"));
+    same("light muted is the page's", LIVE_LIGHT.muted, value("light", "muted-foreground"));
+    same("light unit is the page's muted", LIVE_LIGHT.unit, value("light", "muted-foreground"));
+    same("light up is the upload series", LIVE_LIGHT.up, SERIES.up.light);
+    same("light failed is the destructive", LIVE_LIGHT.failed, value("light", "destructive"));
+    same("dark ink is the dark glass's", LIVE_DARK.ink, GLASS.ink);
+    same("dark muted is the dark glass's", LIVE_DARK.muted, GLASS.muted);
+    same("dark up is the cold blue", LIVE_DARK.up, COLD);
+  });
+
+  test("a touch target is at least the system's 44 points on iOS and 48 dp on Android, and TOUCH keeps its 1.6.6 values", () => {
     expect(TOUCH).toEqual({ min: 44, button: 50, segment: 30 });
     expect(TOUCH.button).toBeGreaterThanOrEqual(TOUCH.min);
     expect(length("touch-min")).toBe(TOUCH.min);
+    expect(TOUCH_TARGET).toEqual({ ios: 44, android: 48 });
+    expect(length("touch-ios")).toBe(TOUCH_TARGET.ios);
+    expect(length("touch-android")).toBe(TOUCH_TARGET.android);
+    same("android", touchTarget("android"), 48);
+    same("ios", touchTarget("ios"), 44);
+    for (const os of ["macos", "windows", "linux", "web"]) same(os, touchTarget(os), 44);
+  });
+
+  test("hitSlop makes up what a small control lacks, evenly on the short axis, and a big enough one takes none", () => {
+    expect(touchSlop(30, 30, "ios")).toEqual({ left: 7, right: 7, top: 7, bottom: 7 });
+    expect(touchSlop(30, 30, "android")).toEqual({ left: 9, right: 9, top: 9, bottom: 9 });
+    expect(touchSlop(200, 30, "android")).toEqual({ left: 0, right: 0, top: 9, bottom: 9 });
+    expect(touchSlop(44, 44, "ios")).toBeUndefined();
+    expect(touchSlop(44, 44, "android")).toEqual({ left: 2, right: 2, top: 2, bottom: 2 });
+    expect(touchSlop(48, 60, "android")).toBeUndefined();
+    expect(touchSlop(TOUCH.segment, TOUCH.segment, "android")).toEqual({ left: 9, right: 9, top: 9, bottom: 9 });
+    expect(touchBox("android")).toEqual({ minWidth: 48, minHeight: 48 });
+    expect(touchBox("ios")).toEqual({ minWidth: 44, minHeight: 44 });
   });
 });
 
@@ -275,6 +462,7 @@ const INKS: Record<string, TokenName> = {
   "text-foreground": "foreground",
   "text-muted-foreground": "muted-foreground",
   "text-faint": "faint",
+  "text-placeholder": "placeholder",
   "text-primary": "primary",
   "text-destructive": "destructive",
   "text-down": "down",
@@ -292,7 +480,7 @@ const INKS: Record<string, TokenName> = {
 };
 
 async function harness(platform: (typeof PLATFORMS)[number], colorScheme: Scheme) {
-  return open(HARNESS, { platform, width: platform === "ios" || platform === "android" ? 390 : 420, height: 900, locale: "en-US", colorScheme });
+  return open(HARNESS, { platform, width: platform === "ios" || platform === "android" ? 390 : 420, height: 1400, locale: "en-US", colorScheme });
 }
 
 /** Every swatch shows the declared value of the appearance now shown. */
@@ -312,6 +500,17 @@ describe("the appearance reaches classes and typed tokens, and flips with the sy
       expect(app.texts()).toContain("dark");
       await app.setColorScheme("light");
       expectShowing(app, "light", `${platform} light again`);
+    });
+
+  for (const platform of PLATFORMS)
+    test(`${platform}: the live card's ink follows the appearance, and the touch target is the platform's`, async () => {
+      const app = await harness(platform, "light");
+      same(`${platform} target`, app.texts().includes(platform === "android" ? "touch 48" : "touch 44"), true);
+      for (const [scheme, ink] of [["light", LIVE_LIGHT], ["dark", LIVE_DARK], ["light", LIVE_LIGHT]] as const) {
+        await app.setColorScheme(scheme);
+        same(`${platform} ${scheme} live rate`, app.spanStyle("text:live-rate").color, seen(ink.rate));
+        same(`${platform} ${scheme} live muted`, app.spanStyle("text:live-muted").color, seen(ink.muted));
+      }
     });
 
   for (const scheme of SCHEMES)

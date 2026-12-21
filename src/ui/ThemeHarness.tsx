@@ -1,10 +1,17 @@
 // Test entry for the theme (`Theme.test.tsx`): one swatch for each way a page takes a token, so a test can read what
 // each shows and flip the system's appearance under it. It is never imported by the app.
 import { mount, Text, View } from "nsh";
-import { colors, fixed, glass, isDark, paper, segment, status, traffic } from "./tokens";
+import { liveInk } from "../mobile/theme";
+import { colors, fixed, glass, isDark, paper, segment, status, touchBox, touchTarget, traffic } from "./tokens";
 
 mount(() => (
   <View testID="root" class="flex-1 bg-background p-(--space-page)">
+    {/* What the test reads as text comes first, where the window shows it: the appearance, the live card's ink, the touch target of the platform. */}
+    <Text testID="appearance">{isDark() ? "dark" : "light"}</Text>
+    <Text testID="live-rate" style={{ color: liveInk().rate }}>live-rate</Text>
+    <Text testID="live-muted" style={{ color: liveInk().muted }}>live-muted</Text>
+    <Text testID="touch-target">{`touch ${touchTarget()}`}</Text>
+    <View testID="touch-box" style={touchBox()} />
     {/* Classes: the page, cards, lines, brand and states. */}
     <View testID="c-card" class="w-4 h-4 bg-card" />
     <View testID="c-fill" class="w-4 h-4 bg-fill" />
@@ -35,6 +42,7 @@ mount(() => (
     <Text class="text-foreground">text-foreground</Text>
     <Text class="text-muted-foreground">text-muted-foreground</Text>
     <Text class="text-faint">text-faint</Text>
+    <Text class="text-placeholder">text-placeholder</Text>
     <Text class="text-primary">text-primary</Text>
     <Text class="text-destructive">text-destructive</Text>
     <Text class="text-down">text-down</Text>
@@ -61,6 +69,5 @@ mount(() => (
     <View testID="a-paper" class="w-4 h-4" style={{ backgroundColor: paper().surface }} />
     <View testID="a-glass-dark" class="w-4 h-4" style={{ backgroundColor: fixed.glassDark().surface }} />
     <View testID="a-paper-dark" class="w-4 h-4" style={{ backgroundColor: fixed.paperDark().surface }} />
-    <Text testID="appearance">{isDark() ? "dark" : "light"}</Text>
   </View>
 ));

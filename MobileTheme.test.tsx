@@ -11,8 +11,8 @@ const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const SCHEMES = ["light", "dark"] as const;
 /** What each appearance shows for the roles the pages read, as `#rrggbbaa`. */
 const SEEN = {
-  light: { page: "#f2f2f7ff", card: "#ffffffff", ink: "#1d1d1fff", muted: "#3c3c439e", line: "#3c3c432e", accent: "#e8461fff", danger: "#d70015ff", brand: "#ff5a36ff" },
-  dark: { page: "#000000ff", card: "#1c1c1eff", ink: "#ffffffeb", muted: "#ebebf599", line: "#54545899", accent: "#ff5a36ff", danger: "#ff6961ff", brand: "#ff5a36ff" },
+  light: { page: "#f2f2f7ff", card: "#ffffffff", ink: "#1d1d1fff", muted: "#3c3c43c2", line: "#3c3c432e", accent: "#c7370fff", danger: "#c70013ff", brand: "#c7370fff" },
+  dark: { page: "#000000ff", card: "#1c1c1eff", ink: "#ffffffeb", muted: "#ebebf599", line: "#54545899", accent: "#ff6b47ff", danger: "#ff6961ff", brand: "#ff5a36ff" },
 } as const;
 
 function modules() {
@@ -50,11 +50,12 @@ describe("the theme", () => {
     expect(dark?.card).toBe("#1C1C1E");
     expect(light?.background).toBe("#F2F2F7");
     expect(dark?.background).toBe("#000000");
-    // Mobile installs its own brand colors before the first frame.
-    expect(light?.primary).toBe("#E8461F");
-    expect(dark?.primary).toBe("#FF5A36");
+    // Mobile installs its own brand colors before the first frame: the accent is 4.5:1 as text and under its label.
+    expect(light?.primary).toBe("#C7370F");
+    expect(dark?.primary).toBe("#FF6B47");
     expect(light?.["primary-foreground"]).toBe("#FFFFFF");
-    expect(dark?.ring).toBe("#FF5A36");
+    expect(dark?.["primary-foreground"]).toBe("#1D1D1F");
+    expect(dark?.ring).toBe("var(--brand-deep)");
     for (const vars of [light, dark]) for (const name of ["foreground", "card-foreground", "muted-foreground", "border", "destructive"]) expect(vars?.[name]).toBeTruthy();
   });
 
@@ -102,7 +103,8 @@ describe("the pages read the theme", () => {
 
 describe("the mobile theme stands on its own", () => {
   test("mobile focus rings and the dark live card use the shared brand colors", () => {
-    expect(mobileTheme.cssVars.light?.ring).toBe(EMBER.deep);
+    expect(mobileTheme.cssVars.dark?.ring).toBe("var(--brand-deep)");
+    expect(EMBER.deep).toBe("#FF5A36");
     expect(LIVE_DARK.ink).toBe(GLASS.ink);
     expect(LIVE_DARK.muted).toBe(GLASS.muted);
     expect(LIVE_DARK.up).toBe(COLD);
