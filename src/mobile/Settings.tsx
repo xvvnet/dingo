@@ -18,6 +18,7 @@ import { confirmTrust, resolveService, useService, verdict } from "./service";
 import { ServiceFields, serviceForm } from "./ServiceFields";
 import { stacks, tab } from "./state";
 import { palette, SPACE, TYPE } from "./theme";
+import { NotificationSection } from "./NotificationSection";
 import { UpdateSection } from "./UpdateSection";
 
 /** The product's version and build; `null` while unknown or where native cannot say. */
@@ -125,6 +126,8 @@ export function SettingsHome() {
           onPress={() => stacks.settings.push({ page: "language" })}
         />
       </Section>
+
+      <NotificationSection />
 
       <If when={androidUpdatesAvailable()}>
         <UpdateSection />

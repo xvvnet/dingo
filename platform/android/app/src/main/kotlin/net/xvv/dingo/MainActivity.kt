@@ -10,6 +10,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.longbridge.nsh.DingoNsh
 import com.longbridge.nsh.NshView
+import net.xvv.dingo.components.NotificationSettings
 import net.xvv.dingo.components.QRScanner
 import net.xvv.dingo.vpn.VpnClient
 
@@ -41,7 +42,8 @@ class MainActivity : ComponentActivity() {
         view.setErrorListener { message -> Log.e(TAG, "NSH error: ${message.take(MAX_LOGGED_ERROR)}") }
         // Component names are registered per NshView and must exist before the app that mounts them starts.
         QRScanner.register(view, this)
-        view.setParams(mapOf("qrScanner" to true))
+        NotificationSettings.register(view, this)
+        view.setParams(mapOf("qrScanner" to true, "notificationSettings" to true))
         setContentView(view)
 
         // A cold start by a setup link: queued until the app listens (`UrlScheme.on("open")`).

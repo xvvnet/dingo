@@ -279,6 +279,15 @@ mobile.settings.language:
 mobile.settings.privacy:
   zh: "隐私声明"
   en: "Privacy Notice"
+mobile.settings.notifications:
+  zh: "通知"
+  en: "Notifications"
+mobile.settings.notificationsOff:
+  zh: "通知已关闭，连接状态和更新提示不会显示。VPN 不受影响。"
+  en: "Notifications are off, so the connection status and update notices are not shown. The VPN is not affected."
+mobile.settings.notificationsOpen:
+  zh: "在系统设置中开启通知"
+  en: "Turn on in system settings"
 mobile.settings.about:
   zh: "关于"
   en: "About"

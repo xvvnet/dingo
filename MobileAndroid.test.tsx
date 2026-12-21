@@ -11,6 +11,7 @@ const PHONE = { platform: "android", width: 412, height: 915, locale: "en-US", s
 const PHONE_ZH = { ...PHONE, locale: "zh-CN" } as const;
 const TABLET = { ...PHONE, width: 800, height: 1280 } as const;
 const SCANNER = { params: { qrScanner: true } };
+const NOTIFICATIONS = { params: { notificationSettings: true } };
 const link = (url: string, key: string) => `dingo://setup?url=${encodeURIComponent(url)}&key=${encodeURIComponent(key)}`;
 
 type Reply = { state: string; version?: string | null; received?: number | null; total?: number | null; error?: string | null; notes?: string | null; code?: string | null };
@@ -424,6 +425,62 @@ describe("update failures and a turned-down install", () => {
     await toSettings(app);
     await app.waitFor("id:update-retry");
     expect(app.texts().some((s) => s.startsWith("Update check failed: Something new broke"))).toBe(true);
+  });
+});
+
+describe("notifications", () => {
+  test("the section is Android's, and only when the host registers the component", async () => {
+    for (const [options, mounted] of [
+      [{ ...PHONE, host: NOTIFICATIONS }, true],
+      [PHONE, false],
+      [{ ...PHONE, host: { params: { notificationSettings: false } } }, false],
+      [{ ...PHONE, platform: "ios", host: NOTIFICATIONS }, false],
+    ] as const) {
+      const { app } = await signedIn(options);
+      await toSettings(app);
+      expect(app.nativeProps("id:notification-state")?.name ?? null).toBe(mounted ? "dingo.notification-settings" : null);
+      expect(app.shows("id:settings-notifications")).toBe(false);
+      expect(app.shows("id:notification-open")).toBe(false);
+    }
+  });
+
+  test("it appears only when native reports notifications off, opens the system page, and goes away when they are on again", async () => {
+    for (const [options, title, footer, label] of [
+      [PHONE, "Notifications", "Notifications are off, so the connection status and update notices are not shown. The VPN is not affected.", "Turn on in system settings"],
+      [PHONE_ZH, "通知", "通知已关闭，连接状态和更新提示不会显示。VPN 不受影响。", "在系统设置中开启通知"],
+    ] as const) {
+      const { app } = await signedIn({ ...options, host: NOTIFICATIONS });
+      await toSettings(app);
+      await app.waitFor("id:notification-state");
+      expect(app.nativeProps("id:notification-state")?.props).toEqual({});
+      // Nothing is shown before native says, and nothing while notifications are on.
+      expect(app.shows("id:settings-notifications")).toBe(false);
+      await app.nativeEvent("id:notification-state", "state", { enabled: true });
+      expect(app.shows("id:settings-notifications")).toBe(false);
+
+      // Off: the section and its one row appear, worded in the page's language, beside the update section.
+      await app.nativeEvent("id:notification-state", "state", { enabled: false });
+      await app.waitFor("id:settings-notifications");
+      expect(app.texts()).toContain(title);
+      expect(app.texts()).toContain(footer);
+      expect(app.accessibility("id:notification-open")?.label).toBe(label);
+      expect(app.shows("id:settings-update")).toBe(true);
+
+      // The row is the user's own press to open the system page; the component stays mounted to hear back.
+      await app.press("id:notification-open");
+      expect(app.nativeProps("id:notification-state")?.name).toBe("dingo.notification-settings");
+
+      // Back from system settings with notifications on: the section goes away.
+      await app.setLifecycle("background");
+      await app.setLifecycle("active");
+      await app.nativeEvent("id:notification-state", "state", { enabled: true });
+      expect(app.shows("id:settings-notifications")).toBe(false);
+
+      // Turned off again later: the mounted component reports it and the section returns.
+      await app.nativeEvent("id:notification-state", "state", { enabled: false });
+      await app.waitFor("id:settings-notifications");
+      expect(app.shows("id:notification-open")).toBe(true);
+    }
   });
 });
 

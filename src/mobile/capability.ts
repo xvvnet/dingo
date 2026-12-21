@@ -22,3 +22,11 @@ export function scannerAvailable(): boolean {
 export function androidUpdatesAvailable(): boolean {
   return platform.os === "android" && host.params.androidUpdate !== false;
 }
+
+/**
+ * Whether Settings can say if notifications are off and open the system page that turns them on: the Android host
+ * registers `dingo.notification-settings` and says so with `notificationSettings`. Never on iOS.
+ */
+export function notificationSettingsAvailable(): boolean {
+  return platform.os === "android" && host.params.notificationSettings === true;
+}
