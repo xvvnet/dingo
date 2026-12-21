@@ -493,7 +493,9 @@ describe("changing the service", () => {
     expect(app.shows(SEL.back)).toBe(true);
     expect(app.texts()).toContain("服务");
     expect(app.texts()).toContain("使用此服务？");
-    await app.press(SEL.back);
+    // The confirmation is a modal over the page: the page's own back is behind it, Cancel is the way out (a link
+    // opened it, so cancelling leaves the page as back does).
+    await app.press(SEL.cancel);
     await app.waitFor(SEL.power);
     expect(app.shows("id:page-tabs")).toBe(true);
 

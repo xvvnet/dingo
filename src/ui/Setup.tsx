@@ -19,6 +19,7 @@ import {
   setupPending,
   setupProblem,
 } from "../setup";
+import { ConfirmDialog, DialogText } from "./controls/Dialog";
 import { DingoMark } from "./glyphs";
 import { LanguagePicker } from "./LanguagePicker";
 
@@ -30,7 +31,7 @@ const LINK = "self-center px-2 py-1 rounded-md hover:bg-white/10 focus-visible:r
 const MUTED = "text-[rgba(235,235,245,0.56)]";
 
 /** The refusal or native's error, whichever is on screen. "Already in use" is news, not an error. */
-function Notice() {
+function Notice(props: { inDialog?: boolean }) {
   const text = () => {
     const p = setupProblem();
     return p ? t(p) : snapshot().error;
@@ -42,7 +43,9 @@ function Notice() {
           testID="setup-error"
           role="alert"
           accessibilityLiveRegion="assertive"
-          class={`text-[12px] leading-4 text-center px-0.5 ${setupProblem() === "setup.same" ? MUTED : "text-[#FF8A80]"}`}
+          class={`text-[12px] leading-4 text-center px-0.5 ${
+            setupProblem() === "setup.same" ? (props.inDialog ? "text-muted-foreground" : MUTED) : props.inDialog ? "text-destructive" : "text-[#FF8A80]"
+          }`}
         >
           {message()}
         </Text>
@@ -63,9 +66,8 @@ export function Setup() {
   const draft: Draft = { manual: signal(false), link: signal(""), url: signal(""), key: signal("") };
   return (
     <View class="flex-1 justify-center px-8 pb-8">
-      <If when={setupPending()} else={<Form draft={draft} />}>
-        <Confirm />
-      </If>
+      <Form draft={draft} />
+      <Confirm />
     </View>
   );
 }
@@ -136,7 +138,9 @@ function Form(props: { draft: Draft }) {
           {input("setup-key", t("setup.keyOptional"), t("setup.keyOptionalPlaceholder"), key, (v) => key.set(v), false, undefined, (r) => (keyInput = r))}
         </View>
       </If>
-      <Notice />
+      <If when={!setupPending()}>
+        <Notice />
+      </If>
       <Button
         testID="setup-continue"
         accessibilityLabel={setupLooking() ? t("setup.looking") : t("setup.continue")}
@@ -174,14 +178,15 @@ function Form(props: { draft: Draft }) {
 function Field(props: { label: string; value: string; testID: string; mono?: boolean }) {
   return (
     <View selectable class="gap-0.5 px-3 py-2">
-      <Text class={`text-[11px] ${MUTED}`}>{props.label}</Text>
-      <Text testID={props.testID} class={`text-[12.5px] text-white/90 ${props.mono ? "font-mono" : ""}`}>
+      <Text class="text-[11px] text-muted-foreground">{props.label}</Text>
+      <Text testID={props.testID} class={`text-[12.5px] text-popover-foreground ${props.mono ? "font-mono" : ""}`}>
         {props.value}
       </Text>
     </View>
   );
 }
 
+/** What the service on offer is, asked in a dialog over the form (which keeps what the user entered). */
 function Confirm() {
   const p = () => setupPending();
   const target = () => {
@@ -200,51 +205,45 @@ function Confirm() {
   const warning = () => (changed() ? t("setup.keyChanged") : found() ? t("setup.keyFound") : null);
 
   return (
-    <View role="alertdialog" accessibilityLabel={title()} class="gap-3">
-      <Text testID="setup-confirm-title" role="header" class="text-[17px] font-semibold text-center text-white/90">
-        {title()}
-      </Text>
-      <If when={target()}>
-        {(server) => (
-          <View class="rounded-[11px] border border-white/10 bg-white/[0.07] overflow-hidden">
-            <Field testID="setup-confirm-url" label={t("setup.url")} value={displayUrl(server().url)} />
-            <View class="border-t border-white/10">
-              <Field testID="setup-confirm-fingerprint" label={t("service.fingerprint")} value={fingerprint(server().key) ?? server().key} mono />
+    <ConfirmDialog
+      testID="setup-confirm-dialog"
+      open={p() !== null}
+      title={title()}
+      titleTestID="setup-confirm-title"
+      size="md"
+      pending={busy()}
+      cancel={{ testID: "setup-cancel", label: t("settings.cancel"), onPress: cancelPending }}
+      confirm={{
+        testID: "setup-confirm",
+        label: action(),
+        tone: signedIn() || changed() ? "danger" : "primary",
+        busy: busy(),
+        onPress: () => void confirmPending(),
+      }}
+    >
+      <View class="gap-3">
+        <If when={target()}>
+          {(server) => (
+            <View class="rounded-[11px] border border-border bg-muted overflow-hidden">
+              <Field testID="setup-confirm-url" label={t("setup.url")} value={displayUrl(server().url)} />
+              <View class="border-t border-border">
+                <Field testID="setup-confirm-fingerprint" label={t("service.fingerprint")} value={fingerprint(server().key) ?? server().key} mono />
+              </View>
             </View>
-          </View>
-        )}
-      </If>
-      <If when={warning()}>
-        {(text) => (
-          <Text testID="setup-confirm-warning" role="alert" class={`text-[12px] leading-[18px] text-center ${changed() ? "text-[#FF8A80]" : "text-[#FFB27A]"}`}>
-            {text()}
-          </Text>
-        )}
-      </If>
-      <Text testID="setup-confirm-body" class={`text-[12px] leading-[18px] text-center ${signedIn() ? "text-[#FFB27A]" : MUTED}`}>
-        {body()}
-      </Text>
-      <Notice />
-      <View class="flex-row gap-2">
-        <Button
-          testID="setup-cancel"
-          accessibilityLabel={t("settings.cancel")}
-          onPress={cancelPending}
-          class="flex-1 h-9 rounded-[9px] items-center justify-center bg-white/[0.16] hover:bg-white/20 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/60"
-        >
-          <Text class="text-[13px] text-white">{t("settings.cancel")}</Text>
-        </Button>
-        <Button
-          testID="setup-confirm"
-          accessibilityLabel={action()}
-          busy={busy()}
-          disabled={busy()}
-          onPress={() => void confirmPending()}
-          class={`flex-1 ${signedIn() || changed() ? PRIMARY.replace("bg-[#FF5A36]", "bg-[#FF453A]") : PRIMARY}`}
-        >
-          <Text class="text-[13px] font-medium text-white line-clamp-1">{action()}</Text>
-        </Button>
+          )}
+        </If>
+        <If when={warning()}>
+          {(text) => (
+            <DialogText testID="setup-confirm-warning" role="alert" tone={changed() ? "bad" : "warn"}>
+              {text()}
+            </DialogText>
+          )}
+        </If>
+        <DialogText testID="setup-confirm-body" tone={signedIn() ? "warn" : "muted"}>
+          {body()}
+        </DialogText>
+        <Notice inDialog />
       </View>
-    </View>
+    </ConfirmDialog>
   );
 }

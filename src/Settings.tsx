@@ -9,6 +9,7 @@ import { formatBytes } from "./format";
 import { Group, Pill, Row } from "./settingsParts";
 import { checkUpdate, currentVersion, downloadFoundUpdate, installDownloadedUpdate, updateErrorText, updateState, type UpdateState } from "./update";
 import { askReset, displayUrl, fingerprint, openSetup } from "./setup";
+import { ConfirmDialog, DialogText } from "./ui/controls/Dialog";
 import { LanguagePicker } from "./ui/LanguagePicker";
 import { launchAtLoginOn, readLaunchAtLogin, restoreConnectionOn, setLaunchAtLogin, setRestoreConnection } from "./lifecycle";
 import { IS_WINDOWS } from "./platform";
@@ -177,37 +178,28 @@ export function Settings() {
         </Group>
       </Scroll>
 
-      <If when={confirming()}>
-        <View class="absolute inset-0 items-center justify-center bg-black/30">
-          <View role="alertdialog" accessibilityLabel={t("settings.logout")} class="w-[260px] rounded-[14px] px-[18px] pt-5 pb-3.5 items-center bg-[rgba(40,38,44,0.95)] border border-white/15 shadow-xl">
-            <Text testID="logout-question" class="text-[14px] font-semibold text-white/90 mb-1">{t("settings.logoutQuestion")}</Text>
-            <Text class="text-[11px] text-center text-[rgba(235,235,245,0.56)] mb-3.5">{t("settings.logoutBody")}</Text>
-            <View class="flex-row gap-2 self-stretch">
-              <Button
-                testID="settings-logout-cancel"
-                accessibilityLabel={t("settings.cancel")}
-                onPress={() => confirming.set(false)}
-                class="flex-1 h-7 rounded-lg items-center justify-center bg-white/[0.16] hover:bg-white/20 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/60"
-              >
-                <Text class="text-[13px] text-white">{t("settings.cancel")}</Text>
-              </Button>
-              <Button
-                testID="settings-logout-confirm"
-                accessibilityLabel={t("settings.logoutConfirm")}
-                disabled={busy()}
-                busy={busy()}
-                onPress={() => {
-                  confirming.set(false);
-                  void logout();
-                }}
-                class="flex-1 h-7 rounded-lg items-center justify-center bg-[#FF453A] hover:opacity-90 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-white/60"
-              >
-                <Text class="text-[13px] text-white">{t("settings.logout")}</Text>
-              </Button>
-            </View>
-          </View>
-        </View>
-      </If>
+      <ConfirmDialog
+        testID="settings-logout-dialog"
+        open={confirming()}
+        title={t("settings.logoutQuestion")}
+        titleTestID="logout-question"
+        size="sm"
+        pending={busy()}
+        cancel={{ testID: "settings-logout-cancel", label: t("settings.cancel"), onPress: () => confirming.set(false) }}
+        confirm={{
+          testID: "settings-logout-confirm",
+          label: t("settings.logoutConfirm"),
+          text: t("settings.logout"),
+          tone: "danger",
+          busy: busy(),
+          onPress: () => {
+            confirming.set(false);
+            void logout();
+          },
+        }}
+      >
+        <DialogText tone="muted">{t("settings.logoutBody")}</DialogText>
+      </ConfirmDialog>
     </View>
   );
 }
