@@ -526,27 +526,38 @@ build_one_sdk() {
     local build_log
     build_log="$(mktemp)"
 
-    local cargo_jobs_args=()
-    if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
-        cargo_jobs_args=(-j "$CARGO_BUILD_JOBS")
-    fi
-
     (
         cd "$CRATE_DIR"
-        env \
-            "IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS" \
-            "$cc_var=$sdk_clang" \
-            "$cxx_var=$sdk_clangxx" \
-            "$ar_var=$sdk_ar" \
-            "$linker_var=$sdk_clang" \
-            cargo rustc \
-                "${cargo_jobs_args[@]}" \
-                --lib \
-                --release \
-                --locked \
-                --target "$rust_target" \
-                --crate-type staticlib \
-                -- --print native-static-libs
+        if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
+            env \
+                "IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS" \
+                "$cc_var=$sdk_clang" \
+                "$cxx_var=$sdk_clangxx" \
+                "$ar_var=$sdk_ar" \
+                "$linker_var=$sdk_clang" \
+                cargo rustc \
+                    -j "$CARGO_BUILD_JOBS" \
+                    --lib \
+                    --release \
+                    --locked \
+                    --target "$rust_target" \
+                    --crate-type staticlib \
+                    -- --print native-static-libs
+        else
+            env \
+                "IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS" \
+                "$cc_var=$sdk_clang" \
+                "$cxx_var=$sdk_clangxx" \
+                "$ar_var=$sdk_ar" \
+                "$linker_var=$sdk_clang" \
+                cargo rustc \
+                    --lib \
+                    --release \
+                    --locked \
+                    --target "$rust_target" \
+                    --crate-type staticlib \
+                    -- --print native-static-libs
+        fi
     ) 2>&1 | tee "$build_log"
 
     local lock_hash_after
