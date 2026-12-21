@@ -63,6 +63,9 @@ assert app_info["DingoProductVersion"] == "$(DINGO_PRODUCT_VERSION)"
 assert "DingoServerURL" not in app_info
 assert "DingoServerKey" not in app_info
 assert app_info.get("NSCameraUsageDescription")
+# NSH 0.10 display links ask for the full rate; iPhone ProMotion exceeds 60 Hz only with this key.
+assert app_info.get("CADisableMinimumFrameDurationOnPhone") is True
+assert "CADisableMinimumFrameDurationOnPhone" not in ext_info
 schemes = [s for u in app_info.get("CFBundleURLTypes", []) for s in u.get("CFBundleURLSchemes", [])]
 assert "dingo" in schemes
 
