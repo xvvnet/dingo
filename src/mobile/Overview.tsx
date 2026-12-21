@@ -10,6 +10,7 @@ import { activeTcp, hourly, rates, totals } from "../telemetry";
 import { ConnectSwitch, elapsed, elapsedText, StatusLight, tunnel, useClock } from "../ui/connection";
 import { formatRate, rateParts, speakElapsed } from "../ui/format";
 import { DingoMark } from "../ui/glyphs";
+import { Icon, Lucide } from "../ui/icons/Icon";
 import { RANGES, Wave, type Range } from "../ui/Wave";
 import { Banner, Card, Page, Row, Section, Segmented } from "./parts";
 import { isDark, liveInk, palette, SPACE, TYPE } from "./theme";
@@ -64,13 +65,13 @@ export function Overview() {
         <View style={split() ? { gap: SPACE.section, flex: 2, minWidth: 0 } : { gap: SPACE.section }}>
           <Section title={t("mobile.overview.traffic")} testID="overview-traffic">
             <Row first label={t("mobile.overview.session")} value={off() ? "—" : formatBytes(snapshot().downloaded + snapshot().uploaded)} testID="traffic-session" />
-            <Row first={false} label={`↓ ${t("mobile.overview.download")}`} value={off() ? "—" : formatBytes(snapshot().downloaded)} testID="downloaded" />
-            <Row first={false} label={`↑ ${t("mobile.overview.upload")}`} value={off() ? "—" : formatBytes(snapshot().uploaded)} testID="uploaded" />
-            <Row first={false} label={t("mobile.overview.activeTcp")} value={tunnel.on() ? String(activeTcp()) : "—"} testID="active-tcp" />
+            <Row label={t("mobile.overview.download")} value={off() ? "—" : formatBytes(snapshot().downloaded)} testID="downloaded" />
+            <Row label={t("mobile.overview.upload")} value={off() ? "—" : formatBytes(snapshot().uploaded)} testID="uploaded" />
+            <Row label={t("mobile.overview.activeTcp")} value={tunnel.on() ? String(activeTcp()) : "—"} testID="active-tcp" />
           </Section>
           <Section>
             <Row first label={t("mobile.overview.today")} value={formatBytes(sums().today)} testID="traffic-today" />
-            <Row first={false} label={t("mobile.overview.month")} value={formatBytes(sums().month)} testID="traffic-month" />
+            <Row label={t("mobile.overview.month")} value={formatBytes(sums().month)} testID="traffic-month" />
           </Section>
         </View>
       </View>
@@ -93,7 +94,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
   const waveHeight = () => Math.round(Math.min(184, Math.max(128, props.width * 0.34)));
   const ink = liveInk;
   return (
-    <Card testID="live-card" surface={() => palette().live} style={{ paddingTop: SPACE.card, paddingBottom: SPACE.card }}>
+    <Card testID="live-card" fill={() => palette().live} style={{ paddingTop: SPACE.card, paddingBottom: SPACE.card }}>
       <View class="flex-row items-center" style={{ ...INSET, gap: SPACE.control }}>
         <DingoMark size={34} testID="live-mark" />
         <View class="flex-1 min-w-0" accessibilityLiveRegion="polite">
@@ -121,7 +122,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
         style={{ ...INSET, paddingTop: SPACE.card, gap: stacked() ? SPACE.compact : SPACE.control }}
       >
         <View class={stacked() ? "gap-0.5" : "flex-1 min-w-0 gap-0.5"}>
-          <Text class={TYPE.caption} style={{ color: ink().muted }}>{`↓ ${t("mobile.overview.download")}`}</Text>
+          <Direction icon={Lucide.ArrowDown} label={t("mobile.overview.download")} />
           <View
             testID="rate-down"
             class="flex-row items-baseline gap-1.5"
@@ -143,7 +144,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
           </View>
         </View>
         <View class={stacked() ? "flex-row justify-between" : "items-end gap-1 pb-1.5"} style={stacked() ? { gap: SPACE.control } : undefined}>
-          <Cap testID="rate-up" label={`↑ ${t("mobile.overview.upload")}`} value={tunnel.on() ? formatRate(rates().up) : "—"} color={ink().up} fixed={!stacked()} />
+          <Cap testID="rate-up" icon={Lucide.ArrowUp} label={t("mobile.overview.upload")} value={tunnel.on() ? formatRate(rates().up) : "—"} color={ink().up} fixed={!stacked()} />
           <Cap testID="rate-peak" label={t("mobile.overview.peak")} value={rates().peak > 0 && tunnel.on() ? formatRate(rates().peak) : "—"} color={ink().peak} fixed={!stacked()} />
         </View>
       </View>
@@ -156,6 +157,7 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
         <Segmented
           testID="wave-range"
           label={t("overview.timeRange")}
+          surface={isDark() ? "glass" : "paper"}
           options={RANGES.map((r) => ({ id: r.id, label: r.label }))}
           value={props.range()}
           onChange={(next) => props.range.set(next)}
@@ -165,13 +167,23 @@ function LiveCard(props: { now: () => number; range: Signal<Range>; width: numbe
   );
 }
 
-/** A caption and its figure. `fixed`: the figure keeps its width, so stacked captions line up as the digits change. */
-function Cap(props: { testID: string; label: string; value: string; color: string; fixed: boolean }) {
+/** A caption of the live card with the arrow of its direction, drawn: the arrow is decoration, the word says it. */
+function Direction(props: { icon?: string; label: string }) {
   return (
-    <View class="flex-row items-center" style={{ gap: SPACE.compact }} accessible accessibilityLabel={`${props.label} ${props.value}`}>
+    <View class="flex-row items-center" style={{ gap: SPACE.compact }}>
+      <If when={props.icon}>{(icon) => <Icon icon={icon()} size={13} strokeWidth={2.4} color={() => liveInk().muted} />}</If>
       <Text class={TYPE.caption} style={{ color: liveInk().muted }}>
         {props.label}
       </Text>
+    </View>
+  );
+}
+
+/** A caption and its figure. `fixed`: the figure keeps its width, so stacked captions line up as the digits change. */
+function Cap(props: { testID: string; icon?: string; label: string; value: string; color: string; fixed: boolean }) {
+  return (
+    <View class="flex-row items-center" style={{ gap: SPACE.compact }} accessible accessibilityLabel={`${props.label} ${props.value}`}>
+      <Direction icon={props.icon} label={props.label} />
       <Text testID={props.testID} class={`${TYPE.caption} font-semibold text-right`} style={{ color: props.color, fontVariant: ["tabular-nums"], minWidth: props.fixed ? 78 : undefined }}>
         {props.value}
       </Text>

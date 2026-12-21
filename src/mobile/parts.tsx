@@ -1,14 +1,19 @@
-// Building blocks of the mobile pages: a scrolling page of grouped sections, rows, a segmented control
-// and an error banner (shown as a notice over the page), in the system's grouped style with the ember accent.
-// Colors are the theme's: NSH's tokens as classes (`bg-card`, `text-muted-foreground`, `border-border`, ...) where
-// it has one, `palette()` for the few roles it has not (`./theme`). Pages compose these and write neither.
+// Building blocks of the mobile pages: a scrolling page, a caption, an account's mark and an error banner (shown as a
+// notice over the page). The grouped surface, its sections and rows, the segmented control and the buttons are the
+// shared controls of `../ui/controls`, named here so a page imports its pieces from one place; what is written here is
+// only what the phone's pages have of their own. Colors are the theme's (`../ui/tokens`, `./theme`): pages write none.
 
 import { keyboardFrame, safeAreaInsets, Scroll, signal, Text, View } from "nsh";
-import type { JSX, ViewStyle } from "nsh";
-import { Button, Tab, Tabs } from "nsh/base";
+import type { JSX } from "nsh";
+import { Button } from "../ui/controls/Button";
+import { colors, RADIUS } from "../ui/tokens";
 import { useNotice, usePaneShown } from "./notices";
 import { tabBarInset } from "./state";
-import { HAIRLINE, MAX_COLUMN, palette, RADIUS, SPACE, TRACK_PADDING, TYPE } from "./theme";
+import { MAX_COLUMN, SPACE, TYPE } from "./theme";
+
+export { Card, Section } from "../ui/controls/Card";
+export { Row } from "../ui/controls/Row";
+export { Segmented } from "../ui/controls/Segmented";
 
 /** The share of a balanced page's spare height that goes above it (0.5 would be the exact middle). */
 const BALANCE_ABOVE = 0.4;
@@ -82,22 +87,6 @@ export function Page(props: {
 }
 
 /**
- * A card: the grouped surface of the system, its large corner clipping what is on it. `surface` is another fill
- * than the card's own (the live card's); `style` is what the card adds, such as its padding.
- */
-export function Card(props: { children: JSX.Element; testID?: string; surface?: () => string; style?: ViewStyle }) {
-  return (
-    <View
-      testID={props.testID}
-      class={`overflow-hidden ${props.surface ? "" : "bg-card"}`}
-      style={{ backgroundColor: props.surface?.(), borderRadius: RADIUS.card, ...props.style }}
-    >
-      {props.children}
-    </View>
-  );
-}
-
-/**
  * A line of small text in the muted ink, inset to where a card's text starts: a section's title (`header`), the
  * footnote under one, or a line of help (`size`). `selectable`: it can be copied.
  */
@@ -118,143 +107,11 @@ export function Caption(props: { children: JSX.Element; header?: boolean; size?:
 /** The round mark of an account: its initial on the ember. */
 export function Avatar(props: { initial: string }) {
   return (
-    <View class="w-10 h-10 items-center justify-center" style={{ backgroundColor: palette().brand, borderRadius: RADIUS.pill }}>
-      <Text class={`${TYPE.headline} font-semibold text-primary-foreground`}>{props.initial}</Text>
-    </View>
-  );
-}
-
-/** The hairline above a row that follows another, in a card: the divider is the row's own top edge. */
-export function topLine(on: boolean): ViewStyle {
-  return { borderTopWidth: on ? HAIRLINE : 0 };
-}
-
-/** A titled group of rows on a card, with an optional footnote. */
-export function Section(props: { title?: string; footer?: string | null; children: JSX.Element; testID?: string }) {
-  return (
-    <View testID={props.testID} style={{ gap: SPACE.compact }}>
-      <If when={props.title}>
-        <Caption header>{props.title}</Caption>
-      </If>
-      <Card testID={props.testID ? `${props.testID}-card` : undefined}>{props.children}</Card>
-      <If when={props.footer}>
-        <Caption size="footnote">{props.footer}</Caption>
-      </If>
-    </View>
-  );
-}
-
-/** One row: a label, a value, and a chevron when it opens a page. Divided from the row above unless `first`. */
-export function Row(props: {
-  label: string;
-  value?: string | null;
-  first?: boolean;
-  testID?: string;
-  onPress?: () => void;
-  disabled?: boolean;
-  chevron?: boolean;
-  tone?: "plain" | "accent" | "danger";
-  accessibilityLabel?: string;
-  children?: JSX.Element;
-  mono?: boolean;
-}) {
-  const color = () => (props.tone === "danger" ? "text-destructive" : props.tone === "accent" ? "text-primary" : "text-foreground");
-  const body = (
-    <View
-      class="flex-row items-center min-h-[44px] border-border"
-      style={{
-        gap: SPACE.control,
-        marginLeft: SPACE.card,
-        paddingRight: SPACE.card,
-        paddingTop: SPACE.control,
-        paddingBottom: SPACE.control,
-        ...topLine(props.first === false),
-      }}
-    >
-      <Text class={`${TYPE.body} ${color()} ${props.tone && props.tone !== "plain" ? "" : "flex-1"} min-w-0`}>
-        {props.label}
+    <View class="w-10 h-10 items-center justify-center" style={{ backgroundColor: colors().brand, borderRadius: RADIUS.pill }}>
+      <Text class={`${TYPE.headline} font-semibold`} style={{ color: colors().onAccent }}>
+        {props.initial}
       </Text>
-      <If when={props.tone && props.tone !== "plain"}>
-        <View class="flex-1" />
-      </If>
-      <If when={props.value}>
-        <View selectable class="shrink">
-          <Text class={`${TYPE.value} text-right line-clamp-2 text-muted-foreground ${props.mono ? "font-mono" : ""}`} style={{ fontVariant: ["tabular-nums"] }}>
-            {props.value}
-          </Text>
-        </View>
-      </If>
-      {props.children}
-      <If when={props.chevron}>
-        <Text accessibilityElementsHidden class={TYPE.headline} style={{ color: palette().faint }}>
-          ›
-        </Text>
-      </If>
     </View>
-  );
-  return (
-    <If when={props.onPress} else={<View testID={props.testID} accessible accessibilityLabel={props.accessibilityLabel ?? (props.value ? `${props.label} ${props.value}` : props.label)}>{body}</View>}>
-      <Button
-        testID={props.testID}
-        accessibilityLabel={props.accessibilityLabel ?? props.label}
-        disabled={props.disabled}
-        onPress={() => props.onPress?.()}
-        class="active:opacity-60 disabled:opacity-40"
-      >
-        {body}
-      </Button>
-    </If>
-  );
-}
-
-/**
- * A segmented control: one choice of a few, in the system's look in either appearance. The track is the neutral
- * fill; the selected segment is white with a soft shadow in the light, and a lifted grey with a hairline in the
- * dark (a fill as dark as the card would not show which one is selected).
- */
-export function Segmented<T extends string>(props: {
-  testID: string;
-  label: string;
-  options: readonly { id: T; label: string }[];
-  value: T;
-  onChange: (next: T) => void;
-}) {
-  return (
-    <Tabs
-      testID={props.testID}
-      accessibilityLabel={props.label}
-      orientation="horizontal"
-      class="flex-row"
-      style={{ backgroundColor: palette().track, padding: TRACK_PADDING, borderRadius: RADIUS.control }}
-      indicatorClass="shadow-sm"
-      indicatorStyle={{
-        top: TRACK_PADDING,
-        bottom: TRACK_PADDING,
-        borderRadius: RADIUS.thumb,
-        backgroundColor: palette().thumb,
-        borderWidth: HAIRLINE,
-        borderColor: palette().thumbEdge,
-      }}
-    >
-      <Each of={props.options}>
-        {(o) => (
-          <Tab
-            testID={`${props.testID}-${o().id}`}
-            selected={props.value === o().id}
-            onPress={() => props.onChange(o().id)}
-            class="flex-1 min-h-[30px] items-center justify-center"
-            style={{ borderRadius: RADIUS.thumb, paddingLeft: SPACE.control, paddingRight: SPACE.control }}
-          >
-            <Text
-              class={`${TYPE.caption} line-clamp-1 ${props.value === o().id ? "font-semibold" : "text-foreground"}`}
-              style={props.value === o().id ? { color: palette().thumbInk } : undefined}
-            >
-              {o().label}
-            </Text>
-          </Tab>
-        )}
-      </Each>
-    </Tabs>
   );
 }
 
@@ -271,28 +128,10 @@ export function Banner(props: { testID: string; message: string; dismissLabel?: 
 
 /** The ember button of a page's one main action. */
 export function PrimaryButton(props: { testID: string; label: string; onPress: () => void; busy?: boolean; disabled?: boolean }) {
-  return (
-    <Button
-      testID={props.testID}
-      accessibilityLabel={props.label}
-      busy={props.busy}
-      disabled={props.disabled}
-      onPress={props.onPress}
-      class="min-h-[50px] items-center justify-center active:opacity-80 disabled:opacity-50"
-      style={{ backgroundColor: palette().brand, borderRadius: RADIUS.pill, paddingLeft: SPACE.card, paddingRight: SPACE.card }}
-    >
-      <Text class={`${TYPE.headline} font-semibold text-primary-foreground`}>{props.label}</Text>
-    </Button>
-  );
+  return <Button testID={props.testID} label={props.label} onPress={props.onPress} loading={props.busy} disabled={props.disabled} />;
 }
 
 /** A quieter action: text in the accent. */
 export function TextButton(props: { testID: string; label: string; onPress: () => void; disabled?: boolean }) {
-  return (
-    <Button testID={props.testID} accessibilityLabel={props.label} disabled={props.disabled} onPress={props.onPress} hitSlop={SPACE.compact} class="min-h-[44px] items-center justify-center active:opacity-60 disabled:opacity-40" style={{ paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}>
-      <Text class={`${TYPE.body} text-primary`}>
-        {props.label}
-      </Text>
-    </Button>
-  );
+  return <Button variant="text" testID={props.testID} label={props.label} onPress={props.onPress} disabled={props.disabled} />;
 }
