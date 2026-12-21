@@ -1,5 +1,6 @@
 import { Text, View } from "nsh";
 import { t } from "nsh/i18n";
+import { snapshot } from "../client";
 import { languageReady } from "../language";
 import { DingoMark } from "./glyphs";
 
@@ -10,7 +11,7 @@ export function Loading() {
       <DingoMark size={48} />
       {/* No words until the saved language is read, so the window never flashes the wrong one. */}
       <Text testID="loading" class="text-[13px] text-[rgba(235,235,245,0.56)]">
-        {languageReady() ? t("status.loading") : ""}
+        {languageReady() ? snapshot().error ?? t("status.loading") : ""}
       </Text>
     </View>
   );

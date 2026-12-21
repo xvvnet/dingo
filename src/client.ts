@@ -133,7 +133,7 @@ export function busy(): boolean {
   return working();
 }
 
-/** Whether the first snapshot arrived (reactive), even if it carries an error. */
+/** Whether native has supplied session state (reactive). */
 export function ready(): boolean {
   return loaded();
 }
@@ -164,6 +164,11 @@ function parse(response: NativeResponse, asked: number | null): Parsed {
   const state = STATES.includes(d.state as TunnelState) ? (d.state as TunnelState) : null;
   if (state === null) return { ok: false, message: { key: "err.invalidState" } };
   const stamp = stampOf(d);
+  const error = text(d.error);
+  // A typed IPC failure is still a failure when the bridge omits its description.
+  if (stamp.sessionEpoch === 0 && stamp.errorKind !== null && stamp.errorKind !== "staleSession" && error === null) {
+    return { ok: false, message: { key: "err.bridgeNoDetail" } };
+  }
   const connectedAt = typeof d.connectedAt === "number" && Number.isFinite(d.connectedAt) && d.connectedAt > 0 ? d.connectedAt : null;
   return {
     ok: true,
@@ -180,8 +185,8 @@ function parse(response: NativeResponse, asked: number | null): Parsed {
       revision: Math.floor(count(d.revision)),
       reporting: d.reporting === true,
       diagnostics: d.diagnostics === true,
-      // A cancelled connect is what the user asked for, not a failure to report.
-      error: stamp.errorKind === "cancelled" ? null : text(d.error),
+      // Session-scoped cancellation acknowledges a stop. Android consent failures carry no session.
+      error: stamp.errorKind === "cancelled" && stamp.sessionEpoch > 0 ? null : error,
       serverUrl: typeof d.serverUrl === "string" ? clip(d.serverUrl.trim(), MAX_URL) : "",
       serverKey: typeof d.serverKey === "string" ? clip(d.serverKey.trim()) : "",
       hasDefaultServer: d.hasDefaultServer === true,
@@ -258,7 +263,7 @@ function show(message: Message): void {
 
 /** Shows `error` on the state that is shown now, which is not replaced: a reply that failed, or came too late to say more. */
 function surface(error: string): void {
-  if (held?.message !== error) hold(error);
+  if (untracked(loaded) && held?.message !== error) hold(error);
   current.set({ ...untracked(current), error });
 }
 
@@ -284,8 +289,7 @@ function apply(parsed: Parsed, origin: Origin, since?: number): Verdict {
   if (!parsed.ok) {
     if (sessionChanged) return "drop";
     surface(claim(parsed.message));
-    loaded.set(true);
-    return "take";
+    return "keep";
   }
   // A terminated worker can only report the request id. Its failure belongs to the session that started it.
   if (sessionChanged && parsed.stamp.sessionEpoch === 0 && parsed.snapshot.error !== null) return "drop";
@@ -383,6 +387,12 @@ async function act(request: ControlRequest): Promise<boolean> {
     if (mine !== newest) return false;
     // An answer older than what a poll showed meanwhile leaves that state alone (its error still shows): read again.
     const verdict = apply(next, "action", since);
+    // Roll back only the optimistic state when the bridge supplied no session.
+    // A poll may already have confirmed the connection or changed the account.
+    if (verdict === "keep" && request.action === "connect" && (!next.ok || next.stamp.sessionEpoch === 0)) {
+      const now = untracked(current);
+      if (now.state === "connecting") current.set({ ...now, state: before.state });
+    }
     reconcile = verdict !== "take";
     // An answer of a session that is gone is no success to navigate on.
     return verdict !== "drop" && next.ok && next.snapshot.error === null;

@@ -188,7 +188,9 @@ describe("startup", () => {
     const native = fakeNative({ configured: true });
     native.breakBridge();
     const app = await open("./App.tsx", { ...WINDOW, modules: native.modules });
-    await app.waitFor(SEL.setupLink);
+    await app.waitUntil(() => app.texts().some((text) => text.includes("bridge down")));
+    expect(app.shows("id:loading")).toBe(true);
+    expect(app.shows(SEL.setupLink)).toBe(false);
     expect(has(app.texts(), "无法与 Dingo 后台通信")).toBe(true);
   });
 

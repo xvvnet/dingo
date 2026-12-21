@@ -314,7 +314,9 @@ describe("signed in", () => {
       throw new Error("bridge down");
     };
     const app = await open("./App.tsx", { ...WINDOW, locale: "en-US", modules: native.modules });
-    await app.waitFor(SEL.setupLink);
+    await app.waitUntil(() => app.texts().some((text) => text.includes("bridge down")));
+    expect(app.shows("id:loading")).toBe(true);
+    expect(app.shows(SEL.setupLink)).toBe(false);
     expect(app.texts().some((t) => t.includes("Can't reach the Dingo background service: bridge down"))).toBe(true);
   });
 });

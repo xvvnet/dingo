@@ -796,6 +796,44 @@ describe("what native says that is not an alarm", () => {
     expect(app.shows("id:mobile-login")).toBe(false);
   });
 
+  held("declining VPN permission preserves the account and allows an immediate retry", async (run) => {
+    const { app, native, wait, reply } = run;
+    await pressConnect(run);
+    const error = "未授予 VPN 权限，连接已取消。";
+    reply(native.pending("connect")[0], { account: null, sessionEpoch: 0, state: "disconnected", errorKind: "cancelled", error });
+    await wait("permission message", () => app.texts().includes(error) && app.texts().includes("未连接"));
+    expect(app.shows("id:mobile-login")).toBe(false);
+    native.release("connect");
+    await app.press("id:overview-error-dismiss");
+    await app.press("id:connect-toggle");
+    await wait("connected", () => app.texts().includes("已连接"));
+    expect(app.texts()).not.toContain(error);
+  });
+
+  test("a cold IPC failure waits for session state before choosing a page", async () => {
+    const error = "后台任务意外终止";
+    const { app, wait } = await launch({}, (native) =>
+      native.nextStatus({ account: null, sessionEpoch: 0, state: "error", errorKind: "internal", error }));
+    await wait("startup failure", () => app.texts().includes(error));
+    expect(app.shows("id:loading")).toBe(true);
+    expect(app.shows("id:mobile-login")).toBe(false);
+    await tick(app);
+    await wait("recovered session", () => app.shows("id:connect-toggle"));
+    expect(app.texts()).not.toContain(error);
+  });
+
+  test("a sessionless error without text cannot sign out, but an authenticated revocation can", async () => {
+    const { app, native, wait } = await signedIn();
+    native.nextStatus({ account: null, sessionEpoch: 0, errorKind: "internal", error: null });
+    await tick(app);
+    await wait("bridge error", () => app.shows("id:overview-error"));
+    expect(app.shows("id:connect-toggle")).toBe(true);
+    native.nextStatus({ account: null, sessionEpoch: 4, errorKind: "revoked", error: "会话已撤销" });
+    await tick(app);
+    await wait("signed out", () => app.shows("id:mobile-login"));
+    expect(app.shows("id:connect-toggle")).toBe(false);
+  });
+
   test("a native without ids or epochs works as before", async () => {
     const { app, native, wait } = await signedIn({ sessionEpoch: 0 });
     await app.press("id:connect-toggle");

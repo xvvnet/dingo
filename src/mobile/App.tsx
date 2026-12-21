@@ -172,6 +172,9 @@ function Splash() {
   return (
     <View testID="loading" class="flex-1 items-center justify-center" accessibilityLiveRegion="polite">
       <DingoMark size={64} />
+      <If when={languageReady() && !!snapshot().error}>
+        <Text class="mt-4 px-6 text-center" style={{ color: palette().muted }}>{snapshot().error}</Text>
+      </If>
     </View>
   );
 }

@@ -84,7 +84,9 @@ export function createGate(): Gate {
       const old = origin === "poll" ? "drop" : "keep";
       // A failure that names no session (native's own "worker died" answer is one) says nothing about the state
       // of a session that is known: its error is shown, the state stays.
-      if (failed && stamp.sessionEpoch === 0 && epoch > 0) return "keep";
+      // Even at startup a stamped IPC failure cannot establish a signed-out session.
+      // Legacy snapshots without any ordering fields still carry their own state.
+      if (failed && stamp.sessionEpoch === 0 && (epoch > 0 || stamp.requestId > 0 || stamp.errorKind !== null)) return "keep";
       // Requests are numbered as they are made, answers come in any order: an older one never covers a newer one.
       if (stamp.requestId > 0 && stamp.requestId < lastId) return old;
       return "take";
