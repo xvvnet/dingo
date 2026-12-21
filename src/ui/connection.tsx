@@ -1,10 +1,10 @@
 // The connection as the window shows it: state, elapsed time, the switch and its status light.
 
 import { computed, effect, signal, View } from "nsh";
-import { Switch } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, snapshot, toggle } from "../client";
 import { formatDuration, stateText } from "../format";
+import { Switch } from "./controls/Switch";
 import { MOTION } from "./motion";
 
 export const tunnel = {
@@ -65,30 +65,19 @@ export function ConnectSwitch(props: { large?: boolean; surface?: "glass" | "pap
   const checked = computed(() => tunnel.on() || tunnel.connecting());
   const locked = computed(() => tunnel.state() === "disconnecting" || (busy() && !tunnel.connecting()));
   const hint = computed(() => (tunnel.on() ? t("connect.disconnect") : tunnel.connecting() ? t("connect.cancel") : tunnel.state() === "disconnecting" ? "" : t("connect.connect")));
-  const large = props.large === true;
-  const off = props.surface === "paper" ? "bg-[rgba(120,120,128,0.24)]" : "bg-white/15";
-  const track = computed(() =>
-    [
-      large ? "w-[50px] h-[30px]" : "w-[40px] h-[24px]",
-      "rounded-full p-[2px] flex-row items-center",
-      MOTION.colors,
-      tunnel.moving() ? "bg-[#FF8A3D]/60" : off,
-      "checked:bg-[#FF5A36] disabled:opacity-60 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/60",
-    ].join(" "));
-  const thumb = large
-    ? `h-[26px] w-[28px] rounded-full bg-white shadow-md ${MOTION.transform} checked:translate-x-[18px]`
-    : `h-[20px] w-[22px] rounded-full bg-white shadow-md ${MOTION.transform} checked:translate-x-[14px]`;
+  // The shared switch: ember when on, its track from the theme, a press area that reaches a finger's least size on a phone.
+  // While connecting or disconnecting the track is soft, but a press still counts: it cancels the attempt.
   return (
     <Switch
       testID="connect-toggle"
-      accessibilityLabel={t("connect.label")}
-      accessibilityHint={hint() || null}
+      label={t("connect.label")}
+      hint={hint() || null}
       checked={checked()}
       disabled={locked()}
-      hitSlop={6}
+      pending={tunnel.moving()}
+      size={props.large ? "large" : "regular"}
+      surface={props.surface ?? "glass"}
       onChange={() => void toggle()}
-      trackClass={track()}
-      thumbClass={thumb}
     />
   );
 }
