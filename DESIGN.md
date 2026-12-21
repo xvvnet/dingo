@@ -108,8 +108,9 @@ Touch:
 - The live blue is a data series that is also written on a chip over its own wash (`liveWash`, `LIVE_WASH` = 14% of
   `live` in `ui/heat`, used by the phone's flow pages and the desktop flow page alike): it is `#2A649E` in the light and
   `#8FDCFF` in the dark, and the chip is 4.5:1 or better on the page and on a card in both appearances (4.54:1 over the
-  light wash on the page `#F2F2F7`, 5.03:1 on a card; 11.09:1 and 8.05:1 in the dark). The desktop flow page is always
-  the light sheet (`value("light", "background")`), so its chip reads 4.54:1 there too.
+  light wash on the page `#F2F2F7`, 5.03:1 on a card; 11.09:1 and 8.05:1 in the dark). The desktop flow page follows the
+  system's appearance like the phone's, so its partial chip and the live time of an open connection read the same ratios
+  on its sheet (`background`) and its cards (`card`) in each appearance.
 - A heat cell's number is white over the ramp's deep end and near-black brown (`#0A0402`) over its pale end, whichever
   reads better on the cell's own fill: 4.5:1 or better along the whole ramp.
 
@@ -118,9 +119,11 @@ Touch:
 Platforms differ only where the platform itself asks it. Everything else, including the tokens, is shared.
 
 - **Touch:** 44 on iOS, 48 on Android, none on a desktop (above).
-- **Surfaces:** none are fixed by platform. The desktop window, its pages, the menu bar panel and the phone's pages follow
-  the system's light or dark appearance; the fixed light or dark surfaces (`GLASS`, `PAPER`, `fixed.*`) still used by
-  some desktop pages are migration status, not a permanent exemption (see [Status](#status)).
+- **Surfaces:** none are fixed by platform. The desktop window, its pages (the flow page included: its sheet is `page`,
+  its cards `card`, its inks the adaptive `paper-*` family), the menu bar panel and the phone's pages follow the system's
+  light or dark appearance, live. The fixed families (`glass-dark-*`, `glass-light-*`, `paper-light-*`, `paper-dark-*`,
+  `fixed.*`) are for a surface that is one of them whatever the appearance; no desktop page needs one now (see
+  [Status](#status)).
 - **Navigation, tab bar, pushed pages, the scanner dialog and the phone's confirmations** are the system's own
   (`nsh/mobile`, `AlertDialog`), including their motion. Dingo skins them with the theme and does not rebuild them.
 - **Desktop panels:** the menu bar panel is shown and hidden by the system; the window resizes to its page.
@@ -148,17 +151,17 @@ A page that adds a color, size or motion adds the test that would have caught it
 
 ## Status
 
-What the sections above say is the design goal. This is what the code at `79430ec` does, and it changes while the pages
-are moved over, so check `git log` before relying on it.
+What the sections above say is the design goal. This is what the code does now, and it changes while the pages are moved
+over, so check `git log` before relying on it.
 
 | Area | State |
 | --- | --- |
 | `theme.json`, tokens, palette, both appearances, contrast tests | Done. |
 | Controls and Gallery, tested on 4 platforms x 2 appearances | Done. Pages use `ConfirmDialog` (`Setup.tsx`, `Settings.tsx`); the other controls are used by the Gallery and not yet by pages. |
-| Icons | Lucide is in the phone's pages and the controls. The desktop toolbar still draws its icons with canvas `Glyph`s (`src/ui/glyphs.tsx`). |
+| Icons | Lucide is in the phone's pages, the controls and the desktop's toolbar and caption buttons. `src/ui/glyphs.tsx` keeps only the app's mark. |
 | Phone pages | Take their roles and type from `src/mobile/theme.ts` over the tokens; migration to `src/ui/controls` is in progress. |
-| Desktop pages | In progress: `Settings.tsx`, `settingsParts.tsx`, `ui/Overview.tsx`, `ui/Login.tsx`, `ui/Setup.tsx`, `ui/Toolbar.tsx` and a few more still write literal colors, including focus rings (`ring-[#FF5A36]/60`, `ring-[#FF453A]/50`) instead of `ring-ring`. The shell and those pages also still use fixed surfaces (`FLOW_SURFACE`/`GLASS_SURFACE` in `App.tsx`, `GLASS`, `PAPER`, `fixed.*`): overview and sign-in dark glass, flow light paper, whatever the appearance. They are to follow the system light/dark appearance like the window, menu bar panel and phone pages; this is migration status, not a permanent exception. `desktop.tsx` and `tray.tsx` use the tokens. |
-| Charts (`ui/Wave.tsx`, `flow/`, `ui/heat.ts`) | In progress: canvases and chips take their inks from the glass and paper families and the theme's series colors, and the phone's flow pages follow the appearance through `traffic()` and `colors()`. A few chart-only literal stops and the desktop flow page's fixed light sheet remain (see Desktop pages). |
+| Desktop pages | The window's glass, the toolbar, the overview, settings, sign-in, setup, the restart prompt and the **flow page** follow the system's light or dark appearance live, from the tokens and the shared controls (`Segmented`, `TextInput`, `Button`, `Switch`, `IconButton`). The flow page's sheet is `page`, its cards `card`, its inks the adaptive `paper-*` family and its live blue `traffic().live`; the toolbar over it is the `paper` surface, and the status light and connect switch read the same tokens as on the glass. A step's chip is the paper's ink over `primary-soft` (the accent as text is 4.25:1 there in the light), with the accent only on its cross. The search field sits on a plate of the card's color, where its placeholder holds 4.5:1. The few literals left are the Windows caption close button's red and its white glyph, which the system's own close button draws too. `desktop.tsx` and `tray.tsx` use the tokens. |
+| Charts (`ui/Wave.tsx`, `flow/`, `ui/heat.ts`) | The desktop flow graph is drawn from `graphTheme` (`onSurface` over `LIGHT` or `DARK` with the paper's inks and the card's color) and draws again when the appearance changes, as the phone's does. Heat numbers (`heatInk`) follow their cell's own fill in both appearances; the desktop flow page has no heat map. The ember ramp, the series' bar tints (`flow/model.ts`'s warm and cool lists, lifted on the dark card by `LIFT`) and `ui/heat.ts`'s ramp stops remain chart-only literals, by design. |
 | Increased-contrast mode | Not built (see above). |
 | Motion | Done, listed page by page below. |
 
