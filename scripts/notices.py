@@ -205,6 +205,34 @@ def resolve_roots(component, engine_dir=None):
     return {"client": [client], "engine": [engine], "macos": [client, engine]}[component]
 
 
+def _verify_engine_pins(component, packages):
+    if component not in ("engine", "macos", "ios-engine", "ios"):
+        return
+    pins = read_pin_env()
+    repo = (pins.get("MEOW_RS_REPO") or "").rstrip("/")
+    tag = (pins.get("MEOW_RS_TAG") or "").strip()
+    commit = (pins.get("MEOW_RS_COMMIT") or "").strip()
+    if not (repo and tag and commit):
+        return
+    expected_version = tag.lstrip("v")
+    repo_prefix = f"git+{repo}"
+    matched = 0
+    for package in packages.values():
+        source = package.get("source") or ""
+        if not source.startswith(repo_prefix):
+            continue
+        matched += 1
+        if package.get("version") != expected_version or not source.endswith(f"#{commit}"):
+            raise SystemExit(
+                f"error: {component} notices found {package['name']} {package['version']} "
+                f"({source}), expected meow-rs {expected_version} ({commit}) per engine/pin.env"
+            )
+    if matched == 0:
+        raise SystemExit(
+            f"error: {component} notices found no crates from {repo} matching engine/pin.env"
+        )
+
+
 def collect_notices(component, target, roots):
     include_engine_root = component in ("engine", "macos", "ios-engine", "ios")
     packages = {}
@@ -212,6 +240,7 @@ def collect_notices(component, target, roots):
         for package in dependencies(directory, target, include_engine_root=include_engine_root):
             label = package["name"] + " " + package["version"]
             packages[label] = package
+    _verify_engine_pins(component, packages)
 
     lines = [
         f"Third-party Rust dependencies of Dingo {component} on {target}",

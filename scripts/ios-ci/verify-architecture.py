@@ -84,7 +84,13 @@ except ModuleNotFoundError:  # Python 3.10 and earlier
     tomllib = _TomlCompat()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ios_config import build_app_manifest, pinned_nsh_version, product_build, product_version
+from ios_config import (
+    build_app_manifest,
+    pinned_engine_config,
+    pinned_nsh_version,
+    product_build,
+    product_version,
+)
 
 
 EXPECTED_APP_ID = "net.xvv.dingo.ios"
@@ -930,6 +936,82 @@ def verify_nsh_bundle(
     }
 
 
+def engine_pin_violations(repo_root="."):
+    """Verify engine/pin.env and reproducible engine patches agree on pinned meow-rs commit/version."""
+    root = Path(repo_root).resolve()
+    errors = []
+    try:
+        pins = pinned_engine_config(root)
+    except ValueError as exc:
+        return [str(exc)]
+
+    commit = pins["MEOW_RS_COMMIT"]
+    version = pins["MEOW_RS_VERSION"]
+    repo_url = pins["MEOW_RS_REPO"].rstrip("/")
+
+    patches_dir = root / "engine/patches"
+    if not patches_dir.is_dir():
+        return [f"Missing required directory: {patches_dir}"]
+
+    cargo_toml_revs = set()
+    cargo_lock_meow_sources = []
+    for patch_path in sorted(patches_dir.glob("*.patch")):
+        text = patch_path.read_text(encoding="utf-8", errors="replace")
+        current_file = None
+        for line in text.splitlines():
+            if line.startswith("+++ b/"):
+                current_file = line[6:]
+                continue
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            added = line[1:]
+            if current_file == "core/rust/meow-ios-ffi/Cargo.toml" and repo_url in added:
+                m_rev = re.search(r'rev\s*=\s*"([^"]+)"', added)
+                m_tag = re.search(r'tag\s*=\s*"([^"]+)"', added)
+                if m_rev:
+                    cargo_toml_revs.add(m_rev.group(1))
+                elif m_tag:
+                    errors.append(
+                        f"{patch_path.name} pins Cargo.toml to mutable tag {m_tag.group(1)!r} instead of rev {commit!r}"
+                    )
+            elif current_file == "core/rust/meow-ios-ffi/Cargo.lock" and f"git+{repo_url}" in added:
+                m_src = re.search(r'source = "([^"]+)"', added)
+                if m_src:
+                    cargo_lock_meow_sources.append((patch_path.name, m_src.group(1)))
+
+    if cargo_toml_revs and cargo_toml_revs != {commit}:
+        errors.append(
+            f"engine/patches Cargo.toml meow-rs rev(s) {sorted(cargo_toml_revs)!r} "
+            f"do not match engine/pin.env MEOW_RS_COMMIT {commit!r}"
+        )
+    if cargo_lock_meow_sources:
+        bad_sources = [
+            f"{name}: {src}"
+            for name, src in cargo_lock_meow_sources
+            if not src.endswith(f"#{commit}")
+        ]
+        if bad_sources:
+            errors.append(
+                f"engine/patches Cargo.lock meow-rs sources do not match {commit}: {bad_sources}"
+            )
+    if cargo_toml_revs and not cargo_lock_meow_sources:
+        errors.append(
+            "engine/patches updates core/rust/meow-ios-ffi/Cargo.toml without locking core/rust/meow-ios-ffi/Cargo.lock"
+        )
+
+    notices_script = _text(root / "scripts/notices.py", errors)
+    if notices_script is not None and "MEOW_RS_COMMIT" not in notices_script:
+        errors.append("scripts/notices.py must validate meow-rs crate pins against engine/pin.env")
+
+    licenses_doc = _text(root / "engine/THIRD_PARTY_LICENSES.md", errors)
+    if licenses_doc is not None:
+        if commit not in licenses_doc or f"v{version}" not in licenses_doc:
+            errors.append(
+                f"engine/THIRD_PARTY_LICENSES.md must record pinned meow-rs v{version} ({commit})"
+            )
+    return errors
+
+
 def verify_engine_artifacts(engine_dir, sdk, repo_root="."):
     """Validate restored/built static iOS engine artifacts before linking."""
     errors = []
@@ -961,6 +1043,26 @@ def verify_engine_artifacts(engine_dir, sdk, repo_root="."):
         notices_text = notices.read_text(encoding="utf-8", errors="replace")
         if "boring-sys" not in notices_text and "meow-ios" not in notices_text:
             errors.append(f"iOS engine notices.txt missing expected meow/boring-sys attribution: {notices}")
+        try:
+            pins = pinned_engine_config(repo_root)
+        except ValueError as exc:
+            errors.append(str(exc))
+            pins = None
+        if pins is not None:
+            expected_commit = pins["MEOW_RS_COMMIT"]
+            expected_version = pins["MEOW_RS_VERSION"]
+            expected_repo = pins["MEOW_RS_REPO"].rstrip("/")
+            expected_marker = f"meow-tunnel {expected_version}"
+            expected_source = f"#{expected_commit}"
+            if expected_marker not in notices_text or expected_source not in notices_text:
+                errors.append(
+                    f"iOS engine notices.txt does not match pinned meow-rs {expected_version} ({expected_commit}): {notices}"
+                )
+            for line in notices_text.splitlines():
+                if f"git+{expected_repo}" in line and not line.rstrip().endswith(expected_source):
+                    errors.append(
+                        f"iOS engine notices.txt references stale meow-rs revision: {line.strip()}"
+                    )
     if errors:
         raise ValueError("iOS engine artifact verification failed:\n  - " + "\n  - ".join(errors))
     return {"sdk": sdk, "engine_dir": str(engine_dir)}
@@ -1075,6 +1177,7 @@ def verify_repository(repo_root="."):
     errors = []
     errors.extend(mobile_boundary_violations(root))
     errors.extend(nsh_version_lock_violations(root))
+    errors.extend(engine_pin_violations(root))
     errors.extend(host_ui_violations(root))
     errors.extend(host_bridge_violations(root))
     errors.extend(packet_tunnel_violations(root))

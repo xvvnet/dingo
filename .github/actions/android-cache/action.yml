@@ -1,0 +1,55 @@
+name: Cache Android Rust and Gradle builds
+description: Mode-scoped Android Rust cross-compilation cache (target/android/cargo) and Gradle dependency/wrapper cache.
+inputs:
+  mode:
+    description: Build mode (debug or release)
+    required: false
+    default: debug
+outputs:
+  rust_targets:
+    description: Space-separated Rust target triples for the selected Android build mode
+    value: ${{ steps.keys.outputs.rust_targets }}
+  rust_key:
+    description: Cache key used for target/android/cargo
+    value: ${{ steps.keys.outputs.rust_key }}
+  gradle_key:
+    description: Cache key used for Gradle caches and wrapper
+    value: ${{ steps.keys.outputs.gradle_key }}
+runs:
+  using: composite
+  steps:
+    - id: keys
+      shell: bash
+      env:
+        ANDROID_BUILD_MODE: ${{ inputs.mode }}
+      run: python3 scripts/android-ci/cache-keys.py
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: ${{ steps.keys.outputs.cargo_downloads_key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.cargo_downloads_prefix }}
+          ${{ steps.keys.outputs.cargo_downloads_os_prefix }}
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+          ~/.cargo/git/db
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: ${{ steps.keys.outputs.rust_key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.rust_restore_prefix }}
+        path: |
+          target/android/cargo
+          !**/incremental
+          !**/*.dSYM
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        key: ${{ steps.keys.outputs.gradle_key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.gradle_restore_prefix }}
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+          !~/.gradle/caches/**/*.lock
+          !~/.gradle/caches/*/fileHashes/*.lock
+          !~/.gradle/caches/*/gc.properties

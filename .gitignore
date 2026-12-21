@@ -29,3 +29,13 @@ admin-ui/dist/
 .playwright-cli/
 /data/
 /server/data/
+/platform/android/.gradle/
+/platform/android/.kotlin/
+/platform/android/.idea/
+/platform/android/local.properties
+/platform/android/**/build/
+/platform/android/**/.cxx/
+*.apk
+*.aab
+*.jks
+*.keystore

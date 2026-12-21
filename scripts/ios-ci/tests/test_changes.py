@@ -45,8 +45,29 @@ class ChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.changes.affected(path), {"ios"})
 
+    def test_android_only_paths_do_not_trigger_desktop_or_ios(self):
+        android_paths = [
+            "platform/android/build.gradle.kts",
+            "platform/android/app/build.gradle.kts",
+            "platform/android/app/src/main/kotlin/net/xvv/dingo/MainActivity.kt",
+            "platform/android/runtime/Cargo.toml",
+            "platform/android/runtime/src/lib.rs",
+            "crates/dingo-engine/Cargo.toml",
+            "crates/dingo-engine/src/lib.rs",
+            "scripts/build-android.sh",
+            "scripts/android-ci/verify-apk.py",
+            "scripts/android-ci/sign-update-manifest.py",
+            "scripts/android-ci/prepare-signing.py",
+            "scripts/android-ci/setup-sdk.sh",
+            ".github/workflows/android.yml",
+            ".github/actions/android-cache/action.yml",
+        ]
+        for path in android_paths:
+            with self.subTest(path=path):
+                self.assertEqual(self.changes.affected(path), {"android"})
+
     def test_mobile_tsx_and_locales_stay_linux_only_gui(self):
-        self.assertEqual(self.changes.affected("Mobile.tsx"), {"client", "ios"})
+        self.assertEqual(self.changes.affected("Mobile.tsx"), {"client", "ios", "android"})
         linux_only = [
             "src/mobile/App.tsx",
             "src/mobile/Overview.tsx",
@@ -92,7 +113,11 @@ class ChangesTests(unittest.TestCase):
         self.assertEqual(self.changes.affected(".github/workflows/apple.yml"), {"apple", "engine", "unsigned"})
 
     def test_engine_routing(self):
-        self.assertEqual(self.changes.affected("engine/pin.env"), {"engine", "win_service", "ios"})
+        self.assertEqual(self.changes.affected("engine/pin.env"), {"engine", "win_service", "ios", "android"})
+        self.assertEqual(
+            self.changes.affected("scripts/check-engine-pins.py"),
+            {"engine", "win_service", "ios", "android"},
+        )
         self.assertEqual(
             self.changes.affected("engine/patches/0001-reconcile-health-checks.patch"),
             {"engine", "ios"},
@@ -104,9 +129,9 @@ class ChangesTests(unittest.TestCase):
     def test_shared_rust_edge_cases(self):
         self.assertEqual(
             self.changes.affected("crates/dingo-core/tests/fixtures/host_protocol_contract.json"),
-            {"client", "ios"},
+            {"client", "ios", "android"},
         )
-        # Shared toolchain, lockfiles and manifests cover desktop and iOS.
+        # Shared toolchain, lockfiles and manifests cover desktop, iOS, and Android.
         for path in (
             ".github/actions/setup-nsh/action.yml",
             "nsh.lock",
@@ -120,25 +145,25 @@ class ChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(
                     self.changes.affected(path),
-                    {"client", "apple", "unsigned", "win_gui", "ios"},
+                    {"client", "apple", "unsigned", "win_gui", "ios", "android"},
                 )
 
-        # Shared Rust source files include iOS.
+        # Shared Rust source files include iOS and Android.
         self.assertEqual(
             self.changes.affected("crates/dingo-core/src/service.rs"),
-            {"client", "win_gui", "unsigned", "ios"},
+            {"client", "win_gui", "unsigned", "ios", "android"},
         )
         self.assertEqual(
             self.changes.affected("crates/dingo-core/src/host.rs"),
-            {"client", "apple", "win_gui", "unsigned", "ios"},
+            {"client", "apple", "win_gui", "unsigned", "ios", "android"},
         )
         self.assertEqual(
             self.changes.affected("ext/dingo-native/src/lib.rs"),
-            {"client", "apple", "win_gui", "unsigned", "ios"},
+            {"client", "apple", "win_gui", "unsigned", "ios", "android"},
         )
         self.assertEqual(
             self.changes.affected("ext/dingo-native/src/api.rs"),
-            {"client", "win_gui", "unsigned", "ios"},
+            {"client", "win_gui", "unsigned", "ios", "android"},
         )
 
         # Platform-specific Rust modules stay selective.
@@ -153,6 +178,10 @@ class ChangesTests(unittest.TestCase):
         self.assertEqual(
             self.changes.affected("crates/dingo-core/src/ios_keychain.rs"),
             {"client", "ios"},
+        )
+        self.assertEqual(
+            self.changes.affected("crates/dingo-core/src/android_keystore.rs"),
+            {"client", "android"},
         )
         self.assertEqual(
             self.changes.affected("crates/dingo-core/src/macos_keychain.rs"),
@@ -170,22 +199,29 @@ class ChangesTests(unittest.TestCase):
         self.assertEqual(self.changes.affected("admin/editor.js"), {"server"})
         self.assertEqual(self.changes.affected("platform/windows/src/main.rs"), {"win_service"})
         self.assertEqual(self.changes.affected("platform/windows/installer/dingo.iss"), {"installer"})
-        self.assertEqual(self.changes.affected("scripts/release-config.py"), {"unsigned", "win_gui"})
+        self.assertEqual(self.changes.affected("scripts/release-config.py"), {"unsigned", "win_gui", "android"})
 
     def test_events_desktop_tags_and_warm_cache_ios(self):
-        # Desktop release tags run all desktop jobs and NEVER run iOS.
+        # Release tags run all desktop jobs plus Android, and NEVER run iOS.
         tag_selected = self.changes.select("push", "tag", "", "all")
-        self.assertEqual(tag_selected, self.changes.DESKTOP)
+        self.assertEqual(tag_selected, self.changes.RELEASE)
+        self.assertEqual(tag_selected, self.changes.DESKTOP | {"android"})
+        self.assertIn("android", tag_selected)
         self.assertNotIn("ios", tag_selected)
 
-        # Manual Warm Cache ios warms ONLY iOS.
+        # Manual Warm Cache ios/android warm ONLY their target.
         self.assertEqual(self.changes.select("workflow_dispatch", "branch", "", "ios"), {"ios"})
-        # Manual Warm Cache all includes iOS + desktop build caches.
-        self.assertIn("ios", self.changes.select("workflow_dispatch", "branch", "", "all"))
+        self.assertEqual(self.changes.select("workflow_dispatch", "branch", "", "android"), {"android"})
+        # Manual Warm Cache all includes iOS + Android + desktop build caches.
+        all_warmup = self.changes.select("workflow_dispatch", "branch", "", "all")
+        self.assertIn("ios", all_warmup)
+        self.assertIn("android", all_warmup)
         self.assertNotIn("ios", self.changes.select("workflow_dispatch", "branch", "", "macos"))
+        self.assertNotIn("android", self.changes.select("workflow_dispatch", "branch", "", "macos"))
         self.assertNotIn("ios", self.changes.select("workflow_dispatch", "branch", "", "linux-client"))
+        self.assertNotIn("android", self.changes.select("workflow_dispatch", "branch", "", "linux-client"))
 
-        # Zero-base push (e.g. initial branch push) falls back to ALL including iOS.
+        # Zero-base push (e.g. initial branch push) falls back to ALL including iOS and Android.
         self.assertEqual(self.changes.select("push", "branch", "0" * 40, "all"), self.changes.ALL)
 
     def test_workflow_scope_isolates_ios_job_edits(self):
@@ -195,6 +231,14 @@ class ChangesTests(unittest.TestCase):
             "    # comment\n    uses: ./.github/workflows/ios.yml",
         )
         self.assertEqual(self.changes.workflow_scope(before, after), {"ios"})
+
+    def test_workflow_scope_isolates_android_job_edits(self):
+        before = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        after = before.replace(
+            "    uses: ./.github/workflows/android.yml",
+            "    # comment\n    uses: ./.github/workflows/android.yml",
+        )
+        self.assertEqual(self.changes.workflow_scope(before, after), {"android"})
 
     def test_workflow_scope_isolates_admin_job_edits(self):
         before = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
@@ -250,6 +294,47 @@ class ChangesTests(unittest.TestCase):
         for env_case in untrusted_cases:
             with self.subTest(env=env_case):
                 self.assertEqual(self.changes.runners(env_case)["ios_runner"], "macos-26")
+
+    def test_android_runner_fallback_and_trust_boundaries(self):
+        base_trusted = {
+            "GITHUB_REPOSITORY": "xvvnet/dingo",
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REF_TYPE": "branch",
+        }
+        self.assertEqual(self.changes.runners(base_trusted)["android_runner"], "ubuntu-24.04")
+
+        # Fallback to DINGO_CI_LINUX when DINGO_CI_ANDROID is unset/empty.
+        env = {**base_trusted, "DINGO_CI_LINUX": "blacksmith", "DINGO_CI_ANDROID": ""}
+        res = self.changes.runners(env)
+        self.assertEqual(res["client_runner"], "blacksmith-4vcpu-ubuntu-2404")
+        self.assertEqual(res["android_runner"], "blacksmith-4vcpu-ubuntu-2404")
+
+        # Explicit DINGO_CI_ANDROID=github overrides DINGO_CI_LINUX back to ubuntu-24.04.
+        env = {**base_trusted, "DINGO_CI_LINUX": "blacksmith", "DINGO_CI_ANDROID": "github"}
+        res = self.changes.runners(env)
+        self.assertEqual(res["client_runner"], "blacksmith-4vcpu-ubuntu-2404")
+        self.assertEqual(res["android_runner"], "ubuntu-24.04")
+
+        # Release tag in xvvnet/dingo is trusted.
+        tag_env = {
+            "GITHUB_REPOSITORY": "xvvnet/dingo",
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": "refs/tags/v1.6.5",
+            "GITHUB_REF_TYPE": "tag",
+            "DINGO_CI_ANDROID": "blacksmith",
+        }
+        self.assertEqual(self.changes.runners(tag_env)["android_runner"], "blacksmith-4vcpu-ubuntu-2404")
+
+        # Untrusted contexts MUST always use ubuntu-24.04.
+        untrusted_cases = [
+            {**base_trusted, "GITHUB_EVENT_NAME": "pull_request", "DINGO_CI_ANDROID": "blacksmith"},
+            {**base_trusted, "GITHUB_REPOSITORY": "fork-user/dingo", "DINGO_CI_ANDROID": "blacksmith"},
+            {**base_trusted, "DINGO_CI_ANDROID": "custom-self-hosted-injection"},
+        ]
+        for env_case in untrusted_cases:
+            with self.subTest(env=env_case):
+                self.assertEqual(self.changes.runners(env_case)["android_runner"], "ubuntu-24.04")
 
 
 if __name__ == "__main__":

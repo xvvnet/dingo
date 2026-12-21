@@ -35,7 +35,10 @@ class ArchitectureGuardTests(unittest.TestCase):
             "nsh.json",
             "nsh.lock",
             "Mobile.tsx",
+            "engine/pin.env",
+            "engine/THIRD_PARTY_LICENSES.md",
             "scripts/build-ios.sh",
+            "scripts/notices.py",
             "ext/dingo-native/Cargo.toml",
             "crates/dingo-tunnel-control/include/dingo_tunnel_control.h",
             "platform/ios/project.yml",
@@ -46,6 +49,7 @@ class ArchitectureGuardTests(unittest.TestCase):
             shutil.copy2(REPO_ROOT / rel, dst)
         dirs = (
             "src",
+            "engine/patches",
             "platform/ios/App",
             "platform/ios/SmokeTests",
             "platform/ios/TunnelExtension",
@@ -308,6 +312,13 @@ class ArchitectureGuardTests(unittest.TestCase):
                 )
 
     def test_engine_and_runtime_cache_artifacts_are_verified(self):
+        pins = self.config.pinned_engine_config(REPO_ROOT)
+        good_notices = (
+            "meow-ios\n"
+            "boring-sys\n"
+            f"meow-tunnel {pins['MEOW_RS_VERSION']}  |  MIT  |  "
+            f"git+{pins['MEOW_RS_REPO']}?rev={pins['MEOW_RS_COMMIT']}#{pins['MEOW_RS_COMMIT']}\n"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             engine = Path(tmp) / "engine"
             engine.mkdir()
@@ -317,17 +328,42 @@ class ArchitectureGuardTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (engine / "link-flags.txt").write_text("-framework Foundation -lz\\n", encoding="utf-8")
-            (engine / "notices.txt").write_text("meow-ios\\nboring-sys\\n", encoding="utf-8")
+            (engine / "notices.txt").write_text(good_notices, encoding="utf-8")
             self.assertEqual(self.mod.verify_engine_artifacts(engine, "iphoneos", REPO_ROOT)["sdk"], "iphoneos")
 
             (engine / "notices.txt").write_text("", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "notices.txt"):
                 self.mod.verify_engine_artifacts(engine, "iphoneos", REPO_ROOT)
 
-            (engine / "notices.txt").write_text("boring-sys\\n", encoding="utf-8")
+            (engine / "notices.txt").write_text(
+                "meow-ios\nboring-sys\n"
+                "meow-tunnel 0.29.0  |  MIT  |  "
+                "git+https://github.com/meow-rs/meow-rs?tag=v0.29.0#de176935fedf00c98c6580109cd0034bf67801a8\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "pinned meow-rs"):
+                self.mod.verify_engine_artifacts(engine, "iphoneos", REPO_ROOT)
+
+            (engine / "notices.txt").write_text(good_notices, encoding="utf-8")
             (engine / "meow_core.h").write_text("// missing symbols\\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "meow_engine_start"):
                 self.mod.verify_engine_artifacts(engine, "iphoneos", REPO_ROOT)
+
+    def test_engine_pin_consistency_rejects_mismatched_patch_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._copy_repo(tmp)
+            self.assertEqual(self.mod.engine_pin_violations(root), [])
+            pin_path = root / "engine/pin.env"
+            pin_path.write_text(
+                pin_path.read_text(encoding="utf-8").replace(
+                    "1409ded27b5c4c61ef68e96b4387102c9fc995d8",
+                    "0000000000000000000000000000000000000000",
+                ),
+                encoding="utf-8",
+            )
+            errors = "\n".join(self.mod.engine_pin_violations(root))
+            self.assertIn("do not match engine/pin.env", errors)
+            self.assertIn("Cargo.lock meow-rs sources", errors)
 
             runtime = Path(tmp) / "libdingo_ios_runtime.a"
             control = Path(tmp) / "libdingo_tunnel_control.a"

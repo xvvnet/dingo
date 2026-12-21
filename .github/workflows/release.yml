@@ -11,7 +11,7 @@ on:
         description: Build and warm caches without publishing
         type: choice
         default: all
-        options: [all, linux-client, macos, ios, windows, windows-gui, windows-service, windows-installer]
+        options: [all, linux-client, macos, ios, android, windows, windows-gui, windows-service, windows-installer]
   push:
     branches: [main]
     tags: ['v*.*.*']
@@ -29,6 +29,7 @@ jobs:
     outputs:
       mac_runner: ${{ steps.changes.outputs.mac_runner }}
       ios_runner: ${{ steps.changes.outputs.ios_runner }}
+      android_runner: ${{ steps.changes.outputs.android_runner }}
       win_runner: ${{ steps.changes.outputs.win_runner }}
       client_runner: ${{ steps.changes.outputs.client_runner }}
       version: ${{ steps.changes.outputs.version }}
@@ -38,6 +39,7 @@ jobs:
       server: ${{ steps.changes.outputs.server }}
       apple: ${{ steps.changes.outputs.apple }}
       ios: ${{ steps.changes.outputs.ios }}
+      android: ${{ steps.changes.outputs.android }}
       unsigned: ${{ steps.changes.outputs.unsigned }}
       win_gui: ${{ steps.changes.outputs.win_gui }}
       win_service: ${{ steps.changes.outputs.win_service }}
@@ -50,6 +52,7 @@ jobs:
       - id: changes
         env:
           DINGO_CI_LINUX: ${{ vars.DINGO_CI_LINUX }}
+          DINGO_CI_ANDROID: ${{ vars.DINGO_CI_ANDROID }}
           DINGO_CI_WINDOWS: ${{ vars.DINGO_CI_WINDOWS }}
           DINGO_CI_MACOS: ${{ vars.DINGO_CI_MACOS }}
           DINGO_CI_IOS: ${{ vars.DINGO_CI_IOS }}
@@ -266,6 +269,16 @@ jobs:
     with:
       runner: ${{ needs.scope.outputs.ios_runner }}
 
+  android:
+    needs: scope
+    if: needs.scope.outputs.android == 'true'
+    uses: ./.github/workflows/android.yml
+    # GitHub requires inheritance to resolve the release signing job's environment secrets.
+    secrets: inherit
+    with:
+      runner: ${{ needs.scope.outputs.android_runner }}
+      version: ${{ needs.scope.outputs.version }}
+
   windows:
     needs: scope
     if: >-
@@ -279,7 +292,7 @@ jobs:
       installer: ${{ needs.scope.outputs.installer == 'true' }}
 
   updates:
-    needs: [scope, apple, windows]
+    needs: [scope, apple, windows, android]
     if: >-
       github.event_name == 'push' && github.ref_type == 'tag' &&
       vars.DINGO_SIGN_MACOS == 'true' && vars.DINGO_UPDATE_URL != ''
@@ -294,7 +307,7 @@ jobs:
           cache: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: '{macos,windows}'
+          pattern: '{macos,windows,android}'
           merge-multiple: true
           path: dist
       - name: Prepare update configuration
@@ -314,9 +327,24 @@ jobs:
           printf '%s' "$DINGO_UPDATE_SECRET" | base64 --decode > "$key"
           unset DINGO_UPDATE_SECRET
           test -s "$key"
+          base_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           nsh update-manifest --key "$key" --out feed \
-            --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
+            --base-url "$base_url" \
             "dist/Dingo-$VERSION-macos-aarch64.tar.gz" "dist/Dingo-$VERSION-windows-x86_64.zip"
+          python3 scripts/android-ci/sign-update-manifest.py add-apk \
+            --manifest feed/latest.json \
+            --sig feed/latest.json.sig \
+            --apk "dist/Dingo-$VERSION-android-arm64-v8a.apk" \
+            --base-url "$base_url" \
+            --key "$key" \
+            --nsh-json nsh.json
+          python3 scripts/android-ci/sign-update-manifest.py verify \
+            --manifest feed/latest.json \
+            --sig feed/latest.json.sig \
+            --nsh-json nsh.json \
+            --require-platform macos-aarch64 \
+            --require-platform windows-x86_64 \
+            --require-platform android
           test -s feed/latest.json
           test -s feed/latest.json.sig
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -326,7 +354,7 @@ jobs:
           if-no-files-found: error
 
   edge:
-    needs: [scope, linux, client, apple, windows]
+    needs: [scope, linux, client, apple, windows, android]
     if: >-
       !cancelled() && !failure() && github.event_name == 'push' &&
       github.ref == 'refs/heads/main' && needs.linux.result == 'success'
@@ -344,11 +372,11 @@ jobs:
             "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
 
   publish:
-    needs: [scope, linux, client, apple, windows, updates]
+    needs: [scope, linux, client, apple, windows, android, updates]
     if: >-
       !cancelled() && github.event_name == 'push' &&
       needs.client.result == 'success' && needs.apple.result == 'success' &&
-      needs.windows.result == 'success' &&
+      needs.windows.result == 'success' && needs.android.result == 'success' &&
       github.ref_type == 'tag' && needs.linux.result == 'success' &&
       (needs.updates.result == 'success' || (needs.updates.result == 'skipped' &&
       (vars.DINGO_SIGN_MACOS != 'true' || vars.DINGO_UPDATE_URL == '')))
@@ -362,7 +390,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: '{linux-amd64,linux-arm64,macos,windows,updates}'
+          pattern: '{linux-amd64,linux-arm64,macos,windows,android,updates}'
           merge-multiple: true
           path: dist
       - name: Publish multi-architecture image and release
@@ -374,6 +402,7 @@ jobs:
           test -s "dingo-server-$VERSION-linux-arm64.tar.gz"
           test -s "Dingo-$VERSION-windows-x64-setup.exe"
           test -s "Dingo-$VERSION-windows-x86_64.zip"
+          test -s "Dingo-$VERSION-android-arm64-v8a.apk"
           if [[ "${{ vars.DINGO_SIGN_MACOS == 'true' }}" == true ]]; then
             test -s "Dingo-$VERSION-macos-arm64.dmg"
             test -s "Dingo-$VERSION-macos-aarch64.tar.gz"

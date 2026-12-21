@@ -129,10 +129,15 @@ class VerifyBundleTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        engine_pins = self.mod.pinned_engine_config(REPO_ROOT)
         notice_markers = {
             "LICENSE": "Apache License\n",
             "ThirdPartyNotices.txt": "Notice placeholder nsh-platform-ios\n",
-            "EngineNotices.txt": "Notice placeholder boring-sys meow-ios\n",
+            "EngineNotices.txt": (
+                "Notice placeholder boring-sys meow-ios\n"
+                f"meow-tunnel {engine_pins['MEOW_RS_VERSION']}  |  MIT  |  "
+                f"git+{engine_pins['MEOW_RS_REPO']}?rev={engine_pins['MEOW_RS_COMMIT']}#{engine_pins['MEOW_RS_COMMIT']}\n"
+            ),
         }
         for notice in notices:
             (app / notice).write_text(notice_markers.get(notice, f"Notice placeholder for {notice}\n"), encoding="utf-8")
@@ -420,6 +425,21 @@ class VerifyBundleTests(unittest.TestCase):
             app = self._build_fake_app(tmp)
             (app / "EngineNotices.txt").write_text("", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "App missing non-empty notice file: EngineNotices.txt"):
+                self.mod.verify_bundle(
+                    app, expected_apple_version="0.1.0", expected_build="42",
+                    expected_product_version="1.6.1", embed_server=False,
+                )
+
+        # Stale meow-rs revision in EngineNotices.txt must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._build_fake_app(tmp)
+            (app / "EngineNotices.txt").write_text(
+                "Notice placeholder boring-sys meow-ios\n"
+                "meow-tunnel 0.29.0  |  MIT  |  "
+                "git+https://github.com/meow-rs/meow-rs?tag=v0.29.0#de176935fedf00c98c6580109cd0034bf67801a8\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "pinned meow-rs"):
                 self.mod.verify_bundle(
                     app, expected_apple_version="0.1.0", expected_build="42",
                     expected_product_version="1.6.1", embed_server=False,

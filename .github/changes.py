@@ -1,4 +1,4 @@
-"""Select work for a push, PR or manual cache warmup. Tags test all desktop targets."""
+"""Select work for a push, PR or manual cache warmup. Tags release desktop and Android targets."""
 
 import json
 import os
@@ -9,18 +9,24 @@ import subprocess
 
 MAC = {"apple", "engine", "unsigned"}
 IOS = {"ios"}
+ANDROID = {"android"}
 WINDOWS = {"win_gui", "win_service", "installer"}
 DESKTOP = {"client", "server"} | MAC | WINDOWS
-ALL = DESKTOP | IOS
+RELEASE = DESKTOP | ANDROID
+ALL = DESKTOP | IOS | ANDROID
 WARMUPS = {
     "all": ALL,
     "linux-client": {"client"},
     "macos": MAC,
     "ios": IOS,
+    "android": ANDROID,
     "windows": WINDOWS,
     "windows-gui": {"win_gui"},
     "windows-service": {"win_service"},
     "windows-installer": {"installer"},
+}
+LINUX_RUNNERS = {
+    "blacksmith": "blacksmith-4vcpu-ubuntu-2404",
 }
 MAC_RUNNERS = {
     "avrea": "avrea-macos-26-8-vcpu",
@@ -49,7 +55,7 @@ def workflow_scope(before, after):
     checks = {
         "admin": {"server", "client", "unsigned"},
         "server": {"server"}, "linux": {"server"}, "client": {"client"},
-        "windows": WINDOWS, "apple": MAC, "ios": IOS,
+        "windows": WINDOWS, "apple": MAC, "ios": IOS, "android": ANDROID,
     }
     changed = set()
     for name in new:
@@ -67,7 +73,7 @@ def affected(path):
     ):
         return {"server"}
     if path in ("Mobile.tsx", "crates/dingo-core/tests/fixtures/host_protocol_contract.json"):
-        return {"client", "ios"}
+        return {"client", "ios", "android"}
     if path.startswith(("src/", "assets/", "locales/")) or (
         path.endswith(".tsx") and not path.startswith("platform/")
     ) or path in (
@@ -90,10 +96,17 @@ def affected(path):
         ".github/workflows/ios.yml", ".github/workflows/testflight.yml",
     ):
         return IOS
+    if path.startswith((
+        "platform/android/", "crates/dingo-engine/",
+        "scripts/android-ci/", ".github/actions/android-cache/",
+    )) or path in (
+        "scripts/build-android.sh", ".github/workflows/android.yml",
+    ):
+        return ANDROID
     if path == ".github/workflows/apple.yml":
         return MAC
-    if path == "engine/pin.env":
-        return {"engine", "win_service", "ios"}
+    if path in ("engine/pin.env", "scripts/check-engine-pins.py"):
+        return {"engine", "win_service", "ios", "android"}
     if path.startswith("engine/smoke/") or path == "scripts/build-engine.sh":
         return {"engine"}
     if path.startswith("engine/"):
@@ -118,20 +131,22 @@ def affected(path):
             return workflow_scope(before, after)
         if app_inputs(before) == app_inputs(after):
             return {"client"}
-        return {"client", "apple", "unsigned", "win_gui", "ios"}
+        return {"client", "apple", "unsigned", "win_gui", "ios", "android"}
     if path in (
         ".github/actions/setup-nsh/action.yml", "nsh.lock",
         "ext/dingo-native/Cargo.toml", "ext/dingo-native/Cargo.lock",
         "crates/Cargo.toml", "crates/Cargo.lock",
         "crates/dingo-core/Cargo.toml", "crates/dingo-core/Cargo.lock",
     ):
-        return {"client", "apple", "unsigned", "win_gui", "ios"}
+        return {"client", "apple", "unsigned", "win_gui", "ios", "android"}
     if path.startswith(("ext/dingo-native/tests/", "crates/dingo-core/tests/")):
         return {"client"}
     if path.startswith(("ext/dingo-native/", "crates/dingo-core/")):
         rel = path.split("/", 2)[2]
         if rel.startswith("src/ios"):
             return {"client", "ios"}
+        if rel.startswith("src/android"):
+            return {"client", "android"}
         checks = {"client", "win_gui"}
         if rel == "src/windows_update.rs":
             # The elevated helper compiles this module directly.
@@ -144,9 +159,9 @@ def affected(path):
             "src/device_info.rs", "build.rs", "src/host.rs", "src/lib.rs", "src/storage.rs",
         ):
             checks.add("apple")
-        return checks | {"unsigned", "ios"}
+        return checks | {"unsigned", "ios", "android"}
     if path == "scripts/release-config.py":
-        return {"unsigned", "win_gui"}
+        return {"unsigned", "win_gui", "android"}
     if path.startswith("scripts/test-"):
         return {"client"}
     return ALL
@@ -156,7 +171,7 @@ def select(event, ref_type, base, target):
     if event == "workflow_dispatch":
         return WARMUPS[target]
     if ref_type == "tag":
-        return DESKTOP
+        return RELEASE
     if not base.strip("0"):
         return ALL
     try:
@@ -178,12 +193,13 @@ def runners(env):
         release or (main and event in ("push", "workflow_dispatch"))
     )
     providers = env if trusted else {}
+    linux_provider = (providers.get("DINGO_CI_LINUX") or "").strip()
+    android_provider = (providers.get("DINGO_CI_ANDROID") or "").strip() or linux_provider
     mac_provider = (providers.get("DINGO_CI_MACOS") or "").strip()
     ios_provider = (providers.get("DINGO_CI_IOS") or "").strip() or mac_provider
     return {
-        "client_runner": {"blacksmith": "blacksmith-4vcpu-ubuntu-2404"}.get(
-            (providers.get("DINGO_CI_LINUX") or "").strip(), "ubuntu-24.04"
-        ),
+        "client_runner": LINUX_RUNNERS.get(linux_provider, "ubuntu-24.04"),
+        "android_runner": LINUX_RUNNERS.get(android_provider, "ubuntu-24.04"),
         "win_runner": {"blacksmith": "blacksmith-8vcpu-windows-2025"}.get(
             (providers.get("DINGO_CI_WINDOWS") or "").strip(), "windows-2025"
         ),
