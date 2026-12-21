@@ -15,7 +15,7 @@ permissions:
 jobs:
   debug:
     name: Android API 36 debug build
-    if: !(github.event_name == 'push' && github.ref_type == 'tag')
+    if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     env:

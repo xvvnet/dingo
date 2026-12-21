@@ -249,10 +249,10 @@ jobs:
   apple:
     needs: [scope, admin]
     if: >-
-      !cancelled() && needs.scope.result == 'success' &&
+      ${{ !cancelled() && needs.scope.result == 'success' &&
       needs.admin.result != 'failure' && needs.admin.result != 'cancelled' &&
       (needs.scope.outputs.apple == 'true' || needs.scope.outputs.engine == 'true' ||
-      (needs.scope.outputs.unsigned == 'true' && github.event_name != 'pull_request'))
+      (needs.scope.outputs.unsigned == 'true' && github.event_name != 'pull_request')) }}
     uses: ./.github/workflows/apple.yml
     # GitHub requires inheritance to resolve the signing job's environment secrets.
     secrets: inherit
@@ -356,8 +356,9 @@ jobs:
   edge:
     needs: [scope, linux, client, apple, windows, android]
     if: >-
-      !cancelled() && !failure() && github.event_name == 'push' &&
+      ${{ !cancelled() && !failure() && github.event_name == 'push' &&
       github.ref == 'refs/heads/main' && needs.linux.result == 'success'
+      }}
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -374,12 +375,12 @@ jobs:
   publish:
     needs: [scope, linux, client, apple, windows, android, updates]
     if: >-
-      !cancelled() && github.event_name == 'push' &&
+      ${{ !cancelled() && github.event_name == 'push' &&
       needs.client.result == 'success' && needs.apple.result == 'success' &&
       needs.windows.result == 'success' && needs.android.result == 'success' &&
       github.ref_type == 'tag' && needs.linux.result == 'success' &&
       (needs.updates.result == 'success' || (needs.updates.result == 'skipped' &&
-      (vars.DINGO_SIGN_MACOS != 'true' || vars.DINGO_UPDATE_URL == '')))
+      (vars.DINGO_SIGN_MACOS != 'true' || vars.DINGO_UPDATE_URL == ''))) }}
     permissions:
       contents: write
       packages: write
