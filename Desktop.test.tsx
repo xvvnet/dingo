@@ -116,6 +116,23 @@ function atLeast(label: string, actual: number, least: number) {
   expect(actual >= least ? "ok" : `${label}: ${actual.toFixed(2)} is under ${least}`).toBe("ok");
 }
 
+describe("the desktop overview's time range", () => {
+  for (const [width, fontScale] of [[380, 1], [360, 1.5]] as const) {
+    test(`the Chinese labels share the available width at ${width}pt and ${fontScale}x text`, async () => {
+      const app = await open("./App.tsx", { ...DESKTOP, width, fontScale, locale: "zh-CN", modules: fakeNative().modules });
+      await app.waitFor("id:wave-range-1m");
+      expect(app.accessibility("id:wave-range-5m")?.label).toBe("5 分钟");
+      // The accessible names survive truncation. Check the room each segment gets between the 18pt margins.
+      const track = app.layout("id:wave-range")!;
+      expect(track.width).toBe(width - 36);
+      const share = Math.floor((track.width - 4) / 3);
+      for (const id of ["1m", "5m", "session"]) {
+        expect(app.layout(`id:wave-range-${id}`)!.width).toBeGreaterThanOrEqual(share);
+      }
+    });
+  }
+});
+
 // ── The window follows the system ──────────────────────────────────────────────────────────────────────────────────
 
 describe("the glass follows the system's appearance", () => {

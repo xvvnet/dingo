@@ -80,7 +80,8 @@ export function Overview() {
         <Wave range={range} now={now} light={() => !isDark()} />
       </View>
 
-      <View class="flex-row items-center px-[18px] pt-2.5">
+      {/* Stretch the equal-width segments across the chart so longer labels like “5 分钟” fit. */}
+      <View class="px-[18px] pt-2.5">
         <Segmented
           testID="wave-range"
           label={t("overview.timeRange")}
