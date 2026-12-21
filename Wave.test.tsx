@@ -68,6 +68,32 @@ async function flowing(options: Record<string, unknown>, rate: (k: number) => nu
   return app;
 }
 
+/**
+ * Like `flowing`, but for an exact peak: native's counter is advanced by `bytesPerSecond` for each two-second status
+ * poll after the first one (which only sets the baseline), and the clock is held right after connecting so the polls are
+ * exactly two seconds apart. No test traffic step can then race the app's poll boundary and produce a five-slice poll
+ * (1.25 MB/s) or a short one.
+ */
+async function flowingByPolls(options: Record<string, unknown>, bytesPerSecond: number, steps: number) {
+  const native = fakeNative();
+  const request = native.modules["dingo-native"]["Dingo.request"];
+  let polled = false;
+  native.modules["dingo-native"]["Dingo.request"] = (req: Record<string, unknown>) => {
+    if (req.action === "status" && typeof native.wire.connectedAt === "number") {
+      if (polled) native.wire.downloaded = (native.wire.downloaded as number) + bytesPerSecond * 2;
+      else polled = true;
+    }
+    return request(req);
+  };
+  const app = await open("./App.tsx", { ...options, modules: native.modules, clock: {} });
+  await app.waitFor("id:connect-toggle");
+  await app.press("id:connect-toggle");
+  await app.waitFor("text:已连接");
+  app.clock!.pause();
+  for (let k = 0; k < steps; k += 1) await app.clock!.runFor(2000);
+  return app;
+}
+
 /** Lets `ms` of the app's time pass, as the running clock would; the clock `flowing` returns is held. */
 const later = (app: App, ms: number) => app.clock!.runFor(ms);
 
@@ -459,7 +485,7 @@ describe("the keyboard", () => {
   });
 
   test("a screen reader meets the chart as an adjustable element with the moment read as its value", async () => {
-    const app = await flowing(PHONE, STEADY, 20);
+    const app = await flowingByPolls(PHONE, MB, 20);
     const node = () => app.accessibility(WAVE)!;
     expect(node().role).toBe("adjustable");
     expect(node().label).toBe("1 分钟速率，下载峰值 1.00 MB/s，上传峰值 0 B/s");
