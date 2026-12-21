@@ -269,8 +269,9 @@ export const glass = computed(() => family("glass"));
 export const paper = computed(() => family("paper"));
 
 /**
- * The four fixed surfaces, for a page that is one of them whatever the appearance: the desktop's overview and login are
- * always dark glass, its flow page always light paper. Classes: `bg-glass-dark-surface`, `text-paper-light-ink`, ...
+ * The four fixed surfaces, for a surface that is one of them whatever the appearance (the rate chart's ink tables pick
+ * the glass and paper families for the ground they sit on). No desktop page uses one now: the overview, login and flow
+ * page all follow the system's appearance. Classes: `bg-glass-dark-surface`, `text-paper-light-ink`, ...
  */
 export const fixed = {
   glassDark: computed(() => family("glass-dark")),
