@@ -294,6 +294,30 @@ pub struct NativeFlowRow {
 #[derive(Debug, Clone, JsObject, Serialize, Deserialize)]
 #[prop(exact)]
 #[serde(rename_all = "camelCase")]
+pub struct NativeTraffic {
+    session_epoch: u64,
+    connected_at: u64,
+    sampled_at: u64,
+    uploaded: u64,
+    downloaded: u64,
+}
+
+impl NativeTraffic {
+    fn read(manager: &OperatorManager, request_id: u64) -> Option<Self> {
+        let sample = manager.traffic(request_id)?;
+        Some(Self {
+            session_epoch: sample.session_epoch,
+            connected_at: sample.connected_at?,
+            sampled_at: sample.sampled_at?,
+            uploaded: sample.uploaded,
+            downloaded: sample.downloaded,
+        })
+    }
+}
+
+#[derive(Debug, Clone, JsObject, Serialize, Deserialize)]
+#[prop(exact)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeSnapshot {
     #[serde(default)]
     request_id: u64,
@@ -991,6 +1015,24 @@ mod contract_tests {
 
 #[module]
 impl Dingo {
+    /// A missed sample is silent. Only full status replies can change the connection state.
+    pub async fn traffic() -> Option<NativeTraffic> {
+        #[cfg(target_arch = "wasm32")]
+        return None;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        blocking(|| {
+            #[cfg(target_os = "android")]
+            return android_ipc::read_traffic(android_ipc::android_ui_bridge()?.as_ref());
+
+            #[cfg(not(target_os = "android"))]
+            NativeTraffic::read(MANAGER.get()?, next_request_id())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Download a verified update, request its installation after confirmation, or clean up what
     /// was staged (Windows desktop only). Everything is fetched through the configured Dingo
     /// server, or the official release when none is configured, never both

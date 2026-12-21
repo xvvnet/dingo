@@ -730,6 +730,39 @@ impl DingoService {
         }
     }
 
+    // No status dispatch, list snapshots, accounting or control-plane work on the UI sampler.
+    // The host may run concurrently with a status refresh. Never accept another tunnel's counters.
+    pub(crate) fn traffic(&self, request_id: u64) -> Option<HostResponse> {
+        let session = || {
+            let st = self.state.try_lock().ok()?;
+            if st.auth_transition
+                || st.state_load_failed
+                || st.token.is_none()
+                || st.persisted.account.is_none()
+                || st.last_host.state != TunnelState::Connected
+            {
+                return None;
+            }
+            Some((
+                st.session_generation,
+                st.last_seen_epoch,
+                st.last_host.connected_at?,
+            ))
+        };
+        let before = session()?;
+        let mut sample = self.request_host(request_id, HostRequest::traffic())?;
+        if sample.state != TunnelState::Connected
+            || sample.error.is_some()
+            || sample.sampled_at.is_none()
+            || sample.connected_at != Some(before.2)
+            || session()? != before
+        {
+            return None;
+        }
+        sample.session_epoch = before.1;
+        Some(sample)
+    }
+
     pub fn handle_request(&self, req: ClientRequest) -> Snapshot {
         self.handle_request_with_context(req, 0)
     }

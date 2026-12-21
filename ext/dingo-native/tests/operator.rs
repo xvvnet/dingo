@@ -241,6 +241,13 @@ impl MockHost {
 impl HostBridge for MockHost {
     fn request(&self, req: &HostRequest) -> HostResponse {
         match req.action {
+            HostAction::Traffic => HostResponse {
+                state: *self.state.lock().unwrap(),
+                connected_at: Some(1_700_000_000_000),
+                downloaded: 123,
+                sampled_at: Some(500),
+                ..HostResponse::default()
+            },
             HostAction::Status => {
                 let gate = self.status_gate.lock().unwrap().take();
                 if let Some(gate) = gate {
@@ -734,6 +741,10 @@ fn switching_logs_out_synchronously_disconnects_wipes_creds_and_drops_retired_se
     h.host.set_connected();
     assert_eq!(h.req(json!({"action": "status"}))["state"], "connected");
 
+    let sample = h.manager.traffic(9).unwrap();
+    assert_eq!(sample.sampled_at, Some(500));
+    assert_eq!(sample.downloaded, 123);
+
     let sec_a = h.secret_for(&op_a).unwrap();
     assert!(sec_a.get_token().unwrap().is_some());
     let weak_a = h.built_services.lock().unwrap()[0].clone();
@@ -750,6 +761,7 @@ fn switching_logs_out_synchronously_disconnects_wipes_creds_and_drops_retired_se
     assert_eq!(switched["state"], "disconnected");
     assert_eq!(switched["error"], Value::Null);
     assert_meta(&switched, url_b, &key_b, true, true);
+    assert!(h.manager.traffic(10).is_none());
 
     // Override persisted in normalized form
     assert_eq!(

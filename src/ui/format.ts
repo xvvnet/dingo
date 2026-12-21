@@ -14,25 +14,7 @@ export function speakElapsed(ms: number): string {
     .join(" ");
 }
 
-/** A rate in bytes per second as number and unit: `{ n: "1.25", u: "MB/s" }`. */
-export function rateParts(bytesPerSecond: number): { n: string; u: string } {
-  const r = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0 ? bytesPerSecond : 0;
-  if (r >= 1024 * 1024) {
-    const m = r / (1024 * 1024);
-    return { n: m.toFixed(m >= 100 ? 0 : m >= 10 ? 1 : 2), u: "MB/s" };
-  }
-  if (r >= 1024) {
-    const k = r / 1024;
-    return { n: k.toFixed(k >= 100 ? 0 : 1), u: "KB/s" };
-  }
-  return { n: String(Math.round(r)), u: "B/s" };
-}
-
-/** A rate in one string: `1.25 MB/s`. */
-export function formatRate(bytesPerSecond: number): string {
-  const p = rateParts(bytesPerSecond);
-  return `${p.n} ${p.u}`;
-}
+export { formatRate, rateParts } from "../format";
 
 /** How long ago `ms` was, compactly: 现在 / now, 12 秒前 / 12 s ago, 3.5 分钟前 / 3.5 min ago. */
 export function formatAgo(ms: number): string {

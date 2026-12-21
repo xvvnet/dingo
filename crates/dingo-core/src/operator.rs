@@ -449,6 +449,20 @@ impl OperatorManager {
             .unwrap_or_default()
     }
 
+    /// Only sample a live service. A server switch discards the result without delaying the switch.
+    pub fn traffic(&self, request_id: u64) -> Option<crate::types::HostResponse> {
+        let service = {
+            let gate = self.gate.state.try_lock().ok()?;
+            if gate.switching {
+                return None;
+            }
+            Arc::clone(&gate.active.as_ref()?.service)
+        };
+        let sample = service.traffic(request_id)?;
+        let gate = self.gate.state.try_lock().ok()?;
+        (!gate.switching && Arc::ptr_eq(&gate.active.as_ref()?.service, &service)).then_some(sample)
+    }
+
     /// Execute a typed request without serializing credentials or telemetry.
     pub fn handle_request(
         &self,

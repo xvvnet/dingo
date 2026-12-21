@@ -23,7 +23,7 @@ use zeroize::Zeroize;
 use crate::baseline::Baselines;
 use crate::{
     AndroidUpdateAction, AndroidUpdateResponse, NativeControlErrorKind, NativeSnapshot,
-    NativeTunnelState, Request, Response, next_request_id,
+    NativeTraffic, NativeTunnelState, Request, Response, next_request_id,
 };
 
 /// Maximum incoming IPC request payload accepted by `:vpn` (matches `VpnLimits.MAX_REQUEST`).
@@ -132,6 +132,11 @@ pub enum IpcResponse {
         request_id: u64,
         #[serde(rename = "errorKind", default, skip_serializing_if = "Option::is_none")]
         error_kind: Option<NativeControlErrorKind>,
+    },
+    Traffic {
+        #[serde(rename = "requestId")]
+        request_id: u64,
+        sample: Option<NativeTraffic>,
     },
     UpdateServer {
         #[serde(rename = "serverUrl")]
@@ -316,7 +321,7 @@ pub fn dispatch_ui_request(bridge: &dyn AndroidUiBridge, payload: Request) -> Re
             let effective_id = if reply_id != 0 { reply_id } else { request_id };
             ui_error_response(effective_id, locale, utility, error, error_kind)
         }
-        IpcResponse::UpdateServer { .. } => ui_error_response(
+        IpcResponse::Traffic { .. } | IpcResponse::UpdateServer { .. } => ui_error_response(
             request_id,
             locale,
             utility,
@@ -332,6 +337,19 @@ pub fn parse_android_update_json(raw: &str) -> AndroidUpdateResponse {
         Ok(resp) if ALLOWED_ANDROID_UPDATE_STATES.contains(&resp.state.as_str()) => resp,
         Ok(_) => AndroidUpdateResponse::error("Android updater returned an unknown update state."),
         Err(_) => AndroidUpdateResponse::error("Android updater returned invalid JSON response."),
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn read_traffic(bridge: &dyn AndroidUiBridge) -> Option<NativeTraffic> {
+    let id = next_request_id();
+    let payload = serde_json::json!({"action": "traffic", "requestId": id});
+    let bytes = bridge
+        .vpn_request(&serde_json::to_vec(&payload).ok()?)
+        .ok()?;
+    match serde_json::from_slice::<IpcResponse>(&bytes).ok()? {
+        IpcResponse::Traffic { request_id, sample } if request_id == id => sample,
+        _ => None,
     }
 }
 
@@ -436,6 +454,7 @@ fn encode_bounded_ipc_response(mut resp: IpcResponse) -> Vec<u8> {
 ///   `sync`, `logout`, `reporting`, `diagnostics`, `setServer`, `resetServer`, `discoverServer`,
 ///   `productInfo`, `scanSetupLink`)
 /// - Direct system actions from Tile / Notification / Always-On (`{"action":"status"|"connect"|"disconnect"}`)
+/// - Internal `traffic` reads of the live tunnel counters
 /// - Internal `{"action":"updateServer"}` lookup for `Dingo.androidUpdate`
 ///
 /// Never panics, never logs payloads, preserves `requestId`, and enforces Binder reply bounds.
@@ -478,6 +497,13 @@ pub fn handle_vpn_ipc_request(
         .as_deref()
         .map(Locale::parse)
         .unwrap_or_default();
+
+    if meta.action.as_deref() == Some("traffic") {
+        return encode_bounded_ipc_response(IpcResponse::Traffic {
+            request_id,
+            sample: NativeTraffic::read(manager, request_id),
+        });
+    }
 
     if meta.action.as_deref() == Some("updateServer") {
         return match manager.update_server() {
@@ -655,6 +681,14 @@ mod tests {
         assert_eq!(json["snapshot"]["requestId"], 1_650_001);
         assert_eq!(json["snapshot"]["state"], "disconnected");
 
+        let raw = br#"{"requestId":99,"action":"traffic"}"#;
+        let reply = handle_vpn_ipc_request(&manager, &baselines, raw);
+        let json: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind":"traffic", "requestId":99, "sample":null})
+        );
+
         // Malformed action returns error without crashing.
         let bad = handle_vpn_ipc_request(&manager, &baselines, br#"{"action":"no-such-action"}"#);
         let bad_json: serde_json::Value = serde_json::from_slice(&bad).unwrap();
@@ -681,6 +715,7 @@ mod tests {
             }),
         };
 
+        assert!(read_traffic(&bridge).is_none());
         let Response::Snapshot { snapshot } = dispatch_ui_request(
             &bridge,
             Request::Status {

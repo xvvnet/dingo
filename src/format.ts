@@ -5,6 +5,7 @@
 
 import { t } from "nsh/i18n";
 import type { TranslationKey } from "nsh/i18n";
+import type { RateUnit } from "./telemetry";
 
 export type TunnelState = "disconnected" | "connecting" | "connected" | "disconnecting" | "error";
 
@@ -63,32 +64,32 @@ export function stateText(state: TunnelState, locale?: string): string {
   return tr(`fmt.state.${state}`, undefined, locale);
 }
 
-/** A transfer rate in bytes per second: `0 B/s`, `12.3 KB/s`, `1.25 MB/s`, `3.40 GB/s`. Invalid input reads as 0. */
-export function formatRate(bytesPerSecond: number): string {
+/** Live values keep their chosen unit throughout the transition. */
+export function rateParts(bytesPerSecond: number, unit?: RateUnit): { n: string; u: RateUnit } {
   const r = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0 ? bytesPerSecond : 0;
-  if (r >= 1073741824) {
-    const g = r / 1073741824;
-    return `${g.toFixed(g >= 10 ? 1 : 2)} GB/s`;
-  }
-  if (r >= 1048576) {
-    const m = r / 1048576;
-    return `${m.toFixed(m >= 10 ? 1 : 2)} MB/s`;
-  }
-  if (r >= 1024) {
+  const u = unit ?? (r >= 1073741824 ? "GB/s" : r >= 1048576 ? "MB/s" : r >= 1024 ? "KB/s" : "B/s");
+  if (u === "B/s") return { n: String(Math.round(r)), u };
+  if (u === "KB/s") {
     const k = r / 1024;
-    return `${k.toFixed(k >= 100 ? 0 : 1)} KB/s`;
+    return { n: k.toFixed(k >= 100 ? 0 : 1), u };
   }
-  return `${Math.round(r)} B/s`;
+  const value = r / (u === "MB/s" ? 1048576 : 1073741824);
+  return { n: value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2), u };
+}
+
+export function formatRate(bytesPerSecond: number, unit?: RateUnit): string {
+  const { n, u } = rateParts(bytesPerSecond, unit);
+  return `${n} ${u}`;
 }
 
 /** A rate in at most four characters for the menu bar: `0B`, `512B`, `12K`, `999K`, `1.2M`, `340M`, `1.0G`. */
-export function shortRate(bytesPerSecond: number): string {
+export function shortRate(bytesPerSecond: number, unit?: RateUnit): string {
   const r = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0 ? bytesPerSecond : 0;
-  if (r < 1000) return `${Math.round(r)}B`;
+  if (r < 1000 && (!unit || unit === "B/s")) return `${Math.round(r)}B`;
   const k = r / 1024;
-  if (k < 999.5) return `${Math.round(k)}K`;
+  if (k < 999.5 && unit !== "MB/s" && unit !== "GB/s") return `${Math.round(k)}K`;
   const m = r / 1048576;
-  if (m < 999.5) return m < 9.95 ? `${m.toFixed(1)}M` : `${Math.round(m)}M`;
+  if (m < 999.5 && unit !== "GB/s") return m < 9.95 ? `${m.toFixed(1)}M` : `${Math.round(m)}M`;
   const g = r / 1073741824;
   return g < 9.95 ? `${g.toFixed(1)}G` : `${Math.round(g)}G`;
 }

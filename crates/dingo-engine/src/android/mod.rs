@@ -311,6 +311,14 @@ impl AndroidEngine {
         Ok(())
     }
 
+    pub fn traffic(&self) -> Option<crate::stats::Traffic> {
+        let running = self.running.as_ref()?;
+        if running.net.exit_reason().is_some() {
+            return None;
+        }
+        Some(crate::stats::Traffic::read(&running.core.tunnel))
+    }
+
     /// Current bounded traffic, opt-in diagnostics and flow telemetry, in the
     /// same JSON shape as the Windows engine (`uploaded`, `downloaded`,
     /// `connections`, `flows`, `activeTcp`, `partial`). Errors when stopped or

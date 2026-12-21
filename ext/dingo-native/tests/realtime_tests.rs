@@ -181,6 +181,7 @@ impl HostBridge for FakeHostBridge {
                 st.flows.clear();
                 st.partial = false;
             }
+            HostAction::Traffic => return HostResponse::default(),
             HostAction::Status => {
                 let mut out = st.clone();
                 if req.diagnostics == Some(true) {

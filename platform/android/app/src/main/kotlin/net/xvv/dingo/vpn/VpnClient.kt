@@ -48,6 +48,7 @@ object VpnClient {
 
     private const val BIND_TIMEOUT_MS = 10_000L
     private const val REPLY_TIMEOUT_MS = 180_000L
+    private const val TRAFFIC_TIMEOUT_MS = 450L
     private const val PERMISSION_TIMEOUT_MS = 300_000L
     private const val UNBIND_DELAY_MS = 3_000L
 
@@ -196,7 +197,7 @@ object VpnClient {
         try {
             var retried = false
             while (true) {
-                when (val reply = roundTrip(payload)) {
+                when (val reply = roundTrip(payload, action == "traffic")) {
                     is Reply.Data -> return reply.bytes
                     is Reply.Pipe -> return readPipe(reply, locale)
                     Reply.Died -> {
@@ -214,8 +215,10 @@ object VpnClient {
         }
     }
 
-    private fun roundTrip(payload: ByteArray): Reply? {
-        val svc = awaitRemote() ?: return null
+    private fun roundTrip(payload: ByteArray, traffic: Boolean): Reply? {
+        // A live read can miss a tick while the service binds or handles another request.
+        val svc = (if (traffic) synchronized(lock) { remote } else awaitRemote()) ?: return null
+        val timeout = if (traffic) TRAFFIC_TIMEOUT_MS else REPLY_TIMEOUT_MS
         val ticket = tickets.incrementAndGet()
         val waiter = Waiter()
         waiters[ticket] = waiter
@@ -231,7 +234,7 @@ object VpnClient {
             return null
         }
         try {
-            if (!waiter.done.await(REPLY_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            if (!waiter.done.await(timeout, TimeUnit.MILLISECONDS)) {
                 waiters.remove(ticket)
                 return null
             }

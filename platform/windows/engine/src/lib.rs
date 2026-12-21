@@ -230,6 +230,13 @@ impl Engine {
         Err("engine is not running on this platform".to_string())
     }
 
+    pub fn traffic(&self) -> Option<stats::Traffic> {
+        #[cfg(target_os = "windows")]
+        return Some(stats::Traffic::read(&self.running.as_ref()?.core.tunnel));
+        #[cfg(not(target_os = "windows"))]
+        None
+    }
+
     /// Return current bounded traffic, opt-in diagnostics (`connections`), and
     /// local flow telemetry (`flows`, `activeTcp`, `partial`).
     pub fn status(&mut self, diagnostics: bool) -> Result<serde_json::Value, String> {

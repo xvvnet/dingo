@@ -1,6 +1,7 @@
 {
   "actions": [
     "status",
+    "traffic",
     "connect",
     "disconnect",
     "reload"
@@ -143,6 +144,7 @@
     { "cCode": 11, "wire": "internal", "sampleMessage": "Unexpected host bridge failure" }
   ],
   "requests": {
+    "trafficLegacy": { "action": "traffic" },
     "statusLegacy": {
       "action": "status",
       "diagnostics": false

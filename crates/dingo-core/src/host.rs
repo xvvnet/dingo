@@ -304,6 +304,7 @@ mod windows_bridge {
             HostAction::Connect | HostAction::Reload => CONNECT_RELOAD_TIMEOUT,
             HostAction::Disconnect => DISCONNECT_TIMEOUT,
             HostAction::Status => STATUS_TIMEOUT,
+            HostAction::Traffic => Duration::from_millis(450),
         }
     }
 
@@ -411,7 +412,9 @@ mod windows_bridge {
             match round_trip_res {
                 Ok(resp_bytes) => match decode_response_payload(&resp_bytes) {
                     Ok(resp) => {
-                        self.set_last_error(None);
+                        if req.action != HostAction::Traffic {
+                            self.set_last_error(None);
+                        }
                         resp
                     }
                     Err(err) => HostResponse::error(err.message()),
@@ -425,6 +428,7 @@ mod windows_bridge {
                             HostResponse::error(err.message())
                         }
                     }
+                    HostAction::Traffic => HostResponse::default(),
                     HostAction::Status => {
                         if err.is_unavailable() {
                             if let Some(prev) = self.get_last_error() {
@@ -815,7 +819,9 @@ impl HostBridge for UnsupportedPlatformHostBridge {
         use crate::types::HostAction;
 
         match req.action {
-            HostAction::Status | HostAction::Disconnect => HostResponse::default(),
+            HostAction::Traffic | HostAction::Status | HostAction::Disconnect => {
+                HostResponse::default()
+            }
             HostAction::Connect | HostAction::Reload => {
                 HostResponse::error("Dingo tunnel is only supported on macOS and Windows.")
             }

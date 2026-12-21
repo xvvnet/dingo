@@ -670,6 +670,7 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     //    any stray remote diagnostics connections!
     let now_ms = clock.now_ms();
     host.set_response(HostResponse {
+        sampled_at: None,
         state: TunnelState::Connected,
         uploaded: 4096,
         downloaded: 8192,

@@ -295,6 +295,17 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
     }
     NSString *cmd = (NSString *)cmdObj;
 
+    if ([cmd isEqualToString:DingoIPCCommandTraffic]) {
+        DingoTunnelEngine *engine;
+        @synchronized (self) {
+            engine = _engine;
+        }
+        completionHandler(DingoEncodeJSONResponse([engine trafficSnapshot] ?: @{
+            DingoIPCFieldOK: @NO, DingoIPCFieldState: DingoStateDisconnected,
+        }));
+        return;
+    }
+
     if ([cmd isEqualToString:DingoIPCCommandStatus]) {
         BOOL diagnostics = DingoExtractOptionalJSONBool(msg[DingoIPCFieldDiagnostics], NO);
         BOOL collect = DingoExtractOptionalJSONBool(msg[DingoIPCFieldCollect], YES);

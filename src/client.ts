@@ -4,14 +4,14 @@
 // Snapshot, plus `busy` for user actions. No tokens, configs or passwords are
 // kept here: `login` forwards the password once and drops it.
 
-import { computed, signal, untracked } from "nsh";
+import { computed, effect, signal, untracked } from "nsh";
 import { t } from "nsh/i18n";
 import { Dingo, type NativeSnapshot, type Request as NativeRequest, type Response as NativeResponse } from "dingo-native";
 import { currentLanguage } from "./language";
 import type { TunnelState } from "./format";
 import { createGate, isPermanent, shallowEqual, stampOf, type Origin, type Stamp, type Verdict } from "./replies";
 import { clip, count, MAX_URL, readLists, scopeOf, text, type Held } from "./readings";
-import { record, type FlowRow, type Hour, type Sample } from "./telemetry";
+import { record, recordTraffic, resetTrafficBaseline, TRAFFIC_INTERVAL_MS, type FlowRow, type Hour, type Sample } from "./telemetry";
 
 export interface Snapshot {
   configured: boolean;
@@ -334,6 +334,42 @@ function apply(parsed: Parsed, origin: Origin, since?: number): Verdict {
     ...extras,
   });
   return verdict;
+}
+
+/** Keep the sampler tied to the visible tunnel, independent of the two-second status poll. */
+export function useTraffic(visible: () => boolean): void {
+  const tunnel = computed(() => {
+    const s = current();
+    return visible() && s.account && s.state === "connected" ? s.connectedAt : null;
+  });
+  effect(() => {
+    const connectedAt = tunnel();
+    if (connectedAt === null) return;
+    let active = true;
+    let pending = false;
+    async function read(): Promise<void> {
+      if (pending) return;
+      const started = epoch;
+      const sentAt = Date.now();
+      pending = true;
+      try {
+        const sample = await Dingo.traffic();
+        if (!active || !sample || epoch !== started || sample.connectedAt !== connectedAt) return;
+        if (Date.now() - sentAt < TRAFFIC_INTERVAL_MS) recordTraffic(sample);
+      } catch {
+        // A missing or unavailable sampler leaves the status-based measurement in charge.
+      } finally {
+        pending = false;
+      }
+    }
+    void read();
+    const timer = setInterval(() => void read(), TRAFFIC_INTERVAL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      resetTrafficBaseline();
+    };
+  });
 }
 
 /**

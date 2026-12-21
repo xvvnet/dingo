@@ -1455,7 +1455,7 @@ static int64_t DingoEngineExtractNonNegativeInt64(id _Nullable obj) {
     int64_t active = 0;
     if (running && !restarting) {
         meow_engine_traffic(&up, &down);
-        active = meow_active_tcp_conns();
+        if (outActiveTcp) active = meow_active_tcp_conns();
     }
     int64_t totalUp = baseUp + (up > 0 ? up : 0);
     int64_t totalDown = baseDown + (down > 0 ? down : 0);
@@ -1479,6 +1479,24 @@ static int64_t DingoEngineExtractNonNegativeInt64(id _Nullable obj) {
         *outActiveTcp = active > 0 ? (uint64_t)active : 0;
     }
     return running;
+}
+
+- (NSDictionary<NSString *, id> *)trafficSnapshot {
+    uint8_t state = 0;
+    uint64_t up = 0, down = 0, connectedAt = 0;
+    [self readStatsWithState:&state uploaded:&up downloaded:&down
+               connectedAtMs:&connectedAt revision:NULL activeTcp:NULL];
+    if (state != 2 || connectedAt == 0) {
+        return @{DingoIPCFieldOK: @NO, DingoIPCFieldState: DingoStateDisconnected};
+    }
+    return @{
+        DingoIPCFieldOK: @YES,
+        DingoIPCFieldState: DingoStateConnected,
+        DingoIPCFieldUploaded: @(up),
+        DingoIPCFieldDownloaded: @(down),
+        DingoIPCFieldConnectedAt: @(connectedAt),
+        DingoIPCFieldSampledAt: @((uint64_t)(NSProcessInfo.processInfo.systemUptime * 1000)),
+    };
 }
 
 - (NSDictionary<NSString *, id> *)statusSnapshot {

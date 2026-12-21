@@ -106,6 +106,7 @@ static void CheckSnapshot(NSString *name, NSDictionary *actual, NSDictionary *ex
 
 static void TestFixtureRequests(void) {
     NSDictionary *byWire = @{@"status": @(DingoHostActionStatus),
+                             @"traffic": @(DingoHostActionTraffic),
                              @"connect": @(DingoHostActionConnect),
                              @"reload": @(DingoHostActionReload),
                              @"disconnect": @(DingoHostActionDisconnect)};

@@ -74,6 +74,8 @@ impl fmt::Debug for HostRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_at: Option<u64>,
     pub state: TunnelState,
     #[serde(default)]
     pub uploaded: u64,
@@ -106,6 +108,7 @@ impl HostResponse {
     pub fn disconnected() -> Self {
         Self {
             state: TunnelState::Disconnected,
+            sampled_at: None,
             uploaded: 0,
             downloaded: 0,
             connected_at: None,
@@ -121,6 +124,7 @@ impl HostResponse {
     pub fn error(message: impl Into<String>) -> Self {
         Self {
             state: TunnelState::Error,
+            sampled_at: None,
             uploaded: 0,
             downloaded: 0,
             connected_at: None,
@@ -136,6 +140,7 @@ impl HostResponse {
 
 /// Strictly validated request produced from a raw UTF-8 JSON payload.
 pub enum ValidatedRequest {
+    Traffic,
     Status {
         diagnostics: bool,
         revision: Option<u64>,
@@ -193,6 +198,7 @@ impl fmt::Debug for ValidatedRequest {
                 .field("diagnostics", diagnostics)
                 .field("expires_at", expires_at)
                 .finish(),
+            Self::Traffic => write!(f, "Traffic"),
             Self::Disconnect => write!(f, "Disconnect"),
         }
     }
@@ -332,6 +338,7 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
                 expires_at,
             })
         }
+        "traffic" if map.len() == 1 => Ok(ValidatedRequest::Traffic),
         "disconnect" => {
             reject_unexpected_field(map, "yaml", "disconnect")?;
             reject_unexpected_field(map, "revision", "disconnect")?;

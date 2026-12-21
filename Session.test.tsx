@@ -2,7 +2,7 @@
 // each new session (`connectedAt`), while the hour history stays. Nothing touches the network or the VPN.
 
 import { beforeEach, describe, expect, test } from "nsh/test";
-import { hourly, rateFrameDue, rateUnit, rates, record, resetTelemetry, series } from "./src/telemetry";
+import { activeTcp, hourly, measuredRates, partial, rateUnit, rates, record, recordTraffic, resetTelemetry, resetTrafficBaseline, series } from "./src/telemetry";
 
 const T0 = Date.UTC(2026, 2, 18, 10, 0, 0);
 
@@ -71,99 +71,96 @@ describe("a tunnel session", () => {
     expect(hourly()).toEqual([]);
   });
 
-  test("a burst changes the display smoothly while the waveform stays raw", () => {
+  test("the first high reading and the first fall each finish within 150 ms", () => {
     record(sample(0, 0), T0);
-    record(sample(0, 10000), T0 + 2000);
-
-    expect(series()).toEqual([{ at: T0 + 2000, up: 0, down: 5000 }]);
-    expect(rates(T0 + 2000).down).toBe(0);
-    expect(rates(T0 + 3000).down).toBeGreaterThan(2000);
-    expect(rates(T0 + 3000).down).toBeLessThan(3500);
-    expect(rates(T0 + 4000).down).toBeGreaterThan(3500);
-    expect(rates(T0 + 4000).down).toBeLessThan(4500);
-
-    record(sample(0, 10000), T0 + 4000);
-    expect(series().map((p) => p.down)).toEqual([5000, 0]);
-    expect(rates(T0 + 5000).down).toBeGreaterThan(0);
-    expect(rates(T0 + 5000).down).toBeLessThan(2000);
-    expect(rates(T0 + 6000).down).toBeGreaterThan(0);
-    expect(rates(T0 + 6000).down).toBeLessThan(rates(T0 + 5000).down);
-    expect(rates(T0 + 6000).peak).toBe(5000);
-  });
-
-  test("stable traffic settles on the measured rate", () => {
-    record(sample(0, 0), T0);
-    record(sample(0, 10000), T0 + 2000);
-    expect(rates(T0 + 3000).down).toBeGreaterThan(2000);
-    expect(rates(T0 + 3000).down).toBeLessThan(3500);
-
-    record(sample(0, 20000), T0 + 4000);
-    expect(rates(T0 + 4000).down).toBeGreaterThan(3500);
-    expect(rates(T0 + 4000).down).toBeLessThan(4500);
-
-    record(sample(0, 30000), T0 + 6000);
-
-    expect(series().map((p) => p.down)).toEqual([5000, 5000, 5000]);
-    expect(rates(T0 + 8000).down).toBeGreaterThan(4900);
-  });
-
-  test("stopping drops the display rate quickly without adding a waveform point", () => {
-    record(sample(0, 0), T0);
-    record(sample(0, 10000), T0 + 2000);
-    record(sample(0, 10000, { state: "disconnected", connectedAt: null }), T0 + 4000);
-
-    expect(series()).toEqual([{ at: T0 + 2000, up: 0, down: 5000 }]);
-    expect(rates(T0 + 4000).down).toBeGreaterThan(3500);
-    expect(rates(T0 + 4000).down).toBeLessThan(4500);
-    expect(rates(T0 + 4175).down).toBeGreaterThan(0);
-    expect(rates(T0 + 4175).down).toBeLessThan(3000);
-    expect(rates(T0 + 4400).down).toBe(0);
-  });
-
-  test("a missing live poll does not keep a stale rate forever", () => {
-    record(sample(0, 0), T0);
-    record(sample(0, 10000), T0 + 2000);
-
-    expect(rates(T0 + 4600).down).toBeGreaterThan(0);
-    expect(rates(T0 + 4600).down).toBeLessThan(5000);
-    expect(rates(T0 + 4950).down).toBe(0);
-  });
-
-  test("display smoothing does not change cumulative byte totals", () => {
-    record(sample(0, 0), T0);
-    record(sample(2000, 10000), T0 + 2000);
-    const before = hourly();
-
-    expect(rates(T0 + 2500).down).toBeGreaterThan(0);
-    expect(rates(T0 + 2500).down).toBeLessThan(2500);
-    expect(rates(T0 + 3000).down).toBeGreaterThan(rates(T0 + 2500).down);
-    expect(hourly()).toEqual(before);
-
-    record(sample(2000, 10000), T0 + 4000);
-    expect(hourly()).toEqual(before);
-    expect(series().map((p) => p.down)).toEqual([5000, 0]);
-  });
-
-  test("one raw spike stays visible in the waveform without moving the stable target", () => {
-    record(sample(0, 0), T0);
-    for (let i = 1; i <= 4; i += 1) record(sample(0, i * 10000), T0 + i * 2000);
+    for (let i = 1; i <= 4; i++) record(sample(0, i * 10000), T0 + i * 2000);
     record(sample(0, 90000), T0 + 10000);
-
-    expect(series().map((p) => p.down)).toEqual([5000, 5000, 5000, 5000, 25000]);
-    expect(rates(T0 + 10000).down).toBeGreaterThan(4900);
-    expect(rates(T0 + 10000).peak).toBe(25000);
+    expect(rates(T0 + 10000).down).toBe(5000);
+    expect(measuredRates().down).toBe(25000);
+    expect(rates(T0 + 10050).down).toBeGreaterThan(15000);
+    expect(rates(T0 + 10150).down).toBe(25000);
+    record(sample(0, 100000), T0 + 12000);
+    expect(rates(T0 + 12050).down).toBeLessThan(15000);
+    expect(rates(T0 + 12150).down).toBe(5000);
+    expect(rates(T0 + 12150).peak).toBe(25000);
+    expect(series().map((p) => p.down)).toEqual([5000, 5000, 5000, 5000, 25000, 5000]);
   });
 
-  test("continuous high throughput becomes the stable target after enough intervals", () => {
+  test("disconnecting between samples clears the display immediately and keeps the waveform", () => {
     record(sample(0, 0), T0);
-    for (let i = 1; i <= 4; i += 1) record(sample(0, i * 10000), T0 + i * 2000);
+    record(sample(0, 10000), T0 + 2000);
+    record(sample(0, 0, { state: "disconnected", connectedAt: null }), T0 + 2080);
+    expect(series()).toHaveLength(1);
+    expect(rates(T0 + 2080)).toEqual({ up: 0, down: 0, peak: 5000 });
+    expect(measuredRates().down).toBe(0);
+  });
 
-    record(sample(0, 80000), T0 + 10000);
-    record(sample(0, 120000), T0 + 12000);
-    expect(rates(T0 + 12000).down).toBeLessThan(10000);
-    record(sample(0, 160000), T0 + 14000);
-    expect(rates(T0 + 14000).down).toBeGreaterThanOrEqual(4900);
-    expect(rates(T0 + 16000).down).toBeGreaterThan(15000);
+  test("a stable rate stays exact until readings expire", () => {
+    record(sample(0, 0), T0);
+    record(sample(0, 10000), T0 + 2000);
+    record(sample(0, 20000), T0 + 4000);
+    expect(rates(T0 + 4000).down).toBe(5000);
+    expect(rates(T0 + 6500).down).toBe(5000);
+    expect(rates(T0 + 6600).down).toBe(0);
+  });
+
+  const traffic = (sampledAt: number, downloaded: number) => ({
+    connectedAt: T0, sessionEpoch: 7, uploaded: 0, downloaded, sampledAt,
+  });
+
+  test("native intervals drive the wave despite IPC jitter and full polls only account once", () => {
+    const extra = { epoch: 7, activeTcp: 4, partial: true };
+    record(sample(0, 0, extra), T0);
+    recordTraffic(traffic(0, 0), T0 + 25);
+    recordTraffic(traffic(500, 2500), T0 + 720);
+    recordTraffic(traffic(1000, 12500), T0 + 1010);
+    expect(series().map((p) => p.down)).toEqual([5000, 20000]);
+    expect(rates(T0 + 1160).down).toBe(20000);
+    expect(hourly()).toEqual([]);
+    expect(activeTcp()).toBe(4);
+    expect(partial()).toBe(true);
+    record(sample(0, 15000, extra), T0 + 2000);
+    expect(series()).toHaveLength(2);
+    expect(hourly()).toEqual([{ at: T0, uploaded: 0, downloaded: 15000 }]);
+    recordTraffic(traffic(2000, 15000), T0 + 2010);
+    expect(measuredRates().down).toBe(2500);
+    expect(hourly()[0].downloaded).toBe(15000);
+    record(sample(0, 17000, extra), T0 + 4000);
+    expect(measuredRates().down).toBe(1000);
+  });
+
+  test("returning from a missed read or a pause starts with fresh counters", () => {
+    const extra = { epoch: 7 };
+    record(sample(0, 0, extra), T0);
+    recordTraffic(traffic(0, 0), T0);
+    recordTraffic(traffic(500, 500), T0 + 500);
+    record(sample(0, 4000, extra), T0 + 2000);
+    expect(measuredRates().down).toBe(2000);
+    recordTraffic(traffic(2010, 4000), T0 + 2010);
+    expect(series()).toHaveLength(2);
+    recordTraffic(traffic(2510, 5500), T0 + 2510);
+    resetTrafficBaseline();
+    recordTraffic(traffic(3500, 20000), T0 + 3500);
+    recordTraffic(traffic(4000, 20500), T0 + 4000);
+    expect(series().map((p) => p.down)).toEqual([1000, 2000, 3000, 1000]);
+    record(sample(0, 100000, extra), T0 + 60000);
+    expect(series()).toHaveLength(4);
+    expect(hourly()[0].downloaded).toBe(100000);
+  });
+
+  test("stale replies, reordered samples and counter resets cannot create a spike", () => {
+    record(sample(0, 0, { epoch: 7 }), T0);
+    recordTraffic(traffic(500, 500), T0);
+    recordTraffic({ ...traffic(1000, 50000), connectedAt: T0 - 1 }, T0 + 500);
+    recordTraffic({ ...traffic(1000, 50000), sessionEpoch: 6 }, T0 + 500);
+    recordTraffic(traffic(499, 50000), T0 + 500);
+    recordTraffic(traffic(1000, 1000), T0 + 500);
+    recordTraffic(traffic(1500, 0), T0 + 1000);
+    recordTraffic(traffic(2000, 500), T0 + 1500);
+    expect(series().map((p) => p.down)).toEqual([1000, 1000]);
+    record(sample(0, 0, { connectedAt: T0 + 2000, epoch: 7 }), T0 + 2000);
+    recordTraffic(traffic(2500, 50000), T0 + 2100);
+    expect(series()).toEqual([]);
   });
 
   test("rate units hold their unit through a boundary and switch after hysteresis", () => {
@@ -178,9 +175,14 @@ describe("a tunnel session", () => {
     expect(rateUnit(1.06 * 1024 * 1024, unit)).toBe("MB/s");
   });
 
-  test("visual rate updates are capped while moving", () => {
-    expect(rateFrameDue(null, T0)).toBe(true);
-    expect(rateFrameDue(T0, T0 + 49)).toBe(false);
-    expect(rateFrameDue(T0, T0 + 50)).toBe(true);
+  test("live units follow samples through a boundary, independently of animation", () => {
+    const mib = 1024 * 1024;
+    record(sample(0, 0), T0);
+    record(sample(0, mib), T0 + 1000);
+    expect(measuredRates().downUnit).toBe("MB/s");
+    record(sample(0, 1.95 * mib), T0 + 2000);
+    expect(measuredRates().downUnit).toBe("MB/s");
+    record(sample(0, 2.8 * mib), T0 + 3000);
+    expect(measuredRates().downUnit).toBe("KB/s");
   });
 });
