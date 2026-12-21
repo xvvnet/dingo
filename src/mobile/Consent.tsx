@@ -9,7 +9,8 @@ import { AlertDialog, Button } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
 import { fingerprint } from "../setupLink";
-import { palette, SPACE } from "./theme";
+import { RING } from "../ui/controls/base";
+import { palette, SPACE, TYPE } from "./theme";
 import { addressText, confirmTrust, verdict, type Candidate } from "./service";
 
 /** The Storage key of the addresses of the services the user agreed to send an account to (a JSON list). */
@@ -108,16 +109,16 @@ export function NoticeLink(props: { testID: string }) {
         accessibilityHint={t("mobile.privacy.linkHint")}
         onPress={() => void openNotice().then((opened) => failed.set(!opened))}
         hitSlop={{ left: SPACE.control, right: SPACE.control }}
-        class="min-h-[44px] items-center justify-center active:opacity-60"
+        class={`min-h-[44px] items-center justify-center active:opacity-60 ${RING}`}
         style={{ paddingLeft: SPACE.control, paddingRight: SPACE.control }}
       >
-        <Text class="text-[13px] underline" style={{ color: palette().accent }}>
+        <Text class={`${TYPE.caption} underline`} style={{ color: palette().accent }}>
           {t("mobile.privacy.link")}
         </Text>
       </Button>
       <If when={failed()}>
         <View selectable>
-          <Text testID={`${props.testID}-url`} class="text-[12px] leading-4 text-center" style={{ color: palette().muted, paddingLeft: SPACE.card, paddingRight: SPACE.card, paddingBottom: SPACE.compact }}>
+          <Text testID={`${props.testID}-url`} class={`${TYPE.footnote} text-center`} style={{ color: palette().muted, paddingLeft: SPACE.card, paddingRight: SPACE.card, paddingBottom: SPACE.compact }}>
             {t("mobile.privacy.url")}
           </Text>
         </View>

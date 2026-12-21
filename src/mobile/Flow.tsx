@@ -7,8 +7,12 @@
 // mini in Split View or a Stage Manager window can be anywhere from a phone's width to a full landscape screen.
 
 import { Canvas, cleanup, computed, effect, signal, Text, untracked, View, windowSize, type Signal } from "nsh";
-import type { Bounds, CanvasRenderingContext2D, MouseEvent, PressEvent } from "nsh";
-import { Button, Input } from "nsh/base";
+import type { Bounds, CanvasRenderingContext2D, InputRef, MouseEvent, PressEvent } from "nsh";
+import { Button as Pressable } from "nsh/base";
+import { IconButton } from "../ui/controls/Button";
+import { TextInput } from "../ui/controls/TextInput";
+import { RING } from "../ui/controls/base";
+import { TYPE } from "./theme";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
 import { Icon, Lucide } from "../ui/icons/Icon";
@@ -50,7 +54,7 @@ import { formatBytes, monthDay, monthName, tr, trCount, weekdayCompact, weekdays
 import { flows, hourly, monthGrid, partial, totals, weekGrid, type Hour, type MonthGrid, type WeekGrid } from "../telemetry";
 import { Page, Row, Section, Segmented, TextButton } from "./parts";
 import { stacks } from "./state";
-import { colors, isDark, RADIUS, SPACE, status, traffic } from "../ui/tokens";
+import { colors, FONT_SIZE, isDark, RADIUS, SPACE, status, traffic } from "../ui/tokens";
 
 type HeatView = "week" | "month";
 
@@ -156,7 +160,7 @@ export function FlowHome() {
               <If when={view() === "week"} else={<MonthHeat grid={month} onOpen={openDay} />}>
                 <WeekHeat grid={week} picked={picked} />
               </If>
-              <Text testID="flow-insight" accessibilityLiveRegion="polite" class="text-[13px] min-h-[18px]" style={{ color: colors().muted }}>
+              <Text testID="flow-insight" accessibilityLiveRegion="polite" class={`${TYPE.caption} min-h-[18px]`} style={{ color: colors().muted }}>
                 {insight()}
               </Text>
             </View>
@@ -211,7 +215,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
       <View testID="flow-week-marks" style={{ height: 14 }} accessibilityElementsHidden>
         <Each of={HOUR_MARKS}>
           {(mark) => (
-            <Text class="text-[11px] absolute top-0" style={{ left: at(mark()), color: colors().muted, fontVariant: ["tabular-nums"] }} maxFontSizeMultiplier={1.3}>
+            <Text class="absolute top-0" style={{ fontSize: FONT_SIZE.micro, left: at(mark()), color: colors().muted, fontVariant: ["tabular-nums"] }} maxFontSizeMultiplier={1.3}>
               {mark()}
             </Text>
           )}
@@ -221,7 +225,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
         {(day) => (
           <View class="flex-row items-center" style={{ height: rowHeight(), gap: WEEK_GAP }}>
             <View style={{ width: WEEK_LABEL }}>
-              <Text class="text-[11px]" style={{ color: colors().muted }} maxFontSizeMultiplier={1.3}>
+              <Text style={{ fontSize: FONT_SIZE.micro, color: colors().muted }} maxFontSizeMultiplier={1.3}>
                 {weekdayCompact(day())}
               </Text>
             </View>
@@ -230,7 +234,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
                 const cell = computed(() => props.grid().rows[day()][hour()]);
                 const on = computed(() => props.picked()?.day === day() && props.picked()?.hour === hour());
                 return (
-                  <Button
+                  <Pressable
                     testID={`flow-cell-${day()}-${hour()}`}
                     accessibilityLabel={tr("tray.cell.week", {
                       day: weekdayShort(day()),
@@ -240,7 +244,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
                     selected={on()}
                     disabled={cell().bytes === null}
                     onPress={() => props.picked.set(on() ? null : { day: day(), hour: hour() })}
-                    class="flex-1 self-stretch"
+                    class={`flex-1 self-stretch ${RING}`}
                     style={{
                       minWidth: 0,
                       borderRadius: RADIUS.cell,
@@ -272,7 +276,7 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
         <Each of={weekdays()}>
           {(name) => (
             <View class="flex-1 items-center">
-              <Text class="text-[11px]" style={{ color: colors().muted }} maxFontSizeMultiplier={1.3}>
+              <Text style={{ fontSize: FONT_SIZE.micro, color: colors().muted }} maxFontSizeMultiplier={1.3}>
                 {name()}
               </Text>
             </View>
@@ -289,7 +293,7 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
                 // The number follows its cell's heat (the ramp is the same in both appearances); with no traffic it is the page's muted ink.
                 const ink = computed(() => heatInk(cell()?.bytes ?? null, props.grid().max) ?? colors().muted);
                 return (
-                  <Button
+                  <Pressable
                     testID={`flow-day-${row() * 7 + col()}`}
                     accessible={!blank()}
                     accessibilityLabel={
@@ -303,7 +307,7 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
                     accessibilityHint={blank() || cell().bytes === null ? null : t("mobile.flow.openDay")}
                     disabled={blank() || cell().bytes === null}
                     onPress={() => props.onOpen(cell().day)}
-                    class="flex-1 items-center justify-center active:opacity-70"
+                    class={`flex-1 items-center justify-center active:opacity-70 ${RING}`}
                     style={{
                       minWidth: 0,
                       borderRadius: RADIUS.compact,
@@ -314,11 +318,11 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
                     }}
                   >
                     <If when={!blank()}>
-                      <Text class="text-[12px]" style={{ color: ink(), fontVariant: ["tabular-nums"] }} maxFontSizeMultiplier={1.3}>
+                      <Text style={{ fontSize: FONT_SIZE.footnote, color: ink(), fontVariant: ["tabular-nums"] }} maxFontSizeMultiplier={1.3}>
                         {cell().day}
                       </Text>
                     </If>
-                  </Button>
+                  </Pressable>
                 );
               }}
             </Each>
@@ -365,7 +369,7 @@ export function DayPage(props: { year: number; month: number; day: number }) {
                   class="flex-row items-center min-h-[44px]"
                   style={{ gap: SPACE.control, marginLeft: SPACE.card, paddingRight: SPACE.card, borderTopWidth: 0.5, borderColor: colors().line }}
                 >
-                  <Text class="w-[46px] text-[14px] font-mono" style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
+                  <Text class="w-[46px] font-mono" style={{ fontSize: FONT_SIZE.notice, color: colors().muted, fontVariant: ["tabular-nums"] }}>
                     {t("mobile.flow.hourRow", { hour: String(r().hour).padStart(2, "0") })}
                   </Text>
                   <View class="flex-1 flex-row h-[8px] overflow-hidden" style={{ backgroundColor: colors().fill, borderRadius: RADIUS.pill, minWidth: 40 }}>
@@ -374,14 +378,14 @@ export function DayPage(props: { year: number; month: number; day: number }) {
                     <View style={{ flex: max() > 0 ? 1 - (r().up + r().down) / max() : 1 }} />
                   </View>
                   <If when={split()}>
-                    <Text testID={`day-hour-${r().hour}-down`} class="w-[84px] text-right text-[13px]" style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
+                    <Text testID={`day-hour-${r().hour}-down`} class={`w-[84px] text-right ${TYPE.caption}`} style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
                       {`↓ ${formatBytes(r().down)}`}
                     </Text>
-                    <Text class="w-[84px] text-right text-[13px]" style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
+                    <Text class={`w-[84px] text-right ${TYPE.caption}`} style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
                       {`↑ ${formatBytes(r().up)}`}
                     </Text>
                   </If>
-                  <Text class="min-w-[72px] text-right text-[14px]" style={{ color: colors().ink, fontVariant: ["tabular-nums"] }}>
+                  <Text class="min-w-[72px] text-right" style={{ fontSize: FONT_SIZE.notice, color: colors().ink, fontVariant: ["tabular-nums"] }}>
                     {formatBytes(r().up + r().down)}
                   </Text>
                 </View>
@@ -453,6 +457,7 @@ export function ConnectionsPage() {
   const range = signal<RangeDef["id"]>(DEFAULT_RANGE);
   const metric = signal<Metric>("bytes");
   const query = signal("");
+  let search: InputRef | undefined;
   const by = signal<By>("auto");
   const path = signal<Step[]>([]);
   const hover = signal<Hover | null>(null);
@@ -596,34 +601,29 @@ export function ConnectionsPage() {
     <Page testID="mobile-connections" maxWidth={PAGE_MAX}>
       <View style={{ gap: SPACE.section }} onLayout={box.onLayout}>
         <View style={{ gap: SPACE.control }}>
-          <View
-            class="flex-row items-center min-h-[38px] pr-1"
-            style={{ backgroundColor: colors().fill, borderRadius: RADIUS.control, paddingLeft: SPACE.control }}
-          >
-            <Input
-              testID="flow-search"
-              accessibilityLabel={tr("flow.a11y.search")}
-              placeholder={tr("flow.search.placeholder")}
-              value={query()}
-              onChange={(e) => query.set(e.value)}
-              autoCorrect={false}
-              autoCapitalize="none"
-              returnKeyType="search"
-              class="flex-1 h-[38px] bg-transparent text-[16px]"
-              style={{ color: colors().ink, placeholderColor: colors().placeholder, caretColor: colors().accent }}
-            />
-            <If when={query() !== ""}>
-              <Button
-                testID="flow-search-clear"
-                accessibilityLabel={tr("flow.clear")}
-                onPress={() => query.set("")}
-                hitSlop={SPACE.compact}
-                class="w-[32px] h-[32px] items-center justify-center active:opacity-60"
-              >
-                <Icon icon={Lucide.X} size={14} strokeWidth={2.2} color={() => colors().muted} />
-              </Button>
-            </If>
-          </View>
+          <TextInput
+            testID="flow-search"
+            ref={(node: InputRef) => (search = node)}
+            kind="search"
+            label={tr("flow.a11y.search")}
+            placeholder={tr("flow.search.placeholder")}
+            value={query()}
+            onChange={(value) => query.set(value)}
+            trailing={
+              <If when={query() !== ""}>
+                <IconButton
+                  testID="flow-search-clear"
+                  variant="plain"
+                  icon={Lucide.X}
+                  label={tr("flow.clear")}
+                  onPress={() => {
+                    query.set("");
+                    search?.focus();
+                  }}
+                />
+              </If>
+            }
+          />
           <View class={pair() ? "flex-row" : undefined} style={{ gap: SPACE.control }}>
             <View style={pair() ? { flex: 1, minWidth: 0 } : undefined}>
               <Segmented testID="flow-range" label={tr("flow.a11y.range")} options={RANGES} value={range()} onChange={(id) => range.set(id)} />
@@ -638,12 +638,12 @@ export function ConnectionsPage() {
           <View testID="flow-path" class="flex-row flex-wrap items-center" style={{ gap: SPACE.compact }}>
             <Each of={path()} key={(s, i) => `${i}:${s.dim}:${s.label}`}>
               {(step, index) => (
-                <Button
+                <Pressable
                   testID={`flow-step-${index()}`}
                   accessibilityLabel={tr("flow.a11y.step", { dim: DIM_LABEL[step().dim], label: stepText(step()) })}
                   onPress={() => path.set(path().slice(0, index()))}
                   hitSlop={SPACE.compact}
-                  class="min-h-[32px] flex-row items-center gap-1.5 active:opacity-60"
+                  class={`min-h-[32px] flex-row items-center gap-1.5 active:opacity-60 ${RING}`}
                   style={{
                     backgroundColor: colors().accentSoft,
                     borderRadius: RADIUS.pill,
@@ -652,11 +652,11 @@ export function ConnectionsPage() {
                     maxWidth: "100%",
                   }}
                 >
-                  <Text class="line-clamp-1 text-[13px] shrink" style={{ color: colors().ink }}>
+                  <Text class={`line-clamp-1 ${TYPE.caption} shrink`} style={{ color: colors().ink }}>
                     {`${DIM_LABEL[step().dim]} · ${stepText(step())}`}
                   </Text>
                   <Icon icon={Lucide.X} size={12} strokeWidth={2.4} color={() => colors().accent} />
-                </Button>
+                </Pressable>
               )}
             </Each>
             <View class="flex-row">
@@ -687,12 +687,12 @@ export function ConnectionsPage() {
                   class="h-[22px] justify-center"
                   style={{ backgroundColor: series().liveWash, borderRadius: RADIUS.pill, paddingLeft: SPACE.compact, paddingRight: SPACE.compact }}
                 >
-                  <Text class="text-[11px] line-clamp-1" style={{ color: live() }}>
+                  <Text class="line-clamp-1" style={{ fontSize: FONT_SIZE.micro, color: live() }}>
                     {tr("flow.partial")}
                   </Text>
                 </View>
               </If>
-              <Text testID="flow-summary" class="text-[13px] line-clamp-1" style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
+              <Text testID="flow-summary" class={`${TYPE.caption} line-clamp-1`} style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
                 {summary()}
               </Text>
             </View>
@@ -773,7 +773,7 @@ const METRICS: readonly { id: Metric; readonly label: string }[] = [
 function Head(props: { width?: number; grow?: boolean; right?: boolean; children: string }) {
   return (
     <View style={props.grow ? { flex: 1, minWidth: 0 } : { width: props.width }}>
-      <Text class="text-[12px] line-clamp-1" style={{ color: colors().muted, textAlign: props.right ? "right" : "left" }}>
+      <Text class="line-clamp-1" style={{ fontSize: FONT_SIZE.footnote, color: colors().muted, textAlign: props.right ? "right" : "left" }}>
         {props.children}
       </Text>
     </View>
@@ -813,18 +813,18 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
         else={
           <View class="gap-0.5">
             <View class="flex-row items-baseline" style={{ gap: SPACE.control }}>
-              <Text class="flex-1 min-w-0 text-[15px] line-clamp-1" style={{ color: colors().ink }}>
+              <Text class={`flex-1 min-w-0 ${TYPE.value} line-clamp-1`} style={{ color: colors().ink }}>
                 {name()}
               </Text>
-              <Text class="text-[14px]" style={{ color: it().bytes > 0 ? colors().ink : colors().muted, fontVariant: ["tabular-nums"] }}>
+              <Text style={{ fontSize: FONT_SIZE.notice, color: it().bytes > 0 ? colors().ink : colors().muted, fontVariant: ["tabular-nums"] }}>
                 {traffic()}
               </Text>
             </View>
             <View class="flex-row items-baseline" style={{ gap: SPACE.control }}>
-              <Text testID={`flow-detail-${it().id}`} class="flex-1 min-w-0 text-[12.5px] line-clamp-1" style={{ color: bad() ? status().danger : colors().muted }}>
+              <Text testID={`flow-detail-${it().id}`} class={`flex-1 min-w-0 ${TYPE.caption} line-clamp-1`} style={{ color: bad() ? status().danger : colors().muted }}>
                 {route()}
               </Text>
-              <Text class="text-[12.5px]" style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
+              <Text class={TYPE.caption} style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
                 {when()}
               </Text>
             </View>
@@ -832,33 +832,33 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
         }
       >
         <View class="flex-row items-center" style={{ gap: SPACE.control }}>
-          <Text class="w-[72px] text-[13px] line-clamp-1" style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
+          <Text class={`w-[72px] ${TYPE.caption} line-clamp-1`} style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
             {when()}
           </Text>
           <View class="flex-1 min-w-0">
-            <Text class="text-[14px] line-clamp-1" style={{ color: colors().ink }}>
+            <Text class="line-clamp-1" style={{ fontSize: FONT_SIZE.notice, color: colors().ink }}>
               {name()}
             </Text>
             <If when={detail() !== ""}>
-              <Text testID={`flow-detail-${it().id}`} class="text-[12px] line-clamp-1" style={{ color: bad() ? status().danger : colors().muted, fontVariant: ["tabular-nums"] }}>
+              <Text testID={`flow-detail-${it().id}`} class="line-clamp-1" style={{ fontSize: FONT_SIZE.footnote, color: bad() ? status().danger : colors().muted, fontVariant: ["tabular-nums"] }}>
                 {detail()}
               </Text>
             </If>
           </View>
           <If when={props.rule}>
-            <Text class="w-[120px] text-[13px] line-clamp-1" style={{ color: colors().muted }}>
+            <Text class={`w-[120px] ${TYPE.caption} line-clamp-1`} style={{ color: colors().muted }}>
               {rule()}
             </Text>
           </If>
-          <Text class="w-[120px] text-[13px] line-clamp-1" style={{ color: colors().ink }}>
+          <Text class={`w-[120px] ${TYPE.caption} line-clamp-1`} style={{ color: colors().ink }}>
             {exit()}
           </Text>
           <If when={props.span}>
-            <Text class="w-[72px] text-right text-[13px]" style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
+            <Text class={`w-[72px] text-right ${TYPE.caption}`} style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
               {formatSpan(it(), props.now)}
             </Text>
           </If>
-          <Text class="w-[80px] text-right text-[14px]" style={{ color: it().bytes > 0 ? colors().ink : colors().muted, fontVariant: ["tabular-nums"] }}>
+          <Text class="w-[80px] text-right" style={{ fontSize: FONT_SIZE.notice, color: it().bytes > 0 ? colors().ink : colors().muted, fontVariant: ["tabular-nums"] }}>
             {traffic()}
           </Text>
         </View>

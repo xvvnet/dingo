@@ -205,6 +205,17 @@ describe("connection flow", () => {
     await app.keyboard.press("mod+2");
     await app.press("id:flow-connections");
     await app.waitFor("id:flow-row-r1");
+    expect(app.accessibility("id:flow-search")?.label).toBe("Search");
+    expect(app.shows("id:flow-search-clear")).toBe(false);
+    await app.type("id:flow-search", "host-11");
+    expect(app.accessibility("id:flow-search-clear")?.label).toBe("Clear");
+    expect(box(app, "flow-search-clear").height).toBeGreaterThanOrEqual(44);
+    await app.press("id:flow-search-clear");
+    expect(app.value("id:flow-search")).toBe("");
+    expect(app.shows("id:flow-search-clear")).toBe(false);
+    await app.keyboard.press("z");
+    expect(app.value("id:flow-search")).toBe("z");
+    await app.clear("id:flow-search");
     await app.type("id:flow-search", "host-11");
     await app.waitUntil(() => !app.shows("id:flow-row-r1"));
     expect(app.shows("id:flow-row-r11")).toBe(true);
