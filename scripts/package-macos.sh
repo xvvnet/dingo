@@ -1007,6 +1007,15 @@ if host_errors:
 PY
 }
 
+# Check the packaged resource before building the extension or modifying --app in place.
+CAPABILITIES="$APP_INPUT/Contents/Resources/nsh/capabilities.json"
+if [[ ! -f "$CAPABILITIES" ]]; then
+    echo "error: missing $CAPABILITIES" >&2
+    exit 1
+fi
+python3 "$REPO_ROOT/scripts/capabilities-ci/verify-capabilities.py" \
+    --target macos --nsh-json "$REPO_ROOT/nsh.json" "$CAPABILITIES"
+
 # Step 2: Build (or copy) the real NEPacketTunnelProvider System Extension in WORK_DIR.
 if [[ -n "$EXT_BUNDLE_INPUT" ]]; then
     if [[ ! -d "$EXT_BUNDLE_INPUT" ]]; then

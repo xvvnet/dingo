@@ -181,7 +181,13 @@ EOF
 # The host as `nsh package` writes it: static metadata from nsh.json (id, version, build, macos.infoPlist,
 # macos.infoPlistStrings, locales); package-macos.sh only adds the bundle IDs and minimum version.
 python3 - "$REPO_ROOT/nsh.json" "$SYNTH_APP" <<'PY'
-import json, os, plistlib, sys
+import json, os, plistlib, runpy, sys
+from pathlib import Path
+verifier = Path(sys.argv[1]).parent / "scripts/capabilities-ci/verify-capabilities.py"
+expected = runpy.run_path(str(verifier))["expected_capabilities"]
+resources = Path(sys.argv[2]) / "Contents/Resources/nsh"
+resources.mkdir(parents=True)
+(resources / "capabilities.json").write_text(json.dumps(expected(sys.argv[1])))
 with open(sys.argv[1], encoding="utf-8") as f:
     app = json.load(f)
 root = sys.argv[2]
@@ -337,6 +343,16 @@ expect_fail() {
         exit 1
     fi
 }
+
+BAD_APP="$WORK_DIR/bad-capabilities.app"
+ditto "$SYNTH_APP" "$BAD_APP"
+mv "$BAD_APP/Contents/Resources/nsh/capabilities.json" "$BAD_APP/capabilities.json"
+expect_fail "capabilities outside packaged nsh directory" \
+    "$REPO_ROOT/scripts/package-macos.sh" --app "$BAD_APP" --output "$OUT_UNSIGNED" "${PKG_EXT_ARGS[@]}" --unsigned
+echo '{"network":{"hosts":["*"]}}' > "$BAD_APP/Contents/Resources/nsh/capabilities.json"
+expect_fail "unexpected capabilities" \
+    "$REPO_ROOT/scripts/package-macos.sh" --app "$BAD_APP" --output "$OUT_UNSIGNED" "${PKG_EXT_ARGS[@]}" --unsigned
+cmp "$SYNTH_APP/Contents/Resources/nsh/capabilities.json" "$OUT_UNSIGNED/Contents/Resources/nsh/capabilities.json"
 
 expect_fail "output equals input" \
     "$REPO_ROOT/scripts/package-macos.sh" --app "$SYNTH_APP" --output "$SYNTH_APP" "${PKG_EXT_ARGS[@]}" --unsigned
