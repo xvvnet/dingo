@@ -8,6 +8,7 @@ explicitly required.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,22 @@ import struct
 import subprocess
 import sys
 import zipfile
+
+
+CAPABILITIES_SCRIPT = Path(__file__).resolve().parents[1] / "capabilities-ci" / "verify-capabilities.py"
+_CAPABILITIES_MODULE = None
+
+
+def _capabilities_module():
+    global _CAPABILITIES_MODULE
+    if _CAPABILITIES_MODULE is None:
+        spec = importlib.util.spec_from_file_location("verify_capabilities", CAPABILITIES_SCRIPT)
+        if spec is None or spec.loader is None:
+            raise ValueError(f"Capabilities verifier not found: {CAPABILITIES_SCRIPT}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _CAPABILITIES_MODULE = module
+    return _CAPABILITIES_MODULE
 
 
 EXPECTED_RELEASE_APP_ID = "net.xvv.dingo"
@@ -246,7 +263,10 @@ def verify_apk(
 
     nsh_json_path = Path(repo_root) / "nsh.json"
     if nsh_json_path.is_file():
-        nsh_cfg = json.loads(nsh_json_path.read_text(encoding="utf-8"))
+        try:
+            nsh_cfg = json.loads(nsh_json_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ValueError(f"Invalid nsh.json: {exc}") from exc
         if expected_version_name is None:
             base_ver = str(nsh_cfg["version"])
             expected_version_name = f"{base_ver}-debug" if mode == "debug" else base_ver
@@ -261,6 +281,20 @@ def verify_apk(
 
     errors = []
     allowed_abis = RELEASE_ALLOWED_ABIS if mode == "release" else DEBUG_ALLOWED_ABIS
+
+    # 0. Capabilities declaration gate: enforced when nsh.json declares capabilities,
+    # while legacy fixtures without a declaration remain valid.
+    capabilities_summary = None
+    if nsh_json_path.is_file():
+        try:
+            capabilities_summary = _capabilities_module().verify_capabilities(
+                apk,
+                target="android",
+                nsh_json=nsh_json_path,
+                if_declared=True,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
 
     # 1. Inspect ZIP entries, ABIs, ELF 16KB PT_LOAD alignment, and uncompressed .so 16KB zip offset.
     found_abis = set()
@@ -471,6 +505,7 @@ def verify_apk(
         "v2_or_v3_block": has_v2_or_v3_block,
         "badging": badging,
         "apksigner": apksigner_info,
+        "capabilities": capabilities_summary,
         "tools_used": sorted(tools_used.keys()),
     }
 

@@ -47,6 +47,12 @@ NSH_VERSION_PIN="0.10.0"
 
 die() { echo "error: $*" >&2; exit 1; }
 
+verify_capabilities() {
+    local target="$1" artifact="$2"
+    python3 -I "$REPO_ROOT/scripts/capabilities-ci/verify-capabilities.py" \
+        "$artifact" --target "$target" --nsh-json "$REPO_ROOT/nsh.json" --if-declared
+}
+
 ndk_bin() {
     local tag
     case "$(uname -s)-$(uname -m)" in
@@ -159,6 +165,7 @@ PY
         nsh build Mobile.tsx --release --out "$stage/out"
     )
     [[ -f "$stage/out/bundle.nshc" ]] || die "nsh build did not produce bundle.nshc"
+    verify_capabilities nsh "$stage/out" || die "packaged capabilities do not match nsh.json"
     rm -rf "$bundle"
     mkdir -p "$bundle"
     cp "$stage/out/bundle.nshc" "$bundle/bundle.nshc"
@@ -304,6 +311,7 @@ build_tools_dir() {
 cmd_check_apk() {
     local apk="${1:-}"
     [[ -f "$apk" ]] || die "usage: build-android.sh check-apk <apk>"
+    verify_capabilities android "$apk" || die "APK capabilities do not match nsh.json"
     local tools bin
     tools="$(build_tools_dir)"
     bin="$(ndk_bin)"
