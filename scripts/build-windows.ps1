@@ -58,6 +58,12 @@ $metadata = Get-Content -Raw "$app\nsh\app.json" | ConvertFrom-Json
 if ($metadata.id -cne $config.id -or $metadata.version -cne $version) {
     throw 'Windows GUI and installer versions differ'
 }
+$python = Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1
+if (!$python) { $python = Get-Command python3 -ErrorAction SilentlyContinue | Select-Object -First 1 }
+if (!$python) { throw 'Python 3 is required to verify packaged capabilities' }
+$pythonPath = $python.Source
+& $pythonPath -X utf8 (Join-Path $root 'scripts\capabilities-ci\verify-capabilities.py') $app --target windows --nsh-json (Join-Path $root 'nsh.json') --if-declared
+if ($LASTEXITCODE) { throw 'Packaged capabilities do not match nsh.json' }
 if ($env:DINGO_UPDATE_URL) {
     $feed = Get-Content -Raw "$app\nsh\assets\nsh-updater.json" | ConvertFrom-Json
     if ($feed.id -cne $config.id -or $feed.version -cne $version -or $feed.build -ne $config.build -or
