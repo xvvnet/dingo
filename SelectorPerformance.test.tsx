@@ -152,6 +152,14 @@ describe("desktop key interactions via user-semantic selectors", () => {
     await measure(app, "desktop.type-email", () => app.paste("label:Email", { text: EMAIL }));
     await focusForInput(app, "label:Password");
     await measure(app, "desktop.type-password", () => app.paste("label:Password", { text: PASSWORD }));
+    // Leave the focused password field before measuring sign-in: when the login button disables the fields, a
+    // focused input (or the disabled login button itself) makes the headless driver send focus-clear messages
+    // that can commit separately from the login update. Escape is the desktop field-leave key; the probe key
+    // after it confirms neither field still has keyboard focus before the measured sign-in step begins.
+    await app.keyboard.press("Escape");
+    await app.keyboard.press("z");
+    expect(app.value("label:Email")).toBe(EMAIL);
+    expect(app.value("label:Password")).toBe(PASSWORD);
     await measure(app, "desktop.sign-in", async () => {
       await app.press("role:button[Sign in]");
       await app.waitFor("role:switch[Connection]");
