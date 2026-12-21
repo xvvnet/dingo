@@ -154,6 +154,13 @@ internal data class WireStatus(
     val uploaded: Long,
     val downloaded: Long,
     val error: String?,
+    /**
+     * Whether an account is signed in: only a full status snapshot says so (`account` present, null when signed
+     * out); the compact HostResponse has no such field, which is `null` here, not "signed out".
+     */
+    val signedIn: Boolean? = null,
+    /** The ControlErrorKind wire name of `error`, when the reply names one. */
+    val errorKind: String? = null,
 ) {
     val active get() = state == "connected" || state == "connecting"
     val idle get() = state == "disconnected" || state == "error"
@@ -206,6 +213,8 @@ internal object Wire {
                 uploaded = src.optLong("uploaded", 0),
                 downloaded = src.optLong("downloaded", 0),
                 error = if (src.has("error") && !src.isNull("error")) src.optString("error").ifEmpty { null } else null,
+                signedIn = if (src.has("account")) !src.isNull("account") && src.optString("account").isNotEmpty() else null,
+                errorKind = if (src.has("errorKind") && !src.isNull("errorKind")) src.optString("errorKind").ifEmpty { null } else null,
             )
         } catch (_: Exception) {
             null

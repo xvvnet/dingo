@@ -24,9 +24,12 @@ import java.util.concurrent.RejectedExecutionException
  * the very same action JSON (status/connect/disconnect) as the notification and the app, so it
  * cannot disagree with them.
  *
- * It only connects when the VPN permission already exists and an account is set up; otherwise a
- * tap opens the app, which owns the consent dialog and the sign-in. Nothing blocking runs on the
- * main thread: every Native.request goes through [Workers.control].
+ * It only connects when the VPN permission already exists, the service is set up and an account is signed in;
+ * otherwise a tap opens the app, which owns the consent dialog, the service setup and the sign-in ([TilePolicy]).
+ * Whether the service is set up and an account is signed in is only in the full status snapshot
+ * (`Native.request(status)`), not in the compact `Native.status()`; a tile that has not learned both yet opens the
+ * app rather than connect blind. Nothing blocking runs on the main thread: every Native.request goes through
+ * [Workers.control].
  */
 class DingoTileService : TileService() {
     private val main = Handler(Looper.getMainLooper())
@@ -34,7 +37,7 @@ class DingoTileService : TileService() {
     private var listening = false
     private var busy = false
     private var state = ""
-    private var configured: Boolean? = null
+    private var known = TileKnowledge()
 
     private val poll = object : Runnable {
         override fun run() {
@@ -68,12 +71,12 @@ class DingoTileService : TileService() {
         super.onClick()
         if (busy) return
         val active = state == "connected" || state == "connecting"
-        when {
-            active -> act(Wire.DISCONNECT)
-            configured == false -> openApp()
-            needsConsent() -> openApp()
-            isLocked -> unlockAndRun { act(Wire.CONNECT) }
-            else -> act(Wire.CONNECT)
+        // The consent check only matters for a connect, and a tunnel that is up needs no consent to be turned off.
+        val consent = !active && needsConsent()
+        when (TilePolicy.tap(state, known, consent)) {
+            TileTap.Disconnect -> act(Wire.DISCONNECT)
+            TileTap.OpenApp -> openApp()
+            TileTap.Connect -> if (isLocked) unlockAndRun { act(Wire.CONNECT) } else act(Wire.CONNECT)
         }
     }
 
@@ -83,19 +86,29 @@ class DingoTileService : TileService() {
         busy = true
         state = if (request === Wire.CONNECT) "connecting" else "disconnecting"
         render()
-        submit {
-            Native.request(request)
-            Wire.parse(Native.status())
+        submit(openAppIfNeeded = request === Wire.CONNECT) {
+            val reply = Wire.parse(Native.request(request))
+            TilePolicy.settle(Wire.parse(Native.status()), reply)
         }
     }
 
     private fun refresh() {
         if (busy) return
-        submit { Wire.parse(Native.status()) }
+        // An idle tunnel has no traffic lists to build, so the full snapshot (which alone says whether the service
+        // is set up and an account is signed in) is cheap; a live one is read in its compact form.
+        val up = state == "connected" || state == "connecting"
+        submit {
+            val compact = Wire.parse(Native.status())
+            if (up) compact else TilePolicy.settle(compact, Wire.parse(Native.request(Wire.STATUS)))
+        }
     }
 
-    /** Runs `block` (blocking Native calls) off the main thread, then renders what it returned. */
-    private fun submit(block: () -> WireStatus?) {
+    /**
+     * Runs `block` (blocking Native calls) off the main thread, then renders what it returned. `openAppIfNeeded`:
+     * a connect that came back saying the service, the sign-in or the device's grant is gone sends the user to the
+     * app that can put it right, as a tap would have.
+     */
+    private fun submit(openAppIfNeeded: Boolean = false, block: () -> WireStatus?) {
         try {
             Workers.control.execute {
                 val result = try {
@@ -107,6 +120,7 @@ class DingoTileService : TileService() {
                 main.post {
                     busy = false
                     apply(result)
+                    if (openAppIfNeeded && TilePolicy.connectNeedsApp(result)) openApp()
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -139,7 +153,7 @@ class DingoTileService : TileService() {
 
     private fun apply(status: WireStatus?) {
         state = status?.state ?: ""
-        configured = status?.configured
+        known = known.with(status)
         render()
     }
 
@@ -150,7 +164,11 @@ class DingoTileService : TileService() {
             "connecting" -> Tile.STATE_ACTIVE to Msg.tr(null, "正在连接…", "Connecting…")
             "disconnecting" -> Tile.STATE_INACTIVE to Msg.tr(null, "正在断开…", "Disconnecting…")
             "error" -> Tile.STATE_INACTIVE to Msg.tr(null, "连接出错", "Error")
-            else -> Tile.STATE_INACTIVE to Msg.tr(null, "未连接", "Off")
+            else -> Tile.STATE_INACTIVE to when (TilePolicy.hint(known)) {
+                TilePolicy.Hint.SetUp -> Msg.tr(null, "需要设置服务", "Set up service")
+                TilePolicy.Hint.SignIn -> Msg.tr(null, "需要登录", "Sign in")
+                null -> Msg.tr(null, "未连接", "Off")
+            }
         }
         tile.state = tileState
         tile.subtitle = subtitle
