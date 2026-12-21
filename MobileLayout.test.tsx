@@ -6,6 +6,7 @@
 import { describe, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { concentric, RADIUS, SPACE, TRACK_PADDING } from "./src/mobile/theme";
+import { value } from "./src/ui/palette";
 
 // A synthetic Ed25519 public key (32 bytes, standard base64); every address and account here is synthetic.
 const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -32,7 +33,7 @@ const HOURS = Array.from({ length: 10 }, (_, i) => ({
   downloaded: 1024 * 1024 * (i + 1),
 }));
 
-function modules() {
+function modules(flows: readonly Record<string, unknown>[] = ROWS) {
   const wire: Record<string, unknown> = {
     configured: true,
     account: "me@example.com",
@@ -46,7 +47,7 @@ function modules() {
     serverKey: KEY,
     hasDefaultServer: true,
     isCustomServer: false,
-    flows: ROWS,
+    flows,
     hours: HOURS,
   };
   const request = (req: Record<string, unknown>) => {
@@ -226,6 +227,25 @@ describe("connection flow", () => {
     // The graph's card is a whole card: the large radius of every other card, the page's margin around it.
     expect(dark.viewStyle("id:flow-graph")?.cornerRadii).toEqual(corners(RADIUS.card));
     expect(box(dark, "flow-graph").x).toBe(SPACE.page);
+  });
+
+  test("a connection with no traffic is written in the muted ink, which is 4.5:1, not the faint one", async () => {
+    const quiet = { ...ROWS[1], id: "quiet", domain: "quiet.example.org", uploaded: 0, downloaded: 0 };
+    for (const colorScheme of ["light", "dark"] as const) {
+      const app = await launch(744, "en-US", { colorScheme, modules: modules([ROWS[1], quiet]) });
+      await app.keyboard.press("mod+2");
+      await app.press("id:flow-connections");
+      await app.waitFor("id:flow-row-quiet");
+      const hex = (name: string) => {
+        const color = value(colorScheme, name as never);
+        if (color.startsWith("#")) return (color.length === 7 ? `${color}ff` : color).toLowerCase();
+        const [r, g, b, a = 1] = color.match(/[\d.]+/g)!.map(Number);
+        return `#${[r, g, b, Math.round(a * 255)].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+      };
+      expect(app.spanStyle("id:flow-row-quiet >> text:—").color).toBe(hex("muted-foreground"));
+      expect(app.spanStyle("id:flow-row-r1 >> text:392 KB").color).toBe(hex("foreground"));
+      expect(app.spanStyle("id:flow-row-quiet >> text:—").color).not.toBe(hex("faint"));
+    }
   });
 
   test("the segmented controls show their choice clearly in both appearances", async () => {

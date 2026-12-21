@@ -32,9 +32,13 @@ export function heat(bytes: number | null, max: number): string {
   return ramp(Math.sqrt(bytes / max));
 }
 
-/** The two inks a number over a heat cell is written in: white over the deep end of the ramp, deep brown over the pale end. */
+/**
+ * The two inks a number over a heat cell is written in: white over the deep end of the ramp, a near-black brown over the
+ * pale end. The brown is as dark as it must be: no ink that reads as brown holds 4.5:1 over the ramp's orange stops
+ * (they are the one place where neither white nor a lighter brown reaches it), so it goes to the edge of black.
+ */
 const INK_ON_DEEP = "#FFFFFF";
-const INK_ON_PALE = "#2A1208";
+const INK_ON_PALE = "#0A0402";
 
 /** A color's relative luminance (WCAG), from the 0..255 channels of an `rgb(...)` the ramp made. */
 function luminance(rgb: readonly number[]): number {
@@ -46,13 +50,13 @@ function luminance(rgb: readonly number[]): number {
 }
 
 /** The luminance of the brown ink, against which a cell's own is compared (white's is 1). */
-const PALE_LUMINANCE = luminance([0x2a, 0x12, 0x08]);
+const PALE_LUMINANCE = luminance([channel(INK_ON_PALE, 1), channel(INK_ON_PALE, 3), channel(INK_ON_PALE, 5)]);
 
 /**
  * The ink of a day's number over its heat cell, or `null` where the cell is empty (the number is then the page's own
  * muted ink). The ramp is the same in the light and the dark, so this follows the cell's own color, not the appearance:
- * of white and deep brown, the one that reads better on the cell's actual fill (at least 4.2:1 along the whole ramp; a
- * fixed cut-off in strength left white on the orange stops at 3:1).
+ * of white and the dark brown, the one that reads better on the cell's actual fill (4.5:1 along the whole ramp, as text
+ * must; a fixed cut-off in strength left white on the orange stops at 3:1).
  */
 export function heatInk(bytes: number | null, max: number): string | null {
   if (bytes === null || bytes <= 0 || max <= 0) return null;
@@ -77,6 +81,13 @@ export function tint(color: string, alpha: number): string {
   return fn ? `rgba(${fn[1]},${fn[2]},${fn[3]},${alpha})` : color;
 }
 
+/**
+ * The strength of the wash behind a chip written in the live color, shared by `seriesInk`, the phone's flow pages and
+ * the desktop flow page. At 14% the light blue `#2A649E` reads 4.54:1 on the page (`#F2F2F7`) and 5.03:1 on a card;
+ * the dark blue reads 11.09:1 and 8.05:1. Every live chip uses this one value.
+ */
+export const LIVE_WASH = 0.14;
+
 export interface SeriesInk {
   down: string;
   up: string;
@@ -87,5 +98,5 @@ export interface SeriesInk {
 
 export function seriesInk(dark: boolean): SeriesInk {
   const k = dark ? "dark" : "light";
-  return { down: SERIES.down[k], up: SERIES.up[k], live: SERIES.live[k], liveWash: tint(SERIES.live[k], 0.14) };
+  return { down: SERIES.down[k], up: SERIES.up[k], live: SERIES.live[k], liveWash: tint(SERIES.live[k], LIVE_WASH) };
 }

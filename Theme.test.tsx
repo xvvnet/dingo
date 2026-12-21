@@ -10,7 +10,7 @@ import type { Scheme, TokenName } from "./src/ui/palette";
 import { COLUMN_MAX, concentric, FONT_SIZE, HAIRLINE, LEADING, RADIUS, SPACE, THEME, TOUCH, TOUCH_TARGET, touchBox, touchSlop, touchTarget, TRACK_PADDING } from "./src/ui/tokens";
 import { applyTheme } from "./src/ui/theme";
 import { applyMobileTheme, LIVE_DARK, LIVE_LIGHT, mobileTheme, palette as mobilePalette, TYPE } from "./src/mobile/theme";
-import { seriesInk } from "./src/ui/heat";
+import { LIVE_WASH, seriesInk } from "./src/ui/heat";
 
 const SCHEMES = ["light", "dark"] as const;
 const FAMILIES = ["glass-dark", "glass-light", "paper-light", "paper-dark"] as const;
@@ -298,16 +298,16 @@ describe("contrast: text, large text and graphics, on the grounds they are drawn
     }
   });
 
-  test("a chip written in the live blue, over its own 14% wash (`seriesInk`), is 4.5:1 on the page and a card in both appearances", () => {
-    // The phone draws the chip on the page (`background`), not on a card, with `seriesInk`'s `liveWash` (14% of `live`).
+  test("a chip written in the live blue, over its own wash (`LIVE_WASH`), is 4.5:1 on the page and a card in both appearances", () => {
+    // The phone draws the chip on the page (`background`), not on a card, with `seriesInk`'s `liveWash` (`LIVE_WASH` of `live`).
     for (const scheme of SCHEMES) {
       const live = value(scheme, "live");
       const wash = seriesInk(scheme === "dark").liveWash;
+      expect(wash).toBe(`rgba(${rgba(live).slice(0, 3).join(",")},${LIVE_WASH})`);
       for (const ground of ["page", "card"] as const) reach(`${scheme} chip on ${ground}`, TEXT, live, ...grounds(scheme)[ground], wash);
     }
-    // The desktop flow page is still a fixed light sheet with a hard-coded 10% wash of the old blue; its chip must pass
-    // there too until that page moves onto the tokens.
-    reach("desktop flow chip", TEXT, value("light", "live"), "#F6F6F8", "rgba(47,109,168,0.10)");
+    // The desktop flow page is always the light sheet (`background`), and its partial chip uses the same wash.
+    reach("desktop flow chip", TEXT, value("light", "live"), value("light", "background"), seriesInk(false).liveWash);
   });
 
   test("glass and paper: the ink and the muted ink 4.5:1, the faint ink 3:1, each over the backdrop it is made for", () => {

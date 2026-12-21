@@ -16,7 +16,7 @@ import { connectionsLong, DIM_LABEL, dimLabel, displayLabel, formatWeight, tailL
 // The graph's inks are the paper family's (`theme.json`): the light card's on the desktop, either appearance's on the phone.
 /** Names and figures on the light card. */
 export const INK = PAPER.ink;
-/** Secondary text on the light card, at 4.4:1 or better on white (the old grey of the empty line and headings was 2.7). */
+/** Secondary text on the light card, 5.0:1 on white (the old grey of the empty line and headings was 2.7). */
 export const MUTED = PAPER.muted;
 const CARD_LIGHT = value("light", "card");
 const CARD_DARK = value("dark", "card");

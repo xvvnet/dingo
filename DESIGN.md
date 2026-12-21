@@ -105,10 +105,13 @@ Touch:
   `faint` 3:1, over the backdrop each is made for.
 - There is no separate increased-contrast mode: the tokens already carry the ratios above in both appearances, and no
   code reads the system's contrast setting.
-- The live blue is a data series that is also written on a chip over its own wash (`liveWash`, 14% of `live` in `ui/heat`):
-  it is `#2A649E` in the light and `#8FDCFF` in the dark, and the chip is 4.5:1 or better on the page and on a card in
-  both appearances (4.54:1 over the light wash on the page, 5.03:1 on a card; 11.09:1 and 8.05:1 in the dark). The desktop
-  flow's current fixed light sheet with its hard-coded 10% wash is 5.00:1 until that page moves onto the tokens.
+- The live blue is a data series that is also written on a chip over its own wash (`liveWash`, `LIVE_WASH` = 14% of
+  `live` in `ui/heat`, used by the phone's flow pages and the desktop flow page alike): it is `#2A649E` in the light and
+  `#8FDCFF` in the dark, and the chip is 4.5:1 or better on the page and on a card in both appearances (4.54:1 over the
+  light wash on the page `#F2F2F7`, 5.03:1 on a card; 11.09:1 and 8.05:1 in the dark). The desktop flow page is always
+  the light sheet (`value("light", "background")`), so its chip reads 4.54:1 there too.
+- A heat cell's number is white over the ramp's deep end and near-black brown (`#0A0402`) over its pale end, whichever
+  reads better on the cell's own fill: 4.5:1 or better along the whole ramp.
 
 ## Platform exceptions
 
@@ -155,7 +158,7 @@ are moved over, so check `git log` before relying on it.
 | Icons | Lucide is in the phone's pages and the controls. The desktop toolbar still draws its icons with canvas `Glyph`s (`src/ui/glyphs.tsx`). |
 | Phone pages | Take their roles and type from `src/mobile/theme.ts` over the tokens; migration to `src/ui/controls` is in progress. |
 | Desktop pages | In progress: `Settings.tsx`, `settingsParts.tsx`, `ui/Overview.tsx`, `ui/Login.tsx`, `ui/Setup.tsx`, `ui/Toolbar.tsx` and a few more still write literal colors, including focus rings (`ring-[#FF5A36]/60`, `ring-[#FF453A]/50`) instead of `ring-ring`. The shell and those pages also still use fixed surfaces (`FLOW_SURFACE`/`GLASS_SURFACE` in `App.tsx`, `GLASS`, `PAPER`, `fixed.*`): overview and sign-in dark glass, flow light paper, whatever the appearance. They are to follow the system light/dark appearance like the window, menu bar panel and phone pages; this is migration status, not a permanent exception. `desktop.tsx` and `tray.tsx` use the tokens. |
-| Charts (`ui/Wave.tsx`, `flow/`, `ui/heat.ts`) | In progress: series colors come from `SERIES` (mostly its light value), but the canvas files still hold other literal colors and do not yet follow the appearance through `traffic()`. |
+| Charts (`ui/Wave.tsx`, `flow/`, `ui/heat.ts`) | In progress: canvases and chips take their inks from the glass and paper families and the theme's series colors, and the phone's flow pages follow the appearance through `traffic()` and `colors()`. A few chart-only literal stops and the desktop flow page's fixed light sheet remain (see Desktop pages). |
 | Increased-contrast mode | Not built (see above). |
 | Motion | Done, listed page by page below. |
 
