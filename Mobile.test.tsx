@@ -1252,6 +1252,16 @@ describe("sign-in and settings layout", () => {
     }
   });
 
+  test("the connect switch is the shared switch: 51 by 31 on the phone, and a press area that reaches a finger's size", async () => {
+    for (const [platform, least] of [["ios", 44], ["android", 48]] as const) {
+      const { app } = await signedIn({}, { ...EN, platform, width: 390, height: 844 });
+      const b = app.layout("id:connect-toggle")!;
+      expect([b.width, b.height]).toEqual([51, 31]);
+      expect(b.height + 2 * reachFor(b.height, least) >= least ? "ok" : `${platform}: ${b.height} high reaches too little`).toBe("ok");
+      expect(app.accessibility("id:connect-toggle")).toMatchObject({ role: "switch" });
+    }
+  });
+
   test("the sign-in column stays centered and readable at every window, nothing wider than the window", async () => {
     for (const size of SIZES) {
       const app = await open("./App.tsx", { ...EN, width: size.width, height: size.height, modules: fakeNative().modules });
