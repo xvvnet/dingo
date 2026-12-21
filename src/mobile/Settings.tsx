@@ -20,16 +20,24 @@ import { stacks, tab } from "./state";
 import { palette, SPACE, TYPE } from "./theme";
 import { UpdateSection } from "./UpdateSection";
 
-/** The product's version and build, read once; `null` while unknown or where native cannot say. */
+/** The product's version and build; `null` while unknown or where native cannot say. */
 const product = signal<{ version: string; build: string } | null>(null);
-let asked = false;
+let loadingProduct = false;
+/**
+ * Asked for when Settings is shown, until it is known. A failed ask is not final: the next time the tab is shown asks
+ * again. Nothing retries on its own (a failure changes nothing the caller watches), and one ask is out at a time.
+ */
 function readProduct(): void {
-  if (asked) return;
-  asked = true;
-  productInfo().then(
-    (p) => product.set(p),
-    () => {},
-  );
+  if (loadingProduct || untracked(product) !== null) return;
+  loadingProduct = true;
+  productInfo()
+    .then(
+      (p) => product.set(p),
+      () => {},
+    )
+    .finally(() => {
+      loadingProduct = false;
+    });
 }
 
 async function ask(title: string, description: string, confirm: string, destructive: boolean): Promise<boolean> {
@@ -49,7 +57,7 @@ async function ask(title: string, description: string, confirm: string, destruct
 }
 
 export function SettingsHome() {
-  // Asked for once the tab is first shown, not at sign-in.
+  // Asked for when the tab is shown (and again on a later visit while it is still unknown), not at sign-in.
   effect(() => {
     if (tab() === "settings") untracked(readProduct);
   });

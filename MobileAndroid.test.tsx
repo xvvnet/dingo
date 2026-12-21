@@ -39,9 +39,17 @@ function fakeNative(initial: Record<string, unknown> = {}) {
     failNext: null,
     onStep: () => {},
   };
+  /** `productInfo` fails this many more times before it answers. */
+  const product = { failures: 0 };
   const request = (req: Record<string, unknown>) => {
     actions.push(req.action);
-    if (req.action === "productInfo") return { kind: "productInfo", version: "1.6.5", build: "17" };
+    if (req.action === "productInfo") {
+      if (product.failures > 0) {
+        product.failures -= 1;
+        return { kind: "error", error: "native is not ready" };
+      }
+      return { kind: "productInfo", version: "1.6.5", build: "17" };
+    }
     if (req.action === "discoverServer") return { kind: "error", error: "offline" };
     return { kind: "snapshot", snapshot: wire };
   };
@@ -55,7 +63,7 @@ function fakeNative(initial: Record<string, unknown> = {}) {
     if (next) update.now = next;
     return update.now;
   };
-  return { wire, update, steps, actions, modules: { "dingo-native": { "Dingo.request": request, "Dingo.androidUpdate": androidUpdate } } };
+  return { wire, update, product, steps, actions, modules: { "dingo-native": { "Dingo.request": request, "Dingo.androidUpdate": androidUpdate } } };
 }
 
 async function signedIn(options: Record<string, unknown> = PHONE, initial: Record<string, unknown> = {}) {
@@ -340,6 +348,34 @@ describe("updates", () => {
     await app.press("id:update-download");
     expect(app.dialogs()[0].title).toBe("下载更新？");
     expect(app.dialogs()[0].message).toContain("更快的重连");
+  });
+});
+
+describe("version in Settings", () => {
+  test("a failed first read is not final: showing Settings again reads it, and a failure never retries on its own", async () => {
+    const native = fakeNative();
+    native.product.failures = 1;
+    const app = await open("./App.tsx", { ...PHONE, modules: native.modules });
+    await app.waitFor("id:connect-toggle");
+    await toSettings(app);
+    await app.waitUntil(() => native.actions.filter((a) => a === "productInfo").length === 1);
+    await app.wait(1500);
+    // Failed, and nothing asks again by itself.
+    expect(native.actions.filter((a) => a === "productInfo")).toHaveLength(1);
+    expect(app.texts()).not.toContain("1.6.5 (17)");
+
+    // Leaving and coming back asks again, and the version shows.
+    await app.keyboard.press("mod+1");
+    await app.waitFor("id:connect-toggle");
+    await toSettings(app);
+    await app.waitUntil(() => app.texts().includes("1.6.5 (17)"));
+    expect(native.actions.filter((a) => a === "productInfo")).toHaveLength(2);
+
+    // Known now: it is not asked for again.
+    await app.keyboard.press("mod+1");
+    await app.waitFor("id:connect-toggle");
+    await toSettings(app);
+    expect(native.actions.filter((a) => a === "productInfo")).toHaveLength(2);
   });
 });
 
