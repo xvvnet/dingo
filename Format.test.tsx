@@ -72,6 +72,37 @@ describe("names", () => {
   });
 });
 
+// Compile-time only (`nsh check` type checks this file; it is never called): `trCount` takes exactly the patterns
+// its `.one` and `.other` texts declare besides `n`. Each `@ts-expect-error` fails the check if the call is let through.
+function trCountTypes() {
+  trCount("tray.insight.days", 2, { bytes: "1 MB" });
+  trCount("tray.insight.days", 1, { bytes: 1 }, "en");
+  trCount("flow.conn.long", 2);
+  trCount("flow.conn.long", 2, undefined, "en");
+  trCount("flow.conn.long", 2, {}, "en");
+  // @ts-expect-error a pattern left out
+  trCount("tray.insight.days", 2);
+  // @ts-expect-error a pattern left out, though `locale` follows
+  trCount("tray.insight.days", 2, undefined, "en");
+  // @ts-expect-error a pattern left out of the object
+  trCount("tray.insight.days", 2, {});
+  // @ts-expect-error a pattern of the wrong name
+  trCount("tray.insight.days", 2, { byte: "1 MB" });
+  // @ts-expect-error a pattern of the wrong type
+  trCount("tray.insight.days", 2, { bytes: {} });
+  // @ts-expect-error a name the texts do not have
+  trCount("tray.insight.days", 2, { bytes: "1 MB", extra: "x" });
+  // @ts-expect-error `n` is the count itself
+  trCount("tray.insight.days", 2, { bytes: "1 MB", n: 2 });
+  // @ts-expect-error a text with no patterns besides `n` takes no names
+  trCount("flow.conn.long", 1, { extra: "x" });
+  // @ts-expect-error a key that is not a count text
+  trCount("flow.conn.short", 2);
+  // @ts-expect-error a key that does not exist
+  trCount("flow.conn.nope", 2);
+}
+void trCountTypes;
+
 describe("numbers", () => {
   test("counts group alike in both languages; invalid input reads as 0", () => {
     expect(formatNumber(1234567, "en")).toBe("1,234,567");

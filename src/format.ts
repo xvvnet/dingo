@@ -31,19 +31,30 @@ type Stem<K extends string, Suffix extends string> = K extends `${infer S}.${Suf
 export type CountKey = Stem<TranslationKey, "one"> & Stem<TranslationKey, "other">;
 
 /**
- * A text by count: `<key>.one` for 1, `<key>.other` otherwise (some languages write both alike). `%{n}` reads in
- * the language's own number format (`1,234`); the other patterns are as in `tr`.
+ * What a count text's `%{name}` patterns take besides `n`: the generated declarations of both `<key>.one` and
+ * `<key>.other`, so a pattern either of them has is required (and a name neither has is refused).
  */
-export function trCount<K extends CountKey>(
-  key: K,
-  n: number,
-  args?: Omit<KeyArgs<`${K}.other`>, "n">,
-  locale?: LocaleTag,
-): string {
+type CountArgs<K extends CountKey> = Omit<KeyArgs<`${K}.one`> & KeyArgs<`${K}.other`>, "n">;
+
+/**
+ * `trCount`'s trailing arguments, as `TrRest` is `tr`'s: `args` where the texts have patterns besides `n` (all
+ * of them required), left out or `undefined` where they have none (an object with a name is refused there), then
+ * `locale`.
+ */
+type TrCountRest<K extends CountKey> = keyof CountArgs<K> extends never
+  ? [args?: { readonly [name: string]: never }, locale?: LocaleTag]
+  : [args: CountArgs<K>, locale?: LocaleTag];
+
+/**
+ * A text by count: `<key>.one` for 1, `<key>.other` otherwise (some languages write both alike). `%{n}` reads in
+ * the language's own number format (`1,234`); the other patterns are as in `tr`, and checked against both texts.
+ */
+export function trCount<K extends CountKey>(key: K, n: number, ...rest: TrCountRest<K>): string {
+  const [args, locale] = rest as [TextArgs | undefined, LocaleTag | undefined];
   const full = `${key}.${n === 1 ? "one" : "other"}` as TranslationKey;
   return (tr as (key: TranslationKey, args: TextArgs, locale?: LocaleTag) => string)(
     full,
-    { ...(args as TextArgs | undefined), n: formatNumber(n, locale) },
+    { ...args, n: formatNumber(n, locale) },
     locale,
   );
 }
