@@ -17,6 +17,15 @@ pub const MAX_DEVICE_LABEL_CHARS: usize = 128;
 pub const MAX_DEVICE_FIELD_CHARS: usize = 64;
 
 static DEVICE_INFO: OnceLock<Option<DeviceInfo>> = OnceLock::new();
+static ANDROID_OS_VERSION_OVERRIDE: OnceLock<String> = OnceLock::new();
+
+/// Optional one-time runtime override for Android OS release string (e.g. `"15"` from
+/// `android.os.Build.VERSION.RELEASE`). Privacy-minimal: never accepts device name or model.
+pub fn set_android_os_version(raw: &str) {
+    if let Some(clean) = sanitize_field(Some(raw), MAX_DEVICE_FIELD_CHARS) {
+        let _ = ANDROID_OS_VERSION_OVERRIDE.set(clean);
+    }
+}
 
 /// Return the cached runtime `DeviceInfo` for the current host, initializing it at most once.
 ///
@@ -61,17 +70,32 @@ fn collect_platform_device_info() -> Option<DeviceInfo> {
     {
         ios::collect()
     }
+    #[cfg(target_os = "android")]
+    {
+        android::collect()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::collect()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "windows"
+    )))]
     {
         None
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", test))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_os = "windows",
+    test
+))]
 fn build_device_info(
     name: Option<String>,
     model: Option<String>,
@@ -111,7 +135,31 @@ pub(crate) fn build_ios_device_info(
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", test))]
+/// Build privacy-minimal Android `DeviceInfo`: strictly omits device name, model, and modelId.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn build_android_device_info(
+    os_version: Option<String>,
+    arch: Option<String>,
+    app_version: Option<String>,
+) -> Option<DeviceInfo> {
+    build_device_info(
+        None,
+        None,
+        None,
+        Some("Android".to_owned()),
+        os_version,
+        arch,
+        app_version,
+    )
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_os = "windows",
+    test
+))]
 fn normalize_arch(raw: &str) -> &str {
     match raw {
         "aarch64" => "arm64",
@@ -211,6 +259,20 @@ fn apple_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
         None
     } else {
         Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android {
+    use super::{ANDROID_OS_VERSION_OVERRIDE, build_android_device_info, normalize_arch};
+    use crate::types::DeviceInfo;
+
+    pub(super) fn collect() -> Option<DeviceInfo> {
+        // Privacy-minimal mobile defaults: never collect user-assigned device name or hardware model.
+        let os_version = ANDROID_OS_VERSION_OVERRIDE.get().cloned();
+        let arch = Some(normalize_arch(std::env::consts::ARCH).to_owned());
+        let app_version = crate::runtime_bundle_short_version();
+        build_android_device_info(os_version, arch, app_version)
     }
 }
 
@@ -587,6 +649,23 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn android_device_info_omits_name_and_model_identifiers() {
+        let info = build_android_device_info(
+            Some("15".to_owned()),
+            Some("arm64".to_owned()),
+            Some("1.6.5".to_owned()),
+        )
+        .expect("android device info");
+        assert_eq!(info.name, None);
+        assert_eq!(info.model, None);
+        assert_eq!(info.model_id, None);
+        assert_eq!(info.os.as_deref(), Some("Android"));
+        assert_eq!(info.os_version.as_deref(), Some("15"));
+        assert_eq!(info.arch.as_deref(), Some("arm64"));
+        assert_eq!(info.app_version.as_deref(), Some("1.6.5"));
+    }
 
     #[test]
     fn ios_device_info_omits_name_and_model_identifiers() {

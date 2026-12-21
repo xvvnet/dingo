@@ -2,9 +2,10 @@
 // link pasted into it), an optional public key, and scanning a setup code. The camera opens only when the
 // user taps Scan; a link only fills the fields in.
 
-import { cleanup, computed, host, lifecycle, linkedSignal, platform, signal, Text, untracked, View, type Signal } from "nsh";
+import { cleanup, computed, lifecycle, linkedSignal, signal, Text, untracked, View, type Signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
+import { scannerAvailable } from "./capability";
 import { ScanDialog } from "./ScanDialog";
 import { fingerprint } from "../setupLink";
 import { palette, RADIUS, SPACE } from "./theme";
@@ -112,7 +113,7 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
             disabled={props.disabled || scanning()}
             hitSlop={SPACE.compact}
             onPress={() => {
-              if (platform.os === "ios" && host.params.qrScanner === true) scanning.set(true);
+              if (scannerAvailable()) scanning.set(true);
               else f.problem.set(() => t("mobile.err.scanUnavailable"));
             }}
             class="min-h-[36px] shrink-0 items-center justify-center active:opacity-60 disabled:opacity-40"

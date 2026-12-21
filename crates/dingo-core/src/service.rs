@@ -91,6 +91,8 @@ impl ServicePlatformPolicy {
     pub fn for_current_target() -> Self {
         if cfg!(target_os = "ios") {
             Self::ios_app()
+        } else if cfg!(target_os = "android") {
+            Self::android()
         } else {
             Self::desktop()
         }
@@ -102,6 +104,20 @@ impl ServicePlatformPolicy {
             auto_enable_diagnostics_on_login: true,
             allow_remote_diagnostics: true,
             allow_live_watch_flows: true,
+            yield_ws_to_extension: false,
+        }
+    }
+
+    /// Android mobile policy: single `:vpn` controller owns the persistent `/v1/events` WebSocket
+    /// directly (`yield_ws_to_extension: false`), retains local on-device flow visibility
+    /// (`allow_local_flows: true`), and enforces mobile privacy by disabling remote per-connection
+    /// diagnostics and live `watch` streaming.
+    pub fn android() -> Self {
+        Self {
+            allow_local_flows: true,
+            auto_enable_diagnostics_on_login: false,
+            allow_remote_diagnostics: false,
+            allow_live_watch_flows: false,
             yield_ws_to_extension: false,
         }
     }
@@ -673,6 +689,14 @@ impl DingoService {
             st.last_host.revision
         } else {
             st.cached_config.as_ref().map_or(0, |c| c.revision)
+        }
+    }
+
+    /// Synchronously reconcile cached host state, session accounting, and realtime heartbeat
+    /// after an external tunnel lifecycle change (e.g. Android OS VPN revoke or expiry disconnect).
+    pub fn reconcile_host_state(&self) {
+        if let Ok(_guard) = self.op_lock.lock() {
+            let _ = self.handle_status_locked(0);
         }
     }
 

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Same as the iOS launch background (LaunchBackground.colorset). -->
+    <color name="launch_background">#F5F5F8</color>
+    <color name="ic_launcher_background">#FF8A3D</color>
+</resources>

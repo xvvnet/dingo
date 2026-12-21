@@ -1,6 +1,7 @@
 import { nativeComponent, safeAreaInsets, signal, Text, View } from "nsh";
 import { Button, Dialog } from "nsh/base";
 import { t } from "nsh/i18n";
+import { isAndroid } from "./capability";
 import { readLink } from "./service";
 import type { Offer } from "./state";
 import { SPACE } from "./theme";
@@ -16,7 +17,16 @@ export function ScanDialog(props: { testID: string; onFinish: (offer?: Offer) =>
   const cancel = () => props.onFinish();
 
   return (
-    <Dialog presentation="fullScreen" accessibilityLabel={t("mobile.login.scan")} onCancel={cancel} class="flex-1 bg-black">
+    <Dialog
+      presentation="fullScreen"
+      accessibilityLabel={t("mobile.login.scan")}
+      onCancel={cancel}
+      class="flex-1 bg-black"
+      // Android: the camera preview runs under the status bar, whose icons stay light over it. The system back
+      // button reaches `onCancel` first (a dialog takes it before the tabs and stacks behind).
+      android={{ statusBarTranslucent: true }}
+      statusBar={isAndroid() ? { foreground: "light" } : undefined}
+    >
       <View
         class="flex-row items-center"
         style={{ paddingTop: insets().top, paddingLeft: insets().left + SPACE.page, gap: SPACE.page }}
@@ -33,7 +43,7 @@ export function ScanDialog(props: { testID: string; onFinish: (offer?: Offer) =>
         onInvalid={() => invalid.set(true)}
         onScan={({ link }) => props.onFinish(readLink(link))}
         onError={({ reason }) => props.onFinish({
-          problem: () => reason === "permission" ? t("mobile.scan.permission") : t("mobile.err.scanUnavailable"),
+          problem: () => reason === "permission" ? t(isAndroid() ? "mobile.scan.permissionAndroid" : "mobile.scan.permission") : t("mobile.err.scanUnavailable"),
         })}
       />
       <Text

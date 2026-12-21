@@ -32,6 +32,7 @@ const WINDOWS_ZIP: &str = "Dingo-1.6.3-windows-x86_64.zip";
 const MAC_TAR: &str = "Dingo-1.6.3-macos-aarch64.tar.gz";
 const MAC_DMG: &str = "Dingo-1.6.3-macos-arm64.dmg";
 const WINDOWS_SETUP: &str = "Dingo-1.6.3-windows-x64-setup.exe";
+const ANDROID_APK: &str = "Dingo-1.6.3-android-arm64-v8a.apk";
 
 #[derive(Default)]
 struct Upstream {
@@ -107,6 +108,7 @@ async fn upstream_handler(
         p if p == format!("{base}/download/v1.6.3/{MAC_TAR}") => redirect("/cdn/package"),
         p if p == format!("{base}/download/v1.6.3/{MAC_DMG}") => redirect("/cdn/package"),
         p if p == format!("{base}/download/v1.6.3/{WINDOWS_SETUP}") => redirect("/cdn/package"),
+        p if p == format!("{base}/download/v1.6.3/{ANDROID_APK}") => redirect("/cdn/package"),
         "/cdn/package" => package(&method, &headers),
         // Streams half the body, then waits for the test to release the rest.
         p if p == format!("{base}/download/v1.7.0/Dingo-1.7.0-windows-x86_64.zip") => {
@@ -354,7 +356,7 @@ async fn asset_redirect_is_followed_and_validators_come_back() {
 #[tokio::test]
 async fn installers_of_the_same_version_are_served_like_the_update_archives() {
     let s = stack().await;
-    for name in [MAC_DMG, WINDOWS_SETUP] {
+    for name in [MAC_DMG, WINDOWS_SETUP, ANDROID_APK] {
         let resp = s
             .http
             .get(s.url(&format!("/v1/updates/v1.6.3/{name}")))
@@ -500,6 +502,9 @@ async fn anything_but_a_published_release_asset_is_refused_before_any_upstream_r
         "/v1/updates/v1.6.3/Dingo-1.6.2-macos-arm64.dmg",
         "/v1/updates/v1.6.3/Dingo-1.6.2-windows-x64-setup.exe",
         "/v1/updates/v1.6.3/Dingo-1.6.3-windows-x64-setup.exe.sig",
+        "/v1/updates/v1.6.3/Dingo-1.6.2-android-arm64-v8a.apk",
+        "/v1/updates/v1.6.3/Dingo-1.6.3-android-arm64-v8a.apk.sig",
+        "/v1/updates/v1.6.3/Dingo-1.6.3-android-universal.apk",
         "/v1/updates/v1.6.3/Dingo-1.6.3-macos-arm64.dmg.sha256",
         "/v1/updates/v1.6.3/%2e%2e%2fDingo-1.6.3-windows-x86_64.zip",
         "/v1/updates/v1.6.3/..%2f..%2f..%2fsecret",

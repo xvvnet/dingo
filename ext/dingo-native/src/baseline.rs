@@ -89,6 +89,18 @@ impl Baselines {
         }
     }
 
+    /// Seed the monotonic baseline counter into a fresh disjoint per-process namespace
+    /// (strictly positive and well below JS `Number.MAX_SAFE_INTEGER`, `2^53 - 1`) so that
+    /// after an Android `:vpn` process restart, newly issued baseline ids can never collide
+    /// with ids still held by the surviving UI process.
+    pub fn seed_process_namespace(&self, seed: u64) {
+        let bucket = (seed & 0x7FFF_FFFF).max(1);
+        let start = (bucket << 20) | 1;
+        let _ = self
+            .next
+            .compare_exchange(1, start, Ordering::SeqCst, Ordering::Relaxed);
+    }
+
     /// Ids are never reused, so an id that left the slot never names something else later.
     fn issue(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)

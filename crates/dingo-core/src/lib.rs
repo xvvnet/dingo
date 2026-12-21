@@ -25,6 +25,7 @@ const MAX_SHORT_VERSION_BYTES: usize = 256;
 
 static USER_AGENT: OnceLock<String> = OnceLock::new();
 static PRODUCT_VERSION_OVERRIDE: OnceLock<String> = OnceLock::new();
+static PRODUCT_BUILD_OVERRIDE: OnceLock<String> = OnceLock::new();
 
 /// Runtime product version (`DingoProductVersion` / `CFBundleShortVersionString` / executable
 /// `ProductVersion`) and platform build identifier (`CFBundleVersion`).
@@ -35,10 +36,17 @@ pub struct ProductInfo {
 }
 
 /// Optional one-time runtime override for the product version string (used by the iOS Tunnel
-/// Extension when the provider passes `DingoProductVersion` in `DingoTunnelControlConfig`).
+/// Extension and Android runtime when host metadata is supplied at initialization).
 pub fn set_runtime_product_version(raw: &str) {
     if let Some(clean) = sanitize_short_version(Some(raw)) {
         let _ = PRODUCT_VERSION_OVERRIDE.set(clean);
+    }
+}
+
+/// Optional one-time runtime override for the platform build identifier (e.g. Android `versionCode`).
+pub fn set_runtime_product_build(raw: &str) {
+    if let Some(clean) = sanitize_short_version(Some(raw)) {
+        let _ = PRODUCT_BUILD_OVERRIDE.set(clean);
     }
 }
 
@@ -96,6 +104,9 @@ pub(crate) fn runtime_bundle_short_version() -> Option<String> {
 }
 
 pub(crate) fn runtime_bundle_build() -> Option<String> {
+    if let Some(override_b) = PRODUCT_BUILD_OVERRIDE.get() {
+        return Some(override_b.clone());
+    }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         apple_bundle::main_bundle_build_version()

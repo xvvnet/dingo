@@ -1,6 +1,7 @@
-// The iPhone and iPad client: signing in, then 概览 / 流向 / 设置 on the system's tab bar, each tab a native
-// navigation stack with its detail pages. It shares the desktop's client (native is the truth, polled), its
-// telemetry, waveform and heat ramp, and none of its desktop parts: no tray, windows, menus or updates.
+// The iPhone, iPad, Android phone and tablet client: signing in, then 概览 / 流向 / 设置 on the system's tab bar, each
+// tab a native navigation stack with its detail pages. It shares the desktop's client (native is the truth, polled),
+// its telemetry, waveform and heat ramp, and none of its desktop parts: no tray, windows or menus. Updates are the
+// platform's: the App Store and TestFlight on iOS, and Settings' own section on Android.
 //
 // Native is read every two seconds while the app is in front, at once when it comes back, and not at all in
 // the background. Setup links (opened from the system or scanned) only fill in the service's fields: they are
@@ -9,11 +10,12 @@
 import { cleanup, computed, effect, keymap, lifecycle, mount, Text, untracked, UrlScheme, View } from "nsh";
 import type { JSX } from "nsh";
 import { NavPage, NavStack, Button } from "nsh/base";
-import { Icon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
+import { BackHandler, Icon, isAvailable as tabBarAvailable, TabBar } from "nsh/mobile";
 import { t } from "nsh/i18n";
 import { ready, refresh, snapshot } from "../client";
 import { initLanguage, languageReady } from "../language";
 import { DingoMark } from "../ui/glyphs";
+import { isAndroid } from "./capability";
 import { ConnectionsPage, DayPage, FlowHome } from "./Flow";
 import { Login } from "./Login";
 import { Overview } from "./Overview";
@@ -172,6 +174,27 @@ function useTabKeys(): void {
 }
 
 /**
+ * The Android back button. Dialogs take it first (the scanner, a question), and a page pushed over a tab is popped by
+ * the tab's stack, which NSH does when no listener takes the press (listeners run before stacks, so one that only
+ * handles the tab's own first page lets that through). From the first page of another tab it goes to the overview, the
+ * first tab, as Material's navigation bars do; from the overview's first page the app leaves, as the system does.
+ */
+function useBackButton(): void {
+  if (!isAndroid()) return;
+  try {
+    BackHandler.on("press", () => {
+      const current = untracked(tab);
+      if (untracked(() => stacks[current].routes().length) > 1) return false;
+      if (current === "overview") return false;
+      tab.set("overview");
+      return true;
+    });
+  } catch {
+    // No back button listeners here.
+  }
+}
+
+/**
  * The system's tab bar, floating over the bottom of the pages as Liquid Glass does: the pages run the whole height
  * of the window beneath it (their content shows through the glass) and each ends its content above it by `tabBarInset`,
  * the bar's height as laid out. The bar sits on its own layer, out of the pages' flow, so a window that is being
@@ -198,6 +221,8 @@ function FloatingTabBar() {
       <TabBar
         testID="tab-bar"
         class="min-h-[49px]"
+        // Android's bar takes the element's background: the page's own card color, as the settings' groups do.
+        style={isAndroid() ? { backgroundColor: palette().card } : undefined}
         items={items()}
         selectedIndex={index()}
         onChange={(e) => {
@@ -211,6 +236,7 @@ function FloatingTabBar() {
 
 function Tabs() {
   useTabKeys();
+  useBackButton();
   return (
     <View class="flex-1">
       {/* Under a floating bar the pages run the window's whole height; beside an in-flow one, down to it. */}

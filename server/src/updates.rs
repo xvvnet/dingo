@@ -116,16 +116,17 @@ pub fn tag_version(tag: &str) -> Option<&str> {
     (parts == 3).then_some(version)
 }
 
-/// The files a release of `version` publishes for the desktop apps: the auto-update archives
-/// (`.tar.gz`, `.zip`) and the installers of the same version (`.dmg`, `-setup.exe`). Keep in sync
-/// with `crates/dingo-core/src/update_proxy.rs`.
-fn asset_names(version: &str) -> [String; 5] {
+/// The files a release of `version` publishes for the apps: the desktop auto-update archives
+/// (`.tar.gz`, `.zip`), the desktop installers (`.dmg`, `-setup.exe`), and the Android `.apk` of
+/// the same version. Keep in sync with `crates/dingo-core/src/update_proxy.rs`.
+fn asset_names(version: &str) -> [String; 6] {
     [
         format!("Dingo-{version}-macos-aarch64.tar.gz"),
         format!("Dingo-{version}-macos-x86_64.tar.gz"),
         format!("Dingo-{version}-macos-arm64.dmg"),
         format!("Dingo-{version}-windows-x86_64.zip"),
         format!("Dingo-{version}-windows-x64-setup.exe"),
+        format!("Dingo-{version}-android-arm64-v8a.apk"),
     ]
 }
 
@@ -448,12 +449,16 @@ mod tests {
         assert!(ok("v1.6.3", "Dingo-1.6.3-windows-x86_64.zip"));
         assert!(ok("v1.6.3", "Dingo-1.6.3-macos-arm64.dmg"));
         assert!(ok("v1.6.3", "Dingo-1.6.3-windows-x64-setup.exe"));
+        assert!(ok("v1.6.3", "Dingo-1.6.3-android-arm64-v8a.apk"));
         for (tag, name) in [
             ("v1.6.3", "Dingo-1.6.2-windows-x86_64.zip"),
             ("v1.6.3", "Dingo-1.6.3-windows-x86_64.zip.sig"),
             ("v1.6.3", "Dingo-1.6.2-macos-arm64.dmg"),
             ("v1.6.3", "Dingo-1.6.2-windows-x64-setup.exe"),
             ("v1.6.3", "Dingo-1.6.3-windows-x64-setup.exe.sig"),
+            ("v1.6.3", "Dingo-1.6.2-android-arm64-v8a.apk"),
+            ("v1.6.3", "Dingo-1.6.3-android-arm64-v8a.apk.sig"),
+            ("v1.6.3", "Dingo-1.6.3-android-universal.apk"),
             ("v1.6.3", "latest.json"),
             ("v1.6.3", "../Dingo-1.6.3-windows-x86_64.zip"),
             ("v1.6.3", "Dingo-1.6.3-windows-x86_64.zip?x=1"),

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -20,6 +20,32 @@ const MAX_OPERATOR_OVERRIDE_BYTES: u64 = 8 * 1024;
 const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HOURS_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_IOS_KEYCHAIN_ITEM_BYTES: usize = 8 * 1024 * 1024;
+
+static RUNTIME_BUNDLE_ID_OVERRIDE: OnceLock<String> = OnceLock::new();
+static RUNTIME_DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static ANDROID_KEYCHAIN_BACKEND: OnceLock<Arc<dyn KeychainBackend>> = OnceLock::new();
+
+/// Optional one-time runtime override for the application bundle/package identifier
+/// (e.g. Android `application.packageName`: `net.xvv.dingo` or `net.xvv.dingo.debug`).
+pub fn set_runtime_bundle_id(raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        let _ = RUNTIME_BUNDLE_ID_OVERRIDE.set(trimmed.to_owned());
+    }
+}
+
+/// Optional one-time runtime override for the app-private data directory
+/// (e.g. Android `application.filesDir/dingo`).
+pub fn set_runtime_data_dir(dir: PathBuf) {
+    if !dir.as_os_str().is_empty() {
+        let _ = RUNTIME_DATA_DIR_OVERRIDE.set(dir);
+    }
+}
+
+/// Register the process-wide Android Keystore-backed [`KeychainBackend`] once during `Native.init`.
+pub fn register_android_keychain_backend(backend: Arc<dyn KeychainBackend>) {
+    let _ = ANDROID_KEYCHAIN_BACKEND.set(backend);
+}
 
 /// How an explicit server override pin was established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -155,6 +181,10 @@ pub fn resolve_bundle_id() -> String {
                 trimmed.to_owned()
             };
         }
+    }
+
+    if let Some(override_id) = RUNTIME_BUNDLE_ID_OVERRIDE.get() {
+        return override_id.clone();
     }
 
     #[cfg(target_os = "ios")]
@@ -413,9 +443,11 @@ impl FileStateStore {
         #[cfg(not(target_os = "ios"))]
         let ios_group_dir: Option<PathBuf> = None;
 
+        let runtime_dir = RUNTIME_DATA_DIR_OVERRIDE.get().cloned();
+
         resolve_app_dir(
             override_dir.as_deref(),
-            ios_group_dir.or(nsh_data_dir),
+            ios_group_dir.or(runtime_dir).or(nsh_data_dir),
             dirs::data_local_dir(),
             dirs::data_dir(),
             &resolve_bundle_id(),
@@ -1573,11 +1605,42 @@ impl OperatorOverrideStore for MemoryOperatorOverrideStore {
     }
 }
 
+/// Delegates [`KeychainBackend`] calls to the process-global Android Keystore backend
+/// registered via [`register_android_keychain_backend`]. Never falls back to plaintext files.
+pub struct RegisteredAndroidKeychainBackend;
+
+impl KeychainBackend for RegisteredAndroidKeychainBackend {
+    fn get_item(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        let backend = ANDROID_KEYCHAIN_BACKEND
+            .get()
+            .ok_or_else(|| "Android Keystore backend is not initialized.".to_owned())?;
+        backend.get_item(service, account)
+    }
+
+    fn set_item(&self, service: &str, account: &str, value: &[u8]) -> Result<(), String> {
+        let backend = ANDROID_KEYCHAIN_BACKEND
+            .get()
+            .ok_or_else(|| "Android Keystore backend is not initialized.".to_owned())?;
+        backend.set_item(service, account, value)
+    }
+
+    fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
+        let backend = ANDROID_KEYCHAIN_BACKEND
+            .get()
+            .ok_or_else(|| "Android Keystore backend is not initialized.".to_owned())?;
+        backend.delete_item(service, account)
+    }
+}
+
+pub type AndroidKeystoreSecretStore = SharedKeychainSecretStore<RegisteredAndroidKeychainBackend>;
+
 /// Build the default platform secret store, isolated by bundle ID and operator
 /// `(endpoint + Ed25519 public key)`.
 ///
 /// - On iOS: ALWAYS uses `IosKeychainSecretStore` (shared Keychain via host C ABI; zero plaintext
 ///   secrets ever written to App Group files).
+/// - On Android: ALWAYS uses `AndroidKeystoreSecretStore` (Android Keystore AES-256-GCM via JNI;
+///   zero plaintext secrets ever written to disk).
 /// - On macOS: uses `KeychainSecretStore` by default; if `DINGO_DATA_DIR` is explicitly set (for
 ///   automated local tests), uses scoped `FileSecretStore` inside `DINGO_DATA_DIR`.
 /// - On Windows: ALWAYS uses `DpapiSecretStore` inside scoped `data_dir`.
@@ -1589,12 +1652,21 @@ pub fn default_secret_store(data_dir: PathBuf, scope: StorageScope) -> Box<dyn S
         Box::new(IosKeychainSecretStore::new(scope, IosFfiKeychainBackend))
     }
 
+    #[cfg(target_os = "android")]
+    {
+        let _ = data_dir;
+        Box::new(AndroidKeystoreSecretStore::new(
+            scope,
+            RegisteredAndroidKeychainBackend,
+        ))
+    }
+
     #[cfg(target_os = "windows")]
     {
         Box::new(DpapiSecretStore::new_scoped(data_dir, &scope))
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "ios")))]
+    #[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "android")))]
     {
         if std::env::var("DINGO_DATA_DIR")
             .ok()

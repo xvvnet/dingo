@@ -4,6 +4,7 @@
 //! props and `Dingo.windows_update(action)` to TSX while re-exporting all core modules for desktop and
 //! integration test backwards compatibility.
 
+pub mod android_ipc;
 pub mod windows_update;
 
 mod baseline;
@@ -16,6 +17,7 @@ pub use dingo_core::{
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub use dingo_core::update_proxy;
 
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -83,6 +85,7 @@ fn next_request_id() -> u64 {
 /// Must NOT be called on the UI/engine thread because initialization performs disk I/O and
 /// Keychain lookups. The engine-thread `nsh_core::data_dir()` value is captured cheaply
 /// on the engine thread first and passed in here.
+#[cfg(not(target_os = "android"))]
 fn global_manager_on_worker(nsh_data_dir: Option<PathBuf>) -> &'static OperatorManager {
     MANAGER.get_or_init(|| OperatorManager::new_default(nsh_data_dir))
 }
@@ -123,9 +126,21 @@ fn native(registry: &mut Registry) {
 #[module]
 pub struct Dingo;
 
+/// Seed the `:vpn`-process baseline namespace once during Android `:vpn` initialization so
+/// baseline ids can never collide across `:vpn` process restarts.
+pub fn seed_android_baselines(seed: u64) {
+    BASELINES.seed_process_namespace(seed);
+}
+
+/// Dispatch one raw UTF-8 JSON IPC request in the Android `:vpn` process against its single
+/// process-global `OperatorManager`.
+pub fn handle_android_vpn_request(manager: &OperatorManager, raw_payload: &[u8]) -> Vec<u8> {
+    android_ipc::handle_vpn_ipc_request(manager, &BASELINES, raw_payload)
+}
+
 /// Typed request props exposed to TSX. The serde representation stays compatible with the
 /// existing `dingo-core` JSON adapter so older internal callers can continue to share it.
-#[derive(Debug, Clone, JsObject, Serialize)]
+#[derive(Debug, Clone, JsObject, Serialize, Deserialize)]
 #[prop(tag = "action", exact)]
 #[serde(tag = "action")]
 pub enum Request {
@@ -239,9 +254,10 @@ pub enum Request {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NativeTunnelState {
+    #[default]
     Disconnected,
     Connecting,
     Connected,
@@ -361,6 +377,67 @@ impl From<windows_update::UpdateResponse> for WindowsUpdateResponse {
     }
 }
 
+/// Action accepted by `Dingo.androidUpdate(action)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AndroidUpdateAction {
+    Check,
+    Download,
+    Install,
+    Cancel,
+    Status,
+}
+
+impl AndroidUpdateAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Download => "download",
+            Self::Install => "install",
+            Self::Cancel => "cancel",
+            Self::Status => "status",
+        }
+    }
+}
+
+/// Typed result returned by `Dingo.androidUpdate(action)`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject, Serialize, Deserialize)]
+#[prop(exact)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidUpdateResponse {
+    /// Update state: `idle`, `checking`, `current`, `available`, `downloading`, `ready`,
+    /// `installing`, or `error`.
+    pub state: String,
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+impl AndroidUpdateResponse {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            state: "error".to_owned(),
+            version: None,
+            received: None,
+            total: None,
+            error: Some(message.into()),
+            notes: None,
+        }
+    }
+}
+
 /// Typed response props exposed to TSX. The `kind` tag makes utility responses and control-plane
 /// snapshots safely distinguishable without asking the caller to parse JSON.
 #[derive(Debug, Clone, JsObject)]
@@ -457,7 +534,7 @@ thread_local! {
 
 /// Whether a request's reply may leave out the lists its caller already holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lists {
+pub(crate) enum Lists {
     /// Every list in full, nothing named: every request but a status poll.
     Full,
     /// A status poll, and the baseline its caller named (none: it holds no lists).
@@ -465,7 +542,7 @@ enum Lists {
 }
 
 impl Request {
-    fn lists(&self) -> Lists {
+    pub(crate) fn lists(&self) -> Lists {
         match self {
             Self::Status { baseline, .. } => Lists::Status {
                 baseline: *baseline,
@@ -474,7 +551,7 @@ impl Request {
         }
     }
 
-    fn into_operator(self) -> (OperatorRequest, RequestContext) {
+    pub(crate) fn into_operator(self) -> (OperatorRequest, RequestContext) {
         use OperatorRequest::Service;
         let (action, locale) = match self {
             Self::Status { locale, .. } => (Service(ClientRequest::Status), locale),
@@ -528,7 +605,11 @@ impl From<OperatorResponse> for Response {
 }
 
 impl Response {
-    fn from_operator(response: OperatorResponse, lists: Lists, baselines: &Baselines) -> Self {
+    pub(crate) fn from_operator(
+        response: OperatorResponse,
+        lists: Lists,
+        baselines: &Baselines,
+    ) -> Self {
         match response {
             OperatorResponse::Snapshot { snapshot, server } => {
                 let plan = match lists {
@@ -955,6 +1036,28 @@ impl Dingo {
         }
     }
 
+    /// Check for, download, install, cancel, or inspect Android APK updates via
+    /// `net.xvv.dingo.update.ApkUpdates`. Supplies `serverUrl` from the authoritative `:vpn`
+    /// `OperatorManager` and never trusts JavaScript for update URLs.
+    pub async fn android_update(action: AndroidUpdateAction) -> AndroidUpdateResponse {
+        #[cfg(target_os = "android")]
+        {
+            blocking(move || match android_ipc::android_ui_bridge() {
+                Some(bridge) => android_ipc::dispatch_android_update(bridge.as_ref(), action),
+                None => AndroidUpdateResponse::error(
+                    "Android runtime UI bridge is not initialized.",
+                ),
+            })
+            .await
+            .unwrap_or_else(|_| AndroidUpdateResponse::error("Update worker stopped."))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = action;
+            AndroidUpdateResponse::error("Android updates are not supported on this platform.")
+        }
+    }
+
     /// Execute a typed request and convert the core response on the worker.
     ///
     /// Captures `nsh_core::data_dir()` cheaply on the engine thread and defers service
@@ -962,13 +1065,32 @@ impl Dingo {
     /// bridge calls onto a blocking worker thread. Never exposes tokens, passwords, raw YAML
     /// configurations, or raw diagnostic connection records to JavaScript.
     pub async fn request(payload: Request) -> Response {
-        let lists = payload.lists();
-        let (request, ctx) = payload.into_operator();
-        // Only resolve NSH's data_dir handle on the engine thread (no disk or Keychain I/O here).
-        let nsh_data_dir = nsh_core::data_dir();
-
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(target_os = "android")]
         {
+            let ctx = RequestContext {
+                request_id: next_request_id(),
+                locale: Locale::En,
+            };
+            let utility = matches!(
+                payload,
+                Request::DiscoverServer { .. }
+                    | Request::ProductInfo { .. }
+                    | Request::ScanSetupLink { .. }
+            );
+            blocking(move || match android_ipc::android_ui_bridge() {
+                Some(bridge) => android_ipc::dispatch_ui_request(bridge.as_ref(), payload),
+                None => worker_failure(ctx, utility),
+            })
+            .await
+            .unwrap_or_else(|_| worker_failure(ctx, utility))
+        }
+
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+        {
+            let lists = payload.lists();
+            let (request, ctx) = payload.into_operator();
+            // Only resolve NSH's data_dir handle on the engine thread (no disk or Keychain I/O here).
+            let nsh_data_dir = nsh_core::data_dir();
             let utility = matches!(
                 request,
                 OperatorRequest::DiscoverServer { .. }
@@ -985,6 +1107,9 @@ impl Dingo {
 
         #[cfg(target_arch = "wasm32")]
         {
+            let lists = payload.lists();
+            let (request, ctx) = payload.into_operator();
+            let nsh_data_dir = nsh_core::data_dir();
             let response = global_manager_on_worker(nsh_data_dir).handle_request(request, ctx);
             Response::from_operator(response, lists, &BASELINES)
         }

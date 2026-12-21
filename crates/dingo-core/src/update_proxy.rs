@@ -68,8 +68,9 @@ fn tag_version(tag: &str) -> Option<&str> {
     (parts == 3).then_some(version)
 }
 
-/// The files a release publishes that the desktop apps fetch (the auto-update `.tar.gz` / `.zip`
-/// archives and the `.dmg` / `-setup.exe` installers of the same version).
+/// The files a release publishes that the apps fetch (the auto-update `.tar.gz` / `.zip`
+/// archives, the `.dmg` / `-setup.exe` desktop installers, and the Android `.apk` of the same
+/// version).
 fn is_release_asset(version: &str, name: &str) -> bool {
     [
         format!("Dingo-{version}-macos-aarch64.tar.gz"),
@@ -77,6 +78,7 @@ fn is_release_asset(version: &str, name: &str) -> bool {
         format!("Dingo-{version}-macos-arm64.dmg"),
         format!("Dingo-{version}-windows-x86_64.zip"),
         format!("Dingo-{version}-windows-x64-setup.exe"),
+        format!("Dingo-{version}-android-arm64-v8a.apk"),
     ]
     .iter()
     .any(|allowed| allowed == name)
@@ -301,7 +303,7 @@ fn agent(body_timeout: Duration) -> Agent {
 /// Whether `url` names a package download (long transfer) rather than small metadata.
 fn is_download(url: &Url) -> bool {
     let path = url.path().to_ascii_lowercase();
-    [".tar.gz", ".zip", ".dmg", ".nshpkg", ".exe"]
+    [".tar.gz", ".zip", ".dmg", ".nshpkg", ".exe", ".apk"]
         .iter()
         .any(|ext| path.ends_with(ext))
 }
@@ -462,6 +464,7 @@ mod tests {
             "Dingo-1.6.3-macos-x86_64.tar.gz",
             "Dingo-1.6.3-macos-arm64.dmg",
             "Dingo-1.6.3-windows-x64-setup.exe",
+            "Dingo-1.6.3-android-arm64-v8a.apk",
             ASSET,
         ] {
             assert_eq!(
@@ -518,6 +521,9 @@ mod tests {
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.2-windows-x86_64.zip",
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.2-windows-x64-setup.exe",
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.2-macos-arm64.dmg",
+            "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.2-android-arm64-v8a.apk",
+            "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.3-android-arm64-v8a.apk.sig",
+            "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.3-android-universal.apk",
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.3-windows-x86_64.zip.sig",
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/notes.md",
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/latest.json",
@@ -551,8 +557,19 @@ mod tests {
         assert!(ok("https://dingo.example.com/v1/updates/latest.json"));
         assert!(ok("https://dingo.example.com/v1/updates/latest.json.sig"));
         assert!(ok(&format!("{SERVER}/v1/updates/v1.6.3/{ASSET}")));
+        assert!(ok(&format!(
+            "{SERVER}/v1/updates/v1.6.3/Dingo-1.6.3-android-arm64-v8a.apk"
+        )));
         // Official release URLs map; unmatched ones are refused, not requested as they are.
         assert!(ok(&official_url("v1.6.3", ASSET)));
+        assert!(ok(&official_url(
+            "v1.6.3",
+            "Dingo-1.6.3-android-arm64-v8a.apk"
+        )));
+        assert!(!ok(&official_url(
+            "v1.6.3",
+            "Dingo-1.6.2-android-arm64-v8a.apk"
+        )));
         assert!(!ok(&official_url("v1.6.3", "Dingo-1.6.2-windows-x86_64.zip")));
         assert!(!ok(&official_url("v1.6.3", "notes.md")));
         assert!(!ok(
@@ -585,6 +602,7 @@ mod tests {
             "https://github.com/xvvnet/dingo/releases/latest/download/latest.json.sig",
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/latest.json",
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.3-macos-arm64.dmg",
+            "https://github.com/xvvnet/dingo/releases/download/v1.6.3/Dingo-1.6.3-android-arm64-v8a.apk",
             "https://github.com/xvvnet/dingo/releases/download/v1.6.3/notes.zh-CN.md",
         ] {
             assert!(official(good).is_some(), "{good}");

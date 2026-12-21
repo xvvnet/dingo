@@ -1,7 +1,7 @@
 // 设置 on a phone: the account, the service and its key, configuration sync, the language, the privacy notice
 // (the public PRIVACY.md, opened in the browser), the version, and signing out. Changing the service, and the language
 // (one row with the current choice, opening the list), are pages of their own.
-// No updates here: the App Store and TestFlight update the app.
+// Updates: on Android, a section of its own (`./UpdateSection`); the App Store and TestFlight update the iPhone and iPad.
 
 import { effect, signal, Text, untracked, View } from "nsh";
 import { AlertDialog } from "nsh/base";
@@ -10,12 +10,14 @@ import { busy, dismissError, logout, resetServer, snapshot, sync } from "../clie
 import { languageName, languagePreference } from "../language";
 import { productInfo } from "../discovery";
 import { displayUrl, fingerprint } from "../setupLink";
+import { androidUpdatesAvailable } from "./capability";
 import { openNotice } from "./Consent";
 import { Avatar, Banner, Caption, Page, PrimaryButton, Row, Section } from "./parts";
 import { confirmTrust, resolveService, useService, verdict } from "./service";
 import { ServiceFields, serviceForm } from "./ServiceFields";
 import { stacks, tab } from "./state";
 import { SPACE, TYPE } from "./theme";
+import { UpdateSection } from "./UpdateSection";
 
 /** The product's version and build, read once; `null` while unknown or where native cannot say. */
 const product = signal<{ version: string; build: string } | null>(null);
@@ -114,6 +116,10 @@ export function SettingsHome() {
           onPress={() => stacks.settings.push({ page: "language" })}
         />
       </Section>
+
+      <If when={androidUpdatesAvailable()}>
+        <UpdateSection />
+      </If>
 
       <Section title={t("mobile.settings.about")}>
         <Row

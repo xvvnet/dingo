@@ -1,4 +1,28 @@
+use std::sync::{Arc, OnceLock};
+
 use crate::types::{HostRequest, HostResponse};
+
+static ANDROID_HOST_BRIDGE: OnceLock<Arc<dyn HostBridge>> = OnceLock::new();
+
+/// Register the process-wide Android VPN host bridge (inside `:vpn`) once during `Native.init`.
+pub fn register_android_host_bridge(bridge: Arc<dyn HostBridge>) {
+    let _ = ANDROID_HOST_BRIDGE.set(bridge);
+}
+
+/// Delegates tunnel host calls to the Android `:vpn` bridge registered via
+/// [`register_android_host_bridge`].
+#[cfg(any(target_os = "android", test))]
+pub struct RegisteredAndroidHostBridge;
+
+#[cfg(any(target_os = "android", test))]
+impl HostBridge for RegisteredAndroidHostBridge {
+    fn request(&self, req: &HostRequest) -> HostResponse {
+        match ANDROID_HOST_BRIDGE.get() {
+            Some(bridge) => bridge.request(req),
+            None => HostResponse::error("Android VPN host bridge is not initialized."),
+        }
+    }
+}
 
 /// Local named pipe endpoint exposed by the privileged Windows `DingoService`.
 #[cfg(any(target_os = "windows", test))]
@@ -775,6 +799,7 @@ mod windows_bridge {
 #[cfg(not(any(
     all(target_os = "macos", feature = "native-apple-host"),
     all(target_os = "ios", feature = "native-apple-host"),
+    target_os = "android",
     target_os = "windows"
 )))]
 pub struct UnsupportedPlatformHostBridge;
@@ -782,6 +807,7 @@ pub struct UnsupportedPlatformHostBridge;
 #[cfg(not(any(
     all(target_os = "macos", feature = "native-apple-host"),
     all(target_os = "ios", feature = "native-apple-host"),
+    target_os = "android",
     target_os = "windows"
 )))]
 impl HostBridge for UnsupportedPlatformHostBridge {
@@ -807,6 +833,10 @@ pub fn default_host_bridge() -> Box<dyn HostBridge> {
     {
         Box::new(IosHostBridge)
     }
+    #[cfg(target_os = "android")]
+    {
+        Box::new(RegisteredAndroidHostBridge)
+    }
     #[cfg(target_os = "windows")]
     {
         Box::new(WindowsHostBridge::new())
@@ -814,6 +844,7 @@ pub fn default_host_bridge() -> Box<dyn HostBridge> {
     #[cfg(not(any(
         all(target_os = "macos", feature = "native-apple-host"),
         all(target_os = "ios", feature = "native-apple-host"),
+        target_os = "android",
         target_os = "windows"
     )))]
     {

@@ -382,7 +382,7 @@ impl OperatorManager {
         let override_store: Arc<dyn OperatorOverrideStore> =
             Arc::new(FileOperatorOverrideStore::new(data_dir.clone(), &bundle_id));
         let default_provider: Arc<DefaultProvider> = Arc::new(resolve_operator_config);
-        let coordination = cfg!(target_os = "ios")
+        let coordination = cfg!(any(target_os = "ios", target_os = "android"))
             .then(|| SharedCoordinationStore::new(&data_dir));
         let coord_for_builder = coordination.clone();
         let service_builder: Arc<ServiceBuilder> = Arc::new(move |operator| {
@@ -422,6 +422,21 @@ impl OperatorManager {
         self.ensure_initialized().map_err(str::to_owned)?;
         let url = self.cached_server_meta().server_url;
         Ok((!url.trim().is_empty()).then_some(url))
+    }
+
+    /// Reconcile the active service's cached host state after an external tunnel event
+    /// (e.g. Android `VpnService.onRevoke` or local expiry teardown) without initializing a new
+    /// service if none has been created yet.
+    pub fn reconcile_host_state(&self) {
+        let svc = self
+            .gate
+            .state
+            .lock()
+            .ok()
+            .and_then(|g| g.active.as_ref().map(|a| Arc::clone(&a.service)));
+        if let Some(svc) = svc {
+            svc.reconcile_host_state();
+        }
     }
 
     /// Return the currently cached `ServerMeta` without performing disk I/O or initialization.

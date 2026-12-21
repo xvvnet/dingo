@@ -1,4 +1,4 @@
-# The iPhone and iPad client's own text (src/mobile/**), Simplified Chinese (zh) and English (en).
+# The iPhone, iPad, Android phone and tablet client's own text (src/mobile/**), Simplified Chinese (zh) and English (en).
 # Keys start with `mobile.`. Shared words (states, bytes, weekdays, the heat map's cells) come from app.yml,
 # tray.yml and flow.yml as the desktop shows them.
 _version: 2
@@ -129,6 +129,9 @@ mobile.scan.invalid:
 mobile.scan.permission:
   zh: "请在 iOS 设置中允许 Dingo 使用相机，或粘贴设置链接。"
   en: "Allow camera access for Dingo in iOS Settings or paste the setup link."
+mobile.scan.permissionAndroid:
+  zh: "请在系统设置中允许 Dingo 使用相机，或粘贴设置链接。"
+  en: "Allow camera access for Dingo in system settings or paste the setup link."
 mobile.err.scanUnavailable:
   zh: "此设备无法扫码。请粘贴设置链接，或手动填写。"
   en: "Scanning isn't available here. Paste the setup link or fill in the fields."
@@ -287,6 +290,32 @@ mobile.service.current:
 mobile.service.same:
   zh: "这已是当前使用的服务。"
   en: "This is already the service in use."
+
+# Updates (Android only: the signed app is downloaded and installed with the system installer)
+mobile.update.title:
+  zh: "更新"
+  en: "Updates"
+mobile.update.downloadAsk:
+  zh: "下载更新？"
+  en: "Download the update?"
+mobile.update.downloadBody:
+  zh: "新版本 %{version} 可用，下载前不会改动当前应用。"
+  en: "Version %{version} is available. Nothing changes until you install it."
+mobile.update.notes:
+  zh: "更新内容：\n%{notes}"
+  en: "What's new:\n%{notes}"
+mobile.update.cancelDownload:
+  zh: "取消下载"
+  en: "Cancel download"
+mobile.update.install:
+  zh: "安装更新"
+  en: "Install update"
+mobile.update.installAsk:
+  zh: "安装更新？"
+  en: "Install the update?"
+mobile.update.installBody:
+  zh: "Android 会请你确认安装。安装期间 Dingo 会重启，VPN 连接会短暂中断。"
+  en: "Android asks you to confirm the install. Dingo restarts and the VPN is briefly interrupted."
 
 # Privacy notice: the public PRIVACY.md, opened in the browser
 mobile.privacy.link:

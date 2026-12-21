@@ -108,6 +108,19 @@ fn match_exact_zh(msg: &str) -> Option<&'static str> {
         }
         "Server URL must be a string." => "服务器地址必须是字符串。",
         "iOS host bridge returned a null response." => "iOS 主机桥接返回空响应。",
+        "Android VPN host bridge is not initialized." => "Android VPN 主机桥接尚未初始化。",
+        "Android Keystore backend is not initialized." => "Android Keystore 凭据存储尚未初始化。",
+        "VPN permission was not granted; the connection was cancelled." => {
+            "未授予 VPN 权限，连接已取消。"
+        }
+        "VPN connection was revoked by the system." => "VPN 连接已被系统撤销。",
+        "Failed to establish Android VPN tunnel interface." => "无法建立 Android VPN 隧道接口。",
+        "Failed to create Android VPN home directory." => "无法创建 Android VPN 工作目录。",
+        "Android updates are not supported on this platform." => "当前平台不支持 Android 更新。",
+        "Android background service returned an empty response." => "Android 后台服务返回空响应。",
+        "Android background service returned invalid JSON response." => {
+            "Android 后台服务返回无效的 JSON 响应。"
+        }
 
         // config.rs
         "Operator service is not configured (missing DINGO_API_URL and DINGO_CONFIG_KEY)." => {

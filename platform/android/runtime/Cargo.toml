@@ -1,0 +1,39 @@
+[package]
+name = "dingo-android"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+name = "dingo_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dingo-core = { path = "../../../crates/dingo-core" }
+dingo-native = { path = "../../../ext/dingo-native" }
+dingo_engine = { package = "dingo-engine-shared", path = "../../../crates/dingo-engine" }
+nsh-base = { version = "=0.10.0", default-features = false }
+nsh-core = { version = "=0.10.0" }
+nsh-engine = { version = "=0.10.0", default-features = false, features = ["js-core", "crypto", "websocket", "zlib"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Provides Java_com_longbridge_nsh_Native_* JNI + JNI_OnLoad (+ rustls-platform-verifier JNI for HTTPS).
+nsh-platform-android = { version = "=0.10.0", default-features = false, features = ["js", "svg", "crypto", "websocket", "zlib"] }
+jni = "0.21"
+jni-verifier = { package = "jni", version = "0.22" }
+libc = "0.2"
+log = "0.4"
+rustls-platform-verifier = "0.7"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+strip = "debuginfo"
