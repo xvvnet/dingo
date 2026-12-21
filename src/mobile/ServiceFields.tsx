@@ -3,12 +3,14 @@
 // user taps Scan; a link only fills the fields in.
 
 import { cleanup, computed, lifecycle, linkedSignal, signal, Text, untracked, View, type InputRef, type Signal } from "nsh";
-import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
+import { Button } from "../ui/controls/Button";
+import { TextInput } from "../ui/controls/TextInput";
+import { Lucide } from "../ui/icons/Icon";
+import { colors, FONT_SIZE, SPACE } from "../ui/tokens";
 import { isAndroid, scannerAvailable } from "./capability";
 import { ScanDialog } from "./ScanDialog";
 import { fingerprint } from "../setupLink";
-import { palette, RADIUS, SPACE } from "./theme";
 import { addressText, isLink, readLink } from "./service";
 import { receiveOffers, takePendingOffer, type Offer } from "./state";
 
@@ -46,8 +48,6 @@ export function applyOffer(form: ServiceForm, o: Offer): void {
   form.problem.set(null);
 }
 
-export const INPUT = "min-h-[44px] text-[16px]";
-
 /**
  * `onSubmit`: the return key of the last field shown (the key's, or the address's while the key is hidden), which
  * submits the page the fields are on. The address's own return key moves to the key field when it is shown.
@@ -78,7 +78,6 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
     const fp = f.key().trim() ? fingerprint(f.key().trim()) : null;
     return fp ? t("mobile.login.keyPinned", { fingerprint: fp }) : null;
   };
-  const inputStyle = () => ({ color: palette().ink, placeholderColor: palette().faint, caretColor: palette().accent });
 
   return (
     <View style={{ gap: SPACE.compact }}>
@@ -92,96 +91,78 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
           }}
         />
       </If>
-      <View class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
-        <View class="flex-row items-center" style={{ gap: SPACE.compact, paddingLeft: SPACE.card, paddingRight: SPACE.compact }}>
-          <Input
-            testID={`${props.testPrefix}-server`}
-            accessibilityLabel={t("mobile.login.server")}
-            placeholder={t("mobile.login.serverPlaceholder")}
-            value={f.address()}
-            onChange={(e) => {
-              f.problem.set(null);
-              props.onEdit?.();
-              // A whole setup link pasted into the address fills both fields at once.
-              if (isLink(e.value)) applyOffer(f, readLink(e.value));
-              else f.address.set(e.value);
-            }}
-            onSubmit={() => (untracked(f.showKey) ? toKey() : props.onSubmit?.())}
-            // With the key field below, return hands the focus on and the keyboard stays; without it, it submits.
-            submitBehavior={f.showKey() ? "submit" : "blurAndSubmit"}
-            keyboardType="url"
-            autoComplete="url"
-            autoCapitalize="none"
-            autoCorrect={false}
-            returnKeyType={f.showKey() ? "next" : props.onSubmit ? "go" : "done"}
-            readonly={props.disabled}
-            class={`flex-1 min-w-0 ${INPUT}`}
-            style={inputStyle()}
-          />
+      <TextInput
+        testID={`${props.testPrefix}-server`}
+        label={t("mobile.login.server")}
+        placeholder={t("mobile.login.serverPlaceholder")}
+        kind="url"
+        value={f.address()}
+        onChange={(value) => {
+          f.problem.set(null);
+          props.onEdit?.();
+          // A whole setup link pasted into the address fills both fields at once.
+          if (isLink(value)) applyOffer(f, readLink(value));
+          else f.address.set(value);
+        }}
+        onSubmit={() => (untracked(f.showKey) ? toKey() : props.onSubmit?.())}
+        // With the key field below, return hands the focus on and the keyboard stays; without it, it submits.
+        returnKey={f.showKey() ? "next" : props.onSubmit ? "go" : "done"}
+        disabled={props.disabled}
+        trailing={
           <Button
             testID={`${props.testPrefix}-scan`}
+            variant="secondary"
+            size="compact"
+            icon={Lucide.ScanQrCode}
+            label={t("mobile.login.scanShort")}
             accessibilityLabel={t("mobile.login.scan")}
-            busy={scanning()}
-            disabled={props.disabled || scanning()}
-            hitSlop={SPACE.compact}
+            loading={scanning()}
+            disabled={props.disabled}
+            class="mr-2"
             onPress={() => {
               if (scannerAvailable()) scanning.set(true);
               else f.problem.set(() => t("mobile.err.scanUnavailable"));
             }}
-            class="min-h-[36px] shrink-0 items-center justify-center active:opacity-60 disabled:opacity-40"
-            style={{ backgroundColor: palette().fill, borderRadius: RADIUS.pill, paddingLeft: SPACE.control, paddingRight: SPACE.control }}
-          >
-            <Text class="text-[13px] font-medium line-clamp-1" style={{ color: palette().accent }}>
-              {t("mobile.login.scanShort")}
-            </Text>
-          </Button>
-        </View>
-        <If when={f.showKey()}>
-          <View style={{ marginLeft: SPACE.card, paddingRight: SPACE.card, borderTopWidth: 0.5, borderColor: palette().line }}>
-            <Input
-              testID={`${props.testPrefix}-key`}
-              accessibilityLabel={t("mobile.login.key")}
-              placeholder={t("mobile.login.keyPlaceholder")}
-              value={f.key()}
-              onChange={(e) => {
-                f.problem.set(null);
-                props.onEdit?.();
-                f.key.set(e.value);
-              }}
-              autoCapitalize="none"
-              autoCorrect={false}
-              autoComplete="off"
-              ref={(r: InputRef) => (keyInput = r)}
-              onSubmit={() => props.onSubmit?.()}
-              returnKeyType={props.onSubmit ? "go" : "done"}
-              readonly={props.disabled}
-              class={`font-mono ${INPUT}`}
-              style={inputStyle()}
-            />
-          </View>
-        </If>
-      </View>
-      <View class="flex-row items-center min-h-[28px]" style={{ gap: SPACE.compact, paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
-        <Text testID={`${props.testPrefix}-pinned`} class="flex-1 text-[12px] font-mono line-clamp-1" style={{ color: palette().muted }}>
+          />
+        }
+      />
+      <If when={f.showKey()}>
+        <TextInput
+          testID={`${props.testPrefix}-key`}
+          label={t("mobile.login.key")}
+          placeholder={t("mobile.login.keyPlaceholder")}
+          // A key is typed as it is: no capitals or corrections added, and no autofill offered.
+          kind="url"
+          autoComplete="off"
+          value={f.key()}
+          onChange={(value) => {
+            f.problem.set(null);
+            props.onEdit?.();
+            f.key.set(value);
+          }}
+          ref={(r: InputRef) => (keyInput = r)}
+          onSubmit={() => props.onSubmit?.()}
+          returnKey={props.onSubmit ? "go" : "done"}
+          disabled={props.disabled}
+        />
+      </If>
+      <View class="flex-row items-center" style={{ minHeight: 32, gap: SPACE.compact, paddingLeft: SPACE.card }}>
+        <Text testID={`${props.testPrefix}-pinned`} class="flex-1 font-mono line-clamp-1" style={{ color: colors().muted, fontSize: FONT_SIZE.footnote }}>
           {f.showKey() ? (pinned() ?? "") : ""}
         </Text>
         <Button
           testID={`${props.testPrefix}-key-toggle`}
-          accessibilityLabel={f.showKey() ? t("mobile.login.keyHide") : t("mobile.login.keyShow")}
+          variant="text"
+          size="compact"
+          label={f.showKey() ? t("mobile.login.keyHide") : t("mobile.login.keyShow")}
           disabled={props.disabled}
-          hitSlop={SPACE.compact}
           onPress={() => {
             const next = !untracked(f.showKey);
             f.showKey.set(next);
             if (!next) f.key.set("");
             f.problem.set(null);
           }}
-          class="active:opacity-60"
-        >
-          <Text class="text-[13px]" style={{ color: palette().accent }}>
-            {f.showKey() ? t("mobile.login.keyHide") : t("mobile.login.keyShow")}
-          </Text>
-        </Button>
+        />
       </View>
     </View>
   );
