@@ -2,7 +2,6 @@
 // It is the whole window while no service is set up, and opens from login and settings to change it.
 
 import { signal, Text, untracked, View, type InputRef, type Signal } from "nsh";
-import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, snapshot } from "../client";
 import {
@@ -19,16 +18,13 @@ import {
   setupPending,
   setupProblem,
 } from "../setup";
+import { Button } from "./controls/Button";
 import { ConfirmDialog, DialogText } from "./controls/Dialog";
+import { TextInput } from "./controls/TextInput";
 import { DingoMark } from "./glyphs";
 import { LanguagePicker } from "./LanguagePicker";
+import { FONT_SIZE, LEADING, SPACE } from "./tokens";
 
-export const FIELD =
-  "h-9 px-3 rounded-[9px] border border-white/10 bg-white/[0.07] text-[13px] text-white/90 placeholder:text-[rgba(235,235,245,0.45)] focus:border-[#FF5A36]/80 focus:ring-1 focus:ring-[#FF5A36]/50";
-const PRIMARY =
-  "h-9 rounded-[9px] bg-[#FF5A36] items-center justify-center shadow-sm hover:opacity-90 active:opacity-80 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/50";
-const LINK = "self-center px-2 py-1 rounded-md hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/50";
-const MUTED = "text-[rgba(235,235,245,0.56)]";
 
 /** The refusal or native's error, whichever is on screen. "Already in use" is news, not an error. */
 function Notice(props: { inDialog?: boolean }) {
@@ -43,9 +39,10 @@ function Notice(props: { inDialog?: boolean }) {
           testID="setup-error"
           role="alert"
           accessibilityLiveRegion="assertive"
-          class={`text-[12px] leading-4 text-center px-0.5 ${
-            setupProblem() === "setup.same" ? (props.inDialog ? "text-muted-foreground" : MUTED) : props.inDialog ? "text-destructive" : "text-[#FF8A80]"
+          class={`text-center px-0.5 ${
+            setupProblem() === "setup.same" ? (props.inDialog ? "text-muted-foreground" : "text-glass-muted") : "text-destructive"
           }`}
+          style={{ fontSize: FONT_SIZE.footnote, lineHeight: LEADING.footnote }}
         >
           {message()}
         </Text>
@@ -98,42 +95,43 @@ function Form(props: { draft: Draft }) {
     next?: () => InputRef | null,
     ref?: (r: InputRef) => void,
   ) => (
-    <Input
+    <TextInput
       testID={testID}
-      accessibilityLabel={label}
+      label={label}
       placeholder={placeholder}
+      surface="glass"
+      // An address or a key: nothing is capitalized or corrected.
+      kind="url"
+      autoComplete="off"
       value={value()}
-      onChange={(e) => {
-        set(e.value);
+      onChange={(v) => {
+        set(v);
         edited();
       }}
       ref={ref}
       onSubmit={() => (next ? next()?.focus() : submit())}
-      submitBehavior={next ? "submit" : "blurAndSubmit"}
-      autoCapitalize="none"
-      autoCorrect={false}
+      returnKey={next ? "next" : "go"}
       autoFocus={autoFocus}
-      readonly={busy() || setupLooking()}
-      class={FIELD}
+      disabled={busy() || setupLooking()}
     />
   );
 
   return (
-    <View class="gap-2">
-      <View class="items-center gap-2.5 mb-3">
+    <View style={{ gap: SPACE.compact }}>
+      <View class="items-center mb-3" style={{ gap: SPACE.compact + 2 }}>
         <If when={!configured()}>
           <DingoMark size={48} />
         </If>
-        <Text role="header" class="text-[17px] font-semibold text-center text-white/90">
+        <Text role="header" class="text-center text-glass-ink" style={{ fontSize: FONT_SIZE.headline, fontWeight: "600" }}>
           {configured() ? t("setup.changeTitle") : t("status.unconfigured")}
         </Text>
-        <Text testID="setup-help" class={`text-[12px] leading-[18px] text-center ${MUTED}`}>
+        <Text testID="setup-help" class="text-center text-glass-muted" style={{ fontSize: FONT_SIZE.footnote, lineHeight: LEADING.help }}>
           {manual() ? t("setup.manualHelp") : t("setup.linkHelp")}
         </Text>
       </View>
 
       <If when={manual()} else={input("setup-link", t("setup.link"), "dingo://setup?url=…&key=…", link, (v) => link.set(v), true)}>
-        <View class="gap-2">
+        <View style={{ gap: SPACE.compact }}>
           {input("setup-url", t("setup.url"), "https://dingo.example.com", url, (v) => url.set(v), true, () => keyInput)}
           {input("setup-key", t("setup.keyOptional"), t("setup.keyOptionalPlaceholder"), key, (v) => key.set(v), false, undefined, (r) => (keyInput = r))}
         </View>
@@ -143,29 +141,26 @@ function Form(props: { draft: Draft }) {
       </If>
       <Button
         testID="setup-continue"
-        accessibilityLabel={setupLooking() ? t("setup.looking") : t("setup.continue")}
-        busy={setupLooking()}
+        label={setupLooking() ? t("setup.looking") : t("setup.continue")}
+        loading={setupLooking()}
         disabled={busy() || setupLooking()}
         onPress={submit}
-        class={`mt-1.5 ${PRIMARY}`}
-      >
-        <Text class="text-[13px] font-medium text-white">{setupLooking() ? t("setup.looking") : t("setup.continue")}</Text>
-      </Button>
+        class="mt-1.5"
+      />
       <Button
         testID="setup-mode"
-        accessibilityLabel={manual() ? t("setup.useLink") : t("setup.useFields")}
+        label={manual() ? t("setup.useLink") : t("setup.useFields")}
+        variant="text"
+        size="compact"
+        surface="glass"
         onPress={() => {
           manual.set(!untracked(manual));
           edited();
         }}
-        class={LINK}
-      >
-        <Text class="text-[12px] text-white/70">{manual() ? t("setup.useLink") : t("setup.useFields")}</Text>
-      </Button>
+        class="self-center"
+      />
       <If when={snapshot().hasDefaultServer && snapshot().isCustomServer}>
-        <Button testID="setup-reset" accessibilityLabel={t("service.useDefault")} disabled={busy()} onPress={askReset} class={LINK}>
-          <Text class="text-[12px] text-white/70">{t("service.useDefault")}</Text>
-        </Button>
+        <Button testID="setup-reset" label={t("service.useDefault")} variant="text" size="compact" surface="glass" disabled={busy()} onPress={askReset} class="self-center" />
       </If>
       <If when={!configured()}>
         <LanguagePicker />
