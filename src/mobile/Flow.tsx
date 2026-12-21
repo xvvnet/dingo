@@ -11,6 +11,7 @@ import type { Bounds, CanvasRenderingContext2D, MouseEvent, PressEvent } from "n
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
+import { Icon, Lucide } from "../ui/icons/Icon";
 import { FUTURE_EDGE, heat, heatInk, LIVE_WASH, tint } from "../ui/heat";
 import {
   aggregate,
@@ -619,9 +620,7 @@ export function ConnectionsPage() {
                 hitSlop={SPACE.compact}
                 class="w-[32px] h-[32px] items-center justify-center active:opacity-60"
               >
-                <Text class="text-[13px]" style={{ color: colors().muted }}>
-                  ✕
-                </Text>
+                <Icon icon={Lucide.X} size={14} strokeWidth={2.2} color={() => colors().muted} />
               </Button>
             </If>
           </View>
@@ -656,9 +655,7 @@ export function ConnectionsPage() {
                   <Text class="line-clamp-1 text-[13px] shrink" style={{ color: colors().accent }}>
                     {`${DIM_LABEL[step().dim]} · ${stepText(step())}`}
                   </Text>
-                  <Text class="text-[11px]" style={{ color: colors().accent }}>
-                    ✕
-                  </Text>
+                  <Icon icon={Lucide.X} size={12} strokeWidth={2.4} color={() => colors().accent} />
                 </Button>
               )}
             </Each>

@@ -30,6 +30,7 @@ import { tunnel } from "./connection";
 import { formatAgo, formatRate, formatSpan } from "./format";
 import { reduced, useTicker } from "./motion";
 import { COLD, EMBER, fixed, SERIES, touchSlop } from "./tokens";
+import { Icon, Lucide } from "./icons/Icon";
 import { tint } from "./heat";
 import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, trace, valueAt, xOf } from "./waveMath";
 
@@ -918,9 +919,7 @@ function SelectionBar(props: { summary: () => { span: number; up: number; down: 
             class="w-[18px] h-[18px] rounded-full items-center justify-center active:opacity-60"
             style={{ backgroundColor: props.chip().close }}
           >
-            <Text class="text-[10px]" style={{ color: props.chip().closeInk }}>
-              ✕
-            </Text>
+            <Icon icon={Lucide.X} size={10} strokeWidth={2.4} color={() => props.chip().closeInk} />
           </Button>
         </View>
       )}

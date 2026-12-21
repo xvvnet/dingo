@@ -45,6 +45,7 @@ import {
 } from "./model";
 import { LIVE_WASH, tint } from "../ui/heat";
 import { RING } from "../ui/controls/base";
+import { Icon, Lucide } from "../ui/icons/Icon";
 import { Button } from "../ui/controls/Button";
 import { Segmented } from "../ui/controls/Segmented";
 import { TextInput } from "../ui/controls/TextInput";
@@ -357,9 +358,7 @@ export function FlowView(props: FlowViewProps) {
                 <Text class="line-clamp-1 text-[11.5px]" style={{ color: paper().ink, maxWidth: 220 }}>
                   {`${DIM_LABEL[step().dim]} · ${stepText(step())}`}
                 </Text>
-                <Text class="text-[10px]" style={{ color: colors().accent }}>
-                  ✕
-                </Text>
+                <Icon icon={Lucide.X} size={10} strokeWidth={2.4} color={() => colors().accent} />
               </Pressable>
             )}
           </Each>
