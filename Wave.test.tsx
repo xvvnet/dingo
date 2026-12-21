@@ -5,6 +5,8 @@
 // The chart is 358 points wide on the phone (60 s across it, so a point is about 0.17 s) and 410 on the desktop.
 
 import { describe, expect, open, test } from "nsh/test";
+import { inkFor } from "./src/ui/Wave";
+import { fixed } from "./src/ui/tokens";
 import { atOf, bytesBetween, curveY, lines, MAX_POINTS, nearestAt, stepFrom, thin, trace, valueAt, xOf } from "./src/ui/waveMath";
 
 type App = Awaited<ReturnType<typeof open>>;
@@ -437,10 +439,58 @@ describe("the chips over the chart follow the card", () => {
       await app.waitFor("id:wave-selection");
       expect(app.spanStyle("text:" + selection(app)!).color).not.toBe(seen[colorScheme].ink);
     }
-    expect(seen.light.fill?.toLowerCase().startsWith("#ffffff")).toBe(true);
-    expect(seen.dark.fill?.toLowerCase().startsWith("#28262c")).toBe(true);
+    expect(seen.light.fill?.toLowerCase().startsWith("#fbfaf8")).toBe(true);
+    expect(seen.dark.fill?.toLowerCase().startsWith("#1c1c1e")).toBe(true);
     // The numbers keep their ember on both: deep on the white, light on the dark.
     expect(seen.light.ink.toLowerCase()).toBe("#d9480fff");
     expect(seen.dark.ink.toLowerCase()).toBe("#ffc25eff");
+  });
+});
+
+describe("the chart's colors come from the theme", () => {
+  test("the lines, the axis and the chips are the glass and paper families' tokens, not colors of their own", () => {
+    for (const light of [false, true]) {
+      const ink = inkFor(light);
+      const glass = (light ? fixed.glassLight : fixed.glassDark)();
+      const sheet = (light ? fixed.paperLight : fixed.paperDark)();
+      expect(ink.axis).toBe(glass.muted);
+      expect(ink.scale).toBe(glass.muted);
+      expect(ink.chip.fill).toBe(sheet.surface);
+      expect(ink.chip.line).toBe(sheet.line);
+      expect(ink.chip.ink).toBe(sheet.ink);
+      expect(ink.chip.muted).toBe(sheet.muted);
+    }
+    // Every color of both tables is a color a canvas can take.
+    for (const light of [false, true]) {
+      const flat = Object.values(inkFor(light)).flatMap((v) => (typeof v === "string" ? [v] : Array.isArray(v) ? v : Object.values(v)));
+      for (const color of flat) expect(color).toMatch(/^(#[0-9a-f]{6}([0-9a-f]{2})?|rgba?\([\d.,\s]+\))$/i);
+    }
+  });
+
+  test("the axis text reads on its card: 3:1 or better on white and on the dark card, which the faint ink it replaces did not", () => {
+    const channels = (c: string) => (c.startsWith("#") ? [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)) : c.match(/[\d.]+/g)!.map(Number));
+    const lin = (v: number) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+    const lum = (rgb: number[]) => 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+    // `over` is the text's color composited over the card's, by the text's own opacity.
+    const over = (text: string, card: number[]) => {
+      const [r, g, b, a = 1] = channels(text);
+      return [r, g, b].map((v, i) => v * a + card[i] * (1 - a));
+    };
+    const ratio = (a: number[], b: number[]) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
+    expect(ratio(over(inkFor(true).axis, [255, 255, 255]), [255, 255, 255])).toBeGreaterThanOrEqual(3);
+    expect(ratio(over(inkFor(false).axis, [30, 27, 31]), [30, 27, 31])).toBeGreaterThanOrEqual(3);
+  });
+
+  test("a change of the system's appearance draws the canvases again and turns the chips over, with no touch", async () => {
+    const app = await flowing({ ...PHONE, colorScheme: "light" }, STEADY, 20);
+    await app.touch([finger(1, { down: 0.8 }, "up")]);
+    await app.waitFor("id:wave-tip");
+    expect(app.viewStyle("id:wave-tip")?.backgroundColor?.toLowerCase().startsWith("#fbfaf8")).toBe(true);
+    const before = app.workCounts().ops;
+    await app.setColorScheme("dark");
+    await app.waitUntil(() => app.viewStyle("id:wave-tip")?.backgroundColor?.toLowerCase().startsWith("#1c1c1e") === true);
+    expect(app.workCounts().ops).toBeGreaterThan(before);
+    await app.setColorScheme("light");
+    await app.waitUntil(() => app.viewStyle("id:wave-tip")?.backgroundColor?.toLowerCase().startsWith("#fbfaf8") === true);
   });
 });

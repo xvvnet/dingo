@@ -10,11 +10,16 @@
 
 import type { CanvasRenderingContext2D } from "nsh";
 import { formatBytes, tr } from "../format";
+import { PAPER, PAPER_DARK, value } from "../ui/palette";
 import { connectionsLong, DIM_LABEL, dimLabel, displayLabel, formatWeight, tailLabel, type Hit, type Layout, type LLink, type LNode } from "./model";
 
-export const INK = "#1D1D20";
-export const MUTED = "#74747D";
-const FAINT = "#9A9AA3";
+// The graph's inks are the paper family's (`theme.json`): the light card's on the desktop, either appearance's on the phone.
+/** Names and figures on the light card. */
+export const INK = PAPER.ink;
+/** Secondary text on the light card, at 4.4:1 or better on white (the old grey of the empty line and headings was 2.7). */
+export const MUTED = PAPER.muted;
+const CARD_LIGHT = value("light", "card");
+const CARD_DARK = value("dark", "card");
 const SANS = '-apple-system, "PingFang SC", "Helvetica Neue", sans-serif';
 const MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
 
@@ -44,16 +49,16 @@ export interface PaintTheme {
 
 export const LIGHT: PaintTheme = {
   ink: INK,
-  muted: "rgba(60,60,67,0.62)",
-  heading: "rgba(60,60,67,0.5)",
-  empty: FAINT,
-  halo: "rgba(255,255,255,0.95)",
+  muted: PAPER.muted,
+  heading: PAPER.muted,
+  empty: PAPER.muted,
+  halo: rgba(CARD_LIGHT, 0.95),
   rest: 0.34,
   lit: 0.62,
   dim: 0.07,
   dots: 0.5,
   fade: 0.3,
-  tip: { fill: "#FFFFFF", line: "rgba(0,0,0,0.08)", ink: INK, shadow: "rgba(0,0,0,0.14)" },
+  tip: { fill: CARD_LIGHT, line: PAPER.line, ink: INK, shadow: "rgba(0,0,0,0.14)" },
   bar: (c) => c,
 };
 
@@ -68,17 +73,17 @@ const LIFT: Record<string, string> = {
 };
 
 export const DARK: PaintTheme = {
-  ink: "rgba(255,255,255,0.92)",
-  muted: "rgba(235,235,245,0.6)",
-  heading: "rgba(235,235,245,0.5)",
-  empty: "rgba(235,235,245,0.5)",
-  halo: "rgba(28,28,30,0.95)",
+  ink: PAPER_DARK.ink,
+  muted: PAPER_DARK.muted,
+  heading: PAPER_DARK.muted,
+  empty: PAPER_DARK.muted,
+  halo: rgba(CARD_DARK, 0.95),
   rest: 0.42,
   lit: 0.74,
   dim: 0.1,
   dots: 0.6,
   fade: 0.34,
-  tip: { fill: "#2C2C2E", line: "rgba(255,255,255,0.14)", ink: "rgba(255,255,255,0.92)", shadow: "rgba(0,0,0,0.5)" },
+  tip: { fill: "#2C2C2E", line: PAPER_DARK.line, ink: PAPER_DARK.ink, shadow: "rgba(0,0,0,0.5)" },
   bar: (c) => LIFT[c.toUpperCase()] ?? c,
 };
 

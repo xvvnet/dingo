@@ -53,7 +53,7 @@ import {
   type Step,
 } from "./src/flow/model";
 import { DARK, describe as hitText, INK, LIGHT, nodeName, onSurface, paint, paintEmpty, rgba, summarize } from "./src/flow/paint";
-import { heatInk, seriesInk } from "./src/ui/heat";
+import { heat, heatInk, seriesInk } from "./src/ui/heat";
 import { activeTcp, flowDetail, flows as telemetryFlows, record, resetTelemetry, type FlowNetwork, type FlowStatus } from "./src/telemetry";
 
 interface Row {
@@ -1629,13 +1629,14 @@ describe("graph on a page's own surface", () => {
     expect(onSurface(DARK, { ink: "rgba(255,255,255,0.92)", muted: "rgba(235,235,245,0.6)", card: "#1C1C1E" }).halo).toBe(DARK.halo);
   });
 
-  test("the empty line is the theme's own, so a theme made on a surface keeps the light card's fainter grey", () => {
+  test("the empty line is the theme's own, and it and the headings read as the card's muted ink, not a fainter grey", () => {
     for (const base of [LIGHT, DARK]) {
       const { cx, log } = recorder();
       paintEmpty(cx, 300, 200, "nothing", onSurface(base, PAGE));
       expect(log.fills).toEqual([base.empty]);
+      expect(base.empty).toBe(base.muted);
+      expect(base.heading).toBe(base.muted);
     }
-    expect(LIGHT.empty).not.toBe(LIGHT.heading);
   });
 
   test("a heat cell's number is white over the ramp's deep end and brown over its pale end, and none on an empty cell", () => {
@@ -1643,8 +1644,26 @@ describe("graph on a page's own surface", () => {
     expect(heatInk(0, 100)).toBeNull();
     expect(heatInk(10, 0)).toBeNull();
     expect(heatInk(100, 100)).toBe("#FFFFFF");
-    expect(heatInk(49, 100)).toBe("#FFFFFF");
-    expect(heatInk(35, 100)).toBe("#3A1A0C");
+    expect(heatInk(60, 100)).toBe("#FFFFFF");
+    expect(heatInk(49, 100)).toBe("#2A1208");
+    expect(heatInk(35, 100)).toBe("#2A1208");
+  });
+
+  test("whichever ink a cell takes reads on its own fill at 4.2:1 or better, along the whole ramp", () => {
+    const lum = (rgb: number[]) => {
+      const [r, g, b] = rgb.map((v) => ((v / 255) <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const channels = (color: string) => (color.startsWith("#") ? [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16)) : color.match(/\d+/g)!.map(Number));
+    let worst = Infinity;
+    for (let i = 1; i <= 400; i += 1) {
+      const bytes = (i / 400) ** 2 * 100;
+      const fill = lum(channels(heat(bytes, 100)));
+      const ink = lum(channels(heatInk(bytes, 100)!));
+      const ratio = (Math.max(fill, ink) + 0.05) / (Math.min(fill, ink) + 0.05);
+      worst = Math.min(worst, ratio);
+    }
+    expect(worst).toBeGreaterThanOrEqual(4.2);
   });
 
   test("download, upload and an open connection each have a color for the light card and one for the dark", () => {

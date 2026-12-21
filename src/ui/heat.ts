@@ -32,21 +32,49 @@ export function heat(bytes: number | null, max: number): string {
   return ramp(Math.sqrt(bytes / max));
 }
 
+/** The two inks a number over a heat cell is written in: white over the deep end of the ramp, deep brown over the pale end. */
+const INK_ON_DEEP = "#FFFFFF";
+const INK_ON_PALE = "#2A1208";
+
+/** A color's relative luminance (WCAG), from the 0..255 channels of an `rgb(...)` the ramp made. */
+function luminance(rgb: readonly number[]): number {
+  const [r, g, b] = rgb.map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** The luminance of the brown ink, against which a cell's own is compared (white's is 1). */
+const PALE_LUMINANCE = luminance([0x2a, 0x12, 0x08]);
+
 /**
  * The ink of a day's number over its heat cell, or `null` where the cell is empty (the number is then the page's own
- * muted ink). The ramp is the same in the light and the dark, so this follows the cell's strength, not the appearance:
- * white over the deep end of the ramp, deep brown over the pale end.
+ * muted ink). The ramp is the same in the light and the dark, so this follows the cell's own color, not the appearance:
+ * of white and deep brown, the one that reads better on the cell's actual fill (at least 4.2:1 along the whole ramp; a
+ * fixed cut-off in strength left white on the orange stops at 3:1).
  */
 export function heatInk(bytes: number | null, max: number): string | null {
   if (bytes === null || bytes <= 0 || max <= 0) return null;
-  return Math.sqrt(bytes / max) > 0.6 ? "#FFFFFF" : "#3A1A0C";
+  const fill = ramp(Math.sqrt(bytes / max));
+  const l = luminance(fill.match(/\d+/g)!.map(Number));
+  const onWhite = 1.05 / (l + 0.05);
+  const onBrown = (l + 0.05) / (PALE_LUMINANCE + 0.05);
+  return onWhite >= onBrown ? INK_ON_DEEP : INK_ON_PALE;
 }
 
 // ── Data series (the colors of what a chart means, apart from the page's own palette) ─────────────
 
-/** `#rrggbb` as `rgba(...)`. */
-function wash(hex: string, alpha: number): string {
-  return `rgba(${channel(hex, 1)},${channel(hex, 3)},${channel(hex, 5)},${alpha})`;
+/**
+ * Any color a theme token holds (`#rrggbb`, `#rrggbbaa`, `rgb(...)` or `rgba(...)`) with its opacity set to `alpha`
+ * (0..1), as `rgba(...)`: a chart's fills and glows take their hue from a token and their strength from here. A color
+ * of another form is returned as it is.
+ */
+export function tint(color: string, alpha: number): string {
+  const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})(?:[0-9a-f]{2})?$/i.exec(color);
+  if (hex) return `rgba(${parseInt(hex[1], 16)},${parseInt(hex[2], 16)},${parseInt(hex[3], 16)},${alpha})`;
+  const fn = /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/i.exec(color);
+  return fn ? `rgba(${fn[1]},${fn[2]},${fn[3]},${alpha})` : color;
 }
 
 export interface SeriesInk {
@@ -59,5 +87,5 @@ export interface SeriesInk {
 
 export function seriesInk(dark: boolean): SeriesInk {
   const k = dark ? "dark" : "light";
-  return { down: SERIES.down[k], up: SERIES.up[k], live: SERIES.live[k], liveWash: wash(SERIES.live[k], 0.14) };
+  return { down: SERIES.down[k], up: SERIES.up[k], live: SERIES.live[k], liveWash: tint(SERIES.live[k], 0.14) };
 }

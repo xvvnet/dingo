@@ -11,7 +11,7 @@ import type { Bounds, CanvasRenderingContext2D, MouseEvent, PressEvent } from "n
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
-import { FUTURE_EDGE, heat, heatInk, seriesInk } from "../ui/heat";
+import { FUTURE_EDGE, heat, heatInk, tint } from "../ui/heat";
 import {
   aggregate,
   applyPath,
@@ -49,7 +49,7 @@ import { formatBytes, monthDay, monthName, tr, trCount, weekdayCompact, weekdays
 import { flows, hourly, monthGrid, partial, totals, weekGrid, type Hour, type MonthGrid, type WeekGrid } from "../telemetry";
 import { Page, Row, Section, Segmented, TextButton } from "./parts";
 import { stacks } from "./state";
-import { isDark, palette, RADIUS, SPACE } from "./theme";
+import { colors, isDark, RADIUS, SPACE, status, traffic } from "../ui/tokens";
 
 type HeatView = "week" | "month";
 
@@ -138,7 +138,7 @@ export function FlowHome() {
               <If when={view() === "week"} else={<MonthHeat grid={month} onOpen={openDay} />}>
                 <WeekHeat grid={week} picked={picked} />
               </If>
-              <Text testID="flow-insight" accessibilityLiveRegion="polite" class="text-[13px] min-h-[18px]" style={{ color: palette().muted }}>
+              <Text testID="flow-insight" accessibilityLiveRegion="polite" class="text-[13px] min-h-[18px]" style={{ color: colors().muted }}>
                 {insight()}
               </Text>
             </View>
@@ -193,7 +193,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
       <View testID="flow-week-marks" style={{ height: 14 }} accessibilityElementsHidden>
         <Each of={HOUR_MARKS}>
           {(mark) => (
-            <Text class="text-[11px] absolute top-0" style={{ left: at(mark()), color: palette().muted, fontVariant: ["tabular-nums"] }} maxFontSizeMultiplier={1.3}>
+            <Text class="text-[11px] absolute top-0" style={{ left: at(mark()), color: colors().muted, fontVariant: ["tabular-nums"] }} maxFontSizeMultiplier={1.3}>
               {mark()}
             </Text>
           )}
@@ -203,7 +203,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
         {(day) => (
           <View class="flex-row items-center" style={{ height: rowHeight(), gap: WEEK_GAP }}>
             <View style={{ width: WEEK_LABEL }}>
-              <Text class="text-[11px]" style={{ color: palette().muted }} maxFontSizeMultiplier={1.3}>
+              <Text class="text-[11px]" style={{ color: colors().muted }} maxFontSizeMultiplier={1.3}>
                 {weekdayCompact(day())}
               </Text>
             </View>
@@ -228,7 +228,7 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
                       borderRadius: RADIUS.cell,
                       backgroundColor: heat(cell().bytes, props.grid().max),
                       borderWidth: 1,
-                      borderColor: cell().bytes === null ? FUTURE_EDGE : on() ? palette().ink : cell().now ? palette().brand : "transparent",
+                      borderColor: cell().bytes === null ? FUTURE_EDGE : on() ? colors().ink : cell().now ? colors().brand : "transparent",
                     }}
                   />
                 );
@@ -254,7 +254,7 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
         <Each of={weekdays()}>
           {(name) => (
             <View class="flex-1 items-center">
-              <Text class="text-[11px]" style={{ color: palette().muted }} maxFontSizeMultiplier={1.3}>
+              <Text class="text-[11px]" style={{ color: colors().muted }} maxFontSizeMultiplier={1.3}>
                 {name()}
               </Text>
             </View>
@@ -269,7 +269,7 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
                 const cell = computed(() => props.grid().cells[row() * 7 + col()]);
                 const blank = computed(() => !cell() || cell().day === 0);
                 // The number follows its cell's heat (the ramp is the same in both appearances); with no traffic it is the page's muted ink.
-                const ink = computed(() => heatInk(cell()?.bytes ?? null, props.grid().max) ?? palette().muted);
+                const ink = computed(() => heatInk(cell()?.bytes ?? null, props.grid().max) ?? colors().muted);
                 return (
                   <Button
                     testID={`flow-day-${row() * 7 + col()}`}
@@ -292,7 +292,7 @@ function MonthHeat(props: { grid: () => MonthGrid; onOpen: (day: number) => void
                       height: cellHeight(),
                       backgroundColor: blank() ? "transparent" : heat(cell().bytes, props.grid().max),
                       borderWidth: !blank() && (cell().now || cell().bytes === null) ? 1 : 0,
-                      borderColor: cell()?.now ? palette().brand : FUTURE_EDGE,
+                      borderColor: cell()?.now ? colors().brand : FUTURE_EDGE,
                     }}
                   >
                     <If when={!blank()}>
@@ -328,7 +328,7 @@ export function DayPage(props: { year: number; month: number; day: number }) {
   const rows = computed(() => dayHours(hourly(), props.year, props.month, props.day));
   const max = computed(() => Math.max(0, ...rows().map((r) => r.up + r.down)));
   const total = computed(() => rows().reduce((n, r) => n + r.up + r.down, 0));
-  const series = computed(() => seriesInk(isDark()));
+  const series = computed(() => ({ ...traffic(), liveWash: tint(traffic().live, 0.14) }));
   const box = useWidth(640);
   // With the room, each hour also reads its download and upload: the figures the bar's two colors stand for.
   const split = computed(() => box.width() >= 520);
@@ -345,25 +345,25 @@ export function DayPage(props: { year: number; month: number; day: number }) {
                   accessible
                   accessibilityLabel={`${t("mobile.flow.hourRow", { hour: String(r().hour) })} ${formatBytes(r().up + r().down)}, ↓ ${formatBytes(r().down)}, ↑ ${formatBytes(r().up)}`}
                   class="flex-row items-center min-h-[44px]"
-                  style={{ gap: SPACE.control, marginLeft: SPACE.card, paddingRight: SPACE.card, borderTopWidth: 0.5, borderColor: palette().line }}
+                  style={{ gap: SPACE.control, marginLeft: SPACE.card, paddingRight: SPACE.card, borderTopWidth: 0.5, borderColor: colors().line }}
                 >
-                  <Text class="w-[46px] text-[14px] font-mono" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+                  <Text class="w-[46px] text-[14px] font-mono" style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
                     {t("mobile.flow.hourRow", { hour: String(r().hour).padStart(2, "0") })}
                   </Text>
-                  <View class="flex-1 flex-row h-[8px] overflow-hidden" style={{ backgroundColor: palette().fill, borderRadius: RADIUS.pill, minWidth: 40 }}>
+                  <View class="flex-1 flex-row h-[8px] overflow-hidden" style={{ backgroundColor: colors().fill, borderRadius: RADIUS.pill, minWidth: 40 }}>
                     <View testID={`day-hour-${r().hour}-bar-down`} style={{ flex: max() > 0 ? r().down / max() : 0, backgroundColor: series().down }} />
                     <View testID={`day-hour-${r().hour}-bar-up`} style={{ flex: max() > 0 ? r().up / max() : 0, backgroundColor: series().up }} />
                     <View style={{ flex: max() > 0 ? 1 - (r().up + r().down) / max() : 1 }} />
                   </View>
                   <If when={split()}>
-                    <Text testID={`day-hour-${r().hour}-down`} class="w-[84px] text-right text-[13px]" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+                    <Text testID={`day-hour-${r().hour}-down`} class="w-[84px] text-right text-[13px]" style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
                       {`↓ ${formatBytes(r().down)}`}
                     </Text>
-                    <Text class="w-[84px] text-right text-[13px]" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+                    <Text class="w-[84px] text-right text-[13px]" style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
                       {`↑ ${formatBytes(r().up)}`}
                     </Text>
                   </If>
-                  <Text class="min-w-[72px] text-right text-[14px]" style={{ color: palette().ink, fontVariant: ["tabular-nums"] }}>
+                  <Text class="min-w-[72px] text-right text-[14px]" style={{ color: colors().ink, fontVariant: ["tabular-nums"] }}>
                     {formatBytes(r().up + r().down)}
                   </Text>
                 </View>
@@ -424,7 +424,7 @@ function resolve(h: Hover | null, lay: Layout): Hit | null {
 }
 
 /** The graph's ink on the card it sits on: the page's own surface (ink, muted ink, card) over the graph's strengths. */
-const graphTheme = computed(() => onSurface(isDark() ? DARK : LIGHT, palette()));
+const graphTheme = computed(() => onSurface(isDark() ? DARK : LIGHT, colors()));
 
 /**
  * Connections recorded on this device, if native reports any: the desktop's flow graph and its drill-down
@@ -570,7 +570,7 @@ export function ConnectionsPage() {
     current = null;
   });
 
-  const series = computed(() => seriesInk(isDark()));
+  const series = computed(() => ({ ...traffic(), liveWash: tint(traffic().live, 0.14) }));
   const live = () => series().live;
   const summary = () => `${partial() ? "≥ " : ""}${connections(agg().connections)} · ${formatBytes(agg().bytes)}`;
 
@@ -580,7 +580,7 @@ export function ConnectionsPage() {
         <View style={{ gap: SPACE.control }}>
           <View
             class="flex-row items-center min-h-[38px] pr-1"
-            style={{ backgroundColor: palette().fill, borderRadius: RADIUS.control, paddingLeft: SPACE.control }}
+            style={{ backgroundColor: colors().fill, borderRadius: RADIUS.control, paddingLeft: SPACE.control }}
           >
             <Input
               testID="flow-search"
@@ -592,7 +592,7 @@ export function ConnectionsPage() {
               autoCapitalize="none"
               returnKeyType="search"
               class="flex-1 h-[38px] bg-transparent text-[16px]"
-              style={{ color: palette().ink, placeholderColor: palette().muted, caretColor: palette().accent }}
+              style={{ color: colors().ink, placeholderColor: colors().muted, caretColor: colors().accent }}
             />
             <If when={query() !== ""}>
               <Button
@@ -602,7 +602,7 @@ export function ConnectionsPage() {
                 hitSlop={SPACE.compact}
                 class="w-[32px] h-[32px] items-center justify-center active:opacity-60"
               >
-                <Text class="text-[13px]" style={{ color: palette().muted }}>
+                <Text class="text-[13px]" style={{ color: colors().muted }}>
                   ✕
                 </Text>
               </Button>
@@ -629,17 +629,17 @@ export function ConnectionsPage() {
                   hitSlop={SPACE.compact}
                   class="min-h-[32px] flex-row items-center gap-1.5 active:opacity-60"
                   style={{
-                    backgroundColor: palette().accentSoft,
+                    backgroundColor: colors().accentSoft,
                     borderRadius: RADIUS.pill,
                     paddingLeft: SPACE.control,
                     paddingRight: SPACE.control,
                     maxWidth: "100%",
                   }}
                 >
-                  <Text class="line-clamp-1 text-[13px] shrink" style={{ color: palette().accent }}>
+                  <Text class="line-clamp-1 text-[13px] shrink" style={{ color: colors().accent }}>
                     {`${DIM_LABEL[step().dim]} · ${stepText(step())}`}
                   </Text>
-                  <Text class="text-[11px]" style={{ color: palette().accent }}>
+                  <Text class="text-[11px]" style={{ color: colors().accent }}>
                     ✕
                   </Text>
                 </Button>
@@ -678,7 +678,7 @@ export function ConnectionsPage() {
                   </Text>
                 </View>
               </If>
-              <Text testID="flow-summary" class="text-[13px] line-clamp-1" style={{ color: palette().muted, fontVariant: ["tabular-nums"] }}>
+              <Text testID="flow-summary" class="text-[13px] line-clamp-1" style={{ color: colors().muted, fontVariant: ["tabular-nums"] }}>
                 {summary()}
               </Text>
             </View>
@@ -686,7 +686,7 @@ export function ConnectionsPage() {
           <View
             testID="flow-graph"
             class="overflow-hidden"
-            style={{ backgroundColor: palette().card, borderRadius: RADIUS.card, paddingTop: SPACE.compact, paddingBottom: SPACE.compact }}
+            style={{ backgroundColor: colors().card, borderRadius: RADIUS.card, paddingTop: SPACE.compact, paddingBottom: SPACE.compact }}
           >
             <Canvas
               testID="flow-canvas"
@@ -759,7 +759,7 @@ const METRICS: readonly { id: Metric; readonly label: string }[] = [
 function Head(props: { width?: number; grow?: boolean; right?: boolean; children: string }) {
   return (
     <View style={props.grow ? { flex: 1, minWidth: 0 } : { width: props.width }}>
-      <Text class="text-[12px] line-clamp-1" style={{ color: palette().muted, textAlign: props.right ? "right" : "left" }}>
+      <Text class="text-[12px] line-clamp-1" style={{ color: colors().muted, textAlign: props.right ? "right" : "left" }}>
         {props.children}
       </Text>
     </View>
@@ -778,7 +778,7 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
   const rule = () => displayLabel("rule", it().rule);
   const route = () => [exit(), rule(), detail()].filter((s) => s !== "").join(" · ");
   const label = () => [name(), traffic(), when(), exit(), rule(), props.span ? formatSpan(it(), props.now) : "", detail()].filter((s) => s !== "").join(", ");
-  const timeColor = () => (it().active ? props.live : palette().muted);
+  const timeColor = () => (it().active ? props.live : colors().muted);
   return (
     <View
       testID={`flow-row-${it().id}`}
@@ -791,7 +791,7 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
         paddingTop: SPACE.compact,
         paddingBottom: SPACE.compact,
         borderTopWidth: props.first ? 0 : 0.5,
-        borderColor: palette().line,
+        borderColor: colors().line,
       }}
     >
       <If
@@ -799,15 +799,15 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
         else={
           <View class="gap-0.5">
             <View class="flex-row items-baseline" style={{ gap: SPACE.control }}>
-              <Text class="flex-1 min-w-0 text-[15px] line-clamp-1" style={{ color: palette().ink }}>
+              <Text class="flex-1 min-w-0 text-[15px] line-clamp-1" style={{ color: colors().ink }}>
                 {name()}
               </Text>
-              <Text class="text-[14px]" style={{ color: it().bytes > 0 ? palette().ink : palette().faint, fontVariant: ["tabular-nums"] }}>
+              <Text class="text-[14px]" style={{ color: it().bytes > 0 ? colors().ink : colors().faint, fontVariant: ["tabular-nums"] }}>
                 {traffic()}
               </Text>
             </View>
             <View class="flex-row items-baseline" style={{ gap: SPACE.control }}>
-              <Text testID={`flow-detail-${it().id}`} class="flex-1 min-w-0 text-[12.5px] line-clamp-1" style={{ color: bad() ? palette().danger : palette().muted }}>
+              <Text testID={`flow-detail-${it().id}`} class="flex-1 min-w-0 text-[12.5px] line-clamp-1" style={{ color: bad() ? status().danger : colors().muted }}>
                 {route()}
               </Text>
               <Text class="text-[12.5px]" style={{ color: timeColor(), fontVariant: ["tabular-nums"] }}>
@@ -822,21 +822,21 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
             {when()}
           </Text>
           <View class="flex-1 min-w-0">
-            <Text class="text-[14px] line-clamp-1" style={{ color: palette().ink }}>
+            <Text class="text-[14px] line-clamp-1" style={{ color: colors().ink }}>
               {name()}
             </Text>
             <If when={detail() !== ""}>
-              <Text testID={`flow-detail-${it().id}`} class="text-[12px] line-clamp-1" style={{ color: bad() ? palette().danger : palette().muted, fontVariant: ["tabular-nums"] }}>
+              <Text testID={`flow-detail-${it().id}`} class="text-[12px] line-clamp-1" style={{ color: bad() ? status().danger : colors().muted, fontVariant: ["tabular-nums"] }}>
                 {detail()}
               </Text>
             </If>
           </View>
           <If when={props.rule}>
-            <Text class="w-[120px] text-[13px] line-clamp-1" style={{ color: palette().muted }}>
+            <Text class="w-[120px] text-[13px] line-clamp-1" style={{ color: colors().muted }}>
               {rule()}
             </Text>
           </If>
-          <Text class="w-[120px] text-[13px] line-clamp-1" style={{ color: palette().ink }}>
+          <Text class="w-[120px] text-[13px] line-clamp-1" style={{ color: colors().ink }}>
             {exit()}
           </Text>
           <If when={props.span}>
@@ -844,7 +844,7 @@ function ConnectionRow(props: { item: Item; first: boolean; now: number; live: s
               {formatSpan(it(), props.now)}
             </Text>
           </If>
-          <Text class="w-[80px] text-right text-[14px]" style={{ color: it().bytes > 0 ? palette().ink : palette().faint, fontVariant: ["tabular-nums"] }}>
+          <Text class="w-[80px] text-right text-[14px]" style={{ color: it().bytes > 0 ? colors().ink : colors().faint, fontVariant: ["tabular-nums"] }}>
             {traffic()}
           </Text>
         </View>
