@@ -16,15 +16,17 @@ regexTarget = "line"
 regexes = ['''let secret_pw = "ultra-secret-operator-pw-99";''']
 
 [[allowlists]]
-description = "Test public key made from sequential bytes 0 through 31"
-condition = "AND"
-paths = ['''(^|/)(Setup|Mobile|MobileAndroid|MobileLayout|MobileNavigation|MobileTheme|Wave)\.test\.tsx$''']
-regexTarget = "line"
-regexes = ['''(const KEY(_A)? = |serverKey: )"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="[;,]''']
-
-[[allowlists]]
 description = "Synthetic service discovery compatibility test login"
 condition = "AND"
 paths = ['''(^|/)server/tests/integration\.rs$''']
 regexTarget = "line"
 regexes = ['''"password": "svc-compat-pw-123",''']
+
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+description = "Test public key made from sequential bytes 0 through 31"
+condition = "AND"
+paths = ['''(^|/)(Capabilities|Desktop|Dialog|Focus|Setup|Mobile|MobileAndroid|MobileLayout|MobileNavigation|MobileTheme|Wave)\.test\.tsx$''']
+regexTarget = "line"
+regexes = ['''^\s*(const KEY(_A)? = |serverKey: )"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="[;,]\s*$''']
