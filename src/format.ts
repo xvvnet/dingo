@@ -4,28 +4,105 @@
 // the language shown, so a view or an effect that calls it updates when the language changes.
 
 import { t } from "nsh/i18n";
-import type { TranslationKey } from "nsh/i18n";
+import type { LocaleTag, TranslationKey, Translations } from "nsh/i18n";
 
 export type TunnelState = "disconnected" | "connecting" | "connected" | "disconnecting" | "error";
 
 /** Arguments of a translation: what fills its `%{name}` patterns. */
 export type TextArgs = Record<string, string | number>;
 
+/** What a key's `%{name}` patterns take: nsh's declaration of it (from `locales/`), checked at every call. */
+type KeyArgs<K extends TranslationKey> = K extends keyof Translations ? Translations[K] : TextArgs;
+
+/** `tr`'s trailing arguments: `args` where the text has patterns (left out where it has none), then `locale`. */
+type TrRest<K extends TranslationKey> = keyof KeyArgs<K> extends never
+  ? [args?: undefined, locale?: LocaleTag]
+  : [args: KeyArgs<K>, locale?: LocaleTag];
+
 /** `t` with the language as a trailing optional argument: `locale` asks for another than the one shown. */
-export function tr(key: TranslationKey, args?: TextArgs, locale?: string): string {
+export function tr<K extends TranslationKey>(key: K, ...rest: TrRest<K>): string {
+  const [args, locale] = rest as [Record<string, unknown> | undefined, LocaleTag | undefined];
   const options = locale ? { ...args, locale } : args;
   return (t as unknown as (key: string, options?: Record<string, unknown>) => string)(key, options);
 }
 
-/** A text by count: `<key>.one` for 1, `<key>.other` otherwise (some languages write both alike). */
-export function trCount(key: string, n: number, args: TextArgs = {}, locale?: string): string {
-  return tr(`${key}.${n === 1 ? "one" : "other"}` as TranslationKey, { ...args, n }, locale);
+/** The key stems that have both a `.one` and an `.other` text (`tray.insight.days`, `flow.conn.long`). */
+type Stem<K extends string, Suffix extends string> = K extends `${infer S}.${Suffix}` ? S : never;
+export type CountKey = Stem<TranslationKey, "one"> & Stem<TranslationKey, "other">;
+
+/**
+ * A text by count: `<key>.one` for 1, `<key>.other` otherwise (some languages write both alike). `%{n}` reads in
+ * the language's own number format (`1,234`); the other patterns are as in `tr`.
+ */
+export function trCount<K extends CountKey>(
+  key: K,
+  n: number,
+  args?: Omit<KeyArgs<`${K}.other`>, "n">,
+  locale?: LocaleTag,
+): string {
+  const full = `${key}.${n === 1 ? "one" : "other"}` as TranslationKey;
+  return (tr as (key: TranslationKey, args: TextArgs, locale?: LocaleTag) => string)(
+    full,
+    { ...(args as TextArgs | undefined), n: formatNumber(n, locale) },
+    locale,
+  );
 }
 
-/** A comma-separated list the translations hold (`fmt.weekdays.compact`). */
-function list(key: TranslationKey, locale?: string): string[] {
-  return tr(key, undefined, locale).split(",");
+/**
+ * What `Intl` formats for: the tag asked for, else the language shown (`app.lang`: `zh` or `en`, the two the
+ * app carries data for). NSH's `Intl` knows a language other than English only when the app has its
+ * translations; any other tag resolves to `en-US`, so a tag outside `locales/` reads as English here too.
+ */
+function intlTag(locale?: string): string {
+  return locale || tr("app.lang");
 }
+
+const numberFormats = new Map<string, Intl.NumberFormat>();
+
+/**
+ * A whole number in the language's own grouping (`1,234`; the same in `zh` and `en`, and what a new language's
+ * separators will follow). Not a replacement for the unit and rate texts below, which keep their own digits:
+ * this is for counts. Invalid input reads as 0.
+ */
+export function formatNumber(value: number, locale?: string): string {
+  const n = Number.isFinite(value) ? Math.round(value) : 0;
+  const tag = intlTag(locale);
+  try {
+    let format = numberFormats.get(tag);
+    if (!format) {
+      format = new Intl.NumberFormat(tag, { maximumFractionDigits: 0 });
+      numberFormats.set(tag, format);
+    }
+    return format.format(n);
+  } catch {
+    return String(n);
+  }
+}
+
+/** What `Intl` writes of `date` with `options`, in UTC so no time zone moves the day. */
+function intlName(options: Intl.DateTimeFormatOptions, date: Date, locale?: string): string {
+  try {
+    return new Intl.DateTimeFormat(intlTag(locale), { ...options, timeZone: "UTC" }).format(date);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * A comma-separated list the translations hold (`fmt.weekdays.compact`), `size` items long. The translations
+ * are the source: they keep the compact shapes the layouts are made for (`Mo`, `3 月`), which `Intl` writes
+ * otherwise (`M`, `3月`). A list that is cut short or missing falls back to `Intl`'s names for the rest, so a
+ * language added without them still reads in its own words rather than as a number.
+ */
+function list(key: TranslationKey, size: number, intl: (index: number) => string, locale?: string): string[] {
+  const items = tr(key, undefined, locale).split(",");
+  return Array.from({ length: size }, (_, i) => items[i]?.trim() || intl(i));
+}
+
+/** 2024-01-01 was a Monday: `day` 0 is Monday. UTC noon, so no time zone moves the day. */
+const weekdayDate = (day: number) => new Date(Date.UTC(2024, 0, 1 + day, 12));
+/** `month` 0 is January. */
+const monthDate = (month: number) => new Date(Date.UTC(2024, month, 1, 12));
 
 const UNITS = ["B", "KB", "MB", "GB", "TB"] as const;
 
@@ -101,7 +178,7 @@ export const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"] as con
 
 /** Monday-first compact weekday names for the heat maps (`一` … `日`, `Mo` … `Su`). */
 export function weekdays(locale?: string): string[] {
-  return list("fmt.weekdays.compact", locale);
+  return list("fmt.weekdays.compact", 7, (i) => intlName({ weekday: "narrow" }, weekdayDate(i), locale), locale);
 }
 
 /** One compact weekday name, `day` 0 for Monday. */
@@ -111,17 +188,17 @@ export function weekdayCompact(day: number, locale?: string): string {
 
 /** A weekday name for a sentence (`周一`, `Mon`), `day` 0 for Monday. */
 export function weekdayShort(day: number, locale?: string): string {
-  return list("fmt.weekdays.short", locale)[day] ?? "";
+  return list("fmt.weekdays.short", 7, (i) => intlName({ weekday: "short" }, weekdayDate(i), locale), locale)[day] ?? "";
 }
 
 /** A month's full name (`3 月`, `March`), `month` 1 to 12. */
 export function monthName(month: number, locale?: string): string {
-  return list("fmt.months.long", locale)[month - 1] ?? String(month);
+  return list("fmt.months.long", 12, (i) => intlName({ month: "long" }, monthDate(i), locale), locale)[month - 1] ?? String(month);
 }
 
 /** A month's short name (`3 月`, `Mar`), `month` 1 to 12. */
 export function monthShort(month: number, locale?: string): string {
-  return list("fmt.months.short", locale)[month - 1] ?? String(month);
+  return list("fmt.months.short", 12, (i) => intlName({ month: "short" }, monthDate(i), locale), locale)[month - 1] ?? String(month);
 }
 
 /** A date without its year (`3 月 18 日`, `Mar 18`). */
