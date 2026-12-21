@@ -1022,6 +1022,14 @@ static bool file_exists(const char *path) {
     return stat(path, &st) == 0;
 }
 
+// meow 0.32 publishes providers before its background cache writes finish.
+static char *read_initial_cache(const char *path, size_t *out_len) {
+    for (int attempt = 0; attempt < 100 && !file_exists(path); ++attempt) {
+        usleep(20 * 1000);
+    }
+    return read_file_all(path, out_len);
+}
+
 static char *patch_yaml_checked(const char *raw_yaml, uint16_t mixed_port, uint16_t dns_port) {
     int needed = meow_patch_config(raw_yaml, (int)mixed_port, 0, (int)dns_port, NULL, 0);
     CHECK(needed > 0, "meow_patch_config size query failed: %s", meow_core_last_error());
@@ -1518,21 +1526,21 @@ int main(void) {
     char cache_path[512];
     snprintf(cache_path, sizeof(cache_path), "%s/rule-providers/mrs_domain_default.yaml", home_dir);
     size_t cached_len = 0;
-    char *cached_bytes = read_file_all(cache_path, &cached_len);
+    char *cached_bytes = read_initial_cache(cache_path, &cached_len);
     CHECK(cached_bytes != NULL && cached_len == g_mrs_domain_v1.len &&
               memcmp(cached_bytes, g_mrs_domain_v1.data, cached_len) == 0,
           "valid domain MRS cache missing or altered at %s", cache_path);
     free(cached_bytes);
 
     snprintf(cache_path, sizeof(cache_path), "%s/rule-providers/mrs_ipcidr_default.yaml", home_dir);
-    cached_bytes = read_file_all(cache_path, &cached_len);
+    cached_bytes = read_initial_cache(cache_path, &cached_len);
     CHECK(cached_bytes != NULL && cached_len == g_mrs_ipcidr_v1.len &&
               memcmp(cached_bytes, g_mrs_ipcidr_v1.data, cached_len) == 0,
           "valid ipcidr MRS cache missing or altered at %s", cache_path);
     free(cached_bytes);
 
     snprintf(cache_path, sizeof(cache_path), "%s/rule-providers/国内规则 MRS.yaml", home_dir);
-    cached_bytes = read_file_all(cache_path, &cached_len);
+    cached_bytes = read_initial_cache(cache_path, &cached_len);
     CHECK(cached_bytes != NULL && cached_len == g_mrs_cjk.len &&
               memcmp(cached_bytes, g_mrs_cjk.data, cached_len) == 0,
           "CJK-named MRS cache missing or altered at %s", cache_path);
