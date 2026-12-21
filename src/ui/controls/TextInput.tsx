@@ -15,7 +15,7 @@ import { inkOf, isMobile, LINE, touchMin, WELL, type Surface } from "./base";
 export type TextKind = "text" | "email" | "url" | "password" | "key" | "search";
 
 /** What return does: `next` moves on (the keyboard stays), `go` and `done` finish and close the keyboard. */
-export type ReturnKey = "next" | "go" | "done";
+export type ReturnKey = "next" | "go" | "done" | "search";
 
 export interface TextInputProps {
   value: string;

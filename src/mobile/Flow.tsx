@@ -605,6 +605,7 @@ export function ConnectionsPage() {
             testID="flow-search"
             ref={(node: InputRef) => (search = node)}
             kind="search"
+            returnKey="search"
             label={tr("flow.a11y.search")}
             placeholder={tr("flow.search.placeholder")}
             value={query()}
