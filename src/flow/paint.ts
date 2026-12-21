@@ -10,7 +10,7 @@
 
 import type { CanvasRenderingContext2D } from "nsh";
 import { formatBytes, tr } from "../format";
-import { PAPER, PAPER_DARK, value } from "../ui/palette";
+import { length, PAPER, PAPER_DARK, value } from "../ui/palette";
 import { connectionsLong, DIM_LABEL, dimLabel, displayLabel, formatWeight, tailLabel, type Hit, type Layout, type LLink, type LNode } from "./model";
 
 // The graph's inks are the paper family's (`theme.json`): the light card's on the desktop, either appearance's on the phone.
@@ -144,8 +144,12 @@ export function summarize(lay: Layout, locale?: string): string {
   return tr("flow.outline", { dim: dimLabel(lay.leftDim, locale), left: column(lay.left), exit: dimLabel("outbound", locale), right: column(lay.right) }, locale);
 }
 
-const NAME_FONT = (n: LNode) => `${n.members ? 400 : 500} 11px ${SANS}`;
-const VALUE_FONT = `400 10.5px ${MONO}`;
+const NAME_SIZE = length("type-micro");
+const VALUE_SIZE = length("type-axis");
+const TIP_FONT = `400 ${length("type-footnote")}px ${SANS}`;
+const EMPTY_FONT = `400 ${length("type-caption")}px ${SANS}`;
+const NAME_FONT = (n: LNode) => `${n.members ? 400 : 500} ${NAME_SIZE}px ${SANS}`;
+const VALUE_FONT = `400 ${VALUE_SIZE}px ${MONO}`;
 const LABEL_GAP = 6;
 /** What a label asks of its column beside the text: the gap to the bar and the margin on the far side. */
 const LABEL_PAD = 14;
@@ -254,7 +258,7 @@ export function paint(cx: CanvasRenderingContext2D, lay: Layout, state: PaintSta
   cx.fontVariantNumeric = "tabular-nums";
 
   // Column headings.
-  cx.font = `400 10.5px ${SANS}`;
+  cx.font = `400 ${VALUE_SIZE}px ${SANS}`;
   cx.fillStyle = theme.heading;
   cx.textBaseline = "middle";
   cx.textAlign = "right";
@@ -308,7 +312,7 @@ export function paint(cx: CanvasRenderingContext2D, lay: Layout, state: PaintSta
   // Tooltip.
   if (hit && state.pointer) {
     const line = describe(hit, lay);
-    cx.font = `400 11.5px ${SANS}`;
+    cx.font = TIP_FONT;
     const w = Math.min(lay.width - 8, cx.measureText(line).width + 20);
     const x = Math.max(4, Math.min(lay.width - w - 4, state.pointer.x - w / 2));
     const y = Math.max(2, state.pointer.y - 38);
@@ -333,7 +337,7 @@ export function paint(cx: CanvasRenderingContext2D, lay: Layout, state: PaintSta
 
 /** The empty canvas: one muted line, centred. */
 export function paintEmpty(cx: CanvasRenderingContext2D, width: number, height: number, message: string, theme: PaintTheme = LIGHT): void {
-  cx.font = `400 12.5px ${SANS}`;
+  cx.font = EMPTY_FONT;
   cx.fillStyle = theme.empty;
   cx.textAlign = "center";
   cx.textBaseline = "middle";

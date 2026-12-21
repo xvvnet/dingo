@@ -74,7 +74,7 @@ async function heard(app: App, id: string): Promise<boolean> {
 }
 
 const IDS = [
-  "primary", "secondary", "danger", "text", "with-icon", "disabled", "loading", "focus-email", "compact", "compact-primary", "compact-text",
+  "primary", "secondary", "danger", "text", "with-icon", "filter", "disabled", "loading", "focus-email", "compact", "compact-primary", "compact-text",
   "compact-disabled", "icon-filled", "icon-plain", "icon-disabled", "icon-loading", "email", "password", "refused", "input-disabled",
   "switch", "switch-disabled", "switch-loading", "switch-large", "rows", "row-value", "row-press", "row-mono", "row-accent", "row-danger",
   "row-disabled", "row-loading", "seg", "seg-system", "seg-zh", "seg-en", "seg-fit", "seg-disabled",
@@ -101,7 +101,7 @@ for (const platform of PLATFORMS) {
       test("the sizes of what is pressed: a phone's finger, a desktop's pointer", async () => {
         const app = await gallery(platform, scheme);
         const min = FINGER[platform];
-        const ids = ["primary", "secondary", "danger", "text", "with-icon", "icon-filled", "row-press", "row-accent", "row-danger", "email"];
+        const ids = ["primary", "secondary", "danger", "text", "with-icon", "filter", "icon-filled", "row-press", "row-accent", "row-danger", "email"];
         for (const id of ids) {
           const box = app.layout(`id:card-${id}`)!;
           if (mobile(platform)) expect(box.height >= min ? "ok" : `${id} is ${box.height} high, under ${min}`).toBe("ok");
@@ -127,7 +127,7 @@ for (const platform of PLATFORMS) {
 
       test("a press is heard; disabled and loading controls refuse it, and say so to screen readers", async () => {
         const app = await gallery(platform, scheme);
-        for (const id of ["primary", "secondary", "danger", "text", "with-icon", "compact", "icon-filled", "icon-plain", "row-press", "row-accent", "row-danger"]) {
+        for (const id of ["primary", "secondary", "danger", "text", "with-icon", "filter", "compact", "icon-filled", "icon-plain", "row-press", "row-accent", "row-danger"]) {
           expect(await heard(app, `card-${id}`)).toBe(true);
         }
         for (const id of ["disabled", "compact-disabled", "icon-disabled", "row-disabled"]) {

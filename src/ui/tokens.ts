@@ -79,6 +79,8 @@ export const RADIUS = {
 
 /** Type sizes in points, by role. The mobile pages name the same roles as classes (`TYPE` in `mobile/theme`). */
 export const FONT_SIZE = {
+  /** Axis labels and calendar cells in a fixed grid. */
+  axis: length("type-axis"),
   /** A tray label, a chart's axis. */
   micro: length("type-micro"),
   /** A footnote under a section. */
@@ -95,12 +97,18 @@ export const FONT_SIZE = {
   headline: length("type-headline"),
   /** A page's title. */
   title: length("type-title"),
+  /** The offline placeholder in the desktop overview. */
+  idleRate: length("type-idle-rate"),
   /** The big figure of a card: the live rate. */
   display: length("type-display"),
+  /** Desktop overview, with the unit beside the figure. */
+  liveRate: length("type-live-rate"),
 } as const;
 
 /** The line heights of the type roles that set one, in points (`TYPE` in `mobile/theme` pairs them with `FONT_SIZE`). */
 export const LEADING = {
+  liveRate: length("type-live-rate-leading"),
+  idleRate: length("type-idle-rate-leading"),
   /** A footnote under a section. */
   footnote: length("type-footnote-leading"),
   /** A line of help above a form. */

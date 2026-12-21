@@ -23,7 +23,7 @@ import { ConfirmDialog, DialogText } from "./controls/Dialog";
 import { TextInput } from "./controls/TextInput";
 import { DingoMark } from "./glyphs";
 import { LanguagePicker } from "./LanguagePicker";
-import { FONT_SIZE, LEADING, SPACE } from "./tokens";
+import { FONT_SIZE, LEADING, RADIUS, SPACE } from "./tokens";
 
 
 /** The refusal or native's error, whichever is on screen. "Already in use" is news, not an error. */
@@ -119,7 +119,7 @@ function Form(props: { draft: Draft }) {
 
   return (
     <View style={{ gap: SPACE.compact }}>
-      <View class="items-center mb-3" style={{ gap: SPACE.compact + 2 }}>
+      <View class="items-center mb-3" style={{ gap: SPACE.compact }}>
         <If when={!configured()}>
           <DingoMark size={48} />
         </If>
@@ -174,8 +174,8 @@ function Form(props: { draft: Draft }) {
 function Field(props: { label: string; value: string; testID: string; mono?: boolean }) {
   return (
     <View selectable class="gap-0.5 px-3 py-2">
-      <Text class="text-[11px] text-muted-foreground">{props.label}</Text>
-      <Text testID={props.testID} class={`text-[12.5px] text-popover-foreground ${props.mono ? "font-mono" : ""}`}>
+      <Text class="text-muted-foreground" style={{ fontSize: FONT_SIZE.micro }}>{props.label}</Text>
+      <Text testID={props.testID} style={{ fontSize: FONT_SIZE.caption }} class={`text-popover-foreground ${props.mono ? "font-mono" : ""}`}>
         {props.value}
       </Text>
     </View>
@@ -220,7 +220,7 @@ function Confirm() {
       <View class="gap-3">
         <If when={target()}>
           {(server) => (
-            <View class="rounded-[11px] border border-border bg-muted overflow-hidden">
+            <View class="border border-border bg-muted overflow-hidden" style={{ borderRadius: RADIUS.control }}>
               <Field testID="setup-confirm-url" label={t("setup.url")} value={displayUrl(server().url)} />
               <View class="border-t border-border">
                 <Field testID="setup-confirm-fingerprint" label={t("service.fingerprint")} value={fingerprint(server().key) ?? server().key} mono />

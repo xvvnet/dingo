@@ -220,8 +220,8 @@ function PageTab(props: { id: Page; label: string; icon: string; surface: "glass
       testID={`tab-${props.id}`}
       selected={selected()}
       onPress={() => props.onPage?.(props.id)}
-      class={`flex-row items-center focus-visible:ring-2 focus-visible:ring-ring ${MOTION.colors}`}
-      style={{ gap: SPACE.compact - 3, paddingLeft: 13, paddingRight: 13, paddingTop: 4, paddingBottom: 4, borderRadius: RADIUS.thumb }}
+      class={`flex-row items-center gap-1 py-1 focus-visible:ring-2 focus-visible:ring-ring ${MOTION.colors}`}
+      style={{ paddingLeft: SPACE.control, paddingRight: SPACE.control, borderRadius: RADIUS.thumb }}
     >
       <Icon icon={props.icon} size={14} strokeWidth={selected() ? 2.2 : 2} color={color} />
       <Text class="font-medium" style={{ color: color(), fontSize: FONT_SIZE.footnote }}>

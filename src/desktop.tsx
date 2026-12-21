@@ -5,13 +5,13 @@
 // menu turns it on, shows only while signed in, and a click opens the menu bar panel at its month.
 
 import { computed, effect, signal, Storage, Text, untracked, View, type Bounds } from "nsh";
-import { Button } from "nsh/base";
+import { ContentButton } from "./ui/controls/Button";
 import { currentWindow, displays, isAvailable, Window } from "nsh/desktop";
 import { snapshot } from "./client";
 import { formatBytes, monthName, tr, trCount, weekdays } from "./format";
 import { hourly, monthGrid } from "./telemetry";
 import { heat, heatInk } from "./ui/heat";
-import { colors } from "./ui/tokens";
+import { colors, FONT_SIZE, RADIUS, SPACE } from "./ui/tokens";
 
 // ── Whether it is on ───────────────────────────────────────────────────────────
 
@@ -56,7 +56,7 @@ const GAP = 3;
 const MARGIN = 20;
 export const CALENDAR_WIDTH = 7 * CELL + 6 * GAP + 2 * PAD;
 /** Title row, weekday row, and the space around them. */
-const HEAD_BLOCK = 18 + 8 + 12 + GAP;
+const HEAD_BLOCK = 18 + SPACE.compact + 12 + GAP;
 
 /** The window's size for a month of `cells` cells (leading blanks included): as many rows as the month needs. */
 export function calendarSize(cells: number): { width: number; height: number } {
@@ -145,17 +145,17 @@ function CalendarContent(props: { open: () => void }) {
   });
 
   return (
-    <Button
+    <ContentButton
       testID="desktop-calendar"
       accessibilityLabel={tr("tray.desktop.label", { month: monthName(grid().month), summary: summary() })}
       onPress={props.open}
-      class="rounded-[14px] overflow-hidden border border-border focus-visible:ring-2 focus-visible:ring-ring"
-      style={{ width: size().width, height: size().height, padding: PAD }}
+      class="overflow-hidden border border-border"
+      style={{ width: size().width, height: size().height, padding: PAD, borderRadius: RADIUS.control }}
       macos={{ backdrop: { material: "popover", blending: "behindWindow", state: "active" } }}
     >
-      <View class="flex-row items-center" style={{ height: 18, marginBottom: 8 }}>
-        <Text class="flex-1 text-[12px] font-semibold text-foreground">{monthName(grid().month)}</Text>
-        <Text testID="desktop-summary" class="text-[11px] text-muted-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+      <View class="flex-row items-center" style={{ height: 18, marginBottom: SPACE.compact }}>
+        <Text class="flex-1 font-semibold text-foreground" style={{ fontSize: FONT_SIZE.footnote }}>{monthName(grid().month)}</Text>
+        <Text testID="desktop-summary" class="text-muted-foreground" style={{ fontSize: FONT_SIZE.micro, fontVariant: ["tabular-nums"] }}>
           {summary()}
         </Text>
       </View>
@@ -163,7 +163,7 @@ function CalendarContent(props: { open: () => void }) {
         <Each of={weekdays()}>
           {(name) => (
             <View class="items-center" style={{ width: CELL }}>
-              <Text class="text-[9.5px] text-muted-foreground">{name()}</Text>
+              <Text class="text-muted-foreground" style={{ fontSize: FONT_SIZE.axis }}>{name()}</Text>
             </View>
           )}
         </Each>
@@ -177,7 +177,7 @@ function CalendarContent(props: { open: () => void }) {
           )}
         </Each>
       </View>
-    </Button>
+    </ContentButton>
   );
 }
 
@@ -193,17 +193,18 @@ function Day(props: { index: number; grid: () => ReturnType<typeof monthGrid> })
   return (
     <View
       testID={`desktop-day-${props.index}`}
-      class="rounded-[4px] items-center justify-center"
+      class="items-center justify-center"
       style={{
         width: CELL,
         height: CELL,
+        borderRadius: RADIUS.cell,
         backgroundColor: blank() ? "transparent" : heat(cell().bytes, props.grid().max),
         borderWidth: marked() ? 1 : 0,
         borderColor: cell()?.now ? colors().brand : colors().line,
       }}
     >
       <If when={!blank()}>
-        <Text class="text-[10px]" style={{ color: ink(), fontVariant: ["tabular-nums"] }}>
+        <Text style={{ fontSize: FONT_SIZE.axis, color: ink(), fontVariant: ["tabular-nums"] }}>
           {cell().day}
         </Text>
       </If>

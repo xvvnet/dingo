@@ -31,19 +31,19 @@ export function Overview() {
 
   return (
     <View class="flex-1 pb-5">
-      <View class="flex-row items-center gap-3 px-[18px] pt-0.5">
+      <View class="flex-row items-center gap-(--space-control) px-4.5 pt-0.5">
         <DingoMark size={30} />
         <View class="flex-1 min-w-0" accessibilityLiveRegion="polite">
-          <View class="flex-row items-center gap-[7px]">
+          <View class="flex-row items-center gap-2">
             <StatusLight />
-            <Text testID="status-title" role="header" class={`text-[15px] font-semibold ${tunnel.failed() ? "text-live-failed" : "text-glass-ink"}`}>
+            <Text testID="status-title" role="header" class={`text-(length:--type-value) font-semibold ${tunnel.failed() ? "text-live-failed" : "text-glass-ink"}`}>
               {tunnel.label()}
             </Text>
           </View>
           <Text
             testID="status-detail"
             accessibilityLabel={elapsed(now) !== null ? t("overview.connectedFor", { time: speakElapsed(elapsed(now)!) }) : undefined}
-            class={`text-[11.5px] mt-px min-h-[16px] line-clamp-2 ${tunnel.failed() ? "text-live-failed" : "font-mono text-glass-muted"}`}
+            class={`text-(length:--type-footnote) mt-px min-h-[16px] line-clamp-2 ${tunnel.failed() ? "text-live-failed" : "font-mono text-glass-muted"}`}
             style={{ fontVariant: ["tabular-nums"] }}
           >
             {sub()}
@@ -52,25 +52,25 @@ export function Overview() {
         <ConnectSwitch large />
       </View>
 
-      <View class="flex-row items-end gap-3 px-[18px] pt-4">
+      <View class="flex-row items-end gap-(--space-control) px-4.5 pt-4">
         <View class="gap-0.5">
-          <View class="flex-row items-center gap-[3px]">
+          <View class="flex-row items-center gap-1">
             <Icon icon={Lucide.ArrowDown} size={11} strokeWidth={2.4} color={() => glass().muted} />
-            <Text class="text-[11px] text-glass-muted">{t("overview.download")}</Text>
+            <Text class="text-(length:--type-micro) text-glass-muted">{t("overview.download")}</Text>
           </View>
           <View testID="rate-down" class="flex-row items-baseline gap-1.5 min-h-[52px]" accessible accessibilityLabel={t("overview.downloadRate", { value: tunnel.on() ? `${big().n} ${big().u}` : t("overview.none") })}>
             <Text
-              class={tunnel.on() ? "text-[46px] font-semibold text-live-rate" : "text-[30px] font-semibold text-live-rate-off"}
-              style={{ fontVariant: ["tabular-nums"], letterSpacing: tunnel.on() ? -1.6 : -0.3, lineHeight: tunnel.on() ? 50 : 40 }}
+              class={tunnel.on() ? "text-(length:--type-live-rate) leading-(--type-live-rate-leading) font-semibold text-live-rate" : "text-(length:--type-idle-rate) leading-(--type-idle-rate-leading) font-semibold text-live-rate-off"}
+              style={{ fontVariant: ["tabular-nums"], letterSpacing: tunnel.on() ? -1.6 : -0.3 }}
             >
               {big().n}
             </Text>
             <If when={big().u}>
-              <Text class="text-[15px] font-medium text-live-unit">{big().u}</Text>
+              <Text class="text-(length:--type-value) font-medium text-live-unit">{big().u}</Text>
             </If>
           </View>
         </View>
-        <View class="flex-1 items-end gap-[3px] pb-[5px]">
+        <View class="flex-1 items-end gap-1 pb-1">
           <Cap testID="rate-up" icon={Lucide.ArrowUp} label={t("overview.upload")} value={tunnel.on() ? formatRate(rates().up, measuredRates().upUnit) : "—"} color="info" />
           <Cap testID="rate-peak" label={t("overview.peak")} value={rates().peak > 0 && !off() ? formatRate(rates().peak) : "—"} color="live-peak" />
         </View>
@@ -81,7 +81,7 @@ export function Overview() {
       </View>
 
       {/* Stretch the equal-width segments across the chart so longer labels like “5 分钟” fit. */}
-      <View class="px-[18px] pt-2.5">
+      <View class="px-4.5 pt-2.5">
         <Segmented
           testID="wave-range"
           label={t("overview.timeRange")}
@@ -92,12 +92,12 @@ export function Overview() {
         />
       </View>
 
-      <View class="flex-row mx-[18px] mt-4 border-t border-glass-line">
+      <View class="flex-row mx-4.5 mt-4 border-t border-glass-line">
         <Stat testID="downloaded" label={t("overview.sessionDown")} bytes={off() ? null : snapshot().downloaded} first />
         <Stat testID="uploaded" label={t("overview.sessionUp")} bytes={off() ? null : snapshot().uploaded} />
         <View class="flex-1 pt-3 pl-3.5 border-l border-glass-line" accessible accessibilityLabel={`${t("overview.activeTcp")} ${tunnel.on() ? activeTcp() : t("overview.none")}`}>
-          <Text class="text-[11px] text-glass-muted line-clamp-1">{t("overview.activeTcp")}</Text>
-          <Text testID="active-tcp" class="text-[16px] font-semibold text-glass-ink mt-[3px]" style={{ fontVariant: ["tabular-nums"] }}>
+          <Text class="text-(length:--type-micro) text-glass-muted line-clamp-1">{t("overview.activeTcp")}</Text>
+          <Text testID="active-tcp" class="text-(length:--type-body) font-semibold text-glass-ink mt-1" style={{ fontVariant: ["tabular-nums"] }}>
             {tunnel.on() ? String(activeTcp()) : "—"}
           </Text>
         </View>
@@ -113,11 +113,11 @@ export function Overview() {
 function Cap(props: { testID: string; icon?: string; label: string; value: string; color: "info" | "live-peak" }) {
   return (
     <View class="flex-row items-center gap-2" accessible accessibilityLabel={`${props.label} ${props.value}`}>
-      <View class="flex-row items-center gap-[3px]">
+      <View class="flex-row items-center gap-1">
         <If when={props.icon}>{(icon) => <Icon icon={icon()} size={11} strokeWidth={2.4} color={() => glass().muted} />}</If>
-        <Text class="text-[12px] text-glass-muted">{props.label}</Text>
+        <Text class="text-(length:--type-footnote) text-glass-muted">{props.label}</Text>
       </View>
-      <Text testID={props.testID} class={`text-[12px] font-semibold min-w-[74px] text-right ${props.color === "info" ? "text-info" : "text-live-peak"}`} style={{ fontVariant: ["tabular-nums"] }}>
+      <Text testID={props.testID} class={`text-(length:--type-footnote) font-semibold min-w-[74px] text-right ${props.color === "info" ? "text-info" : "text-live-peak"}`} style={{ fontVariant: ["tabular-nums"] }}>
         {props.value}
       </Text>
     </View>
@@ -137,10 +137,10 @@ function Stat(props: { testID: string; label: string; bytes: number | null; firs
       accessible
       accessibilityLabel={`${props.label} ${props.bytes === null ? t("overview.none") : formatBytes(props.bytes)}`}
     >
-      <Text class="text-[11px] text-glass-muted line-clamp-1">{props.label}</Text>
-      <Text class="text-[16px] font-semibold text-glass-ink mt-[3px]" style={{ fontVariant: ["tabular-nums"] }}>
+      <Text class="text-(length:--type-micro) text-glass-muted line-clamp-1">{props.label}</Text>
+      <Text class="text-(length:--type-body) font-semibold text-glass-ink mt-1" style={{ fontVariant: ["tabular-nums"] }}>
         {parts().n}
-        <Text class="text-[11px] font-medium text-glass-muted">{parts().u ? ` ${parts().u}` : ""}</Text>
+        <Text class="text-(length:--type-micro) font-medium text-glass-muted">{parts().u ? ` ${parts().u}` : ""}</Text>
       </Text>
     </View>
   );

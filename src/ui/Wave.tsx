@@ -21,7 +21,7 @@
 // middle (drawn when the data or the window change), and the live head and the reading in front.
 
 import { batch, Canvas, computed, effect, platform, signal, Text, untracked, View, type ViewRef } from "nsh";
-import { Button } from "nsh/base";
+import { ContentButton } from "./controls/Button";
 import { t } from "nsh/i18n";
 import { snapshot } from "../client";
 import { formatBytes } from "../format";
@@ -29,7 +29,7 @@ import { series } from "../telemetry";
 import { tunnel } from "./connection";
 import { formatAgo, formatRate, formatSpan } from "./format";
 import { reduced, useTicker } from "./motion";
-import { COLD, EMBER, fixed, SERIES, touchSlop } from "./tokens";
+import { COLD, EMBER, fixed, FONT_SIZE, RADIUS, SERIES, touchSlop } from "./tokens";
 import { Icon, Lucide } from "./icons/Icon";
 import { tint } from "./heat";
 import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, trace, valueAt, xOf } from "./waveMath";
@@ -440,7 +440,7 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
     cx.moveTo(0, base + 0.5);
     cx.lineTo(w, base + 0.5);
     cx.stroke();
-    cx.font = "10px ui-monospace, Menlo, monospace";
+    cx.font = `${FONT_SIZE.axis}px ui-monospace, Menlo, monospace`;
     cx.fontVariantNumeric = "tabular-nums";
     cx.fillStyle = k.scale;
     cx.textAlign = "right";
@@ -880,21 +880,22 @@ function Tip(props: { reading: () => { x: number; at: number; down: number; up: 
       testID="wave-tip"
       accessibilityLiveRegion="polite"
       onLayout={(e) => tipWidth.set(e.bounds.size.width)}
-      class="absolute top-1 flex-row items-center gap-2 rounded-[9px] px-2.5 py-1.5 border shadow-lg"
+      class="absolute top-1 flex-row items-center gap-2 px-2.5 py-1.5 border shadow-lg"
       style={{
         left: left(),
+        borderRadius: RADIUS.compact,
         pointerEvents: "none",
         backgroundColor: props.chip().fill,
         borderColor: props.chip().line,
       }}
     >
-      <Text class="text-[11px]" style={{ color: props.chip().muted }}>
+      <Text style={{ fontSize: FONT_SIZE.micro, color: props.chip().muted }}>
         {formatAgo(props.reading().d.to - props.reading().at)}
       </Text>
-      <Text class="text-[11px] font-semibold" style={{ color: props.chip().down, fontVariant: ["tabular-nums"] }}>
+      <Text class="font-semibold" style={{ fontSize: FONT_SIZE.micro, color: props.chip().down, fontVariant: ["tabular-nums"] }}>
         {`↓ ${formatRate(props.reading().down)}`}
       </Text>
-      <Text class="text-[11px] font-semibold" style={{ color: props.chip().up, fontVariant: ["tabular-nums"] }}>
+      <Text class="font-semibold" style={{ fontSize: FONT_SIZE.micro, color: props.chip().up, fontVariant: ["tabular-nums"] }}>
         {`↑ ${formatRate(props.reading().up)}`}
       </Text>
     </View>
@@ -913,10 +914,10 @@ function SelectionBar(props: { summary: () => { span: number; up: number; down: 
             borderColor: props.chip().line,
           }}
         >
-          <Text testID="wave-selection" class="text-[11px]" style={{ color: props.chip().ink, fontVariant: ["tabular-nums"] }}>
+          <Text testID="wave-selection" style={{ fontSize: FONT_SIZE.micro, color: props.chip().ink, fontVariant: ["tabular-nums"] }}>
             {t("wave.selected", { span: formatSpan(s().span), down: formatBytes(s().down), up: formatBytes(s().up) })}
           </Text>
-          <Button
+          <ContentButton
             testID="wave-selection-clear"
             accessibilityLabel={t("wave.clear")}
             onPress={props.clear}
@@ -925,7 +926,7 @@ function SelectionBar(props: { summary: () => { span: number; up: number; down: 
             style={{ backgroundColor: props.chip().close }}
           >
             <Icon icon={Lucide.X} size={10} strokeWidth={2.4} color={() => props.chip().closeInk} />
-          </Button>
+          </ContentButton>
         </View>
       )}
     </If>

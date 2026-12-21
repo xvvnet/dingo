@@ -2,7 +2,7 @@
 // capsule). Both are `nsh/base`'s `Button` underneath, so presses, Space and Return, focus, the disabled and busy states and
 // screen-reader roles are the native ones; what is added is the look, from the theme's tokens, on any surface.
 
-import { Text, View } from "nsh";
+import { Text, View, type JSX } from "nsh";
 import { Button as Pressable } from "nsh/base";
 import type { ButtonProps as PressableProps } from "nsh/base";
 import { Icon } from "../icons/Icon";
@@ -164,6 +164,32 @@ export function IconButton(props: IconButtonProps) {
       style={{ width: side(), height: side(), borderRadius: RADIUS.pill }}
     >
       <Icon icon={props.icon} size={isMobile() ? 20 : 14} color={ink} strokeWidth={props.variant === "plain" ? 2 : 2.2} style={props.loading ? { opacity: 0.5 } : undefined} />
+    </Pressable>
+  );
+}
+
+/** A single keyboard stop for custom content such as a calendar grid or a removable filter. */
+export function ContentButton(props: {
+  testID: string;
+  accessibilityLabel: string;
+  onPress: () => void;
+  children: JSX.Element;
+  class: string;
+  style?: PressableProps["style"];
+  macos?: PressableProps["macos"];
+  hitSlop?: PressableProps["hitSlop"];
+}) {
+  return (
+    <Pressable
+      testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
+      onPress={props.onPress}
+      hitSlop={props.hitSlop}
+      macos={props.macos}
+      class={`${props.class} ${RING}`}
+      style={props.style}
+    >
+      {props.children}
     </Pressable>
   );
 }

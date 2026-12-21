@@ -13,7 +13,7 @@ import { ConfirmDialog, DialogText } from "./ui/controls/Dialog";
 import { Row, STACK_SCALE } from "./ui/controls/Row";
 import { Switch } from "./ui/controls/Switch";
 import { LanguagePicker } from "./ui/LanguagePicker";
-import { FONT_SIZE, HAIRLINE, LEADING, SPACE } from "./ui/tokens";
+import { FONT_SIZE, HAIRLINE, LEADING, RADIUS, SPACE } from "./ui/tokens";
 import { launchAtLoginOn, readLaunchAtLogin, restoreConnectionOn, setLaunchAtLogin, setRestoreConnection } from "./lifecycle";
 import { IS_WINDOWS } from "./platform";
 
@@ -85,10 +85,10 @@ export function Settings() {
 
   return (
     <View class="flex-1">
-      <Scroll class="flex-1" contentClass="gap-3 px-4 pt-1 pb-[18px]">
+      <Scroll class="flex-1" contentClass="pt-1" contentStyle={{ gap: SPACE.control, paddingLeft: SPACE.page, paddingRight: SPACE.page, paddingBottom: SPACE.page }}>
         <If when={snapshot().error}>
-          <View testID="settings-error" role="alert" class="flex-row items-center gap-3 rounded-[11px] border border-destructive/40 bg-destructive/10 px-3 py-2.5">
-            <Text class="flex-1 text-[12px] leading-4 text-destructive">{snapshot().error}</Text>
+          <View testID="settings-error" role="alert" class="flex-row items-center gap-3 border border-destructive/40 bg-destructive/10 px-3 py-2.5" style={{ borderRadius: RADIUS.control }}>
+            <Text class="flex-1 text-destructive" style={{ fontSize: FONT_SIZE.footnote, lineHeight: LEADING.footnote }}>{snapshot().error}</Text>
             <Pill testID="settings-error-dismiss" label={t("settings.dismiss")} onPress={dismissError} />
           </View>
         </If>
@@ -116,7 +116,7 @@ export function Settings() {
           </Row>
           <If when={snapshot().serverUrl}>
             {(url) => (
-              <View testID="service-detail" selectable class="px-3 pb-2.5 -mt-1.5" style={{ gap: 2 }}>
+              <View testID="service-detail" selectable class="px-3 pb-2.5 -mt-1.5 gap-0.5">
                 <Text testID="service-url" class="text-glass-ink line-clamp-2" style={{ fontSize: FONT_SIZE.footnote }}>{displayUrl(url())}</Text>
                 <If when={fingerprint(snapshot().serverKey)}>
                   {(fp) => (
@@ -157,7 +157,7 @@ export function Settings() {
             <Pill testID="update-action" label={view().action} accent={view().accent} onPress={view().run} disabled={view().disabled} busy={view().busy} />
           </Row>
           <If when={view().status}>
-            <View testID="update-status" class="px-3 py-2.5 border-glass-line" style={{ gap: 4, borderTopWidth: HAIRLINE }} accessibilityLiveRegion="polite">
+            <View testID="update-status" class="px-3 py-2.5 gap-1 border-glass-line" style={{ borderTopWidth: HAIRLINE }} accessibilityLiveRegion="polite">
               <Text class={view().tone === "bad" ? "text-destructive" : view().tone === "good" ? "text-success" : "text-glass-ink"} style={{ fontSize: FONT_SIZE.footnote }}>
                 {view().status}
               </Text>
