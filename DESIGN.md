@@ -53,7 +53,7 @@ screen-reader roles are the native ones; what they add is the look, from tokens 
 - A new state or control is added to `src/ui/Gallery.tsx` and its test ids to `Gallery.test.tsx`, so it is seen on all
   three surfaces, four platforms (iOS, Android, macOS, Windows), both appearances, with and without reduced motion.
 - The Gallery is development only: no page imports it, so none of it is in a build. Show it with
-  `nsh run GalleryHarness.tsx`. `src/ui/ThemeHarness.tsx` is `Theme.test.tsx`'s harness for the tokens.
+  `nsh run GalleryHarness.tsx`. `src/ui/ThemeHarness.tsx` is the theme tests' harness for the tokens.
 - The phone's own confirmations are the system's `AlertDialog`; `ConfirmDialog` is the desktop's. Its first focus is
   Cancel, Escape and the backdrop cancel (ignored while `pending`), and the confirm action sends once.
 
@@ -141,8 +141,10 @@ A change to a token, a control, an icon or a page is checked by what the tests c
 1. `nsh check`, then `nsh test` (CI runs both before a release); while working, `nsh test <file>` or
    `nsh test --filter <name>`.
 2. `Theme.test.tsx`: both appearances name the same tokens; every token resolves; classes, typed tokens and plain data
-   agree and follow a live appearance change on iOS, Android, macOS and Windows; every contrast pair above; touch sizes
-   and `hitSlop`; concentric corners and the type scale. `MobileTheme.test.tsx` does the phone's pages.
+   agree and follow a live appearance change on macOS and Windows; every contrast pair above; touch sizes and `hitSlop`;
+   concentric corners and the type scale. It runs headless and as `nsh test Theme.test.tsx --target macos`;
+   `ThemeHeadless.test.tsx` holds the same token flip on iOS and Android and the pages' flip through a fake native
+   module, which synthetic platforms and modules keep headless-only. `MobileTheme.test.tsx` does the phone's pages.
 3. `Gallery.test.tsx`: every control in every state on every surface, platform and appearance, with and without reduced
    motion; press, keyboard, disabled and busy, and screen-reader names. `Focus.test.tsx`, `Icon.test.tsx` and
    `Motion.test.tsx` cover focus order, the icon format, and the motion rules.

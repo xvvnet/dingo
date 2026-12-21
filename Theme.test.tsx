@@ -1,6 +1,9 @@
 // `nsh test` for the unified theme: `src/ui/theme.json` is the one declaration (`nsh.json`'s `"theme"`), NSH publishes
 // it as classes and typed tokens, `ui/palette` and `ui/tokens` read the same file, and the system's appearance reaches
 // every one of them live: on the phone, the desktop window and the menu bar panel.
+//
+// This file runs both headless and under `nsh test Theme.test.tsx --target macos`. Scenarios that need synthetic
+// iOS/Android platforms or fake native `modules` (rejected by the macOS host) live in `ThemeHeadless.test.tsx`.
 
 import { describe, expect, open, test } from "nsh/test";
 import nsh from "./nsh.json";
@@ -446,7 +449,8 @@ describe("measures", () => {
 
 // ── Live appearance: classes, typed tokens and plain data agree, and follow the system while the app runs ──────────
 
-const PLATFORMS = ["ios", "android", "macos", "windows"] as const;
+// iOS and Android are synthetic headless platforms; they are covered in ThemeHeadless.test.tsx.
+const PLATFORMS = ["macos", "windows"] as const;
 
 /** What each class swatch of the harness is, by the token it names. */
 const BACKGROUNDS: Record<string, TokenName> = {
@@ -508,7 +512,8 @@ const INKS: Record<string, TokenName> = {
 };
 
 async function harness(platform: (typeof PLATFORMS)[number], colorScheme: Scheme) {
-  return open(HARNESS, { platform, width: platform === "ios" || platform === "android" ? 390 : 420, height: 1400, locale: "en-US", colorScheme });
+  // 420x960 fits inside the ~1000pt visible height of a macOS window; ThemeHarness is compact enough to show every swatch.
+  return open(HARNESS, { platform, width: 420, height: 960, locale: "en-US", colorScheme });
 }
 
 /** Every swatch shows the declared value of the appearance now shown. */
@@ -533,7 +538,7 @@ describe("the appearance reaches classes and typed tokens, and flips with the sy
   for (const platform of PLATFORMS)
     test(`${platform}: the live card's ink follows the appearance, and the touch target is the platform's`, async () => {
       const app = await harness(platform, "light");
-      same(`${platform} target`, app.texts().includes(platform === "android" ? "touch 48" : "touch 44"), true);
+      same(`${platform} target`, app.texts().includes("touch 44"), true);
       for (const [scheme, ink] of [["light", LIVE_LIGHT], ["dark", LIVE_DARK], ["light", LIVE_LIGHT]] as const) {
         await app.setColorScheme(scheme);
         same(`${platform} ${scheme} live rate`, app.spanStyle("text:live-rate").color, seen(ink.rate));
@@ -558,32 +563,3 @@ describe("the appearance reaches classes and typed tokens, and flips with the sy
   });
 });
 
-describe("the pages and the menu bar panel follow the system's appearance live", () => {
-  const WIRE = { configured: true, account: "me@example.com", state: "connected", uploaded: 1024, downloaded: 4096, connectedAt: Date.now() - 60_000, revision: 3, reporting: false, diagnostics: false, error: null, hours: [], flows: [] };
-  const modules = { "dingo-native": { "Dingo.request": () => ({ kind: "snapshot", snapshot: WIRE }) } };
-
-  test("the phone: the page behind a card and the card change while the app is open", async () => {
-    const app = await open("./App.tsx", { platform: "ios", width: 390, height: 844, locale: "en-US", colorScheme: "light", modules });
-    await app.waitFor("id:connect-toggle");
-    await app.keyboard.press("mod+3");
-    await app.waitFor("id:mobile-settings");
-    for (const scheme of ["light", "dark", "light"] as const) {
-      await app.setColorScheme(scheme);
-      same(scheme, app.viewStyle("id:mobile-settings")?.backgroundColor, seen(value(scheme, "background")));
-      same(scheme, app.viewStyle("id:settings-service-card")?.backgroundColor, seen(value(scheme, "card")));
-      same(scheme, app.spanStyle("text:Version").color, seen(value(scheme, "foreground")));
-    }
-  });
-
-  test("the menu bar panel: its ink and its border change while the panel is open", async () => {
-    const app = await open("./TrayHarness.tsx", { platform: "macos", width: 410, height: 540, locale: "en-US", colorScheme: "light", modules });
-    await app.waitFor("id:icon");
-    await app.press("id:icon");
-    await app.waitFor("id:tray-panel");
-    for (const scheme of ["light", "dark", "light"] as const) {
-      await app.setColorScheme(scheme);
-      same(scheme, app.spanStyle("text:Dingo >> nth=0").color, seen(value(scheme, "foreground")));
-      same(scheme, JSON.stringify(app.viewStyle("id:tray-panel")?.borderColors), JSON.stringify(Array(4).fill(seen(value(scheme, "border")))));
-    }
-  });
-});
