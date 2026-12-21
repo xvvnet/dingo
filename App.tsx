@@ -10,6 +10,7 @@ import { Settings } from "./src/Settings";
 import { setupTray, TrayPanel } from "./src/tray";
 import { ConnectSwitch, elapsedText, StatusLight, tunnel, useClock } from "./src/ui/connection";
 import { Login } from "./src/ui/Login";
+import { reduced } from "./src/ui/motion";
 import { Overview } from "./src/ui/Overview";
 import { closeSetup, listenForLinks, setupOpen } from "./src/setup";
 import { Setup } from "./src/ui/Setup";
@@ -83,7 +84,8 @@ function fitter(win: WindowRef) {
         y: Math.max(area.origin.y, Math.min(state.bounds.origin.y, bottom - size.height)),
       };
     }
-    win.setBounds({ origin, size, animated: true });
+    // The window grows in place, not gliding, when the user asks for less motion.
+    win.setBounds({ origin, size, animated: !reduced() });
   };
 }
 

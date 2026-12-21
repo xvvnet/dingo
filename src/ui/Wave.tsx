@@ -21,6 +21,7 @@ import { formatBytes } from "../format";
 import { series } from "../telemetry";
 import { tunnel } from "./connection";
 import { formatAgo, formatRate, formatSpan } from "./format";
+import { reduced, useTicker } from "./motion";
 import { COLD, EMBER, GLASS, SERIES } from "./palette";
 import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, trace, valueAt, xOf } from "./waveMath";
 
@@ -159,16 +160,6 @@ const TAP_SLOP = 10;
 /** The reading's guessed width, until it has been laid out (points). */
 const TIP_WIDTH = 190;
 
-/** Whether the system asks for reduced motion; when the host cannot say, the pulse runs (it is subtle and small). */
-function reducedMotion(): boolean {
-  try {
-    const mm = (globalThis as { matchMedia?: (q: string) => { matches: boolean } }).matchMedia;
-    return mm ? mm("(prefers-reduced-motion: reduce)").matches : false;
-  } catch {
-    return false;
-  }
-}
-
 type Selection = { range: Range; a: number; b: number } | null;
 /** Where the reading is: a fraction of the chart's width (it follows a pointer over a moving chart), or an instant (it stays on the data). */
 type CursorState = { range: Range; f?: number; at?: number } | null;
@@ -201,13 +192,8 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
   const light = () => props.light?.() === true;
   const ink = () => (light() ? LIGHT_INK : DARK_INK);
   const width = signal(0);
-  /** Ticks while the live head is on screen, to pulse its halo; it stays still under reduced motion. Only the front canvas reads it. */
-  const pulse = signal(0);
-  effect(() => {
-    if (!tunnel.on() || props.range() === "session" || reducedMotion()) return;
-    const timer = setInterval(() => pulse.set(Date.now()), 66);
-    return () => clearInterval(timer);
-  });
+  /** Ticks while the live head is on screen, to pulse its halo; it stops (and the halo rests) when the system asks for less motion, and starts again when it no longer does. Only the front canvas reads it. */
+  const pulse = useTicker(() => tunnel.on() && props.range() !== "session", 66);
   /** The moment being read (a pointer's, a finger's, the keyboard's), scoped to its range. */
   const cursorAt = signal<CursorState>(null);
   const cursor = computed(() => {
@@ -490,7 +476,7 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
     // The live head, its halo pulsing slowly (1.6 s cycle); still when the system asks for reduced motion.
     if (tunnel.on() && props.range() !== "session") {
       const head = pd[pd.length - 1];
-      const k = reducedMotion() ? 0 : (1 - Math.cos(((pulse() % 1600) / 1600) * Math.PI * 2)) / 2;
+      const k = reduced() ? 0 : (1 - Math.cos(((pulse() % 1600) / 1600) * Math.PI * 2)) / 2;
       cx.beginPath();
       cx.arc(head[0] - 1, head[1], 7 + 4 * k, 0, Math.PI * 2);
       const [hr, hg, hb] = ink().halo;

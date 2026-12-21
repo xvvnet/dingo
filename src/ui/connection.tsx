@@ -5,6 +5,7 @@ import { Switch } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, snapshot, toggle } from "../client";
 import { formatDuration, stateText } from "../format";
+import { MOTION } from "./motion";
 
 export const tunnel = {
   state: computed(() => snapshot().state),
@@ -45,7 +46,7 @@ export function StatusLight(props: { size?: number }) {
   // read straight from the class binding (an effect) it is a write from inside a run.
   const look = computed(() => {
     const color = tunnel.failed() ? "bg-[#FF453A]" : tunnel.on() ? "bg-[#3BD671]" : tunnel.moving() ? "bg-[#FFC25E]" : "bg-[#6b6b72]";
-    return `rounded-full ${color} ${tunnel.moving() ? "animate-pulse" : ""}`;
+    return `rounded-full ${color} ${tunnel.moving() ? MOTION.pulse : ""}`;
   });
   return (
     <View
@@ -69,13 +70,14 @@ export function ConnectSwitch(props: { large?: boolean; surface?: "glass" | "pap
   const track = computed(() =>
     [
       large ? "w-[50px] h-[30px]" : "w-[40px] h-[24px]",
-      "rounded-full p-[2px] flex-row items-center transition-colors",
+      "rounded-full p-[2px] flex-row items-center",
+      MOTION.colors,
       tunnel.moving() ? "bg-[#FF8A3D]/60" : off,
       "checked:bg-[#FF5A36] disabled:opacity-60 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/60",
     ].join(" "));
   const thumb = large
-    ? "h-[26px] w-[28px] rounded-full bg-white shadow-md transition-transform checked:translate-x-[18px]"
-    : "h-[20px] w-[22px] rounded-full bg-white shadow-md transition-transform checked:translate-x-[14px]";
+    ? `h-[26px] w-[28px] rounded-full bg-white shadow-md ${MOTION.transform} checked:translate-x-[18px]`
+    : `h-[20px] w-[22px] rounded-full bg-white shadow-md ${MOTION.transform} checked:translate-x-[14px]`;
   return (
     <Switch
       testID="connect-toggle"

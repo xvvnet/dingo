@@ -390,6 +390,22 @@ describe("the mouse on the desktop", () => {
   });
 });
 
+describe("the live head's pulse", () => {
+  /** The operations the app sends over `ms` of a held chart at a steady rate: the pulse is what keeps redrawing it. */
+  async function work(options: Record<string, unknown>, ms: number): Promise<number> {
+    const app = await flowing({ ...PHONE, ...options }, STEADY, 8);
+    const before = app.workCounts().ops;
+    await later(app, ms);
+    return app.workCounts().ops - before;
+  }
+
+  test("the halo pulses by default, and rests when the system asks for less motion", async () => {
+    const pulsing = await work({ reducedMotion: false }, 3200);
+    const resting = await work({ reducedMotion: true }, 3200);
+    expect(pulsing).toBeGreaterThan(resting);
+  });
+});
+
 describe("the keyboard", () => {
   // Hardware keys do not reach a view's `onKeyDown` in `nsh test` (`app.keyboard.press` is for shortcuts, menus and
   // inputs), so the arrow keys' stepping is read here where it is worked out.

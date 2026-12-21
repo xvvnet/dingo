@@ -10,6 +10,7 @@ import { announce, cleanup, computed, context, createMotion, effect, safeAreaIns
 import { Button } from "nsh/base";
 import { Haptics } from "nsh/mobile";
 import { t } from "nsh/i18n";
+import { DURATION, EASING } from "../ui/motion";
 import { tab, type TabId } from "./state";
 import { HAIRLINE, palette, RADIUS, SPACE, TYPE } from "./theme";
 
@@ -141,7 +142,7 @@ export function NoticeHost() {
 }
 
 function NoticeCard(props: { notice: Notice }) {
-  const motion = createMotion({ enter: "fadeInDown", duration: 220 });
+  const motion = createMotion({ enter: "fadeInDown", duration: DURATION.standard, easing: EASING.enter });
   const label = () => props.notice.dismissLabel || t("mobile.overview.dismiss");
   return (
     <View
