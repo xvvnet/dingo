@@ -6,6 +6,7 @@
 import { describe, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { concentric, RADIUS, SPACE, TRACK_PADDING } from "./src/mobile/theme";
+import { FONT_SIZE } from "./src/ui/tokens";
 import { value } from "./src/ui/palette";
 
 // A synthetic Ed25519 public key (32 bytes, standard base64); every address and account here is synthetic.
@@ -457,4 +458,78 @@ describe("shape and spacing", () => {
     expect(notice.x + notice.width).toBe(PHONE - SPACE.page);
     expect(radii(app, "login-error")).toEqual(corners(RADIUS.card));
   });
+});
+
+// The pinned-key line of the login and the change-service pages (`src/mobile/ServiceFields.tsx`), on both phones.
+// The fingerprint it carries is what a person checks against their provider's, so it is never cut short: it wraps
+// between its four-character groups, and under large text the toggle goes below it. `KEY`'s fingerprint is below.
+describe("pinned key line", () => {
+  const FINGERPRINT = "630D CD29 66C4 3366";
+  const SAID = { "en-US": `Key pinned ${FINGERPRINT}`, "zh-CN": `已固定公钥 ${FINGERPRINT}` } as const;
+  // The least lines each case needs: the text is about 30 monospaced characters (a Chinese label counts double).
+  const CASES: { locale: keyof typeof SAID; width: number; fontScale: number; lines: number }[] = [
+    { locale: "en-US", width: 412, fontScale: 1, lines: 1 },
+    { locale: "en-US", width: 412, fontScale: 1.5, lines: 1 },
+    { locale: "en-US", width: 320, fontScale: 1.5, lines: 2 },
+    { locale: "en-US", width: 320, fontScale: 1.75, lines: 2 },
+    { locale: "zh-CN", width: 412, fontScale: 1.5, lines: 1 },
+    { locale: "zh-CN", width: 320, fontScale: 1.75, lines: 2 },
+  ];
+  const LINE = (FONT_SIZE.footnote * 5) / 4;
+
+  /** `lay`'s checks, a failure of which names the case. */
+  async function check(app: App, prefix: "login" | "service", c: (typeof CASES)[number]) {
+    try {
+      await lay(app, prefix, c);
+    } catch (e) {
+      throw new Error(`${prefix} ${c.locale} ${c.width}pt x${c.fontScale}: ${(e as Error).message}`);
+    }
+  }
+
+  async function lay(app: App, prefix: "login" | "service", c: (typeof CASES)[number]) {
+    await app.waitFor(`id:${prefix}-key-toggle`);
+    await app.press(`id:${prefix}-key-toggle`);
+    await app.waitFor(`id:${prefix}-key`);
+    await app.type(`id:${prefix}-key`, KEY);
+    await app.waitUntil(() => app.accessibility(`id:${prefix}-pinned`)?.name === SAID[c.locale]);
+    const pinned = box(app, `${prefix}-pinned`);
+    const toggle = box(app, `${prefix}-key-toggle`);
+    // Whole: the box has every line the text needs, and what it has is a whole number of lines.
+    const lines = pinned.height / (LINE * c.fontScale);
+    expect(Math.round(lines)).toBeGreaterThanOrEqual(c.lines);
+    expect(Math.abs(lines - Math.round(lines))).toBeLessThan(0.2);
+    // Inside the window, with the action still there and as tall as a finger needs.
+    expect(pinned.x).toBeGreaterThanOrEqual(0);
+    expect(pinned.x + pinned.width).toBeLessThanOrEqual(c.width + 0.5);
+    expect(toggle.x + toggle.width).toBeLessThanOrEqual(c.width + 0.5);
+    expect(toggle.height).toBeGreaterThanOrEqual(32);
+    // Large text stacks the toggle under the line; ordinary text keeps it beside.
+    if (c.fontScale > 1.3) expect(toggle.y).toBeGreaterThanOrEqual(pinned.y + pinned.height - 0.5);
+    else expect(toggle.x).toBeGreaterThanOrEqual(pinned.x + pinned.width - 0.5);
+    // The action still works: it takes the key field and the line away.
+    await app.press(`id:${prefix}-key-toggle`);
+    expect(app.shows(`id:${prefix}-key`)).toBe(false);
+    expect(app.accessibility(`id:${prefix}-pinned`)?.name ?? "").toBe("");
+  }
+
+  for (const platform of ["ios", "android"] as const)
+    test(`${platform}: sign-in shows the whole fingerprint at every width and text size`, async () => {
+      for (const c of CASES) {
+        const app = await open("./App.tsx", { platform, width: c.width, height: 915, locale: c.locale, fontScale: c.fontScale, modules: signedOut() });
+        await check(app, "login", c);
+      }
+    });
+
+  for (const platform of ["ios", "android"] as const)
+    test(`${platform}: changing the service shows the whole fingerprint at every width and text size`, async () => {
+      for (const c of CASES) {
+        const app = await open("./App.tsx", { platform, width: c.width, height: 915, locale: c.locale, fontScale: c.fontScale, modules: modules() });
+        await app.waitFor("id:connect-toggle");
+        await app.keyboard.press("mod+3");
+        await app.waitFor("id:service-change");
+        await app.press("id:service-change");
+        await app.waitFor("id:mobile-service");
+        await check(app, "service", c);
+      }
+    });
 });

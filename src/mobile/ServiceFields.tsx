@@ -2,9 +2,10 @@
 // link pasted into it), an optional public key, and scanning a setup code. The camera opens only when the
 // user taps Scan; a link only fills the fields in.
 
-import { cleanup, computed, lifecycle, linkedSignal, signal, Text, untracked, View, type InputRef, type Signal } from "nsh";
+import { cleanup, computed, fontScale, lifecycle, linkedSignal, signal, Text, untracked, View, type InputRef, type Signal } from "nsh";
 import { t } from "nsh/i18n";
 import { Button } from "../ui/controls/Button";
+import { STACK_SCALE } from "../ui/controls/Row";
 import { TextInput } from "../ui/controls/TextInput";
 import { Lucide } from "../ui/icons/Icon";
 import { colors, FONT_SIZE, SPACE } from "../ui/tokens";
@@ -145,8 +146,17 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
           disabled={props.disabled}
         />
       </If>
-      <View class="flex-row items-center" style={{ minHeight: 32, gap: SPACE.compact, paddingLeft: SPACE.card }}>
-        <Text testID={`${props.testPrefix}-pinned`} class="flex-1 font-mono line-clamp-1" style={{ color: colors().muted, fontSize: FONT_SIZE.footnote }}>
+      {/* The pinned line is a fingerprint to be read in full, so it wraps between its groups instead of being cut; with
+          large text it takes the width the page has and the toggle goes under it. */}
+      <View
+        class={fontScale() > STACK_SCALE ? "flex-col items-start" : "flex-row items-center"}
+        style={{ minHeight: 32, gap: SPACE.compact, paddingLeft: SPACE.card }}
+      >
+        <Text
+          testID={`${props.testPrefix}-pinned`}
+          class={fontScale() > STACK_SCALE ? "self-stretch font-mono" : "flex-1 font-mono"}
+          style={{ color: colors().muted, fontSize: FONT_SIZE.footnote }}
+        >
           {f.showKey() ? (pinned() ?? "") : ""}
         </Text>
         <Button
