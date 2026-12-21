@@ -397,6 +397,23 @@ describe("updates", () => {
 });
 
 describe("version in Settings", () => {
+  for (const failures of [0, 1, 2]) {
+    test(`a late product reply after returning to Settings with ${failures} failures retries at most once`, async () => {
+      const { app, native } = await delayedSettings();
+      native.product.failures = failures;
+      const reads = () => native.actions.filter((a) => a === "productInfo").length;
+      await toSettings(app);
+      await app.waitUntil(() => reads() === 1);
+      await app.keyboard.press("mod+1");
+      await app.waitFor("id:connect-toggle");
+      await toSettings(app);
+      expect(reads()).toBe(1);
+      await app.wait(3000);
+      expect(reads()).toBe(failures === 0 ? 1 : 2);
+      expect(app.texts().includes("1.6.5 (17)")).toBe(failures < 2);
+    });
+  }
+
   test("a failed first read is not final: showing Settings again reads it, and a failure never retries on its own", async () => {
     const native = fakeNative();
     native.product.failures = 1;

@@ -24,12 +24,16 @@ import { UpdateSection } from "./UpdateSection";
 /** The product's version and build; `null` while unknown or where native cannot say. */
 const product = signal<{ version: string; build: string } | null>(null);
 let loadingProduct = false;
-/**
- * Asked for when Settings is shown, until it is known. A failed ask is not final: the next time the tab is shown asks
- * again. Nothing retries on its own (a failure changes nothing the caller watches), and one ask is out at a time.
- */
+let productRevisited = false;
+
+/** Coalesce visits during a read into one retry if it fails while Settings is still visible. */
 function readProduct(): void {
-  if (loadingProduct || untracked(product) !== null) return;
+  if (untracked(product) !== null) return;
+  if (loadingProduct) {
+    productRevisited = true;
+    return;
+  }
+  productRevisited = false;
   loadingProduct = true;
   productInfo()
     .then(
@@ -38,6 +42,7 @@ function readProduct(): void {
     )
     .finally(() => {
       loadingProduct = false;
+      if (productRevisited && untracked(tab) === "settings") readProduct();
     });
 }
 
