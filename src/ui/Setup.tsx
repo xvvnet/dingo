@@ -1,7 +1,7 @@
 // The setup page: paste a setup link (or type an address and key), then confirm what it names.
 // It is the whole window while no service is set up, and opens from login and settings to change it.
 
-import { signal, Text, untracked, View, type Signal } from "nsh";
+import { signal, Text, untracked, View, type InputRef, type Signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, snapshot } from "../client";
@@ -83,7 +83,19 @@ function Form(props: { draft: Draft }) {
     if (untracked(manual)) void offerFields(untracked(url), untracked(key));
     else offerLink(untracked(link));
   };
-  const input = (testID: string, label: string, placeholder: string, value: () => string, set: (v: string) => void, autoFocus = false) => (
+  // The key field is shown only in the manual form: its ref is a field to focus only there.
+  let keyInput: InputRef | null = null;
+  // `next`: the field that follows (return moves the focus there and keeps it); without one, return submits.
+  const input = (
+    testID: string,
+    label: string,
+    placeholder: string,
+    value: () => string,
+    set: (v: string) => void,
+    autoFocus = false,
+    next?: () => InputRef | null,
+    ref?: (r: InputRef) => void,
+  ) => (
     <Input
       testID={testID}
       accessibilityLabel={label}
@@ -93,7 +105,9 @@ function Form(props: { draft: Draft }) {
         set(e.value);
         edited();
       }}
-      onSubmit={submit}
+      ref={ref}
+      onSubmit={() => (next ? next()?.focus() : submit())}
+      submitBehavior={next ? "submit" : "blurAndSubmit"}
       autoCapitalize="none"
       autoCorrect={false}
       autoFocus={autoFocus}
@@ -118,8 +132,8 @@ function Form(props: { draft: Draft }) {
 
       <If when={manual()} else={input("setup-link", t("setup.link"), "dingo://setup?url=…&key=…", link, (v) => link.set(v), true)}>
         <View class="gap-2">
-          {input("setup-url", t("setup.url"), "https://dingo.example.com", url, (v) => url.set(v), true)}
-          {input("setup-key", t("setup.keyOptional"), t("setup.keyOptionalPlaceholder"), key, (v) => key.set(v))}
+          {input("setup-url", t("setup.url"), "https://dingo.example.com", url, (v) => url.set(v), true, () => keyInput)}
+          {input("setup-key", t("setup.keyOptional"), t("setup.keyOptionalPlaceholder"), key, (v) => key.set(v), false, undefined, (r) => (keyInput = r))}
         </View>
       </If>
       <Notice />

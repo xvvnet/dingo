@@ -185,7 +185,7 @@ export function ServicePage() {
       </Section>
       <View style={{ gap: SPACE.compact }}>
         <Caption size="help">{t("mobile.service.help")}</Caption>
-        <ServiceFields form={form} disabled={working()} testPrefix="service" />
+        <ServiceFields form={form} disabled={working()} onSubmit={() => void submit()} testPrefix="service" />
       </View>
       <If when={form.problem()?.() ?? snapshot().error}>{(m) => <Banner testID="service-error" message={m()} />}</If>
       <PrimaryButton testID="service-continue" label={t("mobile.service.continue")} busy={working()} disabled={working() || busy()} onPress={() => void submit()} />

@@ -2,7 +2,7 @@
 // link pasted into it), an optional public key, and scanning a setup code. The camera opens only when the
 // user taps Scan; a link only fills the fields in.
 
-import { cleanup, computed, lifecycle, linkedSignal, signal, Text, untracked, View, type Signal } from "nsh";
+import { cleanup, computed, lifecycle, linkedSignal, signal, Text, untracked, View, type InputRef, type Signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { scannerAvailable } from "./capability";
@@ -48,8 +48,17 @@ export function applyOffer(form: ServiceForm, o: Offer): void {
 
 export const INPUT = "min-h-[44px] text-[16px]";
 
-export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; testPrefix: string; onEdit?: () => void }) {
+/**
+ * `onSubmit`: the return key of the last field shown (the key's, or the address's while the key is hidden), which
+ * submits the page the fields are on. The address's own return key moves to the key field when it is shown.
+ */
+export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; testPrefix: string; onEdit?: () => void; onSubmit?: () => void }) {
   const f = props.form;
+  let keyInput: InputRef | null = null;
+  // The key field exists only while it is shown: a ref left from when it was is no field to focus.
+  const toKey = () => {
+    if (untracked(f.showKey) && keyInput && !props.disabled) keyInput.focus();
+  };
   // The scanner closes when the app goes to the background (and again on its return). Camera permission only makes the
   // scene inactive: that is not a change of `away`, so a prompt leaves the scanner as it is.
   const away = computed(() => lifecycle() === "background");
@@ -97,11 +106,14 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
               if (isLink(e.value)) applyOffer(f, readLink(e.value));
               else f.address.set(e.value);
             }}
+            onSubmit={() => (untracked(f.showKey) ? toKey() : props.onSubmit?.())}
+            // With the key field below, return hands the focus on and the keyboard stays; without it, it submits.
+            submitBehavior={f.showKey() ? "submit" : "blurAndSubmit"}
             keyboardType="url"
             autoComplete="url"
             autoCapitalize="none"
             autoCorrect={false}
-            returnKeyType="next"
+            returnKeyType={f.showKey() ? "next" : props.onSubmit ? "go" : "done"}
             readonly={props.disabled}
             class={`flex-1 min-w-0 ${INPUT}`}
             style={inputStyle()}
@@ -139,7 +151,9 @@ export function ServiceFields(props: { form: ServiceForm; disabled?: boolean; te
               autoCapitalize="none"
               autoCorrect={false}
               autoComplete="off"
-              returnKeyType="next"
+              ref={(r: InputRef) => (keyInput = r)}
+              onSubmit={() => props.onSubmit?.()}
+              returnKeyType={props.onSubmit ? "go" : "done"}
               readonly={props.disabled}
               class={`font-mono ${INPUT}`}
               style={inputStyle()}

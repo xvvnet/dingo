@@ -3,7 +3,7 @@
 // (once per service) what it receives and, if the service is new, that they trust it: one alert, see Consent.
 // The page itself carries no standing explanation, only a small link to the full privacy notice.
 
-import { keyboardFrame, signal, Text, untracked, View, windowSize } from "nsh";
+import { keyboardFrame, signal, Text, untracked, View, windowSize, type InputRef } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, login, snapshot } from "../client";
@@ -24,6 +24,8 @@ export function Login() {
   const password = signal("");
   const stage = signal<Stage>("idle");
   const working = () => stage() !== "idle" || busy();
+  let emailInput: InputRef | null = null;
+  let passwordInput: InputRef | null = null;
 
   const edit = () => {
     form.problem.set(null);
@@ -37,6 +39,8 @@ export function Login() {
     const pass = untracked(password);
     if (mail === "" || pass === "") {
       form.problem.set(() => t("mobile.err.credentials"));
+      // The return key came from a field that may not be the one missing: bring the user to what is.
+      (mail === "" ? emailInput : passwordInput)?.focus();
       return;
     }
     stage.set("checking");
@@ -84,7 +88,7 @@ export function Login() {
         </View>
 
         <View style={{ gap: SPACE.control }}>
-          <ServiceFields form={form} disabled={working()} onEdit={edit} testPrefix="login" />
+          <ServiceFields form={form} disabled={working()} onEdit={edit} onSubmit={() => emailInput?.focus()} testPrefix="login" />
 
           <View class="overflow-hidden" style={{ backgroundColor: palette().card, borderRadius: RADIUS.card }}>
             <View style={{ paddingLeft: SPACE.card, paddingRight: SPACE.card }}>
@@ -97,6 +101,10 @@ export function Login() {
                   email.set(e.value);
                   edit();
                 }}
+                ref={(r: InputRef) => (emailInput = r)}
+                onSubmit={() => passwordInput?.focus()}
+                // Return moves on to the password and the keyboard stays up.
+                submitBehavior="submit"
                 keyboardType="email-address"
                 autoComplete="email"
                 autoCapitalize="none"
@@ -118,6 +126,7 @@ export function Login() {
                   password.set(e.value);
                   edit();
                 }}
+                ref={(r: InputRef) => (passwordInput = r)}
                 onSubmit={() => void submit()}
                 autoComplete="current-password"
                 returnKeyType="go"

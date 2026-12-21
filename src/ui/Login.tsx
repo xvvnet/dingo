@@ -1,4 +1,4 @@
-import { computed, signal, Text, untracked, View } from "nsh";
+import { computed, signal, Text, untracked, View, type InputRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, login, snapshot } from "../client";
@@ -17,9 +17,14 @@ export function Login() {
   const email = signal("");
   const password = signal("");
   const working = computed(() => busy());
+  let emailInput: InputRef | null = null;
+  let passwordInput: InputRef | null = null;
 
   const submit = async () => {
     if (untracked(working)) return;
+    // Return in either field comes here: when one is still empty, the focus goes to it (login says why it did not go).
+    if (untracked(email).trim() === "") emailInput?.focus();
+    else if (untracked(password) === "") passwordInput?.focus();
     await login(untracked(email).trim(), untracked(password));
     if (untracked(snapshot).account) password.set("");
   };
@@ -58,7 +63,10 @@ export function Login() {
             email.set(e.value);
             dismissError();
           }}
-          onSubmit={() => void submit()}
+          ref={(r: InputRef) => (emailInput = r)}
+          // Return on the email moves to the password, which is what submits.
+          onSubmit={() => passwordInput?.focus()}
+          submitBehavior="submit"
           keyboardType="email-address"
           autoComplete="email"
           autoCapitalize="none"
@@ -77,6 +85,7 @@ export function Login() {
             password.set(e.value);
             dismissError();
           }}
+          ref={(r: InputRef) => (passwordInput = r)}
           onSubmit={() => void submit()}
           autoComplete="current-password"
           readonly={working()}
