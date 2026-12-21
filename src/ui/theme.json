@@ -91,7 +91,7 @@
       "info": "#0860C0",
       "down": "#E8461F",
       "up": "#0A6FD6",
-      "live": "#2F6DA8",
+      "live": "#2A649E",
       "chart-1": "var(--down)",
       "chart-2": "var(--up)",
       "chart-3": "var(--live)",

@@ -1653,7 +1653,7 @@ describe("graph on a page's own surface", () => {
     for (const k of ["down", "up", "live"] as const) expect(light[k]).not.toBe(dark[k]);
     expect(dark.up).toBe("#8FDCFF");
     expect(light.up).toBe("#0A6FD6");
-    expect(light.liveWash).toBe("rgba(47,109,168,0.14)");
+    expect(light.liveWash).toBe("rgba(42,100,158,0.14)");
     expect(dark.liveWash).toBe("rgba(143,220,255,0.14)");
   });
 });

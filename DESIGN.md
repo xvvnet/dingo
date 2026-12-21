@@ -105,17 +105,19 @@ Touch:
   `faint` 3:1, over the backdrop each is made for.
 - There is no separate increased-contrast mode: the tokens already carry the ratios above in both appearances, and no
   code reads the system's contrast setting.
-- Known gap: a chip in the live blue over its own wash is 4.48:1 in the light, 0.02 short, because the live blue is a data
-  color. The wash's alpha is the page's to lower; the theme does not move a data color for it.
+- The live blue is a data series that is also written on a chip over its own wash (`liveWash`, 14% of `live` in `ui/heat`):
+  it is `#2A649E` in the light and `#8FDCFF` in the dark, and the chip is 4.5:1 or better on the page and on a card in
+  both appearances (4.54:1 over the light wash on the page, 5.03:1 on a card; 11.09:1 and 8.05:1 in the dark). The desktop
+  flow's current fixed light sheet with its hard-coded 10% wash is 5.00:1 until that page moves onto the tokens.
 
 ## Platform exceptions
 
 Platforms differ only where the platform itself asks it. Everything else, including the tokens, is shared.
 
 - **Touch:** 44 on iOS, 48 on Android, none on a desktop (above).
-- **Surfaces:** the desktop's overview and sign-in are always dark glass, and its flow page always light paper
-  (`fixed.*`, `bg-glass-dark-surface`, `text-paper-light-ink`), whatever the appearance. The window, the menu bar panel
-  and the phone's pages follow the system.
+- **Surfaces:** none are fixed by platform. The desktop window, its pages, the menu bar panel and the phone's pages follow
+  the system's light or dark appearance; the fixed light or dark surfaces (`GLASS`, `PAPER`, `fixed.*`) still used by
+  some desktop pages are migration status, not a permanent exemption (see [Status](#status)).
 - **Navigation, tab bar, pushed pages, the scanner dialog and the phone's confirmations** are the system's own
   (`nsh/mobile`, `AlertDialog`), including their motion. Dingo skins them with the theme and does not rebuild them.
 - **Desktop panels:** the menu bar panel is shown and hidden by the system; the window resizes to its page.
@@ -143,7 +145,7 @@ A page that adds a color, size or motion adds the test that would have caught it
 
 ## Status
 
-What the sections above say is the convention. This is what the code at `4a30239` does, and it changes while the pages
+What the sections above say is the design goal. This is what the code at `79430ec` does, and it changes while the pages
 are moved over, so check `git log` before relying on it.
 
 | Area | State |
@@ -152,13 +154,13 @@ are moved over, so check `git log` before relying on it.
 | Controls and Gallery, tested on 4 platforms x 2 appearances | Done. Pages use `ConfirmDialog` (`Setup.tsx`, `Settings.tsx`); the other controls are used by the Gallery and not yet by pages. |
 | Icons | Lucide is in the phone's pages and the controls. The desktop toolbar still draws its icons with canvas `Glyph`s (`src/ui/glyphs.tsx`). |
 | Phone pages | Take their roles and type from `src/mobile/theme.ts` over the tokens; migration to `src/ui/controls` is in progress. |
-| Desktop pages | In progress: `Settings.tsx`, `settingsParts.tsx`, `ui/Overview.tsx`, `ui/Login.tsx`, `ui/Setup.tsx`, `ui/Toolbar.tsx` and a few more still write literal colors, including focus rings (`ring-[#FF5A36]/60`, `ring-[#FF453A]/50`) instead of `ring-ring`. `desktop.tsx` and `tray.tsx` use the tokens. |
+| Desktop pages | In progress: `Settings.tsx`, `settingsParts.tsx`, `ui/Overview.tsx`, `ui/Login.tsx`, `ui/Setup.tsx`, `ui/Toolbar.tsx` and a few more still write literal colors, including focus rings (`ring-[#FF5A36]/60`, `ring-[#FF453A]/50`) instead of `ring-ring`. The shell and those pages also still use fixed surfaces (`FLOW_SURFACE`/`GLASS_SURFACE` in `App.tsx`, `GLASS`, `PAPER`, `fixed.*`): overview and sign-in dark glass, flow light paper, whatever the appearance. They are to follow the system light/dark appearance like the window, menu bar panel and phone pages; this is migration status, not a permanent exception. `desktop.tsx` and `tray.tsx` use the tokens. |
 | Charts (`ui/Wave.tsx`, `flow/`, `ui/heat.ts`) | In progress: series colors come from `SERIES` (mostly its light value), but the canvas files still hold other literal colors and do not yet follow the appearance through `traffic()`. |
 | Increased-contrast mode | Not built (see above). |
 | Motion | Done, listed page by page below. |
 
-The mobile, desktop and chart migrations are running in parallel. Each moves a page onto the tokens and controls and
-updates its row here, in the same change.
+The mobile, desktop and chart migrations are running in parallel. Each moves a page onto the tokens, adaptive surfaces
+and controls and updates its row here, in the same change.
 
 ## Motion
 
