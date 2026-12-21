@@ -464,6 +464,14 @@ pub fn handle_vpn_ipc_request(
         request_id: 0,
         locale: None,
     });
+    // UI requests normally carry a correlation id from `dispatch_ui_request`. Direct callers
+    // such as the Binder/instrumentation path may send only `{ action }`, so assign the same
+    // process-local id here instead of returning a snapshot with requestId 0.
+    let request_id = if meta.request_id == 0 {
+        next_request_id()
+    } else {
+        meta.request_id
+    };
     let locale = meta
         .locale
         .as_deref()
@@ -477,7 +485,7 @@ pub fn handle_vpn_ipc_request(
             }),
             Err(err) => encode_bounded_ipc_response(IpcResponse::Error {
                 error: operator::localize_error(&err, locale),
-                request_id: meta.request_id,
+                request_id,
                 error_kind: Some(NativeControlErrorKind::Internal),
             }),
         };
@@ -488,14 +496,14 @@ pub fn handle_vpn_ipc_request(
         Err(_) => {
             return encode_bounded_ipc_response(IpcResponse::Error {
                 error: operator::localize_error("Invalid request payload.", locale),
-                request_id: meta.request_id,
+                request_id,
                 error_kind: Some(NativeControlErrorKind::InvalidRequest),
             });
         }
     };
 
     let lists = parsed.lists();
-    let (op_request, mut ctx) = parsed.into_operator_with_request_id(meta.request_id);
+    let (op_request, mut ctx) = parsed.into_operator_with_request_id(request_id);
     ctx.locale = locale;
 
     let op_response = manager.handle_request(op_request, ctx);
