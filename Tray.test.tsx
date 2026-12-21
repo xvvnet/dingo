@@ -813,8 +813,8 @@ describe("the connect switch", () => {
   const GRAPHIC = 3;
   for (const platform of DESKTOPS)
     for (const scheme of SCHEMES)
-      for (const [state, token] of [["disconnected", "faint"], ["connected", "brand"]] as const)
-        test(`${platform} ${scheme}, ${state}: the thumb is ${GRAPHIC}:1 on the track (${token}), and the track on the panel`, async () => {
+      for (const [state, macTrack, windowsTrack] of [["disconnected", "tray-switch-off", "faint"], ["connected", "tray-switch-on", "brand"]] as const)
+        test(`${platform} ${scheme}, ${state}: the thumb is ${GRAPHIC}:1 on the track, and the track on the panel`, async () => {
           const app = await openedAs(platform, scheme, state === "connected" ? {} : { state: "disconnected", connectedAt: null });
           await app.press("id:icon");
           await app.waitFor("id:tray-toggle");
@@ -822,10 +822,16 @@ describe("the connect switch", () => {
           expect(app.accessibility("id:tray-toggle")).toMatchObject({ role: "switch", checked: state === "connected" ? "true" : "false" });
           const track = app.viewStyle("id:tray-toggle")?.backgroundColor ?? "";
           const thumb = app.viewStyle("id:tray-toggle-thumb")?.backgroundColor ?? "";
-          // The track is the faint ink off and the brand's ember on; the thumb is white off, and on the ember the ink made for it.
-          same(`${at} track`, track, seen(scheme, token));
-          same(`${at} thumb`, thumb, state === "connected" ? seen(scheme, "primary-foreground") : "#ffffffff");
-          // The panel under it: on Windows it is the popover's own color; on the Mac the system's material, so the light or dark popover stands in.
+          same(`${at} track`, track, seen(scheme, platform === "macos" ? macTrack : windowsTrack));
+          const whiteOff = platform === "windows" && state === "disconnected";
+          same(`${at} thumb`, thumb, whiteOff ? "#ffffffff" : seen(scheme, "primary-foreground"));
+          if (platform === "macos") {
+            // Adjacent pixels sampled at (525, 58) in the 2x trayFinalNative captures.
+            const material = scheme === "dark" ? "#666767ff" : "#dcddddff";
+            same(`${at} track opacity`, channels(track)[3], 1);
+            expect(contrast(track, material) >= GRAPHIC).toBe(true);
+            expect(contrast(thumb, material, track) >= GRAPHIC).toBe(true);
+          }
           const ground = seen(scheme, "popover");
           const onTrack = contrast(thumb, ground, track);
           const onPanel = contrast(track, ground);

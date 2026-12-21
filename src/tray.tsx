@@ -349,6 +349,10 @@ function Head(props: { mode: () => Mode }) {
   });
   const locked = computed(() => s().state === "disconnecting" || (busy() && s().state !== "connecting"));
   const switchOn = computed(() => on() || s().state === "connecting");
+  // The Mac popover material can be much brighter than the dark popover token.
+  const offTrack = IS_WINDOWS ? "bg-faint" : "bg-tray-switch-off";
+  const onTrack = IS_WINDOWS ? "bg-brand" : "bg-tray-switch-on";
+  const thumbInk = IS_WINDOWS ? "bg-white group-checked:bg-primary-foreground" : "bg-primary-foreground";
   return (
     <View class="flex-row items-center gap-2.5 px-4 pb-2.5">
       <Tile size={32} />
@@ -372,12 +376,10 @@ function Head(props: { mode: () => Mode }) {
           checked={switchOn()}
           disabled={locked()}
           onChange={() => void toggle()}
-          // The switch paints its track on itself, by the state it shows: off, the faint ink (3:1 on the panel in light and
-          // dark; the table's track is a tint no thumb can be told from), on, the brand's ember. The thumb is the mark inside.
-          class={`rounded-full ${switchOn() ? "bg-brand" : "bg-faint"} ${locked() ? "opacity-40" : moving() ? "opacity-70" : ""}`}
+          class={`rounded-full ${switchOn() ? onTrack : offTrack} ${locked() ? "opacity-40" : moving() ? "opacity-70" : ""}`}
           trackClass={`h-6 w-10 flex-row items-center rounded-full p-0.5 ${RING}`}
           thumbClass="group h-5 w-5 rounded-full checked:translate-x-4"
-          thumb={<View testID="tray-toggle-thumb" class="absolute inset-0 rounded-full bg-white group-checked:bg-primary-foreground" />}
+          thumb={<View testID="tray-toggle-thumb" class={`absolute inset-0 rounded-full ${thumbInk}`} />}
         />
       </If>
     </View>
