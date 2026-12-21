@@ -197,7 +197,7 @@ export function ServicePage() {
   return (
     <Page testID="mobile-service">
       <Section title={t("mobile.service.current")}>
-        <Row first label={displayUrl(snapshot().serverUrl) || "—"} value={fingerprint(snapshot().serverKey)} mono testID="service-current" />
+        <Row first label={displayUrl(snapshot().serverUrl) || "—"} value={fingerprint(snapshot().serverKey)} mono stacked testID="service-current" />
       </Section>
       <View style={{ gap: SPACE.compact }}>
         <Caption size="help">{t("mobile.service.help")}</Caption>

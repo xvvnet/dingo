@@ -95,6 +95,23 @@ describe("back button", () => {
     expect(app.shows("id:mobile-settings")).toBe(false);
   });
 
+  test("large text puts the fingerprint under the address, whole and inside the window", async () => {
+    const LONG = "https://a-rather-long-subdomain.example-service-provider.example.org";
+    for (const options of [{ ...PHONE, fontScale: 1.6 }, { ...PHONE_ZH, width: 320, height: 568, fontScale: 1.6 }, { ...PHONE, width: 320, height: 568 }]) {
+      const { app } = await signedIn(options, { serverUrl: LONG });
+      await toSettings(app);
+      const label = app.layout("id:service-fingerprint-label")!;
+      expect(label.width).toBeGreaterThan(60);
+      await app.press("id:service-change");
+      await app.waitFor("id:service-current");
+      const url = app.layout("id:service-current-label")!;
+      const fp = app.layout("id:service-current-value")!;
+      expect(url.width).toBeGreaterThan(options.width * 0.6);
+      expect(fp.y).toBeGreaterThanOrEqual(url.y + url.height - 0.5);
+      expect(fp.x + fp.width).toBeLessThanOrEqual(options.width + 0.5);
+    }
+  });
+
   test("the scanner takes the press first and leaves the page as it was", async () => {
     const { app } = await signedIn({ ...PHONE, host: SCANNER });
     await toSettings(app);

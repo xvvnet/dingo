@@ -2,12 +2,15 @@
 // opens or does something; without it, a row that reads. The divider is the row's own top edge, so a card of rows needs
 // nothing between them.
 
-import { Text, View } from "nsh";
+import { fontScale, Text, View } from "nsh";
 import type { JSX } from "nsh";
 import { Button as Pressable } from "nsh/base";
 import { Icon, Lucide } from "../icons/Icon";
 import { colors, FONT_SIZE, HAIRLINE, SPACE, TOUCH } from "../tokens";
 import { dangerInk, inkOf, isMobile, LINE, RING, touchMin, type Surface } from "./base";
+
+/** The text scale from which a phone row's value goes under its label: beside it, neither gets the width to read. */
+export const STACK_SCALE = 1.3;
 
 export interface RowProps {
   label: string;
@@ -29,6 +32,11 @@ export interface RowProps {
   surface?: Surface;
   /** The value in a monospaced face (an address, a key). */
   mono?: boolean;
+  /**
+   * The value goes under the label, each with the whole width and the value left-aligned and in full: for a long value
+   * (an address and its fingerprint). On a phone, text scaled past `STACK_SCALE` stacks every row with a value.
+   */
+  stacked?: boolean;
   accessibilityLabel?: string;
   accessibilityHint?: string;
   /** What follows the value: a `Switch`, a `Segmented`, a `Button`. A row with one is not one element for screen readers. */
@@ -41,6 +49,8 @@ export function Row(props: RowProps) {
   const label = () => (props.tone === "danger" ? dangerInk() : props.tone === "accent" ? colors().accent : ink().ink);
   const mobile = isMobile();
   // On a phone the row's text starts a card's padding in and its divider with it; on a desktop the divider runs edge to edge.
+  const stacked = () => !!props.value && (props.stacked === true || (mobile && fontScale() > STACK_SCALE));
+  const part = (name: string) => (props.testID ? `${props.testID}-${name}` : undefined);
   const edge = mobile ? SPACE.card : SPACE.control;
   const body = (
     <View
@@ -57,20 +67,43 @@ export function Row(props: RowProps) {
         borderTopWidth: props.first === true ? 0 : HAIRLINE,
       }}
     >
-      <Text class="flex-1 min-w-0" style={{ color: label(), fontSize: mobile ? FONT_SIZE.body : FONT_SIZE.caption }}>
-        {props.label}
-      </Text>
-      <If when={props.value}>
-        {(value) => (
-          <View selectable class="shrink">
+      <If
+        when={stacked()}
+        else={
+          <>
+            <Text testID={part("label")} class="flex-1 min-w-0" style={{ color: label(), fontSize: mobile ? FONT_SIZE.body : FONT_SIZE.caption }}>
+              {props.label}
+            </Text>
+            <If when={props.value}>
+              {(value) => (
+                <View selectable class="shrink">
+                  <Text
+                    testID={part("value")}
+                    class={`text-right line-clamp-2 ${props.mono ? "font-mono" : ""}`}
+                    style={{ color: ink().muted, fontSize: mobile ? FONT_SIZE.value : FONT_SIZE.footnote, fontVariant: ["tabular-nums"] }}
+                  >
+                    {value()}
+                  </Text>
+                </View>
+              )}
+            </If>
+          </>
+        }
+      >
+        <View class="flex-1 min-w-0" style={{ gap: SPACE.compact }}>
+          <Text testID={part("label")} style={{ color: label(), fontSize: mobile ? FONT_SIZE.body : FONT_SIZE.caption }}>
+            {props.label}
+          </Text>
+          <View selectable>
             <Text
-              class={`text-right line-clamp-2 ${props.mono ? "font-mono" : ""}`}
+              testID={part("value")}
+              class={props.mono ? "font-mono" : ""}
               style={{ color: ink().muted, fontSize: mobile ? FONT_SIZE.value : FONT_SIZE.footnote, fontVariant: ["tabular-nums"] }}
             >
-              {value()}
+              {props.value}
             </Text>
           </View>
-        )}
+        </View>
       </If>
       {props.children}
       <If when={props.chevron}>

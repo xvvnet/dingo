@@ -868,6 +868,46 @@ describe("signed in", () => {
     expect(native.actions()).not.toContain("setServer");
   });
 
+  test("large text puts the service's fingerprint under its address, whole and left in the window", async () => {
+    const LONG = "https://a-rather-long-subdomain.example-service-provider.example.org";
+    const cases: { platform: "ios"; width: number; height: number; locale: string; safeArea: object; fontScale?: number }[] = [
+      { ...ZH, fontScale: 1.35 },
+      { ...ZH, fontScale: 1.65 },
+      { ...EN, fontScale: 1.65 },
+      { ...EN, width: 320, height: 568, fontScale: 1.65 },
+      { ...EN, width: 320, height: 568 },
+      { ...ZH },
+    ];
+    for (const options of cases) {
+      const { app } = await signedIn({ serverUrl: LONG }, options);
+      await app.keyboard.press("mod+3");
+      await app.waitFor("id:service-fingerprint");
+      // Settings: the label is a line of words, not a column of characters, with its fingerprint under it when the text is large.
+      const label = app.layout("id:service-fingerprint-label")!;
+      const value = app.layout("id:service-fingerprint-value")!;
+      expect(label.width).toBeGreaterThan(Math.min(60, options.width / 4));
+      expect(label.height).toBeLessThan(2 * 28 * (options.fontScale ?? 1));
+      expect(value.x + value.width).toBeLessThanOrEqual(options.width + 0.5);
+      if ((options.fontScale ?? 1) > 1.3) expect(value.y).toBeGreaterThanOrEqual(label.y + label.height - 0.5);
+      expect(app.texts()).toContain(FP_A);
+      // The change-service page: the address has the row to itself and the fingerprint is under it, at any text size.
+      await app.press("id:service-change");
+      await app.waitFor("id:service-current");
+      const url = app.layout("id:service-current-label")!;
+      const fp = app.layout("id:service-current-value")!;
+      expect(url.width).toBeGreaterThan(options.width * 0.6);
+      expect(fp.y).toBeGreaterThanOrEqual(url.y + url.height - 0.5);
+      expect(fp.x).toBeLessThanOrEqual(url.x + 0.5);
+      expect(fp.x + fp.width).toBeLessThanOrEqual(options.width + 0.5);
+      expect(fp.width).toBeGreaterThan(options.width * 0.4);
+      expect(app.texts()).toContain(FP_A);
+      expect(app.texts()).toContain(LONG.replace("https://", ""));
+      // Still reachable: the field below and the button are on a page that scrolls to them.
+      expect(app.layout("id:service-server")).toBeTruthy();
+      expect(app.layout("id:service-continue")).toBeTruthy();
+    }
+  });
+
   test("signing out asks first and lands on the login page", async () => {
     const { app, native } = await signedIn({}, EN);
     await app.keyboard.press("mod+3");
