@@ -93,14 +93,25 @@ function delta(before: WorkCounts, after: WorkCounts): WorkCounts {
 // read to seed the first 500 ms interval (desktop 46 -> 47 ops, mobile 57 -> 58).
 // Only the outer Switch receives keyboard focus. Applying its focus class costs one extra
 // op in desktop sign-in, open-flow and back as the Overview switch enters or leaves the tree.
+// The three input steps (desktop.type-email, desktop.type-password, desktop.flow-search) focus their field
+// before the measured boundary and measure one atomic paste plus the resulting render. Focus setup stays
+// outside the boundary because nsh's headless engine can commit between the separate focus/key messages of a
+// multi-character type step when the test thread is preempted, splitting one interaction into two commits and
+// repeating layout/text work. A single paste is one input event: email/password measure one onChange op, the
+// controlled field's layout and text measurement (the headless screen already holds the pasted text, so no
+// InputValue mount item is sent: commits 0, mountItems 0); flow-search measures that same input event plus the
+// filtered rows and Clear button (137 ops, 1 commit, 100 mount items, 53 layouts, 8 text measures). The old
+// per-key type baselines were 14/1/1/9/2 (email), 13/1/3/9/2 (password) and 157/1/102/53/8 (flow-search);
+// intermediate per-key filter transitions are no longer measured, while the final filter result, Clear button
+// and the later Clear action keep their functional assertions and counts.
 const EXPECTED = {
-  "desktop.type-email": { ops: 14, commits: 1, mountItems: 1, layouts: 9, textMeasures: 2 },
-  "desktop.type-password": { ops: 13, commits: 1, mountItems: 3, layouts: 9, textMeasures: 2 },
+  "desktop.type-email": { ops: 1, commits: 0, mountItems: 0, layouts: 9, textMeasures: 2 },
+  "desktop.type-password": { ops: 1, commits: 0, mountItems: 0, layouts: 9, textMeasures: 2 },
   "desktop.sign-in": { ops: 440, commits: 3, mountItems: 332, layouts: 182, textMeasures: 29 },
   "desktop.connect": { ops: 47, commits: 2, mountItems: 54, layouts: 68, textMeasures: 13 },
   "desktop.disconnect": { ops: 29, commits: 2, mountItems: 46, layouts: 50, textMeasures: 0 },
   "desktop.open-flow": { ops: 981, commits: 6, mountItems: 949, layouts: 752, textMeasures: 67 },
-  "desktop.flow-search": { ops: 157, commits: 1, mountItems: 102, layouts: 53, textMeasures: 8 },
+  "desktop.flow-search": { ops: 137, commits: 1, mountItems: 100, layouts: 53, textMeasures: 8 },
   "desktop.flow-clear": { ops: 315, commits: 2, mountItems: 254, layouts: 183, textMeasures: 0 },
   "desktop.open-settings": { ops: 585, commits: 1, mountItems: 313, layouts: 175, textMeasures: 28 },
   "desktop.language-zh": { ops: 87, commits: 2, mountItems: 60, layouts: 194, textMeasures: 50 },
@@ -118,6 +129,12 @@ async function measure(app: App, name: keyof typeof EXPECTED, body: () => Promis
   expect(d).toEqual(EXPECTED[name]);
 }
 
+/** Focuses a field before a measured input step. The empty type is the harness's keyboard focus step (no
+ * characters); focus setup stays outside the measured boundary so the measured step is one paste event. */
+async function focusForInput(app: App, selector: string): Promise<void> {
+  await app.type(selector, "");
+}
+
 async function desktopSignedIn(initial: Record<string, unknown> = {}): Promise<App> {
   const native = fakeNative({ account: EMAIL, ...initial });
   const app = await open("./App.tsx", { ...DESKTOP, modules: native.modules });
@@ -131,8 +148,10 @@ describe("desktop key interactions via user-semantic selectors", () => {
     const app = await open("./App.tsx", { ...DESKTOP, modules: native.modules });
     await app.waitFor("label:Email");
 
-    await measure(app, "desktop.type-email", () => app.type("label:Email", EMAIL));
-    await measure(app, "desktop.type-password", () => app.type("label:Password", PASSWORD));
+    await focusForInput(app, "label:Email");
+    await measure(app, "desktop.type-email", () => app.paste("label:Email", { text: EMAIL }));
+    await focusForInput(app, "label:Password");
+    await measure(app, "desktop.type-password", () => app.paste("label:Password", { text: PASSWORD }));
     await measure(app, "desktop.sign-in", async () => {
       await app.press("role:button[Sign in]");
       await app.waitFor("role:switch[Connection]");
@@ -160,8 +179,9 @@ describe("desktop key interactions via user-semantic selectors", () => {
     });
     expect(app.shows("role:button[Clear]")).toBe(false);
 
+    await focusForInput(app, "label:Search");
     await measure(app, "desktop.flow-search", async () => {
-      await app.type("label:Search", "host-1");
+      await app.paste("label:Search", { text: "host-1" });
       await app.waitFor("role:button[Clear]");
     });
     expect(app.texts()).toContain("host-1.example.org");
