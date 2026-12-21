@@ -4,6 +4,8 @@
 
 /** Lucide [`arrow-up-right`](https://lucide.dev/icons/arrow-up-right). */
 export const ArrowUpRight: string = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 7h10v10'/%3E%3Cpath d='M7 17 17 7'/%3E%3C/svg%3E";
+/** Lucide [`chevron-right`](https://lucide.dev/icons/chevron-right). */
+export const ChevronRight: string = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E";
 /** Lucide [`gauge`](https://lucide.dev/icons/gauge). */
 export const Gauge: string = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m12 14 4-4'/%3E%3Cpath d='M3.34 19a10 10 0 1 1 17.32 0'/%3E%3C/svg%3E";
 /** Lucide [`grid-3x3`](https://lucide.dev/icons/grid-3x3). */
