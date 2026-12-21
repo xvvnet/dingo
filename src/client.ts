@@ -4,7 +4,7 @@
 // Snapshot, plus `busy` for user actions. No tokens, configs or passwords are
 // kept here: `login` forwards the password once and drops it.
 
-import { computed, signal, untracked } from "nsh";
+import { computed, platform, signal, untracked } from "nsh";
 import { t } from "nsh/i18n";
 import { Dingo, type NativeSnapshot, type Request as NativeRequest, type Response as NativeResponse } from "dingo-native";
 import { currentLanguage } from "./language";
@@ -315,7 +315,10 @@ function apply(parsed: Parsed, origin: Origin, since?: number): Verdict {
     // changed, or a failure that outlasts the window, is never hidden.
     const connectInProgress = connecting || (before.state === "connecting" && hidden < HIDE_LIMIT);
     const down = next.state === "disconnected" || next.state === "error";
-    if (connectInProgress && down && sameSession && !isPermanent(parsed.stamp.errorKind)) {
+    // Android reports OS VPN revocation as a disconnected tunnel with an engine error.
+    // The account stays signed in, so there is no session change to end the window.
+    const vpnRevoked = platform.os === "android" && next.state === "disconnected" && next.error !== null && parsed.stamp.errorKind === "engine";
+    if (connectInProgress && down && sameSession && !vpnRevoked && !isPermanent(parsed.stamp.errorKind)) {
       next = { ...next, state: "connecting", error: null };
       if (!connecting) hidden += 1;
     } else {

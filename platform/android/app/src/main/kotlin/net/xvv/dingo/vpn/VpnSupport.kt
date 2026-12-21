@@ -106,9 +106,27 @@ internal object VpnPrefs {
     fun wantConnected(ctx: Context): Boolean = sp(ctx).getBoolean(WANT, false)
 
     /** Synchronous so a kill right after still sees the value; call off the main thread. */
+    @Synchronized
     @SuppressLint("ApplySharedPref")
     fun setWantConnected(ctx: Context, value: Boolean) {
         sp(ctx).edit().putBoolean(WANT, value).commit()
+    }
+
+    fun revoke(
+        generation: Long,
+        currentGeneration: () -> Long,
+        revokeNative: (Long) -> Unit,
+        clearWant: () -> Unit,
+    ) {
+        try {
+            revokeNative(generation)
+        } finally {
+            // Native stop normally advances the generation and clears WANT. If JNI fails
+            // first, serialize the fallback check and write with a new TUN's preference.
+            synchronized(this) {
+                if (currentGeneration() == generation) clearWant()
+            }
+        }
     }
 
     /** Crash-loop guard for sticky restarts: at most 3 recoveries per two minutes. */

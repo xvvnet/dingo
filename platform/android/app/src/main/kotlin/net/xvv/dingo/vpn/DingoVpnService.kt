@@ -118,8 +118,9 @@ class DingoVpnService : VpnService() {
         main.postDelayed({ VpnHost.requestShutdown(this, generation) }, REVOKE_WATCHDOG_MS)
         Workers.revoke.execute {
             try {
-                // VpnHost.stop clears the reconnect preference after native checks the generation.
-                Native.revoke(generation)
+                VpnPrefs.revoke(generation, VpnHost::currentGeneration, Native::revoke) {
+                    VpnPrefs.setWantConnected(application, false)
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "revoke failed: ${t.javaClass.simpleName}")
             } finally {

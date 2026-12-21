@@ -506,16 +506,16 @@ function waits(app: App, native: Native) {
  * the waits (which would move a running manual clock by as many frames as the load makes them take) wait in real
  * time alone. Which poll comes when, and how long an error is held, is then the same on every machine.
  */
-async function launch(initial: Patch = {}, prepare: (native: Native) => void = () => {}) {
+async function launch(initial: Patch = {}, prepare: (native: Native) => void = () => {}, platform: "ios" | "android" = "ios") {
   const native = stamped(initial);
   prepare(native);
-  const app = await open("./App.tsx", { ...IOS, modules: native.modules });
+  const app = await open("./App.tsx", { ...IOS, platform, modules: native.modules });
   app.clock!.pause();
   return { app, native, ...waits(app, native) };
 }
 
-async function signedIn(initial: Patch = {}) {
-  const run = await launch(initial);
+async function signedIn(initial: Patch = {}, platform: "ios" | "android" = "ios") {
+  const run = await launch(initial, undefined, platform);
   await run.wait("the connect switch", () => run.app.shows("id:connect-toggle"));
   return run;
 }
@@ -723,6 +723,17 @@ describe("answers of a session that is gone", () => {
 });
 
 describe("the window while connecting", () => {
+  held("Android VPN revocation is visible on the first poll while connecting", async (run) => {
+    const { app, native, step } = run;
+    await pressConnect(run);
+    const error = "VPN 连接已被系统撤销。";
+    native.nextStatus({ state: "disconnected", error, errorKind: "engine" });
+    await step("poll", tick(app));
+    expect(app.texts()).toContain(error);
+    expect(app.texts()).not.toContain("正在连接…");
+    expect(app.shows("id:connect-toggle")).toBe(true);
+  }, () => signedIn({}, "android"));
+
   held("a poll that says disconnected while connect runs still reads as connecting", async (run) => {
     const { app, native, step } = run;
     await pressConnect(run);
