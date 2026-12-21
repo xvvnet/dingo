@@ -306,9 +306,35 @@ describe("contrast: text, large text and graphics, on the grounds they are drawn
       expect(wash).toBe(`rgba(${rgba(live).slice(0, 3).join(",")},${LIVE_WASH})`);
       for (const ground of ["page", "card"] as const) reach(`${scheme} chip on ${ground}`, TEXT, live, ...grounds(scheme)[ground], wash);
     }
-    // The desktop flow page is always the light sheet (`background`), and its partial chip uses the same wash.
-    reach("desktop flow chip", TEXT, value("light", "live"), value("light", "background"), seriesInk(false).liveWash);
+    // The desktop flow page follows the appearance on its page (`background`) and its cards, and its partial chip and the
+    // active connection's time use the same live color and wash, in both appearances.
+    for (const scheme of SCHEMES)
+      for (const ground of [value(scheme, "background"), value(scheme, "card")])
+        reach(`${scheme} desktop flow chip on ${ground}`, TEXT, value(scheme, "live"), ground, seriesInk(scheme === "dark").liveWash);
   });
+
+  for (const scheme of SCHEMES)
+    test(`${scheme}: the desktop flow page's inks are 4.5:1 on its sheet and its cards: the paper's ink and muted ink, a failed connection's detail, a step chip and the segmented controls`, () => {
+      const v = (name: TokenName) => value(scheme, name);
+      for (const ground of [[v("background")], [v("card")]]) {
+        reach(`${scheme} paper ink`, TEXT, v("paper-ink"), ...ground);
+        reach(`${scheme} paper muted (column heads, details, the empty line, a placeholder)`, TEXT, v("paper-muted"), ...ground);
+        reach(`${scheme} paper faint is a mark, not text`, GRAPHIC, v("paper-faint"), ...ground);
+        reach(`${scheme} a failed connection's detail`, TEXT, v("destructive"), ...ground);
+        // The label of a step's chip is the paper's ink over its wash; the accent's cross is a mark.
+        reach(`${scheme} step chip label`, TEXT, v("paper-ink"), ...ground, v("primary-soft"));
+        reach(`${scheme} step chip cross`, GRAPHIC, v("primary"), ...ground, v("primary-soft"));
+        // The range, grouping and metric controls: the chosen label on its thumb, the others (the paper's ink) on the track.
+        reach(`${scheme} chosen segment`, TEXT, v("thumb-ink"), ...ground, v("track"), v("thumb"));
+        reach(`${scheme} unchosen segment`, TEXT, v("paper-ink"), ...ground, v("track"));
+        // The toolbar's buttons and the search field are written in the paper's ink over its well.
+        reach(`${scheme} ink over the paper's well`, TEXT, v("paper-ink"), ...ground, v("paper-well"));
+      }
+      // The search field's well sits on a plate of the card's color, so its placeholder (the paper's muted ink) is read there:
+      // on the bare page in the light it falls a hair under (4.43).
+      reach(`${scheme} placeholder over the paper's well, on its card plate`, TEXT, v("paper-muted"), v("card"), v("paper-well"));
+      reach(`${scheme} typed text over the paper's well, on its card plate`, TEXT, v("paper-ink"), v("card"), v("paper-well"));
+    });
 
   test("glass and paper: the ink and the muted ink 4.5:1, the faint ink 3:1, each over the backdrop it is made for", () => {
     // glass-dark and paper-dark sit over dark ground (the dark window, the black page); glass-light is frosted white over a light one.

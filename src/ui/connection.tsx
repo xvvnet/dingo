@@ -6,7 +6,7 @@ import { busy, snapshot, toggle } from "../client";
 import { formatDuration, stateText } from "../format";
 import { Switch } from "./controls/Switch";
 import { MOTION } from "./motion";
-import { colors, status, STATUS, value } from "./tokens";
+import { colors, status } from "./tokens";
 
 export const tunnel = {
   state: computed(() => snapshot().state),
@@ -41,10 +41,9 @@ export function elapsedText(now: () => number): string {
 
 /**
  * The status light: green when up, amber while moving, red after a failure, grey when off. Its colors are the theme's
- * status tokens of the appearance shown; `paper` is the flow page's, which is light paper whatever the appearance, so it
- * takes the light appearance's.
+ * status tokens of the appearance shown, on every page.
  */
-export function StatusLight(props: { size?: number; paper?: boolean }) {
+export function StatusLight(props: { size?: number }) {
   const size = props.size ?? 7;
   // A memo of its own: the light can be mounted while a change of the snapshot is still being applied, and a memo
   // that nothing watched yet is then brought up to date by whoever reads it first. In a computation that is routine;
@@ -53,7 +52,6 @@ export function StatusLight(props: { size?: number; paper?: boolean }) {
   const look = computed(() => `rounded-full ${tunnel.moving() ? MOTION.pulse : ""}`);
   const color = () => {
     const k = kind();
-    if (props.paper) return k === "off" ? value("light", "faint") : STATUS[k].light;
     return k === "off" ? colors().faint : status()[k];
   };
   return <View accessibilityElementsHidden class={look()} style={{ width: size, height: size, backgroundColor: color() }} />;

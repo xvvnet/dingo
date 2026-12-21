@@ -1707,3 +1707,75 @@ describe("graph on a page's own surface", () => {
     }
   });
 });
+
+// ── the page follows the system's appearance ────────────────────────────────────────────────────
+
+/** A color of the theme as the test reads it from a view or a span: `#rrggbbaa`, lower case. */
+function seen(css: string): string {
+  const nums = css.startsWith("#") ? [...rgbOf(css), css.length === 9 ? parseInt(css.slice(7, 9), 16) / 255 : 1] : [...rgbOf(css), Number(css.match(/[\d.]+/g)![3] ?? 1)];
+  return "#" + nums.map((n, i) => Math.round(i === 3 ? n * 255 : n).toString(16).padStart(2, "0")).join("");
+}
+const token = (scheme: "light" | "dark", name: Parameters<typeof value>[1]) => seen(value(scheme, name));
+
+describe("the page follows the system's appearance", () => {
+  const rows = () => synthetic(Date.now(), { rows: 40, domains: 12 });
+
+  for (const scheme of ["light", "dark"] as const) {
+    const other = scheme === "light" ? "dark" : "light";
+
+    test(`${scheme}: the sheet, the cards, the summary and the table's inks are the appearance's, and follow it live`, async () => {
+      const { app } = await mount(rows(), { colorScheme: scheme, partial: true });
+      const readings = () => [
+        app.viewStyle("id:flow")?.backgroundColor,
+        app.viewStyle("id:flow-graph")?.backgroundColor,
+        app.viewStyle("id:flow-table")?.backgroundColor,
+        app.spanStyle("text:≥ 40 条").color,
+        app.spanStyle("id:flow-partial >> text:仅部分记录").color,
+        app.viewStyle("id:flow-partial")?.backgroundColor,
+        app.spanStyle("id:flow-table >> text:域名").color,
+        app.spanStyle("id:flow-range-15m >> text:15 分钟").color,
+        app.spanStyle("id:flow-range-5m >> text:5 分钟").color,
+      ];
+      const expected = (s: "light" | "dark") => [
+        token(s, "background"),
+        token(s, "card"),
+        token(s, "card"),
+        token(s, "paper-muted"),
+        token(s, "live"),
+        seen(`rgba(${rgbOf(value(s, "live")).join(",")},${LIVE_WASH})`),
+        token(s, "paper-muted"),
+        token(s, "thumb-ink"),
+        token(s, "paper-ink"),
+      ];
+      expect(readings()).toEqual(expected(scheme));
+      await app.setColorScheme(other);
+      expect(readings()).toEqual(expected(other));
+      await app.setColorScheme(scheme);
+      expect(readings()).toEqual(expected(scheme));
+    });
+
+    test(`${scheme}: flipping the appearance leaves the graph, the table, the numbers and the search as they were`, async () => {
+      const { app } = await mount(rows(), { colorScheme: scheme });
+      await app.type(SEL.search, "site1");
+      const before = { summary: app.texts().filter((t) => / 条 · /.test(t)), description: app.accessibility(SEL.canvas)?.description, search: app.value(SEL.search), rows: app.texts().length };
+      await app.setColorScheme(other);
+      await app.wait(100);
+      expect(app.texts().filter((t) => / 条 · /.test(t))).toEqual(before.summary);
+      expect(app.accessibility(SEL.canvas)?.description).toBe(before.description);
+      expect(app.value(SEL.search)).toBe(before.search);
+      expect(app.texts().length).toBe(before.rows);
+    });
+  }
+
+  test("the graph is drawn in the inks and the card the page is written with, so it cannot drift from them", () => {
+    for (const scheme of ["light", "dark"] as const) {
+      const base = scheme === "dark" ? DARK : LIGHT;
+      const themed = onSurface(base, { ink: value(scheme, "paper-ink"), muted: value(scheme, "paper-muted"), card: value(scheme, "card") });
+      expect(themed.ink).toBe(value(scheme, "paper-ink"));
+      expect(themed.muted).toBe(value(scheme, "paper-muted"));
+      // The halo around each word is the card's own color, as the base theme's was.
+      expect(themed.halo).toBe(base.halo);
+      expect(themed.tip.ink).toBe(value(scheme, "paper-ink"));
+    }
+  });
+});

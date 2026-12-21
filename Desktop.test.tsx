@@ -1,11 +1,11 @@
 // `nsh test`: the desktop's pages on the controls. The window's glass follows the system's appearance live (dark glass in
-// the dark, frosted white in the light) on the overview, settings, sign-in and setup pages; the flow page stays light
-// paper, as its own page is, and what is drawn over it with it. What the glass writes is readable over a light and a dark
+// the dark, frosted white in the light) on the overview, settings, sign-in and setup pages; the flow page follows it too:
+// its sheet, toolbar, status, table, chips and empty state are the paper's, in the appearance shown, live. What the glass writes is readable over a light and a dark
 // wallpaper, in both appearances; the controls keep the roles, names, focus chain and the reduced-motion states they have
 // elsewhere. `Dingo.request` is a stand-in; nothing here touches the network or the VPN.
 
 import { describe, expect, open, test } from "nsh/test";
-import { PAPER } from "./src/ui/palette";
+import { LIVE_WASH } from "./src/ui/heat";
 import { value } from "./src/ui/palette";
 import type { TokenName } from "./src/ui/palette";
 
@@ -187,24 +187,140 @@ describe("the glass follows the system's appearance", () => {
   });
 });
 
-// ── The flow page stays light paper ────────────────────────────────────────────────────────────────────────────────
+// ── The flow page follows the system ───────────────────────────────────────────────────────────────────────────────
 
-describe("the flow page", () => {
+/** Connections the flow page shows: one still open, one that finished, one that failed (its detail is the danger ink). */
+function flowRows(now: number) {
+  return [
+    { id: "r1", startedAt: now - 30_000, endedAt: 0, domain: "open.example.com", rule: "Final", policy: "Default", outbound: "Direct", uploaded: 1200, downloaded: 54_000, count: 1 },
+    { id: "r2", startedAt: now - 90_000, endedAt: now - 60_000, domain: "done.example.com", rule: "Final", policy: "Default", outbound: "Tokyo", uploaded: 300, downloaded: 9000, count: 1 },
+    { id: "r3", startedAt: now - 80_000, endedAt: now - 70_000, domain: "bad.example.com", rule: "Final", policy: "Default", outbound: "Tokyo", uploaded: 0, downloaded: 0, count: 1, network: "tcp", status: "failed", latencyMs: 120 },
+  ];
+}
+
+async function flowPage(scheme: Scheme, extra: Record<string, unknown> = {}) {
+  const now = Date.now();
+  const { app, native } = await desktop({ state: "connected", connectedAt: now, flows: flowRows(now), partial: true, ...extra }, { colorScheme: scheme });
+  await app.press("id:tab-flow");
+  await app.waitFor("id:flow-row-r1");
+  return { app, native };
+}
+
+/** What the flow page and the toolbar over it write and fill with, in one list, for comparing as the appearance changes. */
+function flowReadings(app: App) {
+  return {
+    window: background(app, "window"),
+    page: background(app, "flow"),
+    graphCard: background(app, "flow-graph"),
+    tableCard: background(app, "flow-table"),
+    status: ink(app, "id:status-title >> text:Connected"),
+    settingsWell: background(app, "open-settings"),
+    selectedTab: ink(app, "id:tab-flow >> text:Flow"),
+    otherTab: ink(app, "id:tab-overview >> text:Overview"),
+    selectedRange: ink(app, "id:flow-range-15m >> text:15 min"),
+    otherRange: ink(app, "id:flow-range-5m >> text:5 min"),
+    summary: ink(app, "text:≥ 3 conn."),
+    head: ink(app, "id:flow-table >> text:Domain"),
+    domain: ink(app, "id:flow-row-r2 >> text:done.example.com"),
+    done: ink(app, "id:flow-row-r2 >> text:Tokyo"),
+    open: ink(app, "id:flow-row-r1 >> text:Active"),
+    trouble: ink(app, "text:TCP · Failed · 120 ms"),
+    partialChip: background(app, "flow-partial"),
+    partialInk: ink(app, "id:flow-partial >> text:Partial records only"),
+  };
+}
+
+function flowExpected(s: Scheme) {
+  const live = value(s, "live");
+  const [r, g, b] = rgba(live);
+  return {
+    window: token(s, "background"),
+    page: token(s, "background"),
+    graphCard: token(s, "card"),
+    tableCard: token(s, "card"),
+    status: token(s, "paper-ink"),
+    settingsWell: token(s, "paper-well"),
+    selectedTab: token(s, "thumb-ink"),
+    otherTab: token(s, "paper-muted"),
+    selectedRange: token(s, "thumb-ink"),
+    otherRange: token(s, "paper-ink"),
+    summary: token(s, "paper-muted"),
+    head: token(s, "paper-muted"),
+    domain: token(s, "paper-ink"),
+    done: token(s, "paper-ink"),
+    open: seen(live),
+    trouble: token(s, "destructive"),
+    partialChip: seen(`rgba(${r},${g},${b},${LIVE_WASH})`),
+    partialInk: seen(live),
+  };
+}
+
+describe("the flow page follows the system's appearance", () => {
   for (const scheme of ["light", "dark"] as const) {
-    test(`${scheme}: the page is light paper whatever the system shows, and the toolbar over it is written for it`, async () => {
+    const other: Scheme = scheme === "light" ? "dark" : "light";
+
+    test(`${scheme}: the sheet, toolbar, status, table, chips and detail lines are the appearance's, and change with it live`, async () => {
+      const { app } = await flowPage(scheme);
+      same(`${scheme} readings`, JSON.stringify(flowReadings(app), null, 1), JSON.stringify(flowExpected(scheme), null, 1));
+      await app.setColorScheme(other);
+      same(`${other} readings`, JSON.stringify(flowReadings(app), null, 1), JSON.stringify(flowExpected(other), null, 1));
+      await app.setColorScheme(scheme);
+      same(`${scheme} again`, JSON.stringify(flowReadings(app), null, 1), JSON.stringify(flowExpected(scheme), null, 1));
+    });
+
+    test(`${scheme}: the empty state and the search field's well follow it`, async () => {
       const { app } = await desktop({ state: "connected", connectedAt: Date.now() }, { colorScheme: scheme });
       await app.press("id:tab-flow");
-      await app.waitFor("id:flow-range-1h").catch(() => {});
-      same("window", background(app, "window"), "#f6f6f8ff");
-      same("status", ink(app, "id:status-title >> text:Connected"), seen(PAPER.ink));
-      same("settings button well", background(app, "open-settings"), token("light", "paper-light-well"));
-      same("selected tab", ink(app, "id:tab-flow >> text:Flow"), token("light", "thumb-ink"));
-      same("other tab", ink(app, "id:tab-overview >> text:Overview"), token("light", "paper-light-muted"));
+      await app.waitFor("id:flow-empty");
+      same(`${scheme} empty`, ink(app, "text:No connections yet"), token(scheme, "paper-muted"));
+      await app.setColorScheme(other);
+      same(`${other} empty`, ink(app, "text:No connections yet"), token(other, "paper-muted"));
+    });
+
+    test(`${scheme}: every ink the page writes reaches 4.5:1 on the sheet and its cards, and the live chip keeps #2A649E over its 14% wash`, () => {
+      const page = value(scheme, "background");
+      for (const ground of [page, value(scheme, "card")]) {
+        for (const name of ["paper-ink", "paper-muted", "destructive", "primary"] as const) atLeast(`${scheme} ${name} on ${ground}`, contrast(value(scheme, name), ground), 4.5);
+        atLeast(`${scheme} live on ${ground}`, contrast(value(scheme, "live"), ground), 4.5);
+        atLeast(`${scheme} live over its wash on ${ground}`, contrast(value(scheme, "live"), ground, `rgba(${rgba(value(scheme, "live")).slice(0, 3).join(",")},${LIVE_WASH})`), 4.5);
+        // A step's chip: its label is the paper's ink over the soft wash (the accent is 4.25:1 there in the light), its cross a mark at 3:1.
+        atLeast(`${scheme} step chip label on ${ground}`, contrast(value(scheme, "paper-ink"), ground, value(scheme, "primary-soft")), 4.5);
+        atLeast(`${scheme} step chip cross on ${ground}`, contrast(value(scheme, "primary"), ground, value(scheme, "primary-soft")), 3);
+        // The chosen range's ink on its thumb, and the others on their track, over the sheet.
+        atLeast(`${scheme} chosen range on ${ground}`, contrast(value(scheme, "thumb-ink"), ground, value(scheme, "track"), value(scheme, "thumb")), 4.5);
+        atLeast(`${scheme} other range on ${ground}`, contrast(value(scheme, "paper-ink"), ground, value(scheme, "track")), 4.5);
+      }
+      expect(value("light", "live")).toBe("#2A649E");
+      expect(LIVE_WASH).toBe(0.14);
     });
   }
 
+  test("the toolbar over the flow page is the same on the paper as on the glass: its controls are the shared ones", async () => {
+    const { app } = await flowPage("dark");
+    expect(app.accessibility("id:open-settings")?.role).toBe("button");
+    expect(app.accessibility("id:flow-range")?.label).toBe("Time range");
+    expect(app.accessibility("id:flow-range-5m")?.role).toBe("tab");
+    expect(app.accessibility("id:flow-range-15m")?.selected).toBe(true);
+    expect(app.accessibility("id:connect-toggle")?.role).toBe("switch");
+    expect(app.accessibility("id:connect-toggle")?.checked).toBe("true");
+  });
+
+  test("the keyboard reaches the page's fields and controls, and a typed search narrows the table", async () => {
+    const { app } = await flowPage("light");
+    await app.type("id:flow-search", "done");
+    expect(app.shows("id:flow-row-r2")).toBe(true);
+    expect(app.shows("id:flow-row-r1")).toBe(false);
+    // The range control is the shared tab list: arrow keys move its selection, and a press chooses.
+    await app.press("id:flow-range-5m");
+    expect(app.accessibility("id:flow-range-5m")?.selected).toBe(true);
+    expect(app.accessibility("id:flow-range-15m")?.selected).toBe(false);
+    expect(app.accessibility("id:flow-clear")?.role).toBe("button");
+    await app.press("id:flow-clear");
+    expect(app.shows("id:flow-row-r1")).toBe(true);
+  });
+
   for (const scheme of ["light", "dark"] as const) {
-    test(`${scheme}: the restart prompt is on the glass on the overview and a card of its own over the flow page, readable on each`, async () => {
+    test(`${scheme}: the restart prompt is on the glass on the overview and a card of the paper's own surface over the flow page, readable on each`, async () => {
       const native = fakeNative({ state: "connected", connectedAt: Date.now() });
       const updater = {
         shellInfo: { version: "1.0.0", build: 1, nshVersion: "0.10.0", packages: false },
@@ -222,11 +338,12 @@ describe("the flow page", () => {
       same("restart button", background(app, "update-notice-restart"), token(scheme, "brand"));
       await app.press("id:tab-flow");
       await app.waitFor("id:update-notice");
-      // Over the flow page (light in both appearances) it is a card of the paper's opaque surface, with the paper's inks.
+      // Over the flow page it is a card of the paper's surface, with the paper's inks, on the page's own color.
       same("paper card", background(app, "update-notice"), token(scheme, "paper-surface"));
       same("paper message", ink(app, "id:update-notice-text >> text:is ready"), token(scheme, "paper-ink"));
-      atLeast(`${scheme} message over the flow page`, contrast(value(scheme, "paper-ink"), "#F6F6F8", value(scheme, "paper-surface")), 4.5);
-      atLeast(`${scheme} muted over the flow page`, contrast(value(scheme, "paper-muted"), "#F6F6F8", value(scheme, "paper-surface")), 4.5);
+      const page = value(scheme, "background");
+      atLeast(`${scheme} message over the flow page`, contrast(value(scheme, "paper-ink"), page, value(scheme, "paper-surface")), 4.5);
+      atLeast(`${scheme} muted over the flow page`, contrast(value(scheme, "paper-muted"), page, value(scheme, "paper-surface")), 4.5);
     });
   }
 });
