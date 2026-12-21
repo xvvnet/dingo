@@ -43,15 +43,21 @@ import {
   type Step,
   TABLE_LIMIT,
 } from "./model";
-import { SERIES } from "../ui/palette";
+import { PAPER, SERIES, value } from "../ui/palette";
+import { tint } from "../ui/heat";
 import { INK, measureLabels, MUTED, paint, paintEmpty, summarize } from "./paint";
 
-const SURFACE = "#F6F6F8";
-const CARD = "#FFFFFF";
-const LINE = "#E5E5E9";
-const ACCENT = "#ED5B34";
+// This page is always the light paper (the desktop's flow page does not follow the system's appearance), so it takes the
+// light tables of `theme.json`, not the appearance shown.
+const SURFACE = value("light", "background");
+const CARD = value("light", "card");
+const LINE = PAPER.line;
+const ACCENT = value("light", "primary");
 const COLD = SERIES.live.light;
-const FAINT = "#9A9AA3";
+/** The quiet text of the page (column heads, detail lines, the empty line, a placeholder): the paper's muted ink, 3.7:1 where the old grey was 2.7. */
+const FAINT = PAPER.muted;
+/** The accent as text on its own wash (a step's chip, a failed connection's detail): deep enough for 4.5:1, which `primary` is not on its wash. */
+const ACCENT_INK = "#B33A1C";
 
 // Defined with the model, which the phone's page shares; kept exported from here for the importers that have it from this page.
 export { TABLE_LIMIT };
@@ -60,8 +66,7 @@ export { TABLE_LIMIT };
  * The search field sits on this view's own light card, whatever the app's theme: its ink and placeholder are set
  * for both appearances, or the dark theme's white text would vanish on the card.
  */
-const FIELD =
-  "h-8 flex-1 bg-transparent text-[#1D1D20] dark:text-[#1D1D20] placeholder:text-[#9A9AA3] dark:placeholder:text-[#9A9AA3] caret-[#ED5B34] dark:caret-[#ED5B34]";
+const FIELD = "h-8 flex-1 bg-transparent text-paper-light-ink dark:text-paper-light-ink placeholder:text-paper-light-muted dark:placeholder:text-paper-light-muted";
 
 // Labels are getters: read where they are shown, they follow the language.
 const DIMS: readonly { id: LeftDim; readonly label: string }[] = [
@@ -125,7 +130,7 @@ function resolve(h: Hover | null, lay: Layout): Hit | null {
 /** A small segmented control: one selected pill on a grey track. */
 function Seg<T extends string>(props: { id: string; label: string; items: readonly { id: T; readonly label: string }[]; value: () => T; onChange: (id: T) => void }) {
   return (
-    <View role="tablist" accessibilityLabel={props.label} class="flex-row rounded-lg p-0.5" style={{ backgroundColor: "rgba(0,0,0,0.055)" }}>
+    <View role="tablist" accessibilityLabel={props.label} class="flex-row rounded-lg p-0.5" style={{ backgroundColor: PAPER.well }}>
       <Each of={props.items} key={(it) => it.id}>
         {(item) => (
           <Button
@@ -134,7 +139,7 @@ function Seg<T extends string>(props: { id: string; label: string; items: readon
             accessibilityState={{ selected: props.value() === item().id }}
             onPress={() => props.onChange(item().id)}
             class="h-6 items-center justify-center rounded-md px-2.5"
-            style={{ backgroundColor: props.value() === item().id ? CARD : "transparent", boxShadow: props.value() === item().id ? "0 1px 2px rgba(0,0,0,0.12)" : "none" }}
+            style={{ backgroundColor: props.value() === item().id ? CARD : "transparent", boxShadow: props.value() === item().id ? `0 1px 2px ${PAPER.line}` : "none" }}
           >
             <Text class="text-[12px]" style={{ color: props.value() === item().id ? INK : MUTED, fontWeight: props.value() === item().id ? 500 : 400 }}>
               {item().label}
@@ -164,7 +169,7 @@ function Cell(props: { width?: number; grow?: boolean; align?: "left" | "right";
 }
 
 /** A status that did not go through: its detail reads in the accent, the rest in the muted ink. */
-const TROUBLE = "#B33A1C";
+const TROUBLE = ACCENT_INK;
 
 /**
  * The domain, and under it, only when native 1.3 gave them, the connection's network, status and latency
@@ -363,7 +368,7 @@ export function FlowView(props: FlowViewProps) {
               autoCorrect={false}
               autoCapitalize="none"
               class={FIELD}
-              style={{ color: INK, fontSize: 12.5, placeholderColor: FAINT, caretColor: ACCENT, selectionColor: "rgba(237,91,52,0.22)" }}
+              style={{ color: INK, fontSize: 12.5, placeholderColor: FAINT, caretColor: ACCENT, selectionColor: tint(ACCENT, 0.22) }}
             />
           </View>
           <Seg id="flow-range" label={tr("flow.a11y.range")} items={RANGES} value={range} onChange={(id) => range.set(id)} />
@@ -378,12 +383,12 @@ export function FlowView(props: FlowViewProps) {
                 accessibilityLabel={tr("flow.a11y.step", { dim: DIM_LABEL[step().dim], label: stepText(step()) })}
                 onPress={() => path.set(path().slice(0, index()))}
                 class="h-6 flex-row items-center gap-1.5 rounded-full pl-2.5 pr-1.5"
-                style={{ backgroundColor: "rgba(237,91,52,0.10)" }}
+                style={{ backgroundColor: value("light", "primary-soft") }}
               >
-                <Text class="line-clamp-1 text-[11.5px]" style={{ color: "#B33A1C", maxWidth: 220 }}>
+                <Text class="line-clamp-1 text-[11.5px]" style={{ color: ACCENT_INK, maxWidth: 220 }}>
                   {`${DIM_LABEL[step().dim]} · ${stepText(step())}`}
                 </Text>
-                <Text class="text-[10px]" style={{ color: "#B33A1C" }}>
+                <Text class="text-[10px]" style={{ color: ACCENT_INK }}>
                   ✕
                 </Text>
               </Button>
@@ -405,7 +410,7 @@ export function FlowView(props: FlowViewProps) {
           </If>
           <View class="flex-1" />
           <If when={props.partial()}>
-            <View testID="flow-partial" class="h-5 justify-center rounded-full px-2" style={{ backgroundColor: "rgba(47,109,168,0.10)" }}>
+            <View testID="flow-partial" class="h-5 justify-center rounded-full px-2" style={{ backgroundColor: tint(COLD, 0.1) }}>
               <Text class="text-[11px]" style={{ color: COLD }}>
                 {tr("flow.partial")}
               </Text>
@@ -469,7 +474,7 @@ export function FlowView(props: FlowViewProps) {
           <Scroll class="flex-1">
             <Each of={table()} key={(r) => r.id}>
               {(row) => (
-                <View testID={`flow-row-${row().id}`} class="flex-row items-center gap-3 px-3 py-1.5" style={{ borderBottomWidth: 0.5, borderColor: "rgba(0,0,0,0.06)" }}>
+                <View testID={`flow-row-${row().id}`} class="flex-row items-center gap-3 px-3 py-1.5" style={{ borderBottomWidth: 0.5, borderColor: PAPER.line }}>
                   <Cell width={wide() ? 76 : 62} mono color={row().active ? COLD : MUTED}>
                     {row().active ? tr("flow.row.active") : formatClock(row().endedAt, clockNow())}
                   </Cell>

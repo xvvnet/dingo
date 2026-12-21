@@ -22,7 +22,8 @@ import { series } from "../telemetry";
 import { tunnel } from "./connection";
 import { formatAgo, formatRate, formatSpan } from "./format";
 import { reduced, useTicker } from "./motion";
-import { COLD, EMBER, GLASS, SERIES } from "./palette";
+import { COLD, EMBER, fixed, SERIES } from "./tokens";
+import { tint } from "./heat";
 import { atOf, bands, bytesBetween, curveY, type Domain, lines, stepFrom, thin, trace, valueAt, xOf } from "./waveMath";
 
 export type Range = "1m" | "5m" | "session";
@@ -32,7 +33,7 @@ export type Range = "1m" | "5m" | "session";
  * color of the chart and of the reading and selection chips over it is here, so an appearance is one table and a
  * canvas never takes a color from the page it sits on by accident.
  */
-interface Ink {
+export interface Ink {
   grid: string;
   baseline: string;
   scale: string;
@@ -46,7 +47,8 @@ interface Ink {
   upLine: string;
   connecting: string;
   connectingLine: string;
-  halo: [number, number, number];
+  /** The live head's halo: its color, drawn at a strength that breathes. */
+  halo: string;
   head: string;
   cursor: string;
   curveEdge: string;
@@ -59,73 +61,62 @@ interface Ink {
   chip: { fill: string; line: string; muted: string; down: string; up: string; ink: string; close: string; closeInk: string };
 }
 
-const DARK_INK: Ink = {
-  grid: "rgba(255,255,255,0.055)",
-  baseline: "rgba(255,255,255,0.12)",
-  scale: "rgba(235,235,245,0.32)",
-  axis: GLASS.faint,
-  selection: "rgba(255,138,61,0.13)",
-  selectionEdge: "rgba(255,194,94,0.55)",
-  downFill: ["rgba(255,120,64,0.55)", "rgba(255,90,54,0.16)", "rgba(255,90,54,0)"],
-  downLine: [EMBER.deep, EMBER.mid, "#FFD27A"],
-  downGlow: "rgba(255,110,60,0.65)",
-  upFill: "rgba(100,210,255,0.30)",
-  upLine: "rgba(120,215,255,0.85)",
-  connecting: "rgba(255,180,100,0.5)",
-  connectingLine: "rgba(255,200,140,0.9)",
-  halo: [255, 170, 90],
-  head: "#FFE2B8",
-  cursor: "rgba(255,255,255,0.28)",
-  curveEdge: "rgba(30,27,31,0.9)",
-  down: EMBER.light,
-  up: COLD,
-  upClear: "rgba(100,210,255,0)",
-  connectingClear: "rgba(255,180,100,0)",
-  chip: {
-    fill: "rgba(40,38,44,0.88)",
-    line: "rgba(255,255,255,0.15)",
-    muted: "rgba(235,235,245,0.5)",
-    down: EMBER.light,
-    up: COLD,
-    ink: "rgba(255,255,255,0.85)",
-    close: "rgba(255,255,255,0.15)",
-    closeInk: "#FFFFFF",
-  },
-};
+/**
+ * The ember's amber end on a white card, where `EMBER.light` would be too pale to read as a line (2.3:1). The only
+ * colors of the chart without a token: the theme has no stop between its ember and a deep amber.
+ */
+const AMBER_ON_LIGHT = ["#F07A22", "#E39A18"] as const;
+/** The download figure in the reading chip on a light sheet: `SERIES.down.light` darkened to 4.5:1 for 11-point text. */
+const DOWN_TEXT_ON_LIGHT = "#D9480F";
 
-const LIGHT_INK: Ink = {
-  grid: "rgba(60,60,67,0.09)",
-  baseline: "rgba(60,60,67,0.2)",
-  scale: "rgba(60,60,67,0.5)",
-  axis: "rgba(60,60,67,0.5)",
-  selection: "rgba(232,70,31,0.09)",
-  selectionEdge: "rgba(232,70,31,0.5)",
-  downFill: ["rgba(255,110,60,0.38)", "rgba(255,90,54,0.11)", "rgba(255,90,54,0)"],
-  downLine: [EMBER.deep, "#F07A22", "#E39A18"],
-  downGlow: "rgba(255,110,60,0.32)",
-  upFill: "rgba(10,132,255,0.2)",
-  upLine: "rgba(10,111,214,0.85)",
-  connecting: "rgba(255,140,60,0.34)",
-  connectingLine: "rgba(232,100,40,0.85)",
-  halo: [232, 90, 40],
-  head: "#E8461F",
-  cursor: "rgba(60,60,67,0.3)",
-  curveEdge: "#FFFFFF",
-  down: SERIES.down.light,
-  up: SERIES.up.light,
-  upClear: "rgba(10,132,255,0)",
-  connectingClear: "rgba(255,140,60,0)",
-  chip: {
-    fill: "rgba(255,255,255,0.94)",
-    line: "rgba(60,60,67,0.16)",
-    muted: "rgba(60,60,67,0.62)",
-    down: "#D9480F",
-    up: SERIES.up.light,
-    ink: "rgba(29,29,31,0.85)",
-    close: "rgba(60,60,67,0.12)",
-    closeInk: "#1D1D1F",
-  },
-};
+/**
+ * The chart's ink on dark glass (`light` false) or on a light card (`light` true), from the theme's tokens: the glass
+ * family for the lines and axis text, the paper family for the chips floating over it, the ember stops and the data
+ * colors of that appearance for the series. Which table is read follows `light` (the card the chart sits on), not the
+ * system's appearance: the desktop's glass is dark in either. Each accessor is a reactive read, so a canvas that calls
+ * `ink()` draws again when the card (or the theme) changes.
+ */
+export function inkFor(light: boolean): Ink {
+  const k = light ? "light" : "dark";
+  const glass = (light ? fixed.glassLight : fixed.glassDark)();
+  const sheet = (light ? fixed.paperLight : fixed.paperDark)();
+  const down = SERIES.down[k];
+  const up = SERIES.up[k];
+  const { deep, mid, light: pale } = EMBER;
+  return {
+    grid: tint(glass.ink, light ? 0.08 : 0.055),
+    baseline: tint(glass.ink, light ? 0.2 : 0.12),
+    scale: glass.muted,
+    axis: glass.muted,
+    selection: tint(light ? down : mid, light ? 0.09 : 0.13),
+    selectionEdge: tint(light ? down : pale, light ? 0.5 : 0.55),
+    downFill: light ? [tint(deep, 0.38), tint(deep, 0.11), tint(deep, 0)] : [tint(mid, 0.55), tint(deep, 0.16), tint(deep, 0)],
+    downLine: light ? [deep, AMBER_ON_LIGHT[0], AMBER_ON_LIGHT[1]] : [deep, mid, pale],
+    downGlow: tint(deep, light ? 0.32 : 0.65),
+    upFill: tint(up, light ? 0.2 : 0.3),
+    upLine: tint(up, 0.85),
+    connecting: tint(light ? mid : pale, light ? 0.34 : 0.5),
+    connectingLine: tint(light ? down : pale, light ? 0.85 : 0.9),
+    halo: light ? down : mid,
+    head: light ? down : pale,
+    cursor: tint(glass.ink, light ? 0.3 : 0.28),
+    curveEdge: tint(sheet.surface, 0.95),
+    down: light ? down : pale,
+    up: light ? up : COLD,
+    upClear: tint(up, 0),
+    connectingClear: tint(light ? mid : pale, 0),
+    chip: {
+      fill: sheet.surface,
+      line: sheet.line,
+      muted: sheet.muted,
+      down: light ? DOWN_TEXT_ON_LIGHT : pale,
+      up: light ? up : COLD,
+      ink: sheet.ink,
+      close: tint(sheet.ink, light ? 0.12 : 0.15),
+      closeInk: sheet.ink,
+    },
+  };
+}
 
 /** The ranges of the picker. `label` is read where it is shown, so it follows the app's language. */
 export const RANGES: readonly { id: Range; label: string; ms: number }[] = [
@@ -190,7 +181,7 @@ interface Finger {
 
 export function Wave(props: { range: () => Range; now: () => number; /** Drawn for a light card (default: the dark glass). */ light?: () => boolean }) {
   const light = () => props.light?.() === true;
-  const ink = () => (light() ? LIGHT_INK : DARK_INK);
+  const ink = computed(() => inkFor(light()));
   const width = signal(0);
   /** Ticks while the live head is on screen, to pulse its halo; it stops (and the halo rests) when the system asks for less motion, and starts again when it no longer does. Only the front canvas reads it. */
   const pulse = useTicker(() => tunnel.on() && props.range() !== "session", 66);
@@ -479,8 +470,7 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
       const k = reduced() ? 0 : (1 - Math.cos(((pulse() % 1600) / 1600) * Math.PI * 2)) / 2;
       cx.beginPath();
       cx.arc(head[0] - 1, head[1], 7 + 4 * k, 0, Math.PI * 2);
-      const [hr, hg, hb] = ink().halo;
-      cx.fillStyle = `rgba(${hr},${hg},${hb},${(0.18 - 0.1 * k).toFixed(3)})`;
+      cx.fillStyle = tint(ink().halo, Number((0.18 - 0.1 * k).toFixed(3)));
       cx.fill();
       cx.beginPath();
       cx.arc(head[0] - 1, head[1], 3, 0, Math.PI * 2);
@@ -638,7 +628,7 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
     <View class="flex-1 min-h-[132px] relative">
       <View
         testID="rate-wave"
-        class="flex-1 relative rounded-lg focus-visible:ring-2 focus-visible:ring-[#FF5A36]/50"
+        class="flex-1 relative rounded-lg focus-visible:ring-2 focus-visible:ring-ring"
         focusable
         role="image"
         accessibilityLabel={label()}
@@ -835,7 +825,7 @@ function SelectionBar(props: { summary: () => { span: number; up: number; down: 
             testID="wave-selection-clear"
             accessibilityLabel={t("wave.clear")}
             onPress={props.clear}
-            class="w-[18px] h-[18px] rounded-full items-center justify-center hover:bg-white/25"
+            class="w-[18px] h-[18px] rounded-full items-center justify-center active:opacity-60"
             style={{ backgroundColor: props.chip().close }}
           >
             <Text class="text-[10px]" style={{ color: props.chip().closeInk }}>
