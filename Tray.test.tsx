@@ -777,6 +777,70 @@ describe("keyboard", () => {
   });
 });
 
+// ── The connect switch: its thumb and track, as the real component draws them, in both appearances ───────────────
+
+type Rgba = [number, number, number, number];
+
+/** A color as the app reports it (`#rrggbbaa`). */
+function channels(hex: string): Rgba {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/.exec(hex);
+  if (!m) throw new Error(`not a color the test reads: ${hex}`);
+  return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16), parseInt(m[4], 16) / 255];
+}
+
+function laid(top: Rgba, under: Rgba): Rgba {
+  const a = top[3] + under[3] * (1 - top[3]);
+  const mix = (i: number) => (top[i] * top[3] + under[i] * under[3] * (1 - top[3])) / (a || 1);
+  return [mix(0), mix(1), mix(2), a];
+}
+
+/** The WCAG contrast of `ink` over `under`, the layers bottom first, the first of them opaque and each next one laid on it. */
+function contrast(ink: string, ...under: string[]): number {
+  const ground = under.map(channels).reduce((below, layer) => laid(layer, below));
+  const top = laid(channels(ink), ground);
+  const light = ([r, g, b]: Rgba) => {
+    const f = (c: number) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  };
+  const [hi, lo] = [light(top), light(ground)].sort((a, b) => b - a);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+describe("the connect switch", () => {
+  const GRAPHIC = 3;
+  for (const platform of DESKTOPS)
+    for (const scheme of SCHEMES)
+      for (const [state, token] of [["disconnected", "faint"], ["connected", "brand"]] as const)
+        test(`${platform} ${scheme}, ${state}: the thumb is ${GRAPHIC}:1 on the track (${token}), and the track on the panel`, async () => {
+          const app = await openedAs(platform, scheme, state === "connected" ? {} : { state: "disconnected", connectedAt: null });
+          await app.press("id:icon");
+          await app.waitFor("id:tray-toggle");
+          const at = `${platform} ${scheme} ${state}`;
+          expect(app.accessibility("id:tray-toggle")).toMatchObject({ role: "switch", checked: state === "connected" ? "true" : "false" });
+          const track = app.viewStyle("id:tray-toggle")?.backgroundColor ?? "";
+          const thumb = app.viewStyle("id:tray-toggle-thumb")?.backgroundColor ?? "";
+          // The track is the faint ink off and the brand's ember on; the thumb is white off, and on the ember the ink made for it.
+          same(`${at} track`, track, seen(scheme, token));
+          same(`${at} thumb`, thumb, state === "connected" ? seen(scheme, "primary-foreground") : "#ffffffff");
+          // The panel under it: on Windows it is the popover's own color; on the Mac the system's material, so the light or dark popover stands in.
+          const ground = seen(scheme, "popover");
+          const onTrack = contrast(thumb, ground, track);
+          const onPanel = contrast(track, ground);
+          expect(onTrack >= GRAPHIC ? "ok" : `${at}: the thumb is ${onTrack.toFixed(2)}:1 on the track`).toBe("ok");
+          expect(onPanel >= GRAPHIC ? "ok" : `${at}: the track is ${onPanel.toFixed(2)}:1 on the panel`).toBe("ok");
+        });
+
+  test("it keeps its role, its name and its press", async () => {
+    const { app, n } = await opened({ state: "disconnected", connectedAt: null }, {}, "en");
+    await app.press("id:icon");
+    await app.waitFor("id:tray-toggle");
+    expect(app.accessibility("id:tray-toggle")).toMatchObject({ role: "switch", name: "Connect", checked: "false", disabled: false });
+    await app.press("id:tray-toggle");
+    await app.waitUntil(() => n.log.includes("connect"));
+    expect(app.accessibility("id:tray-toggle")?.checked).toBe("true");
+  });
+});
+
 // The keys, sent to the real grid: a view's `onKeyDown` does not hear hardware keys in `nsh test`, so `HeatHarness.tsx` holds
 // the grid's own handler and sends it the key when a button (no Tab stop, so the focus stays) is pressed. What is read
 // afterwards is the real cells: which one the keyboard focus is on (Return picks it), and where a Tab goes from there (a
