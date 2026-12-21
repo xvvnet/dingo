@@ -28,9 +28,9 @@ if operator and len(base64.b64decode(operator["publicKey"], validate=True)) != 3
 updater = release_pair("DINGO_UPDATE_URL", "DINGO_UPDATE_KEY")
 if updater:
     path = Path("nsh.json")
-    app = json.loads(path.read_text())
+    app = json.loads(path.read_text(encoding='utf-8'))
     # "runtime": a configured Dingo server may serve the same signed manifest (src/update.ts); the
     # packaged key still verifies it, and without a server the packaged official URL is used.
     app["updater"] = {**updater, "source": "runtime"}
-    path.write_text(json.dumps(app, indent=2) + "\n")
+    path.write_text(json.dumps(app, indent=2) + "\n", encoding='utf-8')
 

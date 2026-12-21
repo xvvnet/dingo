@@ -33,7 +33,7 @@ def keys(env):
         "client": env["CLIENT_LOCK"],
     }
     if env["KIND"] in ("tests", "release"):
-        app = json.loads(Path("nsh.json").read_text())
+        app = json.loads(Path("nsh.json").read_text(encoding='utf-8'))
         for key in ("version", "build"):
             app.pop(key, None)
         inputs = {
