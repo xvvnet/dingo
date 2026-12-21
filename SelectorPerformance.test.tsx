@@ -75,27 +75,29 @@ function delta(before: WorkCounts, after: WorkCounts): WorkCounts {
   };
 }
 
-// Measured on the integrated UI: since a15cb51 draws the overview's brand mark as an Image rather than a Canvas,
-// the two scenarios that mount the overview (desktop.sign-in, desktop.back) mount one fewer item than on 91c1cee
-// (315/331 vs 316/332). desktop.sign-in is two lower again (383/313): 315edee adds ref callbacks to the desktop
-// login's email and password Inputs for return/submit focus; reverting only those refs restores 385/315, with the
-// password ref alone 384/314 and both refs 383/313. Every other work count is unchanged; keep exact equality as the
-// regression budget.
+// Measured on 66bffe0 plus the three desktop performance cherry-picks, stable across three rounds. 66bffe0 itself
+// already moved the shared controls and the adaptive flow page (type-email/type-password 9 layouts, 2 text measures;
+// open-flow 981/6/955/723/72; sign-in 440 ops and back 343 mount items). The cherry-picks change only what they
+// explain: language-zh keeps the segments mounted (146 -> 87 ops, 97 -> 60 mount items, 206 -> 194 layouts),
+// open-settings drops the wide picker's empty wrapper (588 -> 585 ops, 316 -> 313 mount items, 177 -> 175 layouts),
+// back mounts one item fewer (343 -> 342), and sign-in adds one op for the Settings name/hint semantics (440 -> 441).
+// open-flow is unchanged because 66bffe0's toolbar already draws one IconButton; every other count is identical to
+// 66bffe0. Keep exact equality as the regression budget.
 const EXPECTED = {
-  "desktop.type-email": { ops: 14, commits: 1, mountItems: 1, layouts: 4, textMeasures: 1 },
-  "desktop.type-password": { ops: 13, commits: 1, mountItems: 3, layouts: 4, textMeasures: 1 },
-  "desktop.sign-in": { ops: 383, commits: 4, mountItems: 313, layouts: 173, textMeasures: 29 },
-  "desktop.connect": { ops: 44, commits: 2, mountItems: 52, layouts: 68, textMeasures: 13 },
-  "desktop.disconnect": { ops: 29, commits: 2, mountItems: 44, layouts: 50, textMeasures: 0 },
-  "desktop.open-flow": { ops: 937, commits: 6, mountItems: 932, layouts: 673, textMeasures: 70 },
-  "desktop.flow-search": { ops: 149, commits: 1, mountItems: 95, layouts: 25, textMeasures: 7 },
-  "desktop.flow-clear": { ops: 317, commits: 1, mountItems: 255, layouts: 176, textMeasures: 0 },
-  "desktop.open-settings": { ops: 323, commits: 2, mountItems: 281, layouts: 121, textMeasures: 28 },
-  "desktop.language-zh": { ops: 29, commits: 2, mountItems: 58, layouts: 71, textMeasures: 44 },
-  "desktop.back": { ops: 412, commits: 2, mountItems: 331, layouts: 170, textMeasures: 27 },
-  "mobile.connect": { ops: 55, commits: 2, mountItems: 92, layouts: 134, textMeasures: 15 },
-  "mobile.range-5m": { ops: 12, commits: 1, mountItems: 10, layouts: 17, textMeasures: 4 },
-  "mobile.open-language": { ops: 97, commits: 1, mountItems: 78, layouts: 37, textMeasures: 5 },
+  "desktop.type-email": { ops: 14, commits: 1, mountItems: 1, layouts: 9, textMeasures: 2 },
+  "desktop.type-password": { ops: 13, commits: 1, mountItems: 3, layouts: 9, textMeasures: 2 },
+  "desktop.sign-in": { ops: 441, commits: 3, mountItems: 333, layouts: 203, textMeasures: 29 },
+  "desktop.connect": { ops: 46, commits: 2, mountItems: 54, layouts: 68, textMeasures: 13 },
+  "desktop.disconnect": { ops: 29, commits: 2, mountItems: 46, layouts: 50, textMeasures: 0 },
+  "desktop.open-flow": { ops: 981, commits: 6, mountItems: 955, layouts: 723, textMeasures: 72 },
+  "desktop.flow-search": { ops: 157, commits: 1, mountItems: 102, layouts: 53, textMeasures: 10 },
+  "desktop.flow-clear": { ops: 315, commits: 2, mountItems: 254, layouts: 183, textMeasures: 0 },
+  "desktop.open-settings": { ops: 585, commits: 1, mountItems: 313, layouts: 175, textMeasures: 28 },
+  "desktop.language-zh": { ops: 87, commits: 2, mountItems: 60, layouts: 194, textMeasures: 50 },
+  "desktop.back": { ops: 467, commits: 2, mountItems: 342, layouts: 190, textMeasures: 29 },
+  "mobile.connect": { ops: 57, commits: 2, mountItems: 94, layouts: 134, textMeasures: 15 },
+  "mobile.range-5m": { ops: 13, commits: 1, mountItems: 10, layouts: 17, textMeasures: 4 },
+  "mobile.open-language": { ops: 100, commits: 1, mountItems: 79, layouts: 33, textMeasures: 3 },
 } as const;
 
 async function measure(app: App, name: keyof typeof EXPECTED, body: () => Promise<void>): Promise<void> {
