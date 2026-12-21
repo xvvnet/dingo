@@ -227,8 +227,8 @@ function WeekHeat(props: { grid: () => WeekGrid; picked: Signal<{ day: number; h
                       minWidth: 0,
                       borderRadius: RADIUS.cell,
                       backgroundColor: heat(cell().bytes, props.grid().max),
-                      borderWidth: cell().bytes === null || cell().now || on() ? 1 : 0,
-                      borderColor: on() ? palette().ink : cell().now ? palette().brand : FUTURE_EDGE,
+                      borderWidth: 1,
+                      borderColor: cell().bytes === null ? FUTURE_EDGE : on() ? palette().ink : cell().now ? palette().brand : "transparent",
                     }}
                   />
                 );
