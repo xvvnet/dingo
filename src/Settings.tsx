@@ -2,15 +2,18 @@
 // On Windows also the startup choices (start with Windows, restore the connection), both off until chosen.
 
 import { Scroll, Text, View, signal } from "nsh";
-import { Button, Progress, Switch } from "nsh/base";
+import { Progress } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, logout, snapshot, sync } from "./client";
 import { formatBytes } from "./format";
-import { Group, Pill, Row } from "./settingsParts";
+import { Group, Pill } from "./settingsParts";
 import { checkUpdate, currentVersion, downloadFoundUpdate, installDownloadedUpdate, updateErrorText, updateState, type UpdateState } from "./update";
 import { askReset, displayUrl, fingerprint, openSetup } from "./setup";
 import { ConfirmDialog, DialogText } from "./ui/controls/Dialog";
+import { Row } from "./ui/controls/Row";
+import { Switch } from "./ui/controls/Switch";
 import { LanguagePicker } from "./ui/LanguagePicker";
+import { FONT_SIZE, HAIRLINE, LEADING, SPACE } from "./ui/tokens";
 import { launchAtLoginOn, readLaunchAtLogin, restoreConnectionOn, setLaunchAtLogin, setRestoreConnection } from "./lifecycle";
 import { IS_WINDOWS } from "./platform";
 
@@ -83,32 +86,40 @@ export function Settings() {
     <View class="flex-1">
       <Scroll class="flex-1" contentClass="gap-3 px-4 pt-1 pb-[18px]">
         <If when={snapshot().error}>
-          <View testID="settings-error" role="alert" class="flex-row items-center gap-3 rounded-[11px] border border-[#FF453A]/40 bg-[#FF453A]/10 px-3 py-2.5">
-            <Text class="flex-1 text-[12px] leading-4 text-[#FF8A80]">{snapshot().error}</Text>
+          <View testID="settings-error" role="alert" class="flex-row items-center gap-3 rounded-[11px] border border-destructive/40 bg-destructive/10 px-3 py-2.5">
+            <Text class="flex-1 text-[12px] leading-4 text-destructive">{snapshot().error}</Text>
             <Pill testID="settings-error-dismiss" label={t("settings.dismiss")} onPress={dismissError} />
           </View>
         </If>
 
         <Group>
-          <View testID="settings-account" class="flex-row items-center gap-2.5 px-3 min-h-[56px]" accessible accessibilityLabel={t("settings.accountLabel", { account: snapshot().account ?? t("settings.signedOut") })}>
-            <View class="w-8 h-8 rounded-full items-center justify-center bg-[#7A6AF5] border border-white/20">
-              <Text class="text-[14px] font-semibold text-white">{initial()}</Text>
+          <View
+            testID="settings-account"
+            class="flex-row items-center px-3 min-h-[56px]"
+            style={{ gap: SPACE.control }}
+            accessible
+            accessibilityLabel={t("settings.accountLabel", { account: snapshot().account ?? t("settings.signedOut") })}
+          >
+            <View class="w-8 h-8 rounded-full items-center justify-center bg-brand">
+              <Text class="font-semibold text-primary-foreground" style={{ fontSize: FONT_SIZE.value }}>{initial()}</Text>
             </View>
-            <Text class="flex-1 min-w-0 text-[14px] font-medium text-white/90 line-clamp-1">{snapshot().account ?? t("settings.signedOut")}</Text>
+            <Text class="flex-1 min-w-0 font-medium text-glass-ink line-clamp-1" style={{ fontSize: FONT_SIZE.notice }}>
+              {snapshot().account ?? t("settings.signedOut")}
+            </Text>
           </View>
         </Group>
 
         <Group testID="settings-service">
-          <Row label={t("service.label")} value={snapshot().configured ? null : t("status.unconfigured")}>
+          <Row first surface="glass" label={t("service.label")} value={snapshot().configured ? null : t("status.unconfigured")}>
             <Pill testID="service-change" label={snapshot().configured ? t("service.change") : t("service.setUp")} onPress={openSetup} disabled={busy()} />
           </Row>
           <If when={snapshot().serverUrl}>
             {(url) => (
-              <View testID="service-detail" selectable class="gap-0.5 px-3 pb-2.5 -mt-1.5">
-                <Text testID="service-url" class="text-[12px] text-white/80 line-clamp-2">{displayUrl(url())}</Text>
+              <View testID="service-detail" selectable class="px-3 pb-2.5 -mt-1.5" style={{ gap: 2 }}>
+                <Text testID="service-url" class="text-glass-ink line-clamp-2" style={{ fontSize: FONT_SIZE.footnote }}>{displayUrl(url())}</Text>
                 <If when={fingerprint(snapshot().serverKey)}>
                   {(fp) => (
-                    <Text testID="service-fingerprint" class="text-[11px] font-mono text-[rgba(235,235,245,0.5)]">
+                    <Text testID="service-fingerprint" class="font-mono text-glass-muted" style={{ fontSize: FONT_SIZE.micro }}>
                       {t("service.fingerprintValue", { value: fp() })}
                     </Text>
                   )}
@@ -117,15 +128,15 @@ export function Settings() {
             )}
           </If>
           <If when={snapshot().hasDefaultServer && snapshot().isCustomServer}>
-            <Row first={false} label={t("service.custom")}>
+            <Row surface="glass" label={t("service.custom")}>
               <Pill testID="service-reset" label={t("service.useDefault")} onPress={askReset} disabled={busy()} />
             </Row>
           </If>
         </Group>
 
         <Group testID="settings-language">
-          <View class="gap-2 px-3 py-2.5">
-            <Text class="text-[13px] text-white/90 line-clamp-1">{t("lang.label")}</Text>
+          <View class="px-3 py-2.5" style={{ gap: SPACE.compact }}>
+            <Text class="text-glass-ink line-clamp-1" style={{ fontSize: FONT_SIZE.caption }}>{t("lang.label")}</Text>
             <LanguagePicker wide />
           </View>
         </Group>
@@ -135,30 +146,30 @@ export function Settings() {
         </If>
 
         <Group>
-          <Row label={t("settings.sync")} value={snapshot().revision > 0 ? `#${snapshot().revision}` : null}>
+          <Row first surface="glass" mono label={t("settings.sync")} value={snapshot().revision > 0 ? `#${snapshot().revision}` : null}>
             <Pill testID="settings-sync" label={t("settings.syncNow")} onPress={() => void sync()} disabled={!signedIn() || busy()} busy={busy()} />
           </Row>
         </Group>
 
         <Group>
-          <Row label={t("settings.version")} value={currentVersion()}>
+          <Row first surface="glass" mono label={t("settings.version")} value={currentVersion()}>
             <Pill testID="update-action" label={view().action} accent={view().accent} onPress={view().run} disabled={view().disabled} busy={view().busy} />
           </Row>
           <If when={view().status}>
-            <View testID="update-status" class="gap-1 px-3 py-2.5 border-t border-white/10" accessibilityLiveRegion="polite">
-              <Text class={`text-[12px] ${view().tone === "bad" ? "text-[#FF8A80]" : view().tone === "good" ? "text-[#5FD98A]" : "text-white/90"}`}>
+            <View testID="update-status" class="px-3 py-2.5 border-glass-line" style={{ gap: 4, borderTopWidth: HAIRLINE }} accessibilityLiveRegion="polite">
+              <Text class={view().tone === "bad" ? "text-destructive" : view().tone === "good" ? "text-success" : "text-glass-ink"} style={{ fontSize: FONT_SIZE.footnote }}>
                 {view().status}
               </Text>
               <If when={view().detail}>
-                <Text class="text-[11px] leading-4 text-[rgba(235,235,245,0.56)] line-clamp-4">{view().detail}</Text>
+                <Text class="text-glass-muted line-clamp-4" style={{ fontSize: FONT_SIZE.micro, lineHeight: LEADING.footnote }}>{view().detail}</Text>
               </If>
               <If when={view().progress !== null}>
                 <Progress
                   accessibilityLabel={t("update.progress")}
                   value={view().progress ?? 0}
                   class="mt-1"
-                  trackClass="h-[5px] rounded-full bg-white/10 overflow-hidden"
-                  indicatorClass="h-full rounded-full bg-[#FF5A36]"
+                  trackClass="h-[5px] rounded-full bg-glass-well overflow-hidden"
+                  indicatorClass="h-full rounded-full bg-brand"
                 />
               </If>
             </View>
@@ -166,15 +177,16 @@ export function Settings() {
         </Group>
 
         <Group>
-          <Button
+          <Row
+            first
+            surface="glass"
             testID="settings-logout"
+            tone="danger"
+            label={t("settings.logout")}
             accessibilityLabel={t("settings.logout")}
             disabled={!signedIn() || busy()}
             onPress={() => confirming.set(true)}
-            class="min-h-[42px] items-center justify-center hover:bg-[#FF453A]/10 active:bg-[#FF453A]/15 disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-[#FF453A]/50"
-          >
-            <Text class="text-[13px] font-medium text-[#FF453A]">{t("settings.logout")}</Text>
-          </Button>
+          />
         </Group>
       </Scroll>
 
@@ -210,8 +222,8 @@ function Startup() {
   void readLaunchAtLogin();
   return (
     <Group testID="settings-startup">
-      <Row label={t("settings.launchAtLogin")}>
-        <Toggle
+      <Row first surface="glass" label={t("settings.launchAtLogin")}>
+        <Switch
           testID="settings-launch-at-login"
           label={t("settings.launchAtLogin")}
           checked={launchAtLoginOn() === true}
@@ -223,29 +235,14 @@ function Startup() {
         />
       </Row>
       <If when={problem()}>
-        <Text testID="settings-launch-error" role="alert" class="px-3 pb-2 -mt-1 text-[11px] leading-4 text-[#FF8A80]">
+        <Text testID="settings-launch-error" role="alert" class="px-3 pb-2 -mt-1 text-destructive" style={{ fontSize: FONT_SIZE.micro, lineHeight: LEADING.footnote }}>
           {problem()}
         </Text>
       </If>
-      <Row first={false} label={t("settings.restoreConnection")}>
-        <Toggle testID="settings-restore" label={t("settings.restoreConnection")} checked={restoreConnectionOn()} onChange={setRestoreConnection} />
+      <Row surface="glass" label={t("settings.restoreConnection")}>
+        <Switch testID="settings-restore" label={t("settings.restoreConnection")} checked={restoreConnectionOn()} onChange={setRestoreConnection} />
       </Row>
-      <Text class="px-3 pb-2.5 -mt-1.5 text-[11px] leading-4 text-[rgba(235,235,245,0.56)]">{t("settings.restoreConnectionHint")}</Text>
+      <Text class="px-3 pb-2.5 -mt-1.5 text-glass-muted" style={{ fontSize: FONT_SIZE.micro, lineHeight: LEADING.footnote }}>{t("settings.restoreConnectionHint")}</Text>
     </Group>
-  );
-}
-
-function Toggle(props: { testID: string; label: string; checked: boolean; disabled?: boolean; onChange: (next: boolean) => void }) {
-  return (
-    <Switch
-      testID={props.testID}
-      accessibilityLabel={props.label}
-      checked={props.checked}
-      disabled={props.disabled}
-      onChange={(event) => props.onChange(event.checked)}
-      trackClass="h-[22px] w-[38px] flex-row items-center rounded-full p-0.5 disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-[#FF5A36]/60"
-      trackStyle={{ backgroundColor: props.checked ? "#FF5A36" : "rgba(255,255,255,0.18)" }}
-      thumbClass="h-[18px] w-[18px] rounded-full bg-white checked:translate-x-4"
-    />
   );
 }
