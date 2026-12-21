@@ -127,6 +127,31 @@ describe("the choice", () => {
     expect(app.storage()[KEY]).toBeUndefined();
   });
 
+  test("choosing relabels the segments in place: names and screen-reader names follow, and none is mounted again", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...WINDOW, locale: "en-US", modules: native.modules });
+    await app.waitFor(SEL.picker);
+    expect(app.accessibility(SEL.system)?.label).toBe("System");
+    // The segments are the same views before and after: a change of language that mounted them again would
+    // mount the whole picker (and drop the keyboard's focus on the segment just chosen) each time.
+    const mounted: number[] = [];
+    for (const [pick, system, label] of [
+      [SEL.zh, "跟随系统", "语言"],
+      [SEL.en, "System", "Language"],
+      [SEL.zh, "跟随系统", "语言"],
+    ] as const) {
+      const before = app.workCounts().mountItems;
+      await app.press(pick);
+      await app.waitUntil(() => app.accessibility(SEL.picker)?.label === label);
+      mounted.push(app.workCounts().mountItems - before);
+      expect(app.accessibility(SEL.system)?.label).toBe(system);
+      expect(app.texts()).toContain(system);
+      expect(app.accessibility(pick)?.selected).toBe(true);
+    }
+    // Measured: 38, 42 and 44 with the segments kept, 72, 114 and 116 when each change made them again.
+    for (const n of mounted) expect(n).toBeLessThan(60);
+  });
+
   test("choosing a language on the login page applies at once and is kept", async () => {
     const native = fakeNative();
     const app = await open("./App.tsx", { ...WINDOW, locale: "en-US", modules: native.modules });
