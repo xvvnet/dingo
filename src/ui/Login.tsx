@@ -32,9 +32,9 @@ export function Login() {
 
   return (
     <View class="flex-1 justify-center px-8 pb-8">
-      <View class="items-center mb-[18px]" style={{ gap: SPACE.compact + 2 }}>
+      <View class="items-center" style={{ marginBottom: SPACE.page, gap: SPACE.compact }}>
         <DingoMark size={60} />
-        <Text role="header" class="text-[19px] font-semibold text-glass-ink" style={{ letterSpacing: -0.2 }}>
+        <Text role="header" class="font-semibold text-glass-ink" style={{ fontSize: FONT_SIZE.headline, letterSpacing: -0.2 }}>
           Dingo
         </Text>
         <If when={snapshot().serverUrl}>
