@@ -4,13 +4,14 @@
 // `Dingo.request`; every address and key is synthetic. Needs `"schemes": ["dingo"]` in nsh.json for opened links.
 
 import { describe, expect, open, test } from "nsh/test";
-import { checkKey, checkUrl, fingerprint, parseLink } from "./src/setup";
+import { checkKey, checkUrl, fingerprint, fullFingerprint, parseLink } from "./src/setup";
 
 // Synthetic Ed25519 public keys (32 bytes each, standard base64) and their SHA-256 fingerprints.
 const KEY_A = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const FP_A = "630D CD29 66C4 3366";
 const KEY_B = "+//7//v/+//7//v/+//7//v/+//7//v/+//7//v/+/8=";
 const FP_B = "D25D EC8A EA68 03B4";
+const FULL_FP_B = "D25D EC8A EA68 03B4 2C7F E918 4FA2 7A5E 3C09 2DCA 0346 664F BD86 D1E2 AD04 1FF5";
 const KEY_C = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
 const link = (url: string, key: string) => `dingo://setup?url=${encodeURIComponent(url)}&key=${encodeURIComponent(key)}`;
@@ -179,6 +180,13 @@ describe("checking what the user gives", () => {
     expect(fingerprint(KEY_B)).toBe(FP_B);
     expect(fingerprint("nope")).toBe(null);
   });
+
+  test("the full fingerprint is the whole SHA-256, and the short one is its start", () => {
+    expect(fullFingerprint(KEY_B)).toBe(FULL_FP_B);
+    expect(fullFingerprint(` ${KEY_B}\n`)).toBe(FULL_FP_B);
+    expect(fullFingerprint("nope")).toBe(null);
+    expect(FULL_FP_B.startsWith(`${FP_B} `)).toBe(true);
+  });
 });
 
 describe("with no service set up", () => {
@@ -193,7 +201,7 @@ describe("with no service set up", () => {
     await app.waitFor(SEL.confirm);
     expect(app.texts()).toContain("使用此服务？");
     expect(app.texts()).toContain("vpn.example.net");
-    expect(app.texts()).toContain(FP_B);
+    expect(app.texts()).toContain(FULL_FP_B);
     expect(native.actions()).toEqual([]);
 
     await app.press(SEL.cancel);
@@ -250,7 +258,7 @@ describe("with no service set up", () => {
     expect(app.accessibility(SEL.key)?.label).toBe("服务公钥（可选）");
     await app.press(SEL.next);
     await app.waitFor(SEL.confirm);
-    expect(app.texts()).toContain(FP_B);
+    expect(app.texts()).toContain(FULL_FP_B);
     expect(app.texts()).toContain("读取的公钥未经验证。请向服务方核对指纹。");
     expect(native.actions()).toEqual(["discoverServer"]);
     expect(native.log.find((r) => r.action === "discoverServer")).toEqual({ action: "discoverServer", url: "https://vpn.example.net" });
@@ -331,7 +339,7 @@ describe("with no service set up", () => {
     const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
     const app = await open("./App.tsx", { ...ZH, modules: native.modules, urlScheme: link("https://vpn.example.net", KEY_B) });
     await app.waitFor(SEL.confirm);
-    expect(app.texts()).toContain(FP_B);
+    expect(app.texts()).toContain(FULL_FP_B);
     expect(native.actions()).toEqual([]);
   });
 
@@ -351,7 +359,7 @@ describe("with no service set up", () => {
     expect(app.texts()).toContain("Key fingerprint");
     expect(app.texts()).toContain("Use service");
     expect(app.shows("id:setup-confirm-body")).toBe(false);
-    expect(app.texts()).toContain(FP_B);
+    expect(app.texts()).toContain(FULL_FP_B);
   });
 });
 
@@ -421,7 +429,7 @@ describe("changing the service", () => {
     await app.openWithUrl(link(DEFAULT.url, KEY_B));
     await app.waitFor(SEL.confirm);
     expect(app.texts()).toContain("This service's key changed");
-    expect(app.texts()).toContain(FP_B);
+    expect(app.texts()).toContain(FULL_FP_B);
     expect(app.texts()).toContain(
       "Someone may be impersonating this service. Verify the key change and fingerprint with your provider first.",
     );
@@ -437,6 +445,27 @@ describe("changing the service", () => {
     await app.waitFor(SEL.email);
     expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: DEFAULT.url, publicKey: KEY_B });
   });
+
+  for (const platform of ["macos", "windows"] as const)
+    test(`${platform}: the smallest window shows the whole fingerprint of a changed key, with both buttons`, async () => {
+      for (const locale of ["zh-CN", "en-US"]) {
+        const native = fakeNative({ account: "me@example.com", revision: 2 });
+        const app = await open("./App.tsx", { platform, width: 360, height: 460, locale, modules: native.modules });
+        await app.waitFor(SEL.power);
+        await app.openWithUrl(link(DEFAULT.url, KEY_B));
+        await app.waitFor(SEL.confirm);
+        expect(app.texts()).toContain(FULL_FP_B);
+        const shown = app.layout(SEL.confirmFp)!;
+        expect(shown.height).toBeGreaterThan(app.layout(SEL.confirmUrl)!.height * 1.5); // it wraps
+        for (const id of [SEL.confirmFp, SEL.cancel, SEL.confirm]) {
+          const box = app.layout(id)!;
+          expect(box.x).toBeGreaterThanOrEqual(0);
+          expect(box.y).toBeGreaterThanOrEqual(0);
+          expect(box.x + box.width).toBeLessThanOrEqual(360.5);
+          expect(box.y + box.height).toBeLessThanOrEqual(460.5);
+        }
+      }
+    });
 
   test("a new key for the address in use, signed out, is not accepted by a plain 'use'", async () => {
     const native = fakeNative();
@@ -552,7 +581,7 @@ describe("changing the service", () => {
     await app.press(SEL.next);
     await app.waitFor(SEL.confirm);
     expect(app.shows("id:setup-confirm-body")).toBe(false);
-    expect(app.texts()).toContain(FP_B);
+    expect(app.texts()).toContain(FULL_FP_B);
     await app.press(SEL.confirm);
     await app.waitFor(SEL.email);
     expect(native.actions()).toEqual(["setServer"]);

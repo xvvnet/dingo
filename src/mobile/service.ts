@@ -13,7 +13,7 @@ import type { TranslationKey } from "nsh/i18n";
 import { setServer, snapshot } from "../client";
 import type { ServerSource } from "../client";
 import { discoverServer } from "../discovery";
-import { checkKey, checkUrl, displayUrl, parseLink } from "../setupLink";
+import { checkKey, checkUrl, displayUrl, fullFingerprint, parseLink } from "../setupLink";
 
 export interface Candidate {
   url: string;
@@ -101,19 +101,6 @@ export function verdict(c: Candidate): Verdict {
   if (!s.configured || s.serverUrl === "") return "new";
   if (s.serverUrl === c.url) return s.serverKey === c.key ? "same" : "changed";
   return "new";
-}
-
-/** Trust dialogs show the full SHA-256 digest, grouped like the short fingerprint in Settings. */
-function fullFingerprint(key: string): string | null {
-  const checked = checkKey(key);
-  if (!checked) return null;
-  try {
-    const bytes = Uint8Array.from(atob(checked), (character) => character.charCodeAt(0));
-    const hex = crypto.createHash("sha256").update(bytes).digest("hex").toUpperCase();
-    return hex.match(/.{4}/g)?.join(" ") ?? null;
-  } catch {
-    return null;
-  }
 }
 
 /**
