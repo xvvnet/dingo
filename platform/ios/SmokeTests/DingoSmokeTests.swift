@@ -152,7 +152,8 @@ final class DingoSmokeTests: XCTestCase {
             return text.isEmpty ? nil : text
         }
         XCTAssertTrue(
-            scanErrorText.contains("Scanning isn't available") || scanErrorText.contains("无法扫码"),
+            scanErrorText.contains("Can't scan. Paste the setup link or enter details manually.")
+                || scanErrorText.contains("无法扫码，请粘贴设置链接或手动填写。"),
             "Expected localized simulator scan-unavailable message, got '\(scanErrorText)'"
         )
 
