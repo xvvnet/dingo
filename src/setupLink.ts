@@ -77,18 +77,22 @@ export function checkServer(url: string, key: string): { server: Server } | { pr
   return { server: { url: u.url, key: k } };
 }
 
-/** A short SHA-256 fingerprint of the key's bytes (`1A2B 3C4D 5E6F 7A8B`), or null when it cannot be computed. */
-export function fingerprint(key: string): string | null {
-  if (checkKey(key) === null) return null;
+/** The whole SHA-256 of the key's bytes in groups of four, or null when it cannot be computed. Shown where trust is decided. */
+export function fullFingerprint(key: string): string | null {
+  const checked = checkKey(key);
+  if (checked === null) return null;
   try {
-    const raw = atob(key);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    const hex = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 16).toUpperCase();
+    const bytes = Uint8Array.from(atob(checked), (character) => character.charCodeAt(0));
+    const hex = crypto.createHash("sha256").update(bytes).digest("hex").toUpperCase();
     return hex.match(/.{4}/g)?.join(" ") ?? null;
   } catch {
     return null;
   }
+}
+
+/** The first four groups of `fullFingerprint` (`1A2B 3C4D 5E6F 7A8B`), for settings and previews. */
+export function fingerprint(key: string): string | null {
+  return fullFingerprint(key)?.slice(0, 19) ?? null;
 }
 
 /** The address as shown: without `https://`. */

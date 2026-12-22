@@ -106,15 +106,14 @@ describe("phone sign-in", () => {
     expect(await focused(app, LOGIN)).toBe("id:login-email");
   });
 
-  test("return on the password submits: the notice comes up once, and agreeing signs in once", async () => {
+  test("return on the password submits: a trusted service asks nothing and signs in once", async () => {
     const { app, native } = await phone();
     await app.type("id:login-email", "me@example.com");
     await app.type("id:login-password", "pw");
-    app.onDialog(() => "Agree and sign in");
     // Two returns in a row (a key held down): the field is read-only while the first runs, and one sign-in goes.
     await Promise.all([app.submit("id:login-password"), app.submit("id:login-password").catch(() => {})]);
     await app.waitFor("id:connect-toggle");
-    expect(app.dialogs()).toHaveLength(1);
+    expect(app.dialogs()).toHaveLength(0);
     expect(native.logins()).toHaveLength(1);
   });
 

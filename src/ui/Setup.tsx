@@ -11,7 +11,7 @@ import {
   confirmPending,
   dropLookup,
   displayUrl,
-  fingerprint,
+  fullFingerprint,
   offerFields,
   offerLink,
   setupLooking,
@@ -219,7 +219,7 @@ function Confirm() {
             <View class="border border-border bg-muted overflow-hidden" style={{ borderRadius: RADIUS.control }}>
               <Field testID="setup-confirm-url" label={t("setup.url")} value={displayUrl(server().url)} />
               <View class="border-t border-border">
-                <Field testID="setup-confirm-fingerprint" label={t("service.fingerprint")} value={fingerprint(server().key) ?? server().key} mono />
+                <Field testID="setup-confirm-fingerprint" label={t("service.fingerprint")} value={fullFingerprint(server().key) ?? server().key} mono />
               </View>
             </View>
           )}
