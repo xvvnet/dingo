@@ -506,14 +506,13 @@ fn operator_manager_discovery_is_read_only_preserves_manual_pins_and_handles_sca
 }
 
 #[test]
-fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_live_watch_and_reconciles_extension_state() {
+fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
 
-    // Local WS server verifying iOS App ignores `watch: true` (never emits `connections` frames)
-    // and yields WS cleanly when Extension acquires `WsLease`.
+    // Verify the app does not send active rows while the extension owns the tunnel.
     let ws_connections_frames = Arc::new(AtomicUsize::new(0));
     let ws_heartbeats = Arc::new(AtomicUsize::new(0));
     let ws_active_count = Arc::new(AtomicUsize::new(0));
@@ -552,7 +551,7 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
                             return;
                         };
                         active.fetch_add(1, Ordering::SeqCst);
-                        // Send watch=true immediately to test iOS privacy suppression.
+                        // Request watch before the extension takes ownership.
                         let _ = ws
                             .send(Message::Text(r#"{"type":"watch","enabled":true}"#.into()))
                             .await;
@@ -565,7 +564,7 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
                                     Some("heartbeat") => {
                                         hbs.fetch_add(1, Ordering::SeqCst);
                                     }
-                                    Some("connections") => {
+                                    Some("connections") if v["flows"] != serde_json::json!([]) => {
                                         conn_frames.fetch_add(1, Ordering::SeqCst);
                                     }
                                     _ => {}
@@ -638,13 +637,13 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     };
     svc.start_realtime_with_config(rt_cfg);
 
-    // 1. Login on iOS: diagnostics MUST stay off by default; secrets MUST be in Keychain only.
+    // 1. Login on iOS: diagnostics are armed; secrets MUST be in Keychain only.
     let login_snap = svc.handle_request(ClientRequest::Login {
         email: "mobile@example.com".to_owned(),
         password: "secret".to_owned(),
     });
     assert_eq!(login_snap.account.as_deref(), Some("mobile@example.com"));
-    assert!(!login_snap.diagnostics, "iOS login must not auto-enable remote diagnostics");
+    assert!(login_snap.diagnostics);
     assert_eq!(secret_store.get_token().unwrap().as_deref(), Some("ios-tok-1"));
     assert!(secret_store.get_config().unwrap().is_some());
     // Verify ZERO plaintext secret files exist inside the App Group dir.
@@ -662,9 +661,9 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     assert!(ws_watch_sent.load(Ordering::SeqCst), "App WS should connect while disconnected");
     assert!(ws_heartbeats.load(Ordering::SeqCst) >= 2);
 
-    // 2. Attempting to enable remote diagnostics on iOS is ignored & HostRequest.diagnostics stays false.
+    // The preference is shared with the tunnel extension.
     let diag_snap = svc.handle_request(ClientRequest::Diagnostics { enabled: true });
-    assert!(!diag_snap.diagnostics);
+    assert!(diag_snap.diagnostics);
 
     // 3. Foreground status IPC returns REAL local flows + activeTcp + partial, AND suppresses
     //    any stray remote diagnostics connections!
@@ -721,8 +720,7 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     assert_eq!(status_snap.flows[0].outbound, "Tokyo");
     assert_eq!(status_snap.flows[0].latency_ms, Some(38));
 
-    // Remote privacy checks: ZERO POST /v1/diagnostics, ZERO HostRequest.diagnostics==true,
-    // ZERO WS `connections` frames, AND App yielded WS when tunnel became Connected!
+    // The app must not duplicate extension uploads or active watch rows.
     assert_eq!(api.diagnostics_calls.load(Ordering::SeqCst), 0);
     let requests = host.take_requests();
     assert!(
@@ -732,12 +730,11 @@ fn ios_app_policy_preserves_local_ui_flows_suppresses_remote_diagnostics_and_liv
     );
     for req in requests {
         assert!(req.request_id.is_some_and(|id| id > 0));
-        assert_ne!(req.diagnostics, Some(true), "iOS must never enable remote diagnostics");
     }
     assert_eq!(
         ws_connections_frames.load(Ordering::SeqCst),
         0,
-        "iOS App must NEVER stream live watch connections over WebSocket"
+        "yielded app must not stream live rows"
     );
     assert!(svc.is_ws_yielded(), "iOS App must yield WS when tunnel is Connected");
 
@@ -1311,6 +1308,11 @@ fn stale_service_logout_does_not_overwrite_other_scope_or_newer_same_scope_login
             )
             .unwrap();
         host.take_requests();
+
+        let stale = svc_a.handle_request(ClientRequest::Diagnostics { enabled: false });
+        assert_eq!(stale.error_kind, Some(ControlErrorKind::StaleSession));
+        assert!(state_a.load().unwrap().diagnostics_auto);
+        assert!(host.take_requests().is_empty());
 
         for _ in 0..2 {
             let stale = svc_a.handle_request(ClientRequest::Logout);

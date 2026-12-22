@@ -29,6 +29,10 @@ object Native {
     @JvmStatic
     external fun request(payload: ByteArray): ByteArray
 
+    /** Run a service poll on the VPN worker without serializing a UI snapshot. */
+    @JvmStatic
+    external fun refreshService()
+
     /** Notify the running `:vpn` engine that the active physical default network changed. */
     @JvmStatic
     external fun networkChanged()

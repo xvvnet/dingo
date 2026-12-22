@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dingo_core::host::HostBridge;
 use dingo_core::types::{
-    ControlErrorKind, FlowRow, HostAction, HostRequest, HostResponse, MAX_STATUS_FLOW_BYTES,
-    MAX_STATUS_FLOW_ROWS, TunnelState,
+    ControlErrorKind, DiagnosticConnection, FlowRow, HostAction, HostRequest, HostResponse,
+    MAX_STATUS_FLOW_BYTES, MAX_STATUS_FLOW_ROWS, TunnelState,
 };
 use zeroize::Zeroizing;
 
@@ -61,6 +61,7 @@ pub trait VpnHostOps: Send + Sync {
 pub trait TunnelEngine: Send {
     fn traffic(&self) -> Option<dingo_engine::stats::Traffic>;
     fn reload(&mut self, yaml: &str) -> Result<(), String>;
+    fn set_diagnostics(&mut self, enabled: bool);
     fn status(&mut self) -> Result<serde_json::Value, String>;
     fn network_changed(&mut self);
     fn data_channel_error(&self) -> Option<String>;
@@ -92,6 +93,10 @@ impl TunnelEngine for RealAndroidEngine {
 
     fn reload(&mut self, yaml: &str) -> Result<(), String> {
         self.0.reload(yaml)
+    }
+
+    fn set_diagnostics(&mut self, enabled: bool) {
+        self.0.set_diagnostics(enabled);
     }
 
     fn status(&mut self) -> Result<serde_json::Value, String> {
@@ -452,11 +457,7 @@ where
     ///
     /// Never blocks on `op_lock` and always omits live `flows` and `connections` rows.
     pub fn notification_status(&self) -> HostResponse {
-        let mut resp = self.query_status(None, None, false);
-        resp.flows.clear();
-        resp.connections.clear();
-        resp.partial = false;
-        resp
+        self.query_status(None, None, None)
     }
 
     fn expire_if_due(&self) -> bool {
@@ -512,7 +513,7 @@ where
         &self,
         req_revision: Option<u64>,
         req_expires_at: Option<u64>,
-        include_flows: bool,
+        diagnostics: Option<bool>,
     ) -> HostResponse {
         let now_secs = self.clock.now_secs();
         let mut wake_needed = false;
@@ -602,7 +603,14 @@ where
             return HostResponse::default();
         }
 
-        if reloading {
+        // Only service status calls may drain the engine. Notification reads must leave
+        // completed samples and local flow events for the authenticated controller.
+        if diagnostics.is_none()
+            && let Some(sample) = self.read_traffic()
+        {
+            return HostResponse { revision, ..sample };
+        }
+        if reloading || diagnostics.is_none() {
             return HostResponse {
                 state: TunnelState::Connected,
                 uploaded: cached_up,
@@ -628,6 +636,7 @@ where
                 };
             };
             slot.as_mut().map(|eng| {
+                eng.set_diagnostics(diagnostics.unwrap_or_default());
                 let status = eng.status();
                 let reason = eng.data_channel_error();
                 if status.is_err() && reason.is_some() {
@@ -665,7 +674,7 @@ where
                 }
             }
             Some((Ok(val), _)) => {
-                let parsed = parse_engine_telemetry(val, include_flows);
+                let parsed = parse_engine_telemetry(val, diagnostics == Some(true));
                 let (up, down, live_conn_at, live_rev) = match self.meta.lock() {
                     Ok(mut meta) => {
                         if meta.state != TunnelState::Connected {
@@ -683,7 +692,7 @@ where
                     connected_at: live_conn_at,
                     error: None,
                     revision: live_rev,
-                    connections: Vec::new(), // Mobile privacy: never report remote diagnostics.
+                    connections: parsed.connections,
                     active_tcp: parsed.active_tcp,
                     flows: parsed.flows,
                     partial: parsed.partial,
@@ -724,6 +733,7 @@ where
         yaml: Zeroizing<String>,
         revision: u64,
         expires_at: Option<u64>,
+        diagnostics: bool,
     ) -> HostResponse {
         if yaml.trim().is_empty() || revision == 0 {
             return HostResponse::error("Invalid tunnel configuration.");
@@ -766,7 +776,7 @@ where
         };
 
         if already_connected {
-            return self.reload_locked(yaml, revision, expires_at, ipv6);
+            return self.reload_locked(yaml, revision, expires_at, ipv6, diagnostics);
         }
 
         let tun_fd = match self.host.establish(ipv6) {
@@ -784,7 +794,7 @@ where
         let home = self.home_dir.clone();
         let factory = &self.factory;
         let yaml_ref: &str = &yaml;
-        let engine = match run_off_tokio(|| factory.start(yaml_ref, tun_fd, &home, protect)) {
+        let mut engine = match run_off_tokio(|| factory.start(yaml_ref, tun_fd, &home, protect)) {
             Ok(eng) => eng,
             Err(err) => {
                 self.host.stop();
@@ -816,6 +826,7 @@ where
                 self.host.stop();
                 return HostResponse::error("Dingo service engine lock failed.");
             };
+            engine.set_diagnostics(diagnostics);
             *slot = Some(engine);
         }
         {
@@ -849,6 +860,7 @@ where
         yaml: Zeroizing<String>,
         revision: u64,
         expires_at: Option<u64>,
+        diagnostics: bool,
     ) -> HostResponse {
         if yaml.trim().is_empty() || revision == 0 {
             return HostResponse::error("Invalid tunnel configuration.");
@@ -880,7 +892,7 @@ where
             };
         }
 
-        self.reload_locked(yaml, revision, expires_at, new_ipv6)
+        self.reload_locked(yaml, revision, expires_at, new_ipv6, diagnostics)
     }
 
     fn reload_locked(
@@ -889,6 +901,7 @@ where
         revision: u64,
         expires_at: Option<u64>,
         new_ipv6: bool,
+        diagnostics: bool,
     ) -> HostResponse {
         let (old_ipv6, old_rev, old_connected_at, old_yaml) = {
             let Ok(mut meta) = self.meta.lock() else {
@@ -920,7 +933,10 @@ where
                     return HostResponse::error("Dingo service engine lock failed.");
                 };
                 match slot.as_mut() {
-                    Some(engine) => engine.reload(&yaml),
+                    Some(engine) => {
+                        engine.set_diagnostics(diagnostics);
+                        engine.reload(&yaml)
+                    }
                     None => Err("Cannot reload: VPN tunnel is not connected.".to_owned()),
                 }
             };
@@ -987,7 +1003,8 @@ where
         })();
 
         match restart_res {
-            Ok(new_engine) => {
+            Ok(mut new_engine) => {
+                new_engine.set_diagnostics(diagnostics);
                 if let Ok(mut slot) = self.engine.lock() {
                     *slot = Some(new_engine);
                 }
@@ -1024,7 +1041,8 @@ where
                         let prev_ref: &str = &prev_yaml;
                         run_off_tokio(|| factory.start(prev_ref, old_fd, &home, protect))
                     })();
-                    if let Ok(restored_engine) = rollback_res {
+                    if let Ok(mut restored_engine) = rollback_res {
+                        restored_engine.set_diagnostics(diagnostics);
                         if let Ok(mut slot) = self.engine.lock() {
                             *slot = Some(restored_engine);
                         }
@@ -1087,18 +1105,21 @@ where
     C: Clock + 'static,
 {
     fn request(&self, req: &HostRequest) -> HostResponse {
+        let diagnostics = req.diagnostics.unwrap_or_default();
         let mut resp = match req.action {
             HostAction::Traffic => self.read_traffic().unwrap_or_default(),
-            HostAction::Status => self.query_status(req.revision, req.expires_at, true),
+            HostAction::Status => {
+                self.query_status(req.revision, req.expires_at, Some(diagnostics))
+            }
             HostAction::Connect => {
                 let yaml = Zeroizing::new(req.yaml.clone().unwrap_or_default());
                 let revision = req.revision.unwrap_or(0);
-                self.handle_connect(yaml, revision, req.expires_at)
+                self.handle_connect(yaml, revision, req.expires_at, diagnostics)
             }
             HostAction::Reload => {
                 let yaml = Zeroizing::new(req.yaml.clone().unwrap_or_default());
                 let revision = req.revision.unwrap_or(0);
-                self.handle_reload(yaml, revision, req.expires_at)
+                self.handle_reload(yaml, revision, req.expires_at, diagnostics)
             }
             HostAction::Disconnect => self.handle_disconnect(),
         };
@@ -1113,16 +1134,18 @@ struct ParsedTelemetry {
     downloaded: u64,
     active_tcp: u64,
     flows: Vec<FlowRow>,
+    connections: Vec<DiagnosticConnection>,
     partial: bool,
 }
 
-fn parse_engine_telemetry(value: serde_json::Value, include_flows: bool) -> ParsedTelemetry {
-    let Some(mut obj) = value.as_object().cloned() else {
+fn parse_engine_telemetry(value: serde_json::Value, diagnostics: bool) -> ParsedTelemetry {
+    let serde_json::Value::Object(mut obj) = value else {
         return ParsedTelemetry {
             uploaded: 0,
             downloaded: 0,
             active_tcp: 0,
             flows: Vec::new(),
+            connections: Vec::new(),
             partial: true,
         };
     };
@@ -1145,7 +1168,7 @@ fn parse_engine_telemetry(value: serde_json::Value, include_flows: bool) -> Pars
         .unwrap_or(false);
 
     let mut flows = Vec::new();
-    if include_flows && let Some(serde_json::Value::Array(items)) = obj.remove("flows") {
+    if let Some(serde_json::Value::Array(items)) = obj.remove("flows") {
         let mut used_bytes = 2usize; // "[]"
         for item in items {
             if flows.len() >= MAX_STATUS_FLOW_ROWS {
@@ -1167,7 +1190,19 @@ fn parse_engine_telemetry(value: serde_json::Value, include_flows: bool) -> Pars
         }
     }
 
+    let mut connections = Vec::new();
+    if diagnostics && let Some(serde_json::Value::Array(items)) = obj.remove("connections") {
+        for item in items {
+            if let Ok(sample) = serde_json::from_value::<DiagnosticConnection>(item)
+                && let Some(clean) = sample.sanitize()
+            {
+                connections.push(clean);
+            }
+        }
+    }
+
     ParsedTelemetry {
+        connections,
         uploaded,
         downloaded,
         active_tcp,
@@ -1233,6 +1268,7 @@ mod tests {
         reload_count: Arc<AtomicU64>,
         net_changed_count: Arc<AtomicU64>,
         stop_count: Arc<AtomicU64>,
+        diagnostics: bool,
         fail_reload: bool,
     }
 
@@ -1250,6 +1286,10 @@ mod tests {
             }
         }
 
+        fn set_diagnostics(&mut self, enabled: bool) {
+            self.diagnostics = enabled;
+        }
+
         fn status(&mut self) -> Result<serde_json::Value, String> {
             self.up += 100;
             self.down += 200;
@@ -1258,7 +1298,9 @@ mod tests {
                 "downloaded": self.down,
                 "activeTcp": 3,
                 "partial": false,
-                "connections": [{"id": "00000000-0000-0000-0000-000000000001", "domain": "secret.example"}],
+                "connections": [{"id": "00000000-0000-0000-0000-000000000001", "domain": "secret.example",
+                    "startedAt": 100, "endedAt": 200, "uploaded": 10, "downloaded": 20},
+                    {"domain": "invalid"}],
                 "flows": [{"id": "f1", "domain": "example.com", "rule": "MATCH", "policy": "PROXY", "outbound": "hk", "uploaded": 10, "downloaded": 20}]
             }))
         }
@@ -1313,6 +1355,7 @@ mod tests {
                 reload_count: Arc::clone(&self.reload_count),
                 net_changed_count: Arc::clone(&self.net_changed_count),
                 stop_count: Arc::clone(&self.stop_count),
+                diagnostics: false,
                 fail_reload: false,
             })
         }
@@ -1344,7 +1387,7 @@ mod tests {
         assert!(host.establish_calls.lock().unwrap().is_empty());
 
         // 2. Connect with IPv4 only.
-        let mut conn_req = HostRequest::connect("ipv6: false\n".into(), 1, false, 1_700_001_000);
+        let mut conn_req = HostRequest::connect("ipv6: false\n".into(), 1, true, 1_700_001_000);
         conn_req.request_id = Some(42);
         conn_req.session_epoch = Some(7);
         let conn = mgr.request(&conn_req);
@@ -1354,15 +1397,14 @@ mod tests {
         assert_eq!(conn.session_epoch, 7);
         assert_eq!(*host.establish_calls.lock().unwrap(), vec![false]);
 
-        // 3. Status returns local flows, strips remote diagnostics `connections`, and notification omits flows.
+        assert!(mgr.engine.lock().unwrap().as_ref().unwrap().diagnostics);
+        assert!(mgr.notification_status().connections.is_empty());
         let st = mgr.request(&HostRequest::status(true));
         assert_eq!(st.state, TunnelState::Connected);
         assert_eq!(st.uploaded, 100);
         assert_eq!(st.downloaded, 200);
-        assert!(
-            st.connections.is_empty(),
-            "mobile privacy: never emit remote diagnostics"
-        );
+        assert_eq!(st.connections.len(), 1);
+        assert_eq!(st.connections[0].domain, "secret.example");
         assert_eq!(st.flows.len(), 1);
 
         let sample = mgr.request(&HostRequest::traffic());
@@ -1392,6 +1434,7 @@ mod tests {
         ));
         assert_eq!(rel1.state, TunnelState::Connected);
         assert_eq!(rel1.revision, 2);
+        assert!(!mgr.engine.lock().unwrap().as_ref().unwrap().diagnostics);
         assert_eq!(reload_count.load(Ordering::SeqCst), 1);
         assert_eq!(*host.establish_calls.lock().unwrap(), vec![false]);
 
@@ -1399,11 +1442,12 @@ mod tests {
         let rel2 = mgr.request(&HostRequest::reload(
             "ipv6: true\n".into(),
             3,
-            false,
+            true,
             1_700_003_000,
         ));
         assert_eq!(rel2.state, TunnelState::Connected);
         assert_eq!(rel2.revision, 3);
+        assert!(mgr.engine.lock().unwrap().as_ref().unwrap().diagnostics);
         assert_eq!(*host.establish_calls.lock().unwrap(), vec![false, true]);
         assert_eq!(stop_count.load(Ordering::SeqCst), 1);
         let restarted = mgr.request(&HostRequest::traffic());
@@ -1411,10 +1455,12 @@ mod tests {
         assert_eq!(restarted.downloaded, notif.downloaded);
         // Only a full poll advances this fake engine's counters.
         let st2 = mgr.request(&HostRequest::status(false));
+        assert!(st2.connections.is_empty());
+        assert!(!mgr.engine.lock().unwrap().as_ref().unwrap().diagnostics);
         assert_eq!(st2.uploaded, restarted.uploaded + 100);
         assert_eq!(st2.downloaded, restarted.downloaded + 200);
         assert!(
-            st2.uploaded >= 300,
+            st2.uploaded >= 200,
             "counters must remain monotonic across restart"
         );
 
@@ -1423,11 +1469,12 @@ mod tests {
         let rel3 = mgr.request(&HostRequest::reload(
             "ipv6: false\n# fail".into(),
             4,
-            false,
+            true,
             1_700_004_000,
         ));
         assert_eq!(rel3.state, TunnelState::Connected);
         assert_eq!(rel3.revision, 3);
+        assert!(mgr.engine.lock().unwrap().as_ref().unwrap().diagnostics);
         assert!(rel3.error.is_some());
         assert_eq!(
             *host.establish_calls.lock().unwrap(),

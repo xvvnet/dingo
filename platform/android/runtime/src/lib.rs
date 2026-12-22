@@ -16,9 +16,9 @@ mod android {
     use std::sync::{Arc, OnceLock};
 
     use dingo_core::host::HostBridge;
-    use dingo_core::operator::OperatorManager;
+    use dingo_core::operator::{OperatorManager, OperatorRequest, RequestContext};
     use dingo_core::storage::KeychainBackend;
-    use dingo_core::types::{HostRequest, HostResponse};
+    use dingo_core::types::{ClientRequest, HostRequest, HostResponse};
     use jni::JNIEnv;
     use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
     use jni::sys::{jboolean, jint, jlong, jobject};
@@ -450,6 +450,22 @@ mod android {
         env.byte_array_from_slice(&output)
             .map(|array| array.into_raw())
             .unwrap_or(std::ptr::null_mut())
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_net_xvv_dingo_Native_refreshService(
+        _env: JNIEnv<'_>,
+        _class: JClass,
+    ) {
+        if let Some(runtime) = VPN_RUNTIME.get() {
+            let _ = runtime.manager.handle_request(
+                OperatorRequest::Service(ClientRequest::Status),
+                RequestContext {
+                    request_id: 0,
+                    locale: Default::default(),
+                },
+            );
+        }
     }
 
     #[unsafe(no_mangle)]

@@ -15,7 +15,9 @@ use dingo_core::config::{OperatorConfig, OperatorConfigState, build_signing_mess
 use dingo_core::host::HostBridge;
 use dingo_core::service::realtime::RealtimeConfig;
 use dingo_core::service::{Clock, DingoService, ServicePlatformPolicy};
-use dingo_core::storage::{MemorySecretStore, MemoryStateStore, PersistedState};
+use dingo_core::storage::{
+    MemorySecretStore, MemoryStateStore, PersistedState, SecretStore, StateStore,
+};
 use dingo_core::types::{
     ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostAction, HostRequest,
     HostResponse,
@@ -499,7 +501,7 @@ fn build_service(
 }
 
 #[test]
-fn ios_app_policy_preserves_local_flows_and_partial_while_blocking_remote_diagnostics() {
+fn ios_app_arms_diagnostics_but_yields_uploads_to_the_extension() {
     let (svc, host, api) = build_service("http://127.0.0.1:1", ServicePlatformPolicy::ios_app());
 
     let login = svc.handle_request(ClientRequest::Login {
@@ -507,7 +509,7 @@ fn ios_app_policy_preserves_local_flows_and_partial_while_blocking_remote_diagno
         password: "pw".to_owned(),
     });
     assert!(login.error.is_none());
-    assert!(!login.diagnostics, "iOS app must not auto-enable diagnostics");
+    assert!(login.diagnostics);
 
     host.set_flows(
         2,
@@ -527,10 +529,10 @@ fn ios_app_policy_preserves_local_flows_and_partial_while_blocking_remote_diagno
     assert_eq!(conn.flows[0].domain, "api.example.com");
     assert_eq!(conn.flows[1].network.as_deref(), Some("udp"));
 
-    // Explicit Diagnostics { enabled: true } request must still be rejected/clamped to false on iOS app.
+    assert!(svc.is_ws_yielded());
     host.enqueue_diagnostics(vec![sample_diag()]);
     let diag_snap = svc.handle_request(ClientRequest::Diagnostics { enabled: true });
-    assert!(!diag_snap.diagnostics);
+    assert!(diag_snap.diagnostics);
     assert_eq!(diag_snap.flows.len(), 2);
     assert!(diag_snap.partial);
 
@@ -540,7 +542,7 @@ fn ios_app_policy_preserves_local_flows_and_partial_while_blocking_remote_diagno
     assert_eq!(status.active_tcp, 2);
     assert_eq!(status.flows.len(), 2);
     assert!(status.partial);
-    assert!(!status.diagnostics);
+    assert!(status.diagnostics);
     assert!(
         api.received_diagnostics().is_empty(),
         "iOS app must never POST /v1/diagnostics"
@@ -548,8 +550,7 @@ fn ios_app_policy_preserves_local_flows_and_partial_while_blocking_remote_diagno
     assert!(
         host.seen_requests()
             .iter()
-            .all(|r| r.diagnostics != Some(true)),
-        "iOS app must never request remote diagnostic batches from host"
+            .any(|r| { r.action == HostAction::Connect && r.diagnostics == Some(true) })
     );
 }
 
@@ -604,7 +605,7 @@ fn ios_extension_policy_is_aggregate_only_and_drops_local_flows_and_remote_diagn
 }
 
 #[test]
-fn ios_extension_and_app_ignore_ws_watch_and_emit_zero_connections_frames() {
+fn ios_app_answers_watch_only_while_it_owns_the_socket() {
     // 1. iOS Extension connected over `/v1/events` with active flows on host:
     //    must send heartbeats (with aggregate activeTcp), ignore `watch: { enabled: true }`,
     //    and send ZERO `connections` frames (not even empty ones).
@@ -657,7 +658,6 @@ fn ios_extension_and_app_ignore_ws_watch_and_emit_zero_connections_frames() {
     }
 
     // 2. iOS Foreground App when disconnected (holding WS itself because tunnel is not active):
-    //    must ignore `watch: { enabled: true }` and send ZERO `connections` frames (not even empty).
     {
         let ws = TestWsServer::start();
         let (svc, _host, _api) = build_service(&ws.http_url(), ServicePlatformPolicy::ios_app());
@@ -673,27 +673,27 @@ fn ios_extension_and_app_ignore_ws_watch_and_emit_zero_connections_frames() {
         assert_eq!(hb["state"], "disconnected");
 
         conn.send_json(&json!({ "type": "watch", "enabled": true }));
-        let _ = conn.wait_for_text(Duration::from_secs(2), |_| {
-            conn.text_messages()
-                .iter()
-                .filter(|m| m["type"] == "heartbeat")
-                .count()
-                >= 2
-        });
-        std::thread::sleep(Duration::from_millis(120));
-
-        let msgs = conn.text_messages();
-        assert!(
-            msgs.iter().all(|m| m["type"] != "connections"),
-            "iOS app must not emit any `connections` WS frame (even empty); got: {msgs:?}"
-        );
+        let frame = conn.wait_for_text(Duration::from_secs(2), |v| v["type"] == "connections");
+        assert_eq!(frame["flows"], json!([]));
+        let connected = svc.handle_request(ClientRequest::Connect);
+        assert_eq!(connected.state, TunnelState::Connected);
+        assert!(svc.is_ws_yielded());
     }
 }
 
 #[test]
 fn desktop_policy_keeps_local_flows_remote_diagnostics_and_ws_watch_unchanged() {
+    verify_managed_service(ServicePlatformPolicy::desktop());
+}
+
+#[test]
+fn android_vpn_uploads_once_and_answers_watch() {
+    verify_managed_service(ServicePlatformPolicy::android());
+}
+
+fn verify_managed_service(policy: ServicePlatformPolicy) {
     let ws = TestWsServer::start();
-    let (svc, host, api) = build_service(&ws.http_url(), ServicePlatformPolicy::desktop());
+    let (svc, host, api) = build_service(&ws.http_url(), policy);
 
     let login = svc.handle_request(ClientRequest::Login {
         email: "desk@example.com".to_owned(),
@@ -702,7 +702,7 @@ fn desktop_policy_keeps_local_flows_remote_diagnostics_and_ws_watch_unchanged() 
     assert!(login.error.is_none());
     assert!(
         login.diagnostics,
-        "desktop must still auto-enable diagnostics on managed login"
+        "controller must auto-enable diagnostics on managed login"
     );
 
     host.set_flows(
@@ -724,7 +724,7 @@ fn desktop_policy_keeps_local_flows_remote_diagnostics_and_ws_watch_unchanged() 
     assert_eq!(
         api.received_diagnostics().len(),
         1,
-        "desktop must still upload diagnostics batches"
+        "controller must upload diagnostics batches"
     );
 
     svc.start_realtime_with_config(fast_realtime_config());
@@ -737,4 +737,90 @@ fn desktop_policy_keeps_local_flows_remote_diagnostics_and_ws_watch_unchanged() 
     assert_eq!(flows.len(), 1);
     assert_eq!(flows[0]["domain"], "desktop.example.com");
     assert_eq!(watched["partial"], true);
+    svc.reconcile_host_state();
+    assert_eq!(api.received_diagnostics().len(), 1);
+    let off = svc.handle_request(ClientRequest::Diagnostics { enabled: false });
+    assert!(!off.diagnostics);
+    host.enqueue_diagnostics(vec![sample_diag()]);
+    svc.reconcile_host_state();
+    assert_eq!(api.received_diagnostics().len(), 1);
+}
+
+#[test]
+fn mobile_upgrade_preserves_explicit_opt_out_after_restart() {
+    for policy in [
+        ServicePlatformPolicy::android(),
+        ServicePlatformPolicy::ios_app(),
+    ] {
+        let legacy = serde_json::from_value::<PersistedState>(json!({
+            "deviceId": "00000000-0000-0000-0000-000000000001",
+            "account": "alice@example.com",
+            "reporting": false,
+            "diagnosticsAuto": false,
+            "minRevision": 0
+        }))
+        .unwrap();
+        let state = Arc::new(MemoryStateStore::new(legacy));
+        let secrets = Arc::new(MemorySecretStore::new());
+        let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+        let signer = TestSigner::from_seed([7u8; 32]);
+        let config_key = signer.public_key_bytes();
+        let api = Arc::new(MockControlApi::new(signer, clock.clone()));
+        let login = api
+            .login(
+                "",
+                "alice@example.com",
+                "pw",
+                &state.load().unwrap().device_id,
+            )
+            .unwrap();
+        secrets.set_token(&login.token).unwrap();
+        let restart = || {
+            DingoService::new_with_options(
+                OperatorConfigState::Configured(OperatorConfig {
+                    api_url: "http://127.0.0.1:1".into(),
+                    config_key,
+                }),
+                api.clone(),
+                Arc::new(FakeHostBridge::new()),
+                state.clone(),
+                secrets.clone(),
+                clock.clone(),
+                policy,
+                None,
+            )
+        };
+        let svc = restart();
+        assert!(state.load().unwrap().diagnostics_auto);
+        assert!(!state.load().unwrap().reporting);
+        assert!(svc.handle_request(ClientRequest::Status).diagnostics);
+        assert!(
+            !svc.handle_request(ClientRequest::Diagnostics { enabled: false })
+                .diagnostics
+        );
+        drop(svc);
+        let svc = restart();
+        assert!(!svc.handle_request(ClientRequest::Status).diagnostics);
+        assert!(state.load().unwrap().diagnostics_opt_out);
+        let relogin = svc.handle_request(ClientRequest::Login {
+            email: "alice@example.com".into(),
+            password: "pw".into(),
+        });
+        assert!(relogin.error.is_none());
+        assert!(!relogin.diagnostics);
+        assert!(
+            svc.handle_request(ClientRequest::Diagnostics { enabled: true })
+                .diagnostics
+        );
+        drop(svc);
+        let svc = restart();
+        assert!(svc.handle_request(ClientRequest::Status).diagnostics);
+        svc.handle_request(ClientRequest::Diagnostics { enabled: false });
+        let switched = svc.handle_request(ClientRequest::Login {
+            email: "bob@example.com".into(),
+            password: "pw".into(),
+        });
+        assert!(switched.diagnostics);
+        assert!(!state.load().unwrap().diagnostics_opt_out);
+    }
 }

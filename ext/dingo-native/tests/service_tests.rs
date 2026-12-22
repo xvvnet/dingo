@@ -907,6 +907,7 @@ fn cached_config_tampering_on_disk_is_rejected_on_startup() {
             account: Some("alice@example.test".to_owned()),
             reporting: false,
             diagnostics_auto: false,
+            diagnostics_opt_out: false,
             min_revision: 5,
             pending_reports: vec![],
         })
@@ -1404,6 +1405,7 @@ fn storage_read_failures_preserve_credentials_and_recover_without_erasing() {
         account: Some("alice@example.test".to_owned()),
         reporting: false,
         diagnostics_auto: false,
+        diagnostics_opt_out: false,
         min_revision: 3,
         pending_reports: vec![],
     }));
@@ -1476,6 +1478,7 @@ fn storage_read_failures_preserve_credentials_and_recover_without_erasing() {
         account: Some("alice@example.test".to_owned()),
         reporting: false,
         diagnostics_auto: false,
+        diagnostics_opt_out: false,
         min_revision: 3,
         pending_reports: vec![],
     }));
@@ -2096,6 +2099,7 @@ fn reporting_consent_resets_across_auth_boundaries_and_preserves_same_account_re
         account: Some("alice@example.test".to_owned()),
         reporting: true,
         diagnostics_auto: true,
+        diagnostics_opt_out: false,
         min_revision: 1,
         pending_reports: vec![sample_report.clone()],
     };

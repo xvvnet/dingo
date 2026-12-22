@@ -322,6 +322,9 @@ class DingoVpnService : VpnService() {
                 }
             }
             watchIdle(status)
+            // The Activity can be detached and /v1/events can be offline. Use the same
+            // serialized controller as foreground polls, which drains each sample once.
+            if (status?.active == true && !shuttingDown) Native.refreshService()
         } catch (t: Throwable) {
             Log.w(TAG, "status refresh failed: ${t.javaClass.simpleName}")
         }

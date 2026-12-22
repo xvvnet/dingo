@@ -346,13 +346,26 @@ pub struct PersistedState {
     pub device_id: String,
     pub account: Option<String>,
     pub reporting: bool,
-    /// Automatically enabled for newly signed-in managed desktop accounts; defaults to `false` on
-    /// iOS and for legacy stored sessions.
+    /// Automatically collect completed samples for this managed session.
     #[serde(default)]
     pub diagnostics_auto: bool,
+    /// Mobile releases before managed diagnostics always wrote diagnosticsAuto=false.
+    #[serde(default)]
+    pub diagnostics_opt_out: bool,
     pub min_revision: u64,
     #[serde(default)]
     pub pending_reports: Vec<TrafficReport>,
+}
+
+impl PersistedState {
+    /// Call only after verifying the mobile session token. Returns whether metadata changed.
+    pub fn migrate_mobile_diagnostics(&mut self) -> bool {
+        if self.account.is_none() || self.diagnostics_opt_out || self.diagnostics_auto {
+            return false;
+        }
+        self.diagnostics_auto = true;
+        true
+    }
 }
 
 impl Default for PersistedState {
@@ -362,6 +375,7 @@ impl Default for PersistedState {
             account: None,
             reporting: false,
             diagnostics_auto: false,
+            diagnostics_opt_out: false,
             min_revision: 0,
             pending_reports: Vec::new(),
         }
