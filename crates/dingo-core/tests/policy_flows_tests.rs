@@ -4,7 +4,7 @@
 //! iOS foreground app, and iOS Tunnel Extension policies.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use dingo_core::api::{ApiError, ControlApi};
 use dingo_core::config::{OperatorConfig, OperatorConfigState, build_signing_message};
+use dingo_core::coordination::SharedCoordinationStore;
 use dingo_core::host::HostBridge;
 use dingo_core::service::realtime::RealtimeConfig;
 use dingo_core::service::{Clock, DingoService, ServicePlatformPolicy};
@@ -19,6 +20,7 @@ use dingo_core::storage::{
     MemorySecretStore, MemoryStateStore, PersistedState, SecretStore, StateStore,
 };
 use dingo_core::types::{
+    Hour, VerifiedConfig,
     ClientRequest, ConfigApiResponse, DiagnosticConnection, FlowRow, HostAction, HostRequest,
     HostResponse,
     LoginApiResponse, TrafficReport, TunnelState,
@@ -823,4 +825,278 @@ fn mobile_upgrade_preserves_explicit_opt_out_after_restart() {
         assert!(switched.diagnostics);
         assert!(!state.load().unwrap().diagnostics_opt_out);
     }
+}
+
+#[derive(Default)]
+struct FlakyStateStore {
+    inner: MemoryStateStore,
+    fail_load: AtomicBool,
+    fail_save: AtomicBool,
+}
+
+impl StateStore for FlakyStateStore {
+    fn load(&self) -> Result<PersistedState, String> {
+        if self.fail_load.load(Ordering::SeqCst) {
+            return Err("state read failed".to_owned());
+        }
+        self.inner.load()
+    }
+
+    fn save(&self, state: &PersistedState) -> Result<(), String> {
+        if self.fail_save.load(Ordering::SeqCst) {
+            return Err("state write failed".to_owned());
+        }
+        self.inner.save(state)
+    }
+
+    fn load_hours(&self, account: &str) -> Result<Vec<Hour>, String> {
+        self.inner.load_hours(account)
+    }
+
+    fn save_hours(&self, account: &str, hours: &[Hour]) -> Result<(), String> {
+        self.inner.save_hours(account, hours)
+    }
+}
+
+#[derive(Default)]
+struct FlakySecretStore {
+    inner: MemorySecretStore,
+    fail_token: AtomicBool,
+}
+
+impl SecretStore for FlakySecretStore {
+    fn get_token(&self) -> Result<Option<String>, String> {
+        if self.fail_token.load(Ordering::SeqCst) {
+            return Err("token read failed".to_owned());
+        }
+        self.inner.get_token()
+    }
+
+    fn set_token(&self, token: &str) -> Result<(), String> {
+        self.inner.set_token(token)
+    }
+
+    fn delete_token(&self) -> Result<(), String> {
+        self.inner.delete_token()
+    }
+
+    fn get_config(&self) -> Result<Option<VerifiedConfig>, String> {
+        self.inner.get_config()
+    }
+
+    fn set_config(&self, config: &VerifiedConfig) -> Result<(), String> {
+        self.inner.set_config(config)
+    }
+
+    fn delete_config(&self) -> Result<(), String> {
+        self.inner.delete_config()
+    }
+}
+
+struct PreferenceFixture {
+    state: Arc<FlakyStateStore>,
+    secrets: Arc<FlakySecretStore>,
+    host: Arc<FakeHostBridge>,
+    api: Arc<MockControlApi>,
+    clock: Arc<FakeClock>,
+    config_key: [u8; 32],
+    policy: ServicePlatformPolicy,
+    coordination: Option<SharedCoordinationStore>,
+    dir: std::path::PathBuf,
+}
+
+impl PreferenceFixture {
+    fn new(policy: ServicePlatformPolicy, shared: bool) -> Self {
+        let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+        let signer = TestSigner::from_seed([7u8; 32]);
+        let config_key = signer.public_key_bytes();
+        let dir = std::env::temp_dir().join(format!("dingo-diag-pref-{}", uuid::Uuid::new_v4()));
+        Self {
+            state: Arc::default(),
+            secrets: Arc::default(),
+            host: Arc::new(FakeHostBridge::new()),
+            api: Arc::new(MockControlApi::new(signer, clock.clone())),
+            clock,
+            config_key,
+            policy,
+            coordination: shared.then(|| SharedCoordinationStore::new(&dir)),
+            dir,
+        }
+    }
+
+    fn start(&self) -> DingoService {
+        DingoService::new_with_options(
+            OperatorConfigState::Configured(OperatorConfig {
+                api_url: "http://127.0.0.1:1".to_owned(),
+                config_key: self.config_key,
+            }),
+            self.api.clone(),
+            self.host.clone(),
+            self.state.clone(),
+            self.secrets.clone(),
+            self.clock.clone(),
+            self.policy,
+            self.coordination.clone(),
+        )
+    }
+
+    fn signed_in(&self) -> DingoService {
+        let svc = self.start();
+        let login = svc.handle_request(ClientRequest::Login {
+            email: "pref@example.com".to_owned(),
+            password: "pw".to_owned(),
+        });
+        assert!(login.error.is_none(), "{:?}", login.error);
+        assert!(login.diagnostics);
+        svc
+    }
+
+    fn disk(&self) -> serde_json::Value {
+        serde_json::to_value(self.state.inner.load().unwrap()).unwrap()
+    }
+
+    fn epoch(&self) -> Option<u64> {
+        let coordination = self.coordination.as_ref()?;
+        coordination.read_session_epoch().map(|ep| ep.epoch)
+    }
+
+    /// The toggle must report `error` and leave memory, disk, epoch and host untouched.
+    fn assert_rejected(&self, svc: &DingoService, enabled: bool, error: &str) {
+        let (disk, epoch) = (self.disk(), self.epoch());
+        let host_calls = self.host.seen_requests().len();
+        let snap = svc.handle_request(ClientRequest::Diagnostics { enabled });
+        assert_eq!(snap.error.as_deref(), Some(error));
+        assert_eq!(snap.diagnostics, !enabled);
+        assert_eq!(self.disk(), disk);
+        assert_eq!(self.epoch(), epoch);
+        assert_eq!(self.host.seen_requests().len(), host_calls);
+    }
+
+    fn assert_applied(&self, svc: &DingoService, enabled: bool) {
+        let snap = svc.handle_request(ClientRequest::Diagnostics { enabled });
+        assert!(snap.error.is_none(), "{:?}", snap.error);
+        assert_eq!(snap.diagnostics, enabled);
+        let disk = self.state.inner.load().unwrap();
+        assert_eq!(disk.diagnostics_auto, enabled);
+        assert_eq!(disk.diagnostics_opt_out, !enabled);
+        let sent = self.host.seen_requests().pop().unwrap();
+        assert_eq!(sent.diagnostics, Some(enabled));
+    }
+}
+
+impl Drop for PreferenceFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn mobile_diagnostics_write_failure_keeps_previous_choice_until_retry() {
+    for (policy, shared) in [
+        (ServicePlatformPolicy::android(), false),
+        (ServicePlatformPolicy::ios_app(), true),
+    ] {
+        let fx = PreferenceFixture::new(policy, shared);
+        let svc = fx.signed_in();
+        for enabled in [false, true] {
+            fx.state.fail_save.store(true, Ordering::SeqCst);
+            fx.assert_rejected(&svc, enabled, "state write failed");
+            let status = svc.handle_request(ClientRequest::Status);
+            assert_eq!(status.diagnostics, !enabled);
+            let sent = fx.host.seen_requests().pop().unwrap();
+            assert_eq!(sent.diagnostics, Some(!enabled));
+
+            fx.state.fail_save.store(false, Ordering::SeqCst);
+            fx.assert_applied(&svc, enabled);
+        }
+    }
+}
+
+#[test]
+fn shared_diagnostics_toggle_rejects_unreadable_or_foreign_state_and_keeps_other_fields() {
+    let fx = PreferenceFixture::new(ServicePlatformPolicy::ios_app(), true);
+    let svc = fx.signed_in();
+
+    fx.state.fail_load.store(true, Ordering::SeqCst);
+    fx.assert_rejected(&svc, false, "state read failed");
+    fx.state.fail_load.store(false, Ordering::SeqCst);
+
+    let original = fx.state.load().unwrap();
+    for (account, device_id) in [
+        (
+            Some("other@example.com".to_owned()),
+            original.device_id.clone(),
+        ),
+        (original.account.clone(), "other-device".to_owned()),
+    ] {
+        let mut foreign = original.clone();
+        foreign.account = account;
+        foreign.device_id = device_id;
+        fx.state.save(&foreign).unwrap();
+        fx.assert_rejected(&svc, false, "Stale session. Tunnel control state changed.");
+    }
+
+    // The extension advanced its own fields after the app last read them.
+    let mut advanced = original;
+    advanced.reporting = true;
+    advanced.min_revision += 5;
+    fx.state.save(&advanced).unwrap();
+    let mut expected = fx.disk();
+    expected["diagnosticsAuto"] = json!(false);
+    expected["diagnosticsOptOut"] = json!(true);
+    let epoch = fx.epoch();
+    fx.assert_applied(&svc, false);
+    assert_eq!(fx.disk(), expected);
+    assert_eq!(fx.epoch(), epoch);
+}
+
+#[test]
+fn mobile_diagnostics_disable_waits_for_readable_local_state() {
+    let fx = PreferenceFixture::new(ServicePlatformPolicy::android(), false);
+    drop(fx.signed_in());
+
+    fx.state.fail_load.store(true, Ordering::SeqCst);
+    let svc = fx.start();
+    let host_calls = fx.host.seen_requests().len();
+    let snap = svc.handle_request(ClientRequest::Diagnostics { enabled: false });
+    assert_eq!(snap.error.as_deref(), Some("state read failed"));
+    assert_eq!(fx.host.seen_requests().len(), host_calls);
+
+    fx.state.fail_load.store(false, Ordering::SeqCst);
+    fx.assert_applied(&svc, false);
+}
+
+#[test]
+fn mobile_diagnostics_opt_out_is_stored_while_token_is_unreadable() {
+    let fx = PreferenceFixture::new(ServicePlatformPolicy::android(), false);
+    drop(fx.signed_in());
+
+    fx.secrets.fail_token.store(true, Ordering::SeqCst);
+    let svc = fx.start();
+    fx.state.fail_save.store(true, Ordering::SeqCst);
+    let host_calls = fx.host.seen_requests().len();
+    let snap = svc.handle_request(ClientRequest::Diagnostics { enabled: false });
+    assert_eq!(snap.error.as_deref(), Some("state write failed"));
+    assert_eq!(fx.host.seen_requests().len(), host_calls);
+
+    fx.state.fail_save.store(false, Ordering::SeqCst);
+    let snap = svc.handle_request(ClientRequest::Diagnostics { enabled: false });
+    assert!(!snap.diagnostics);
+    drop(svc);
+    fx.secrets.fail_token.store(false, Ordering::SeqCst);
+    let restarted = fx.start();
+    assert!(!restarted.handle_request(ClientRequest::Status).diagnostics);
+    assert!(fx.state.load().unwrap().diagnostics_opt_out);
+}
+
+#[test]
+fn desktop_diagnostics_disable_still_applies_when_the_write_fails() {
+    let fx = PreferenceFixture::new(ServicePlatformPolicy::desktop(), false);
+    let svc = fx.signed_in();
+    fx.state.fail_save.store(true, Ordering::SeqCst);
+    let snap = svc.handle_request(ClientRequest::Diagnostics { enabled: false });
+    assert!(snap.error.is_none());
+    assert!(!snap.diagnostics);
+    let sent = fx.host.seen_requests().pop().unwrap();
+    assert_eq!(sent.diagnostics, Some(false));
 }

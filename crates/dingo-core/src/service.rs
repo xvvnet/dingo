@@ -2287,37 +2287,51 @@ impl DingoService {
                 drop(epoch_lock);
                 return self.stale_snapshot();
             }
+            // Mobile preferences survive restarts and are shared with the extension. Nothing
+            // changes in memory or reaches the host until the choice has been stored.
+            let mobile = self.policy.migrate_mobile_diagnostics;
+            if mobile && st.state_load_failed {
+                let err = st
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "Failed to read local Dingo state.".to_owned());
+                return self.build_snapshot_with_error(&st, err);
+            }
             st.last_error = None;
-            st.diagnostics = effective_enabled;
-            if self.policy.migrate_mobile_diagnostics && st.token.is_some() && !st.state_load_failed
-            {
-                st.persisted.diagnostics_auto = effective_enabled;
-                st.persisted.diagnostics_opt_out = !effective_enabled;
+            // Key on the account, not the token: an unreadable token must still keep an opt-out.
+            if mobile && st.persisted.account.is_some() {
                 // The extension may have advanced revision or reporting state since the app's
                 // last observation. Only replace the two preference fields in shared storage.
-                let saved = if epoch_lock.is_some() {
-                    self.state_store.load().and_then(|mut disk| {
+                let candidate = if epoch_lock.is_some() {
+                    self.state_store.load().and_then(|disk| {
                         if disk.account != st.persisted.account
                             || disk.device_id != st.persisted.device_id
                         {
                             return Err("Stale session. Tunnel control state changed.".to_owned());
                         }
-                        disk.diagnostics_auto = effective_enabled;
-                        disk.diagnostics_opt_out = !effective_enabled;
-                        self.state_store.save(&disk)
+                        Ok(disk)
                     })
                 } else {
-                    self.state_store.save(&st.persisted)
+                    Ok(st.persisted.clone())
                 };
+                let saved = candidate.and_then(|mut candidate| {
+                    candidate.diagnostics_auto = effective_enabled;
+                    candidate.diagnostics_opt_out = !effective_enabled;
+                    self.state_store.save(&candidate)
+                });
                 if let Err(err) = saved {
                     st.last_error = Some(err);
+                    return self.build_snapshot(&st);
                 }
+                st.persisted.diagnostics_auto = effective_enabled;
+                st.persisted.diagnostics_opt_out = !effective_enabled;
             } else if !effective_enabled && st.persisted.diagnostics_auto {
                 st.persisted.diagnostics_auto = false;
                 if !st.state_load_failed {
                     let _ = self.state_store.save(&st.persisted);
                 }
             }
+            st.diagnostics = effective_enabled;
             match self.valid_renewal_deadline(&st, now_secs) {
                 Some((r, e)) => (Some(r), Some(e)),
                 None => (None, None),
