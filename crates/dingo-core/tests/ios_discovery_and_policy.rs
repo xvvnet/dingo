@@ -34,6 +34,7 @@ use dingo_core::storage::{
 use dingo_core::types::{
     ClientRequest, ConfigApiResponse, ControlErrorKind, DiagnosticConnection, FlowRow, HostAction,
     HostRequest, HostResponse, Hour, LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
+    Snapshot,
 };
 use dingo_core::ProductInfo;
 
@@ -204,6 +205,7 @@ struct FakeHost {
     state: Mutex<HostResponse>,
     next_status: Mutex<Option<HostResponse>>,
     requests: Mutex<Vec<HostRequest>>,
+    on_status: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeHost {
@@ -219,6 +221,12 @@ impl FakeHost {
 impl HostBridge for FakeHost {
     fn request(&self, req: &HostRequest) -> HostResponse {
         self.requests.lock().unwrap().push(req.clone());
+        if req.action == HostAction::Status {
+            let hook = self.on_status.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if req.action == HostAction::Status
             && let Some(reply) = self.next_status.lock().unwrap().take()
         {
@@ -708,7 +716,7 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
         error_kind: None,
     });
     // An old host may omit both ids. The current caller must still receive its own id.
-    let status_snap = svc.handle_request_with_context(ClientRequest::Status, 103);
+    let status_snap = served_status(&svc, &host, 103);
     assert_eq!(status_snap.request_id, 103);
     let shared_epoch = coord.read_session_epoch().unwrap().epoch;
     assert_eq!(status_snap.session_epoch, shared_epoch);
@@ -760,7 +768,7 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
             revision: 99,
             ..HostResponse::default()
         });
-        let stale = svc.handle_request_with_context(ClientRequest::Status, 104);
+        let stale = served_status(&svc, &host, 104);
         assert_eq!(stale.request_id, 104);
         assert_eq!(
             stale.error_kind,
@@ -773,6 +781,7 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
         assert!(svc.is_ws_yielded());
     }
     host.set_response(current_host);
+    served_status(&svc, &host, 105);
     let json = svc.handle_request_json(r#"{"action":"status","requestId":105}"#);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&json).unwrap()["requestId"],
@@ -812,7 +821,7 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
             signature: rev2.signature,
         })
         .unwrap();
-    let ext_snap = svc.handle_request(ClientRequest::Status);
+    let ext_snap = served_status(&svc, &host, 107);
     assert_eq!(ext_snap.hours.len(), 1);
     assert_eq!(ext_snap.hours[0].uploaded, 11_111);
     assert_eq!(ext_snap.hours[0].downloaded, 22_222);
@@ -823,12 +832,12 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
         .upsert_extension_ws_lease("ext-sess-1", &scope_fp, now_ms)
         .unwrap();
     host.set_response(HostResponse::default());
-    let _ = svc.handle_request(ClientRequest::Status);
+    served_status(&svc, &host, 108);
     assert!(svc.is_ws_yielded(), "App must stay yielded while Extension lease is fresh");
 
     // Advance past lease TTL -> App reclaims WS.
     clock.set(now_ms + WS_LEASE_TTL_MS + 1_000);
-    let _ = svc.handle_request(ClientRequest::Status);
+    served_status(&svc, &host, 109);
     assert!(!svc.is_ws_yielded(), "App should reclaim WS after stale Extension lease expires");
 
     // A stale final sample must neither update totals nor swallow an explicit disconnect.
@@ -868,6 +877,117 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
     drop(svc);
     ws_stop.store(true, Ordering::Release);
     let _ = server_handle.join();
+}
+
+/// `Status` answers from cache while the realtime worker holds the operation lock. Retry until
+/// this call actually reached the host, so assertions about its reply are not scheduling luck.
+fn served_status(svc: &DingoService, host: &FakeHost, request_id: u64) -> Snapshot {
+    let served = || {
+        host.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.request_id == Some(request_id))
+            .count()
+    };
+    let before = served();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = svc.handle_request_with_context(ClientRequest::Status, request_id);
+        if served() > before {
+            return snapshot;
+        }
+        assert!(Instant::now() < deadline, "status never reached the host");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn busy_status_hides_a_session_signed_out_by_another_process() {
+    for revoked in [true, false] {
+        let (signing, _public, key) = test_keypair(64);
+        let op = parse_operator_pair("https://busy-status.example", &key).unwrap();
+        let dir = TempDir::new("busy-status");
+        let coord = SharedCoordinationStore::new(&dir.0);
+        let scope = StorageScope::new(
+            "net.xvv.dingo.ios",
+            &OperatorConfigState::Configured(op.clone()),
+        );
+        let state_store = FileStateStore::new_scoped(dir.0.clone(), &scope);
+        let mut persisted = state_store.load().unwrap();
+        persisted.device_id = "00000000-0000-4000-8000-000000000001".to_owned();
+        state_store.save(&persisted).unwrap();
+        let host = Arc::new(FakeHost::default());
+        let svc = DingoService::new_with_options(
+            OperatorConfigState::Configured(op.clone()),
+            Arc::new(FakeApi {
+                signing,
+                token: "tok-busy".to_owned(),
+                account: "busy@example.com".to_owned(),
+                diagnostics_calls: AtomicUsize::new(0),
+                login_calls: AtomicUsize::new(0),
+            }),
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            Arc::new(state_store),
+            Arc::new(SharedKeychainSecretStore::new(
+                scope,
+                SharedMemoryKeychain::default(),
+            )),
+            Arc::new(FakeClock::new(1_700_000_000_000)),
+            ServicePlatformPolicy::ios_app(),
+            Some(coord.clone()),
+        );
+        let login = svc.handle_request(ClientRequest::Login {
+            email: "busy@example.com".to_owned(),
+            password: "pw".to_owned(),
+        });
+        assert_eq!(login.account.as_deref(), Some("busy@example.com"));
+        host.set_response(HostResponse {
+            state: TunnelState::Connected,
+            downloaded: 42,
+            connected_at: Some(1_699_999_999_000),
+            ..HostResponse::default()
+        });
+        let connected = svc.handle_request(ClientRequest::Status);
+        assert_eq!(connected.state, TunnelState::Connected);
+
+        // Park one operation inside the host call so that it keeps the operation lock.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *host.on_status.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }));
+
+        std::thread::scope(|threads| {
+            let in_flight = threads.spawn(|| svc.handle_request(ClientRequest::Status));
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let published = coord
+                .publish_session_epoch(&op.scope_fingerprint(), None, false, revoked, 1)
+                .unwrap();
+
+            let busy = svc.handle_request_with_context(ClientRequest::Status, 7);
+            release_tx.send(()).unwrap();
+            let in_flight = in_flight.join().unwrap();
+            host.set_response(HostResponse::default());
+            let after = svc.handle_request(ClientRequest::Status);
+
+            assert_eq!(busy.request_id, 7);
+            for snapshot in [&busy, &in_flight, &after] {
+                assert_eq!(snapshot.account, None);
+                assert_eq!(snapshot.session_epoch, published.epoch);
+                assert_eq!(snapshot.downloaded, 0);
+                assert!(snapshot.hours.is_empty());
+                assert!(snapshot.flows.is_empty());
+            }
+            assert_eq!(busy.state, TunnelState::Disconnected);
+            assert_eq!(
+                busy.error_kind == Some(dingo_core::types::ControlErrorKind::Revoked),
+                revoked
+            );
+            assert_eq!(busy.error.is_some(), revoked);
+        });
+    }
 }
 
 #[derive(Clone)]

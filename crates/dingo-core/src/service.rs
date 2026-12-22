@@ -10,7 +10,7 @@ use crate::api::{ApiError, ControlApi};
 use crate::config::{
     OperatorConfig, OperatorConfigState, revalidate_cached_config, sha256, validate_config_response,
 };
-use crate::coordination::{SharedCoordinationStore, WS_LEASE_TTL_MS};
+use crate::coordination::{SessionEpoch, SharedCoordinationStore, WS_LEASE_TTL_MS};
 use crate::host::HostBridge;
 use crate::i18n::Locale;
 use crate::service::realtime::{
@@ -39,6 +39,8 @@ pub const MAX_PENDING_REPORTS: usize = 256;
 pub const MAX_DIAGNOSTIC_BATCH: usize = 32;
 /// Maximum serialized wire size for `POST /v1/diagnostics` batches (under server's 64 KiB cap).
 pub const MAX_DIAGNOSTIC_PAYLOAD_BYTES: usize = 60 * 1024;
+const SESSION_REVOKED_MESSAGE: &str =
+    "Session expired or was revoked. Tunnel disconnected; please sign in again.";
 
 /// Clock abstraction for deterministic testing of expiration, sync scheduling, and report intervals.
 pub trait Clock: Send + Sync {
@@ -587,18 +589,14 @@ impl DingoService {
     /// metadata or shared Keychain (e.g., background config refresh, background revocation, or
     /// background hourly traffic updates while the App was suspended).
     fn reconcile_external_shared_state_locked(&self) {
-        let Some(coord) = self.coordination.as_ref() else {
+        if self.coordination.is_none() {
             return;
-        };
-        let scope_fp = self.scope_fingerprint();
+        }
         let now_ms = self.clock.now_ms();
 
         // 1. Check cross-process session epoch for extension-triggered revocation or external sign-out.
-        if let Some(ep) = coord.read_session_epoch()
-            && ep.scope_fingerprint == scope_fp
-            && !ep.signed_in
-            && let Ok(mut st) = self.state.lock()
-            && ep.epoch > st.last_seen_epoch
+        if let Ok(mut st) = self.state.lock()
+            && let Some(ep) = self.unreconciled_sign_out(st.last_seen_epoch)
         {
             st.last_seen_epoch = ep.epoch;
             if st.token.is_some() {
@@ -622,10 +620,7 @@ impl DingoService {
                 st.persisted.min_revision = 0;
                 st.persisted.pending_reports.clear();
                 if ep.revoked {
-                    st.last_error = Some(
-                        "Session expired or was revoked. Tunnel disconnected; please sign in again."
-                            .to_owned(),
-                    );
+                    st.last_error = Some(SESSION_REVOKED_MESSAGE.to_owned());
                 }
                 self.finish_auth_transition(&mut st);
             }
@@ -665,6 +660,16 @@ impl DingoService {
                 }
             }
         }
+    }
+
+    /// A logout or revocation of this scope that another process published and this service has
+    /// not applied to its own state yet.
+    fn unreconciled_sign_out(&self, last_seen_epoch: u64) -> Option<SessionEpoch> {
+        let ep = self.coordination.as_ref()?.read_session_epoch()?;
+        (!ep.signed_in
+            && ep.epoch > last_seen_epoch
+            && ep.scope_fingerprint == self.scope_fingerprint())
+        .then_some(ep)
     }
 
     fn begin_auth_transition(&self, st: &mut ServiceState) {
@@ -1110,6 +1115,21 @@ impl DingoService {
     }
 
     fn build_snapshot(&self, st: &ServiceState) -> Snapshot {
+        // Replies served while `op_lock` is busy cannot reconcile, but must not expose a session
+        // that is already signed out. Redact only the reply: the running operation detects that it
+        // was superseded through `last_seen_epoch`, and the next locked request clears the state.
+        if st.token.is_some()
+            && let Some(ep) = self.unreconciled_sign_out(st.last_seen_epoch)
+        {
+            let mut snap = Snapshot::disconnected(self.operator.is_configured());
+            snap.session_epoch = ep.epoch;
+            if ep.revoked {
+                snap.error_kind = Some(ControlErrorKind::Revoked);
+                snap.error = Some(SESSION_REVOKED_MESSAGE.to_owned());
+            }
+            return snap;
+        }
+
         let connected_at = match st.last_host.state {
             TunnelState::Connected | TunnelState::Disconnecting => st.last_host.connected_at,
             _ => None,
@@ -1817,7 +1837,7 @@ impl DingoService {
                 config_to_apply.expires_at,
             ),
         ) else {
-            self.sync_ws_yield_state(self.current_snapshot().state, self.clock.now_ms());
+            self.should_yield_ws_now();
             return self.stale_snapshot();
         };
 
@@ -2893,6 +2913,9 @@ impl DingoService {
         let incoming_partial = resp.partial;
 
         st.last_host = resp.clone();
+        // Publish the yield flag with `last_host` under the state lock, so a worker that derived
+        // it from the previous state cannot have the last word.
+        self.sync_ws_yield_state(st.last_host.state, now_ms);
         st.has_observed_host = true;
         st.last_host_observed_at = Some(Instant::now());
 
@@ -3320,10 +3343,11 @@ impl DingoService {
         if !self.policy.yield_ws_to_extension {
             return false;
         }
-        let tunnel_state = self
-            .state
-            .lock()
-            .ok()
+        // Keep the lock until the flag is written: the read and the write must not straddle a
+        // newer host observation.
+        let st = self.state.lock().ok();
+        let tunnel_state = st
+            .as_ref()
             .map_or(TunnelState::Disconnected, |st| st.last_host.state);
         self.sync_ws_yield_state(tunnel_state, self.clock.now_ms())
     }
