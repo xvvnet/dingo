@@ -1271,6 +1271,15 @@ fn aggregate_hourly_persistence_report_flushing_and_bounded_idempotent_stop() {
     // Wait for initial baseline observation.
     std::thread::sleep(Duration::from_millis(80));
 
+    // A metadata write from the app must survive report creation, ack, and shutdown.
+    {
+        let _lock = env.coord.lock_session_epoch().unwrap();
+        let mut disk = env.state_store.load().unwrap();
+        disk.diagnostics_auto = false;
+        disk.diagnostics_opt_out = true;
+        env.state_store.save(&disk).unwrap();
+    }
+
     // Advance bytes and clock past report interval -> hourly file & report flush!
     provider.set_stats(EngineStats {
         state: TunnelState::Connected,
@@ -1309,6 +1318,8 @@ fn aggregate_hourly_persistence_report_flushing_and_bounded_idempotent_stop() {
     let total_down: u64 = api.reports().iter().map(|r| r.downloaded).sum();
     assert_eq!(total_up, 5_500);
     assert_eq!(total_down, 10_500);
+    let disk = env.state_store.load().unwrap();
+    assert!(disk.diagnostics_opt_out && !disk.diagnostics_auto);
 
     // Verify shared 35-day local hours persisted in App Group FileStateStore.
     let hours = env.state_store.load_hours("ios@example.com").unwrap();
@@ -1333,6 +1344,15 @@ impl HostBridge for CoordinatedHostBridge {
 
 #[test]
 fn app_and_extension_never_compete_for_websocket_across_full_lifecycle() {
+    exercise_app_handoff(false);
+}
+
+#[test]
+fn extension_rechecks_lease_when_another_worker_takes_over_during_collection() {
+    exercise_app_handoff(true);
+}
+
+fn exercise_app_handoff(replace_lease: bool) {
     let ws = TestWsServer::start(false);
     let now_secs = 1_700_000_000u64;
     let now_ms = now_secs * 1000;
@@ -1343,6 +1363,10 @@ fn app_and_extension_never_compete_for_websocket_across_full_lifecycle() {
         now_ms,
         Some((1, now_secs + 3600, "port: 7890\n")),
     );
+    // Legacy explicitly disabled account, including a Settings restart.
+    let mut disk = env.state_store.load().unwrap();
+    disk.diagnostics_opt_out = true;
+    env.state_store.save(&disk).unwrap();
     let rev1 = sign_config(&env.signing, &env.device_id, 1, now_secs + 3600, "port: 7890\n");
     let api = Arc::new(MockApi::new(Ok(rev1)));
     let clock = Arc::new(FakeClock::new(now_ms));
@@ -1391,7 +1415,7 @@ fn app_and_extension_never_compete_for_websocket_across_full_lifecycle() {
             default_server_key: None,
             product_version: Some("1.6.1".to_owned()),
         },
-        provider,
+        provider.clone(),
         Arc::clone(&api) as Arc<dyn ControlApi>,
         Arc::clone(&api) as Arc<dyn ControlApi>,
         Arc::new(SharedKeychainFactory {
@@ -1400,7 +1424,10 @@ fn app_and_extension_never_compete_for_websocket_across_full_lifecycle() {
         Arc::clone(&clock) as Arc<dyn Clock>,
         fast_timing(),
     );
+    *provider.sample.lock().unwrap() = Some(diagnostic_page());
     ext.start(1, now_secs + 3600).unwrap();
+    let disk = env.state_store.load().unwrap();
+    assert!(disk.diagnostics_opt_out && !disk.diagnostics_auto);
 
     assert!(wait_until(Duration::from_secs(2), || {
         ws.active_conns.load(Ordering::SeqCst) == 1 && ws.total_conns.load(Ordering::SeqCst) >= 2
@@ -1413,8 +1440,66 @@ fn app_and_extension_never_compete_for_websocket_across_full_lifecycle() {
     assert!(app_svc.is_ws_yielded());
     assert_eq!(ws.active_conns.load(Ordering::SeqCst), 1);
 
-    // Phase 3: Disconnect -> Extension stops & releases WsLease, then App cleanly reclaims WS!
-    ext.stop();
+    // Watch is independent of the upload switch and does not consume the ended page.
+    ws.push(json!({"type":"watch", "enabled":true}));
+    assert!(wait_until(Duration::from_secs(2), || {
+        ws.received().iter().any(|m| m["type"] == "connections" && m["flows"][0]["id"] == "live")
+    }));
+    ws.push(json!({"type":"watch", "enabled":false}));
+    assert!(provider.sample.lock().unwrap().is_some());
+    assert!(api.uploads.lock().unwrap().is_empty());
+
+    assert!(app_svc.handle_request(ClientRequest::Diagnostics { enabled: true }).diagnostics);
+    assert!(wait_until(Duration::from_secs(2), || provider.sample.lock().unwrap().is_none()));
+    // The old page predates re-enabling, so only this new sample may be sent.
+    let mut fresh = diagnostic_page();
+    fresh.connections[0].started_at = now_ms + 1;
+    fresh.connections[0].ended_at = now_ms + 2;
+    *provider.sample.lock().unwrap() = Some(fresh.clone());
+    assert!(wait_until(Duration::from_secs(2), || api.uploads.lock().unwrap().len() == 1));
+    assert_eq!(api.uploads.lock().unwrap()[0].2, fresh.connections);
+
+    // Even if the app sees the same ended page on a status poll, the extension
+    // is the only uploader while it holds the lease.
+    app_host.resp.lock().unwrap().connections = fresh.connections.clone();
+    assert!(app_svc.handle_request(ClientRequest::Status).diagnostics);
+    assert_eq!(api.uploads.lock().unwrap().len(), 1);
+    app_host.resp.lock().unwrap().connections.clear();
+
+    // Toggle during a config request. Its writeback must preserve the app preference.
+    let app = app_svc.clone();
+    *api.on_fetch.lock().unwrap() = Some(Box::new(move || {
+        assert!(!app.handle_request(ClientRequest::Diagnostics { enabled: false }).diagnostics);
+    }));
+    ext.sync_now().unwrap();
+    let disk = env.state_store.load().unwrap();
+    assert!(disk.diagnostics_opt_out && !disk.diagnostics_auto);
+    *provider.sample.lock().unwrap() = Some(fresh);
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(provider.sample.lock().unwrap().is_some());
+    assert_eq!(api.uploads.lock().unwrap().len(), 1);
+
+    if replace_lease {
+        // Hand off the lease between drain and POST. The old worker must discard its page.
+        let coord = env.coord.clone();
+        let scope = env.op_cfg.scope_fingerprint();
+        *provider.on_sample.lock().unwrap() = Some(Box::new(move || {
+            coord.upsert_extension_ws_lease("successor", &scope, now_ms).unwrap();
+        }));
+        assert!(app_svc.handle_request(ClientRequest::Diagnostics { enabled: true }).diagnostics);
+        assert!(wait_until(Duration::from_secs(2), || {
+            env.coord.read_ws_lease().is_some_and(|lease| lease.session_id == "successor")
+        }));
+        ext.stop();
+        assert_eq!(api.uploads.lock().unwrap().len(), 1);
+        assert_eq!(env.coord.read_ws_lease().unwrap().session_id, "successor");
+        env.coord.release_extension_ws_lease("successor").unwrap();
+    } else {
+        ext.stop();
+        assert!(env.coord.read_ws_lease().is_none());
+    }
+
+    // Phase 3: Disconnect -> App cleanly reclaims WS!
     assert!(wait_until(Duration::from_secs(2), || {
         ws.active_conns.load(Ordering::SeqCst) == 0
     }));

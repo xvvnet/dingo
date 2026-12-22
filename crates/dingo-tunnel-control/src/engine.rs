@@ -33,7 +33,7 @@ use dingo_core::config::{
     validate_config_response,
 };
 use dingo_core::coordination::{
-    SessionEpoch, SessionEpochLock, SharedCoordinationStore, WS_LEASE_HEARTBEAT_MS,
+    SessionEpoch, SessionEpochLock, SharedCoordinationStore, WS_LEASE_HEARTBEAT_MS, WS_LEASE_TTL_MS,
 };
 use dingo_core::operator::resolve_effective_operator;
 use dingo_core::service::realtime::{
@@ -44,7 +44,7 @@ use dingo_core::service::realtime::{
 };
 use dingo_core::service::{
     Clock, EXPIRY_REFRESH_LEAD_SECS, MAX_PENDING_REPORTS, REPORT_FLUSH_RETRY_MS,
-    REPORT_INTERVAL_MS, SYNC_INTERVAL_MS, SYNC_RETRY_BACKOFF_MS, SystemClock,
+    REPORT_INTERVAL_MS, SYNC_INTERVAL_MS, SYNC_RETRY_BACKOFF_MS, SystemClock, build_diagnostic_batches,
 };
 use dingo_core::storage::{
     FileOperatorOverrideStore, FileStateStore, OperatorOverrideStore, PersistedState, SecretStore,
@@ -220,9 +220,40 @@ struct SessionRuntime {
     active_interval: Option<ActiveReportInterval>,
     has_observed_stats: bool,
     diagnostics_task: Option<JoinHandle<()>>,
+    // Exclude connections opened while collection was off, including still-active flows.
+    diagnostics_since_ms: Option<u64>,
 }
 
 impl SessionRuntime {
+    // The app owns preferences. Always read them under the shared epoch lock before
+    // a worker write so a late config response or report ack cannot undo an opt-out.
+    fn refresh_preferences(&mut self, _lock: &SessionEpochLock<'_>, now_ms: u64) -> bool {
+        let Ok(disk) = self.state_store.load() else {
+            self.diagnostics_since_ms = None;
+            return false;
+        };
+        if disk.account.as_deref() != Some(self.account.as_str())
+            || disk.device_id != self.persisted.device_id
+        {
+            self.diagnostics_since_ms = None;
+            return false;
+        }
+        self.persisted.min_revision = self.persisted.min_revision.max(disk.min_revision);
+        self.persisted.reporting = disk.reporting;
+        if !disk.reporting {
+            self.active_interval = None;
+            self.persisted.pending_reports.clear();
+        }
+        self.persisted.diagnostics_auto = disk.diagnostics_auto;
+        self.persisted.diagnostics_opt_out = disk.diagnostics_opt_out;
+        if disk.diagnostics_auto && !disk.diagnostics_opt_out {
+            self.diagnostics_since_ms.get_or_insert(now_ms);
+        } else {
+            self.diagnostics_since_ms = None;
+        }
+        true
+    }
+
     fn owns_epoch(&self, epoch: u64) -> bool {
         self.initial_epoch.as_ref().map_or(0, |ep| ep.epoch) == epoch
     }
@@ -545,8 +576,11 @@ impl TunnelControlEngine {
                     return Err(STALE_SESSION.to_owned());
                 }
                 ctx.secret_store.set_config(&verified)?;
-                let mut latest = ctx.state_store.load().unwrap_or(persisted);
-                if verified.revision > latest.min_revision {
+                if let Ok(mut latest) = ctx.state_store.load()
+                    && latest.device_id == persisted.device_id
+                    && latest.account == persisted.account
+                    && verified.revision > latest.min_revision
+                {
                     latest.min_revision = verified.revision;
                     let _ = ctx.state_store.save(&latest);
                 }
@@ -612,6 +646,7 @@ impl TunnelControlEngine {
         persisted.account = None;
         persisted.reporting = false;
         persisted.diagnostics_auto = false;
+        persisted.diagnostics_opt_out = false;
         persisted.min_revision = 0;
         persisted.pending_reports.clear();
         let _ = ctx.state_store.save(persisted);
@@ -689,9 +724,9 @@ impl TunnelControlEngine {
             };
 
             // Settings / On-Demand starts can precede the first app launch after upgrade.
-            if effective_rev > persisted.min_revision || !persisted.diagnostics_auto {
+            let migrated = persisted.migrate_mobile_diagnostics();
+            if effective_rev > persisted.min_revision || migrated {
                 persisted.min_revision = persisted.min_revision.max(effective_rev);
-                persisted.diagnostics_auto = true;
                 let _ = ctx.state_store.save(&persisted);
             }
 
@@ -735,6 +770,8 @@ impl TunnelControlEngine {
             account,
             state_store: ctx.state_store,
             secret_store: ctx.secret_store,
+            diagnostics_since_ms: (persisted.diagnostics_auto && !persisted.diagnostics_opt_out)
+                .then_some(0),
             persisted,
             cached_config,
             active_revision: effective_rev,
@@ -866,6 +903,15 @@ impl TunnelControlEngine {
         if stale_worker || (stats.session_epoch != 0 && epoch != 0 && stats.session_epoch != epoch)
         {
             return ControlPlaneStatus::error(request_id, epoch, STALE_SESSION);
+        }
+        // The app sends status after saving a diagnostics toggle. Observe both edges
+        // even if the user switches off and back on between two monitor ticks.
+        if let Ok(lock) = self.coordination.lock_session_epoch()
+            && let Ok(mut guard) = self.session.lock()
+            && let Some(rt) = guard.as_mut()
+            && rt.initial_epoch == lock.read()
+        {
+            rt.refresh_preferences(&lock, self.clock.now_ms());
         }
         ControlPlaneStatus {
             request_id,
@@ -1044,25 +1090,33 @@ impl TunnelControlEngine {
         })
     }
 
-    fn snapshot_epoch(&self, session_id: &str) -> Option<u64> {
+    fn snapshot_access(&self, session_id: &str, live: bool) -> Option<(u64, u64)> {
         let lock = self.coordination.lock_session_epoch().ok()?;
-        let guard = self.session.lock().ok()?;
-        let rt = guard.as_ref()?;
+        let mut guard = self.session.lock().ok()?;
+        let rt = guard.as_mut()?;
+        let now = self.clock.now_ms();
+        let lease = self.coordination.read_ws_lease()?;
         if self.shutdown.load(Ordering::Acquire)
             || rt.session_id != session_id
-            || rt.active_expires_at_secs <= self.clock.now_ms() / 1000
+            || lease.session_id != session_id
+            || lease.scope_fingerprint != rt.scope_fp
+            || !lease.is_active_at(now, WS_LEASE_TTL_MS)
+            || rt.active_expires_at_secs <= now / 1000
             || !self.is_runtime_current(&lock, rt)
+            || !rt.refresh_preferences(&lock, now)
         {
             return None;
         }
-        Some(rt.initial_epoch.as_ref().map_or(0, |ep| ep.epoch))
+        // A server watch is independent of the completed-sample preference.
+        let since = if live { 0 } else { rt.diagnostics_since_ms? };
+        Some((rt.initial_epoch.as_ref().map_or(0, |ep| ep.epoch), since))
     }
 
     fn live_snapshot(&self, session_id: &str) -> Option<String> {
-        let epoch = self.snapshot_epoch(session_id)?;
+        let (epoch, _) = self.snapshot_access(session_id, true)?;
         let snapshot = self.provider.control_snapshot(epoch, true)?;
         let (_, json) = build_connections_event(snapshot.flows, snapshot.partial);
-        self.snapshot_epoch(session_id)?;
+        self.snapshot_access(session_id, true)?;
         Some(json)
     }
 
@@ -1075,10 +1129,8 @@ impl TunnelControlEngine {
         let Some(rt) = guard.as_mut().filter(|rt| rt.session_id == session_id) else {
             return;
         };
-        if rt
-            .diagnostics_task
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
+        if rt.diagnostics_since_ms.is_none()
+            || rt.diagnostics_task.as_ref().is_some_and(|task| !task.is_finished())
         {
             return;
         }
@@ -1090,38 +1142,29 @@ impl TunnelControlEngine {
     }
 
     fn upload_diagnostics(&self, session_id: &str) {
-        let Some(epoch) = self.snapshot_epoch(session_id) else {
+        let Some((epoch, since)) = self.snapshot_access(session_id, false) else {
             return;
         };
-        let Some(snapshot) = self.provider.control_snapshot(epoch, false) else {
+        let Some(mut snapshot) = self.provider.control_snapshot(epoch, false) else {
             return;
         };
-        let samples = snapshot.connections;
-        // HostResponse deserialization sanitizes each entry. The engine already
-        // paginates at the desktop envelope limits, recheck after normalization.
-        let payload = dingo_core::types::DiagnosticsApiRequest {
-            connections: &samples,
-        };
-        if samples.is_empty()
-            || samples.len() > dingo_core::service::MAX_DIAGNOSTIC_BATCH
-            || serde_json::to_vec(&payload).map_or(true, |json| {
-                json.len() > dingo_core::service::MAX_DIAGNOSTIC_PAYLOAD_BYTES
-            })
-        {
-            return;
-        }
-        let Some((url, token)) = self.session_ws_target(session_id) else {
-            return;
-        };
-        if self.snapshot_epoch(session_id).is_none() {
-            return;
-        }
-        if matches!(
-            self.api.post_diagnostics(&url, &token, &samples),
-            Err(ApiError::Unauthorized(_))
-        ) && !self.shutdown.load(Ordering::Acquire)
-        {
-            self.handle_revocation(session_id);
+        snapshot.connections.retain(|row| row.started_at > since);
+        for batch in build_diagnostic_batches(&snapshot.connections) {
+            let Some((url, token)) = self.session_ws_target(session_id) else {
+                return;
+            };
+            if self.snapshot_access(session_id, false) != Some((epoch, since)) {
+                return;
+            }
+            if matches!(
+                self.api.post_diagnostics(&url, &token, &batch),
+                Err(ApiError::Unauthorized(_))
+            ) {
+                if !self.shutdown.load(Ordering::Acquire) {
+                    self.handle_revocation(session_id);
+                }
+                return;
+            }
         }
     }
 
@@ -1280,7 +1323,9 @@ impl TunnelControlEngine {
             return (false, false, false);
         }
 
-        if let Some(s) = stats {
+        // A temporary state file read failure must not interrupt expiry renewal.
+        let preferences_loaded = rt.refresh_preferences(&epoch_lock, now_ms);
+        if let Some(s) = stats.filter(|_| preferences_loaded) {
             if s.revision > 0 && s.revision > rt.active_revision {
                 rt.active_revision = s.revision;
             }
@@ -1391,7 +1436,8 @@ impl TunnelControlEngine {
         };
 
         let flush_retry_ms = self.timing.report_flush_retry.as_millis() as u64;
-        let flush_due = rt.persisted.reporting
+        let flush_due = preferences_loaded
+            && rt.persisted.reporting
             && !rt.persisted.pending_reports.is_empty()
             && rt
                 .last_report_flush_ms
@@ -1449,6 +1495,7 @@ impl TunnelControlEngine {
             && let Some(rt) = guard.as_mut()
             && rt.session_id == session_id
             && self.is_runtime_current(&epoch_lock, rt)
+            && rt.refresh_preferences(&epoch_lock, now_ms)
         {
             if let Some(s) = stats
                 && (s.session_epoch == 0 || rt.owns_epoch(s.session_epoch))
@@ -1556,6 +1603,7 @@ impl TunnelControlEngine {
             && let Some(rt) = guard.as_mut()
             && rt.session_id == session_id
             && self.is_runtime_current(&epoch_lock, rt)
+            && rt.refresh_preferences(&epoch_lock, self.clock.now_ms())
         {
             rt.persisted
                 .pending_reports
@@ -1608,6 +1656,7 @@ impl TunnelControlEngine {
                 rt.persisted.account = None;
                 rt.persisted.reporting = false;
                 rt.persisted.diagnostics_auto = false;
+                rt.persisted.diagnostics_opt_out = false;
                 rt.persisted.min_revision = 0;
                 rt.persisted.pending_reports.clear();
                 let _ = rt.state_store.save(&rt.persisted);
@@ -1838,7 +1887,9 @@ impl TunnelControlEngine {
                     rt.cached_config = Some(verified.clone());
                     rt.active_revision = verified.revision;
                     rt.active_expires_at_secs = verified.expires_at;
-                    let _ = rt.state_store.save(&rt.persisted);
+                    if rt.refresh_preferences(&epoch_lock, self.clock.now_ms()) {
+                        let _ = rt.state_store.save(&rt.persisted);
+                    }
                     false
                 } else {
                     true
