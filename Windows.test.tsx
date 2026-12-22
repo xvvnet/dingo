@@ -248,6 +248,7 @@ describe("Windows: startup settings", () => {
     await app.waitFor("id:settings-startup");
     expect(app.accessibility("id:settings-launch-at-login")?.checked).toBe("false");
     expect(app.accessibility("id:settings-restore")?.checked).toBe("false");
+    expect(app.accessibility("id:settings-restore")?.label).toBe("Restore connection on startup");
     expect(sys.loginCalls).toEqual([]);
     await app.press("id:settings-launch-at-login");
     await app.waitUntil(() => sys.loginCalls.length === 1);

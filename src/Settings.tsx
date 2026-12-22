@@ -243,7 +243,6 @@ function Startup() {
       <Row surface="glass" label={t("settings.restoreConnection")}>
         <Switch testID="settings-restore" label={t("settings.restoreConnection")} checked={restoreConnectionOn()} onChange={setRestoreConnection} />
       </Row>
-      <Text class="px-3 pb-2.5 -mt-1.5 text-glass-muted" style={{ fontSize: FONT_SIZE.micro, lineHeight: LEADING.footnote }}>{t("settings.restoreConnectionHint")}</Text>
     </Group>
   );
 }

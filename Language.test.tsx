@@ -9,7 +9,7 @@ const KEY = "dingo.language";
 const SEL = {
   email: "id:login-email",
   submit: "id:login-submit",
-  notice: "id:login-notice",
+  notice: "id:login-privacy-link",
   power: "id:connect-toggle",
   openSettings: "id:open-settings",
   back: "id:settings-back",
@@ -56,8 +56,8 @@ function fakeNative(initial: Record<string, unknown> = {}) {
 
 const WINDOW = { platform: "macos", width: 380, height: 520 } as const;
 
-const EN_NOTICE = "Signing in uploads your device name and info, plus connection times, domains, routes and traffic, to your service provider.";
-const ZH_NOTICE = "登录后，设备名称、设备信息及连接的时间、域名、线路和流量将上传至服务方。";
+const EN_NOTICE = "Privacy Notice";
+const ZH_NOTICE = "隐私声明";
 
 function has(texts: string[], part: string): boolean {
   return texts.some((t) => t.includes(part));
@@ -205,7 +205,7 @@ describe("the choice", () => {
     const app = await open("./App.tsx", { ...WINDOW, locale: "en-US", modules: native.modules });
     await app.waitFor(SEL.setupLink);
     expect(app.texts()).toContain("Service not configured");
-    expect(app.texts()).toContain("Paste the setup link from your service provider, or open the link.");
+    expect(app.texts()).toContain("Enter manually");
     expect(app.accessibility(SEL.setupLink)?.label).toBe("Setup link");
     await app.press(SEL.zh);
     await app.waitUntil(() => app.texts().includes("尚未配置服务"));
@@ -363,7 +363,7 @@ describe("updates in English", () => {
     let app = await settingsWith({ shellInfo: { nshVersion: "0.10.0", packages: false }, checkForUpdate: () => null });
     expect(app.texts()).toContain("Check for updates");
     await app.press(SEL.update);
-    await app.waitUntil(() => has(app.texts(), "This build has no update source."));
+    await app.waitUntil(() => has(app.texts(), "No update source configured."));
 
     app = await settingsWith({ shellInfo: version, checkForUpdate: () => null });
     await app.press(SEL.update);
@@ -425,13 +425,13 @@ describe("updates in English", () => {
     await app.waitFor(SEL.email);
     await app.wait(15_000);
     await app.waitFor("id:update-notice");
-    expect(app.texts()).toContain("Version 1.1.0 is ready. Restart to update.");
+    expect(app.texts()).toContain("1.1.0 downloaded");
     expect(app.texts()).toContain("Later");
     expect(app.texts()).toContain("Restart to update");
     expect(calls).toEqual(["check:en", "download"]);
 
     await app.press(SEL.zh);
-    await app.waitUntil(() => has(app.texts(), "新版本 1.1.0 已下载，重启即可更新。"));
+    await app.waitUntil(() => has(app.texts(), "1.1.0 已下载"));
     expect(app.texts()).toContain("稍后");
     expect(calls).not.toContain("install");
   });

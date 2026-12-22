@@ -1,10 +1,11 @@
 // `nsh test`: managed traffic reporting as the window presents it, against a fake native module.
-// Reporting and diagnostics are the operator's, set by native at sign-in: the window discloses
-// them once at login and offers no switches. Nothing here touches the network, the Keychain or the VPN.
+// Reporting and diagnostics are the operator's, set by native at sign-in: the window links to
+// the privacy notice at login and offers no switches. Nothing here touches the network, the Keychain or the VPN.
 
 import { describe, expect, open, test } from "nsh/test";
 
-const NOTICE = "登录后，设备名称、设备信息及连接的时间、域名、线路和流量将上传至服务方。";
+const NOTICE = "隐私声明";
+const URL = "https://github.com/xvvnet/dingo/blob/main/PRIVACY.md";
 
 function fakeNative(initial: Record<string, unknown> = {}) {
   const wire: Record<string, unknown> = {
@@ -31,14 +32,32 @@ function fakeNative(initial: Record<string, unknown> = {}) {
 const WINDOW = { platform: "macos", width: 380, height: 520, clock: null, locale: "zh-CN" } as const;
 
 describe("managed reporting", () => {
-  test("the login page says once, in one line, what signing in uploads", async () => {
+  test("the privacy link opens the notice in the chosen language without signing in", async () => {
     const native = fakeNative();
     const app = await open("./App.tsx", { ...WINDOW, modules: native.modules });
     await app.waitFor("id:login-email");
     expect(app.texts().filter((t) => t === NOTICE).length).toBe(1);
-    // It names what goes (time, domain, route, bytes) and claims nothing it cannot keep.
-    for (const word of ["时间", "域名", "线路", "流量"]) expect(NOTICE.includes(word)).toBe(true);
     for (const word of ["匿名", "加密", "安全", "不会"]) expect(app.texts().some((t) => t.includes(word))).toBe(false);
+    expect(app.count("role:link")).toBe(1);
+    expect(app.accessibility("id:login-privacy-link")?.label).toBe(NOTICE);
+    await app.press("id:login-privacy-link");
+    expect(app.openedUrls()).toEqual([URL]);
+    await app.press("id:language-picker-en");
+    await app.waitFor("text:Privacy Notice");
+    await app.press("id:login-privacy-link");
+    expect(app.openedUrls()).toEqual([URL, `${URL}#dingo-privacy-notice`]);
+    expect(native.log.some((r) => r.action === "login")).toBe(false);
+    expect(app.dialogs()).toEqual([]);
+  });
+
+  test("an unavailable browser leaves the privacy address to copy", async () => {
+    const native = fakeNative();
+    const app = await open("./App.tsx", { ...WINDOW, platform: "windows", modules: native.modules });
+    await app.waitFor("id:login-privacy-link");
+    await app.failOpenUrls("https://github.com/*");
+    await app.press("id:login-privacy-link");
+    await app.waitFor("id:login-privacy-link-url");
+    expect(app.texts()).toContain(URL);
   });
 
   test("signing in sends only the credentials: no reporting or diagnostics actions", async () => {
@@ -50,7 +69,7 @@ describe("managed reporting", () => {
     await app.press("id:login-submit");
     await app.waitFor("id:connect-toggle");
     expect(native.log.filter((r) => r.action !== "status").map((r) => r.action)).toEqual(["login"]);
-    expect(app.shows("id:login-notice")).toBe(false);
+    expect(app.shows("id:login-privacy-link")).toBe(false);
   });
 
   for (const legacy of [{}, { reporting: true, diagnostics: true }, { reporting: false, diagnostics: false }]) {

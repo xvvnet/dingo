@@ -28,7 +28,7 @@ const SEL = {
   waveTip: "id:wave-tip",
   waveSelection: "id:wave-selection",
   waveClear: "id:wave-selection-clear",
-  notice: "id:login-notice",
+  notice: "id:login-privacy-link",
   sync: "id:settings-sync",
   logout: "id:settings-logout",
   logoutConfirm: "id:settings-logout-confirm",
@@ -194,14 +194,14 @@ describe("startup", () => {
     expect(has(app.texts(), "无法与 Dingo 后台通信")).toBe(true);
   });
 
-  test("a configured, signed-out build shows the login form and says once what signing in uploads", async () => {
+  test("a configured, signed-out build shows the login form and links to the privacy notice once", async () => {
     const native = fakeNative();
     const app = await open("./App.tsx", { ...WINDOW, modules: native.modules });
     await app.waitFor(SEL.email);
     expect(app.texts()).toContain("Dingo");
-    // One line: device name/info, time, domain, route and bytes go to the operator. No switch to hide it behind.
-    const notice = app.texts().filter((t) => t.includes("上传"));
-    expect(notice).toEqual(["登录后，设备名称、设备信息及连接的时间、域名、线路和流量将上传至服务方。"]);
+    expect(app.texts().some((t) => t.includes("上传"))).toBe(false);
+    const notice = app.texts().filter((t) => t.includes("隐私"));
+    expect(notice).toEqual(["隐私声明"]);
     expect(app.shows(SEL.notice)).toBe(true);
     expect(app.count("role:switch")).toBe(0);
     expect(app.shows(SEL.password)).toBe(true);
@@ -558,7 +558,7 @@ describe("updates", () => {
       },
     });
     await app.press(SEL.update);
-    await app.waitUntil(() => has(app.texts(), "没有配置更新源"));
+    await app.waitUntil(() => has(app.texts(), "未配置更新源"));
     expect(has(app.texts(), "已是最新")).toBe(false);
   });
 
@@ -670,7 +670,7 @@ describe("automatic updates", () => {
     await app.wait(FIRST_CHECK);
     await app.waitFor(SEL.updateNotice);
     expect(calls).toEqual(["check", "download"]);
-    expect(has(app.texts(), "新版本 1.1.0 已下载，重启即可更新。")).toBe(true);
+    expect(has(app.texts(), "1.1.0 已下载")).toBe(true);
     // The login form is still there, untouched by the prompt.
     expect(app.shows(SEL.email)).toBe(true);
 
@@ -685,7 +685,7 @@ describe("automatic updates", () => {
     await app.waitFor(SEL.power);
     await app.wait(FIRST_CHECK);
     await app.waitFor(SEL.updateNotice);
-    expect(has(app.texts(), "重启会暂时中断 VPN 连接")).toBe(true);
+    expect(has(app.texts(), "重启会短暂中断 VPN")).toBe(true);
     await app.clock!.fastForward(EVERY * 2);
     expect(calls).not.toContain("install");
   });

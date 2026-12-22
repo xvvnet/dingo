@@ -72,25 +72,22 @@ flow.partial:
   en: "Partial records only"
 
 # What a folded tail is called, and what the step that opens it reads.
-flow.other:
-  zh: "其他"
-  en: "Other"
 flow.tail:
   zh: "其他 %{n} 项"
   en: "Other (%{n})"
 
 flow.empty.none:
-  zh: "暂无连接记录"
-  en: "No connections yet"
+  zh: "暂无记录"
+  en: "No records yet"
 flow.empty.range:
-  zh: "此时间范围内没有记录"
-  en: "No records in this time range"
+  zh: "此时间范围内暂无记录"
+  en: "No records in this range"
 flow.empty.match:
-  zh: "没有匹配的记录"
+  zh: "无匹配记录"
   en: "No matching records"
 flow.empty.idle:
-  zh: "这些连接没有产生流量"
-  en: "These connections moved no traffic"
+  zh: "暂无流量"
+  en: "No traffic"
 
 flow.col.ended:
   zh: "结束于"

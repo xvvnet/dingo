@@ -936,7 +936,7 @@ async function pressNode(app: TestApp, lay: Layout, key: string): Promise<void> 
 describe("app", () => {
   test("no connections yet", async () => {
     const { app } = await mount([]);
-    expect(app.texts()).toContain("暂无连接记录");
+    expect(app.texts()).toContain("暂无记录");
     expect(app.texts()).toContain(summaryOf(0, 0));
     expect(app.shows(SEL.canvas)).toBe(true);
     expect(app.shows(SEL.partial)).toBe(false);
@@ -1081,9 +1081,9 @@ describe("app", () => {
     // 40 hours back is outside 5 分钟 and 15 分钟: the search does not find it there...
     const probe = items.find((i) => i.id === "old10")!;
     await app.type(SEL.search, probe.domain);
-    expect(app.texts()).toContain("没有匹配的记录");
+    expect(app.texts()).toContain("无匹配记录");
     await app.press(SEL.range("15m"));
-    expect(app.texts()).toContain("没有匹配的记录");
+    expect(app.texts()).toContain("无匹配记录");
     // ...but 本次 holds everything the client kept.
     await app.press(SEL.range("session"));
     const found = pool(items, Date.now(), Infinity, probe.domain);
@@ -1091,7 +1091,7 @@ describe("app", () => {
     expect(app.texts()).toContain(summaryOf(sum(found.map((i) => i.bytes)), sum(found.map((i) => i.count))));
     expect(app.shows(SEL.clear)).toBe(true);
     await app.type(SEL.search, "zzz-no-such");
-    expect(app.texts()).toContain("没有匹配的记录");
+    expect(app.texts()).toContain("无匹配记录");
     await app.press(SEL.clear);
     expect(app.value(SEL.search) ?? "").toBe("");
     expect(app.texts()).toContain(summaryOf(sum(items.map((i) => i.bytes)), sum(items.map((i) => i.count))));
@@ -1241,7 +1241,7 @@ describe("app", () => {
     await set(rows);
     expect(app.texts()).toContain(summaryOf(sum(normalize(rows).map((i) => i.bytes)), 60));
     await set([]);
-    expect(app.texts()).toContain("暂无连接记录");
+    expect(app.texts()).toContain("暂无记录");
   });
 
   test("a drill that no longer matches reads empty and clears", async () => {
@@ -1253,7 +1253,7 @@ describe("app", () => {
     await pressNode(app, lay, lay.left[0]!.key);
     expect(app.shows(SEL.step(0))).toBe(true);
     await set(rows.filter((r) => r.policy !== lay.left[0]!.id));
-    expect(app.texts()).toContain("没有匹配的记录");
+    expect(app.texts()).toContain("无匹配记录");
     await app.press(SEL.clear);
     expect(app.shows(SEL.step(0))).toBe(false);
   });
@@ -1288,7 +1288,7 @@ describe("app in English", () => {
   test("an empty view: every label, accessibility text and the empty canvas read in English", async () => {
     const { app } = await mount([], { locale: "en" });
     const texts = app.texts();
-    expect(texts).toContain("No connections yet");
+    expect(texts).toContain("No records yet");
     expect(texts).toContain(summaryEn(0, 0));
     for (const word of ["Ended", "Domain", "Rule", "Exit", "Duration", "Traffic", "Policy", "Session", "Count"]) expect(texts).toContain(word);
     expect(texts).toContain("5 min");
@@ -1500,7 +1500,7 @@ describe("changing language", () => {
 
   test("a language the app does not have shows English", async () => {
     const { app } = await mount([], { locale: "fr" });
-    expect(app.texts()).toContain("No connections yet");
+    expect(app.texts()).toContain("No records yet");
   });
 });
 
