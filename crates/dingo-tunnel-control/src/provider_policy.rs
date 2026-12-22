@@ -5,7 +5,7 @@
 //! invoking the packet tunnel engine and health probes, and applying `NETunnelNetworkSettings`.
 //! All recovery transitions (double-confirmation on probe timeout, path and lifecycle
 //! generation staleness guards, physical interface handoff detection, coalescing/backpressure)
-//! and configuration application rules (expiry protection, diagnostics forced off, two-phase
+//! and configuration application rules (expiry protection, IPC diagnostics forced off, two-phase
 //! IPv6 reload sequencing, rollback vs. cancellation) live here so they are unit-tested once
 //! in Rust and shared via the minimal C ABI in `include/dingo_tunnel_control.h`.
 
@@ -798,7 +798,7 @@ impl ProviderPolicy {
     }
 
     /// Evaluate start-time configuration application policy (non-empty YAML, expiry protection,
-    /// revision normalization, IPv6 settings, and diagnostics permanently disabled on iOS).
+    /// revision normalization, IPv6 settings, and app IPC diagnostics disabled).
     pub fn plan_start_config(input: StartConfigInput) -> StartConfigDecision {
         if !input.has_yaml {
             return StartConfigDecision {
@@ -820,7 +820,7 @@ impl ProviderPolicy {
             };
         }
 
-        // Remote diagnostics are permanently disabled on iOS regardless of caller input.
+        // Only the authenticated worker can collect managed samples. Ignore app IPC flags.
         let _ = input.requested_diagnostics;
         StartConfigDecision {
             allowed: true,
@@ -887,7 +887,7 @@ impl ProviderPolicy {
             };
         }
 
-        // Remote diagnostics are permanently disabled on iOS regardless of caller input.
+        // Only the authenticated worker can collect managed samples. Ignore app IPC flags.
         let _ = input.requested_diagnostics;
         let new_ipv6 = input.requested_ipv6;
         let engine_initial_ipv6 = new_ipv6 && old_os_ipv6;

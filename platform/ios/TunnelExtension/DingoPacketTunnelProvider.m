@@ -13,6 +13,9 @@
 #import <time.h>
 #import <unistd.h>
 
+// Private iOS engine overlay. The caller owns the returned meow string.
+extern char *dingo_ios_control_snapshot(bool live);
+
 static const NSTimeInterval kIOSSettingsUpdateTimeoutSec = 5.0;
 static void *const kDingoIOSControlQueueKey = (void *)&kDingoIOSControlQueueKey;
 static void *const kDingoIOSDefaultPathKVOContext = (void *)&kDingoIOSDefaultPathKVOContext;
@@ -275,13 +278,14 @@ static NSString *DingoIOSFallbackMessageForTerminationReason(uint32_t reasonCode
 @end
 
 /**
- * ARC-managed owner for a `DingoTunnelControl *` handle and its retained callback box.
+ * ARC-managed owner for a `DingoTunnelControl *` handle whose Rust adapter retains the callback box.
  * Holding a strong reference across async calls (`sync_now`, `notify_wake`) prevents
  * use-after-free if `stopTunnelWithReason:` or `on_terminate_tunnel` races concurrently,
  * while `[handle stop]` still signals immediate worker cancellation without deadlocking.
  */
 @interface DingoIOSControlHandle : NSObject
 @property (nonatomic, readonly, nullable) DingoTunnelControl *rawHandle;
+@property (nonatomic, readonly) void *callbackContext;
 - (instancetype)initWithRawHandle:(DingoTunnelControl *)rawHandle
                       retainedCtx:(void *)retainedCtx;
 - (void)stop;
@@ -289,7 +293,6 @@ static NSString *DingoIOSFallbackMessageForTerminationReason(uint32_t reasonCode
 
 @implementation DingoIOSControlHandle {
     DingoTunnelControl *_rawHandle;
-    void *_retainedCtx;
     BOOL _stopped;
 }
 
@@ -298,7 +301,7 @@ static NSString *DingoIOSFallbackMessageForTerminationReason(uint32_t reasonCode
     self = [super init];
     if (self) {
         _rawHandle = rawHandle;
-        _retainedCtx = retainedCtx;
+        _callbackContext = retainedCtx;
     }
     return self;
 }
@@ -323,18 +326,13 @@ static NSString *DingoIOSFallbackMessageForTerminationReason(uint32_t reasonCode
 
 - (void)dealloc {
     DingoTunnelControl *ctrl = _rawHandle;
-    void *ctx = _retainedCtx;
     BOOL wasStopped = _stopped;
     _rawHandle = NULL;
-    _retainedCtx = NULL;
     if (ctrl) {
         if (!wasStopped) {
             dingo_tunnel_control_stop(ctrl);
         }
         dingo_tunnel_control_destroy(ctrl);
-    }
-    if (ctx) {
-        CFBridgingRelease(ctx);
     }
 }
 
@@ -342,6 +340,8 @@ static NSString *DingoIOSFallbackMessageForTerminationReason(uint32_t reasonCode
 
 @interface DingoPacketTunnelProvider ()
 - (BOOL)handleControlGetStats:(DingoTunnelEngineStats *)outStats;
+- (size_t)copyControlSnapshot:(void *)context epoch:(uint64_t)epoch live:(bool)live
+                         into:(uint8_t *)out capacity:(size_t)capacity;
 - (int32_t)handleControlReloadYAML:(NSString *)yaml
                           revision:(int64_t)revision
                          expiresAt:(int64_t)expiresAt
@@ -352,6 +352,18 @@ static NSString *DingoIOSFallbackMessageForTerminationReason(uint32_t reasonCode
 @end
 
 #pragma mark - Rust Control C Callbacks
+
+static void DingoIOSReleaseContext(void *ctx) {
+    CFBridgingRelease(ctx);
+}
+
+static size_t DingoIOSControlSnapshotCB(void *ctx, uint64_t epoch, bool live,
+                                        uint8_t *out, size_t capacity) {
+    @autoreleasepool {
+        DingoIOSControlCallbackBox *box = (__bridge DingoIOSControlCallbackBox *)ctx;
+        return [box.provider copyControlSnapshot:ctx epoch:epoch live:live into:out capacity:capacity];
+    }
+}
 
 static bool DingoIOSControlGetStatsCB(void *ctx, DingoTunnelEngineStats *out_stats) {
     if (!ctx || !out_stats) {
@@ -374,7 +386,7 @@ static int32_t DingoIOSControlReloadConfigCB(void *ctx,
                                              bool diagnostics,
                                              char *err_buf,
                                              size_t err_buf_len) {
-    // Remote diagnostics are permanently disabled on iOS.
+    // App IPC never controls the private worker collector.
     (void)diagnostics;
     if (!ctx || !yaml_utf8 || yaml_utf8[0] == '\0') {
         DingoIOSCopyCError(@"Missing YAML configuration", err_buf, err_buf_len);
@@ -702,6 +714,8 @@ static void DingoIOSControlTerminateCB(void *ctx,
     memset(&cbs, 0, sizeof(cbs));
     cbs.ctx = retainedBox;
     cbs.get_stats = DingoIOSControlGetStatsCB;
+    cbs.control_snapshot = DingoIOSControlSnapshotCB;
+    cbs.release_ctx = DingoIOSReleaseContext;
     cbs.on_reload_config = DingoIOSControlReloadConfigCB;
     cbs.on_renew_expiry = DingoIOSControlRenewExpiryCB;
     cbs.on_terminate_tunnel = DingoIOSControlTerminateCB;
@@ -1157,6 +1171,31 @@ static void DingoIOSControlTerminateCB(void *ctx,
 
 #pragma mark - Rust Control Callback Handlers
 
+- (size_t)copyControlSnapshot:(void *)context epoch:(uint64_t)epoch live:(bool)live
+                         into:(uint8_t *)out capacity:(size_t)capacity {
+    if (!out || capacity == 0 || capacity > 64 * 1024) {
+        return 0;
+    }
+    char *raw = NULL;
+    @synchronized (self) {
+        // Pin the owning handle across the global engine read, including legacy epoch zero.
+        if (!_engine || !_controlHandle || _controlHandle.callbackContext != context ||
+            _tunnelSessionEpoch != epoch) {
+            return 0;
+        }
+        raw = dingo_ios_control_snapshot(live);
+    }
+    if (!raw) {
+        return 0;
+    }
+    size_t len = strnlen(raw, capacity + 1);
+    if (len <= capacity) {
+        memcpy(out, raw, len);
+    }
+    meow_string_free(raw);
+    return len <= capacity ? len : 0;
+}
+
 - (BOOL)handleControlGetStats:(DingoTunnelEngineStats *)outStats {
     memset(outStats, 0, sizeof(*outStats));
     // Called by Rust worker threads (possibly from inside `dingo_tunnel_control_status`):
@@ -1410,6 +1449,9 @@ static void DingoIOSControlTerminateCB(void *ctx,
             [staleEngine stop];
         }
 
+        // Bind a Settings / On-Demand start to the session that supplied the YAML.
+        // A login can change while NetworkExtension applies settings asynchronously.
+        uint64_t launchEpoch = DingoIOSReadSessionEpoch([self appGroupDirectory]);
         DingoIOSControlHandle *ctrlHandle = [self createControlHandle];
 
         NSString *yaml = inlineYAML;
@@ -1638,7 +1680,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
                     strongSelf->_engine = engine;
                     strongSelf->_controlHandle = ctrlHandle;
                     strongSelf->_lastError = nil;
-                    strongSelf->_tunnelSessionEpoch = epochBeforeControl > 0 ? epochBeforeControl : inlineSessionEpoch;
+                    strongSelf->_tunnelSessionEpoch = inlineSessionEpoch > 0 ? inlineSessionEpoch : launchEpoch;
                 }
 
                 [strongSelf startMemoryPressureMonitor];
@@ -1652,9 +1694,8 @@ static void DingoIOSControlTerminateCB(void *ctx,
                     (uint64_t)(revision > 0 ? revision : 0),
                     (uint64_t)(expiresAt > 0 ? expiresAt : 0));
                 uint64_t epochAfterControl = DingoIOSReadSessionEpoch([strongSelf appGroupDirectory]);
-                BOOL epochMoved = epochAfterControl > 0 &&
-                    ((epochBeforeControl > 0 && epochAfterControl != epochBeforeControl) ||
-                     (inlineSessionEpoch > 0 && epochAfterControl != inlineSessionEpoch));
+                BOOL epochMoved = launchEpoch != epochBeforeControl || epochBeforeControl != epochAfterControl ||
+                    (inlineSessionEpoch > 0 && epochAfterControl > 0 && epochAfterControl != inlineSessionEpoch);
                 if (rc != 0 || epochMoved) {
                     NSError *startupErr = epochMoved
                         ? DingoIOSTunnelError(3012, DingoIOSStaleSessionErrorMessage)
@@ -1927,8 +1968,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
     }
 
     if ([cmd isEqualToString:DingoIPCCommandStatus]) {
-        // Local IPC supports real bounded local flows when collect=true; remote
-        // diagnostics are permanently disabled on iOS regardless of caller input.
+        // Local IPC has its own bounded flow history, independent of control snapshots.
         BOOL collect = DingoIOSExtractOptionalJSONBool(msg[DingoIPCFieldCollect], YES);
         int64_t reqRevision = 0;
         DingoIOSExtractPositiveInt64(msg[DingoIPCFieldRevision], &reqRevision);

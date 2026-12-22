@@ -162,6 +162,8 @@ impl Clock for FakeClock {
 
 struct FakeProvider {
     stats: Mutex<EngineStats>,
+    sample: Mutex<Option<HostResponse>>,
+    on_sample: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     reloads: Mutex<Vec<(String, u64, u64)>>,
     fail_reload_for_rev: Mutex<Option<u64>>,
     renewals: Mutex<Vec<(u64, u64)>>,
@@ -171,6 +173,8 @@ struct FakeProvider {
 impl Default for FakeProvider {
     fn default() -> Self {
         Self {
+            sample: Mutex::new(None),
+            on_sample: Mutex::new(None),
             stats: Mutex::new(EngineStats {
                 state: TunnelState::Connected,
                 uploaded: 0,
@@ -206,7 +210,39 @@ impl FakeProvider {
     }
 }
 
+fn diagnostic_page() -> HostResponse {
+    serde_json::from_value(json!({
+            "state":"connected",
+            "connections":[
+                {"id":Uuid::new_v4().to_string(),"domain":"sample.example.org","startedAt":1,
+                 "endedAt":2,"uploaded":12,"downloaded":13,"network":"udp"},
+                {"id":Uuid::new_v4().to_string(),"domain":"active.example.org","startedAt":1,
+                 "endedAt":0,"uploaded":22,"downloaded":23}
+            ]
+        }))
+        .unwrap()
+}
+
 impl TunnelProviderAdapter for FakeProvider {
+    fn control_snapshot(&self, epoch: u64, live: bool) -> Option<HostResponse> {
+        assert!(epoch > 0);
+        if !live {
+            let sample = self.sample.lock().unwrap().take()?;
+            if let Some(hook) = self.on_sample.lock().unwrap().take() {
+                hook();
+            }
+            return Some(sample);
+        }
+        serde_json::from_value(json!({
+            "state": "connected", "partial": true,
+            "flows": [
+                {"id":"live","domain":"live.example.org","endedAt":0},
+                {"id":"closed","domain":"closed.example.org","endedAt":999}
+            ]
+        }))
+        .ok()
+    }
+
     fn get_stats(&self) -> Option<EngineStats> {
         Some(*self.stats.lock().unwrap())
     }
@@ -249,6 +285,7 @@ struct MockApi {
     config_queue: Mutex<VecDeque<Result<ConfigApiResponse, ApiError>>>,
     default_config: Mutex<Result<ConfigApiResponse, ApiError>>,
     reports: Mutex<Vec<TrafficReport>>,
+    uploads: Mutex<Vec<(String, String, Vec<DiagnosticConnection>)>>,
     report_err: Mutex<Option<ApiError>>,
     login_token: String,
     login_account: String,
@@ -261,6 +298,7 @@ impl MockApi {
             config_queue: Mutex::new(VecDeque::new()),
             default_config: Mutex::new(default_cfg),
             reports: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             report_err: Mutex::new(None),
             login_token: "tok-shared".to_owned(),
             login_account: "ios@example.com".to_owned(),
@@ -340,7 +378,12 @@ impl ControlApi for MockApi {
         _token: &str,
         _connections: &[DiagnosticConnection],
     ) -> Result<(), ApiError> {
-        panic!("iOS Tunnel Extension must NEVER call POST /v1/diagnostics");
+        self.uploads.lock().unwrap().push((
+            _api_url.to_owned(),
+            _token.to_owned(),
+            _connections.to_vec(),
+        ));
+        Ok(())
     }
 
     fn logout(&self, _api_url: &str, _token: &str) -> Result<(), ApiError> {
@@ -794,7 +837,7 @@ fn session_change_during_fetch_discards_late_success_and_unauthorized() {
 }
 
 #[test]
-fn ws_config_update_reload_failure_watch_suppression_and_revocation_terminate() {
+fn ws_config_update_reload_failure_managed_watch_and_revocation_terminate() {
     let ws = TestWsServer::start(false);
     let now_secs = 1_700_000_000u64;
     let now_ms = now_secs * 1000;
@@ -855,13 +898,26 @@ fn ws_config_update_reload_failure_watch_suppression_and_revocation_terminate() 
     assert!(first_hb["deviceInfo"].get("model").is_none());
     assert!(first_hb["deviceInfo"].get("modelId").is_none());
 
-    // 2. Server sends watch=true -> extension MUST ignore (zero `connections` frames).
+    assert!(env.state_store.load().unwrap().diagnostics_auto);
+    *provider.sample.lock().unwrap() = Some(diagnostic_page());
+    assert!(wait_until(Duration::from_secs(2), || !api
+        .uploads
+        .lock()
+        .unwrap()
+        .is_empty()));
+    assert!(!ws.received().iter().any(|m| m["type"] == "connections"));
     ws.push(json!({"type": "watch", "enabled": true}));
-    std::thread::sleep(Duration::from_millis(120));
-    assert!(
-        !ws.received().iter().any(|m| m["type"] == "connections"),
-        "iOS extension must NEVER stream live watch connections over WS"
-    );
+    let frames = || {
+        ws.received()
+            .into_iter()
+            .filter(|m| m["type"] == "connections")
+            .collect::<Vec<_>>()
+    };
+    assert!(wait_until(Duration::from_secs(2), || frames().len() >= 2));
+    assert!(frames().iter().all(|m| m["partial"] == true
+        && m["flows"].as_array().unwrap().len() == 1
+        && m["flows"][0]["id"] == "live"));
+    ws.push(json!({"type": "watch", "enabled": false}));
 
     // 3. Server pushes config.updated rev 2 -> reloads engine, updates Keychain, emits config.applied.
     api.set_default_config(Ok(clone_config_resp(&rev2)));
@@ -874,6 +930,20 @@ fn ws_config_update_reload_failure_watch_suppression_and_revocation_terminate() 
     assert_eq!(provider.reloads().len(), 1);
     assert_eq!(provider.reloads()[0].1, 2);
     assert_eq!(env.secret_store.get_config().unwrap().unwrap().revision, 2);
+
+    // config.applied is a barrier after watch=false on the same socket.
+    let count = frames().len();
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(frames().len(), count);
+    {
+        let uploads = api.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        let (url, token, samples) = &uploads[0];
+        assert_eq!(url, &ws.api_url);
+        assert_eq!(token, "tok-shared");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].domain, "sample.example.org");
+    }
 
     // 4. Server pushes config.updated rev 3 where reload fails -> preserves rev 2, emits config.failed.
     api.set_default_config(Ok(clone_config_resp(&rev3)));
@@ -1000,16 +1070,19 @@ fn cross_process_logout_and_server_switch_terminate_active_tunnel_promptly() {
                 .count()
                 >= 2
         }));
-        // A second login to the same account also supersedes the old tunnel.
-        env.coord
-            .publish_session_epoch(
-                &env.op_cfg.scope_fingerprint(),
-                replacement,
-                replacement.is_some(),
-                false,
-                now_ms + 500,
-            )
-            .unwrap();
+        // Invalidate the epoch after the engine drain but before network transmission.
+        let coord = SharedCoordinationStore::new(&env.data_dir);
+        let scope = env.op_cfg.scope_fingerprint();
+        *provider.on_sample.lock().unwrap() = Some(Box::new(move || {
+            coord.publish_session_epoch(
+                &scope, replacement, replacement.is_some(), false, now_ms + 500,
+            ).unwrap();
+        }));
+        *provider.sample.lock().unwrap() = Some(diagnostic_page());
+        assert!(wait_until(Duration::from_secs(2), || {
+            env.coord.read_session_epoch().unwrap().epoch == 2
+        }));
+        assert!(api.uploads.lock().unwrap().is_empty());
         provider.stats.lock().unwrap().uploaded = 500_000;
         let next_hours = [dingo_core::types::Hour {
             at: now_ms / 3_600_000 * 3_600_000,
@@ -1029,6 +1102,7 @@ fn cross_process_logout_and_server_switch_terminate_active_tunnel_promptly() {
             next_hours
         );
         assert!(api.reports().is_empty());
+        assert!(api.uploads.lock().unwrap().is_empty());
         assert!(!ws.received().iter().any(|m| m["uploaded"] == 500_000));
         assert_eq!(env.coord.read_session_epoch().unwrap().epoch, 2);
         assert_eq!(
@@ -1431,6 +1505,8 @@ fn c_abi_symbols_handle_nulls_prepare_start_sync_wake_stop_and_destroy_safely() 
             on_reload_config: Some(cb_reload),
             on_renew_expiry: Some(cb_renew),
             on_terminate_tunnel: Some(cb_term),
+            control_snapshot: None,
+            release_ctx: None,
         };
 
         let handle = dingo_tunnel_control_create(&cfg, &cbs);

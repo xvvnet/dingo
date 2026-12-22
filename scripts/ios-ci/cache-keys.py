@@ -16,6 +16,7 @@ ENGINE_PATHS = (
     "engine/patches",
     "engine/diagnostics.rs",
     "engine/ios",
+    "platform/ios/Patches/managed-samples.patch",
     "scripts/build-ios-engine.sh",
     "scripts/notices.py",
     ".github/actions/ios-cache/action.yml",

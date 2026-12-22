@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducibly fetch, patch (with bounded iOS mobile settings, privacy
-# hardening, and real bounded local flows with remote diagnostics disabled),
+# hardening, and bounded local and managed connection telemetry),
 # and build the pinned meow-rs (meow-ios-ffi) static library for arm64 iOS
 # device (`iphoneos`) and/or iOS Simulator (`iphonesimulator`).
 #
@@ -129,6 +129,7 @@ SHARED_PATCH_DIR="$ROOT/engine/patches"
 IOS_PATCH_DIR="$ROOT/engine/ios/patches"
 DIAG_BASE_SRC="$ROOT/engine/diagnostics.rs"
 DIAG_IOS_PATCH="$ROOT/engine/ios/diagnostics-mobile.patch"
+MANAGED_PATCH="$ROOT/platform/ios/Patches/managed-samples.patch"
 DIAG_OVERLAY_DST="$CRATE_DIR/src/dingo_diagnostics.rs"
 CARGO_TARGET_DIR="${DINGO_IOS_ENGINE_CARGO_TARGET_DIR:-${CARGO_TARGET_DIR:-$IOS_ENGINE_ROOT/cargo-target}}"
 export CARGO_TARGET_DIR
@@ -163,6 +164,7 @@ if [[ ! -f "$DIAG_IOS_PATCH" ]]; then
 fi
 refuse_if_symlink "$DIAG_BASE_SRC"
 refuse_if_symlink "$DIAG_IOS_PATCH"
+refuse_if_symlink "$MANAGED_PATCH"
 
 for managed_path in \
     "$ROOT/target" \
@@ -328,7 +330,7 @@ wire_cbindgen_excludes() {
         {
             print
             if (in_export && !inserted && $0 == "prefix = \"\"") {
-                print "exclude = [\"dingo_enable_diagnostics\", \"dingo_recent_diagnostics\", \"dingo_recent_flows\"]"
+                print "exclude = [\"dingo_ios_control_snapshot\", \"dingo_enable_diagnostics\", \"dingo_recent_diagnostics\", \"dingo_recent_flows\"]"
                 inserted = 1
             }
         }
@@ -347,6 +349,7 @@ render_mobile_diagnostics_overlay() {
     mkdir -p "$tmp_dir/core/rust/meow-ios-ffi/src"
     cp "$DIAG_BASE_SRC" "$tmp_dir/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs"
     git -C "$tmp_dir" apply --whitespace=nowarn "$DIAG_IOS_PATCH"
+    git -C "$tmp_dir" apply --whitespace=nowarn "$MANAGED_PATCH"
     install_if_changed "$tmp_dir/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs" "$DIAG_OVERLAY_DST"
     rm -rf "$tmp_dir"
 }
@@ -363,7 +366,7 @@ if [[ -d "$IOS_PATCH_DIR" ]]; then
     done < <(LC_ALL=C find "$IOS_PATCH_DIR" -maxdepth 1 -type f -name '*.patch' | sort)
 fi
 
-OVERLAY_WIRING_SPEC="ios-overlay-v2:mod=dingo_diagnostics:cbindgen-exclude=dingo_enable_diagnostics,dingo_recent_diagnostics,dingo_recent_flows"
+OVERLAY_WIRING_SPEC="ios-overlay-v2:mod=dingo_diagnostics:cbindgen-exclude=dingo_ios_control_snapshot,dingo_enable_diagnostics,dingo_recent_diagnostics,dingo_recent_flows"
 
 compute_base_input_hash() {
     {
@@ -382,6 +385,7 @@ compute_diag_input_hash() {
     {
         cat "$DIAG_BASE_SRC"
         cat "$DIAG_IOS_PATCH"
+        cat "$MANAGED_PATCH"
     } | shasum -a 256 | awk '{print $1}'
 }
 
@@ -681,6 +685,7 @@ PY
         _meow_tun_set_tcp_first_payload_wait_ms \
         _meow_tun_set_udp_first_reply_deadline_ms \
         _dingo_enable_diagnostics \
+        _dingo_ios_control_snapshot \
         _dingo_recent_diagnostics \
         _dingo_recent_flows; do
         if ! grep -qx "$sym" <<< "$defined_syms"; then

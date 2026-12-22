@@ -1,0 +1,111 @@
+--- a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
++++ b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
+@@ -1120,5 +1120,5 @@
+ /// Reset local flow collector and UDP tracker state for `tunnel` on engine start.
+ ///
+-/// Dingo iOS collects flows strictly on demand during local `dingo_recent_flows()`
++/// Dingo iOS collects flows on demand during local and managed worker
+ /// queries and does not spawn a periodic background sampler task (avoiding idle
+ /// timer wakeups in the PacketTunnel extension).
+@@ -1128,4 +1128,5 @@
+     udp_tracker().lock().reset_for_tunnel(tunnel_id);
+     flow_collector().lock().reset_for_tunnel(tunnel_id);
++    collector().lock().set_enabled(true, Some(tunnel), now_unix_ms());
+ }
+
+@@ -1135,4 +1136,46 @@
+     udp_tracker().lock().reset();
+     flow_collector().lock().reset();
++    *collector().lock() = DiagnosticsCollector::default();
++}
++
++/// Private Packet Tunnel worker API. Keep the app IPC collector independent.
++#[no_mangle]
++pub extern "C" fn dingo_ios_control_snapshot(live: bool) -> *mut c_char {
++    std::panic::catch_unwind(|| {
++        let tunnel = crate::engine::tunnel()?;
++        let json = managed_snapshot(&tunnel, live)?;
++        Some(CString::new(json).ok()?.into_raw())
++    })
++    .ok()
++    .flatten()
++    .unwrap_or(std::ptr::null_mut())
++}
++
++fn managed_snapshot(tunnel: &Tunnel, live: bool) -> Option<String> {
++    let stats = tunnel.statistics();
++    let tid = Arc::as_ptr(stats) as usize;
++    let json = if live {
++        let active = stats.active_connections();
++        let udp = udp_tracker().lock();
++        if udp.tunnel_id != Some(tid) {
++            return None;
++        }
++        let rows: Vec<_> = udp.active.values().map(|f| f.to_active_flow_row()).collect();
++        let overflow = udp.active_overflowed;
++        drop(udp);
++        // A separate active-only snapshot never consumes local closed rows.
++        let payload = FlowCollector::default().collect_from_sources(
++            tid, &active, &[], &rows, &[], overflow,
++        );
++        serde_json::to_string(&payload).ok()?
++    } else {
++        let mut diagnostics = collector().lock();
++        if diagnostics.tunnel_id != Some(tid) {
++            return None;
++        }
++        let connections = diagnostics.collect_recent(Some(tunnel));
++        serde_json::to_string(&DiagnosticsPayload { connections }).ok()?
++    };
++    Some(json)
+ }
+
+@@ -2763,9 +2806,9 @@
+ #[no_mangle]
+ pub extern "C" fn dingo_enable_diagnostics(_enabled: c_int) {
+-    // Dingo iOS: remote connection diagnostic uploads are permanently disabled.
++    // App IPC cannot toggle managed worker collection.
+     // Local on-demand flow details remain available via `dingo_recent_flows()`.
+ }
+
+-/// Dingo iOS: remote connection diagnostic samples are never exported.
++/// App IPC never exports the private worker samples.
+ /// Always returns `{"connections":[]}`. Caller MUST free with `meow_string_free`.
+ #[no_mangle]
+@@ -3989,5 +4032,5 @@
+
+     #[test]
+-    fn ios_remote_diagnostics_permanently_disabled_while_local_flows_remain_bounded() {
++    fn ios_app_ipc_diagnostics_disabled_while_local_flows_remain_bounded() {
+         assert_eq!(FLOW_MAX_ROWS_PER_CALL, 64);
+         assert_eq!(FLOW_RESERVED_CLOSED_SLOTS, 16);
+@@ -4111,4 +4154,15 @@
+         }
+
++        let live: serde_json::Value =
++            serde_json::from_str(&managed_snapshot(&tunnel1, true).unwrap()).unwrap();
++        assert_eq!(live["flows"].as_array().unwrap().len(), 2);
++        assert!(live["flows"].as_array().unwrap().iter().all(|row| row["endedAt"] == 0));
++        let ended: serde_json::Value =
++            serde_json::from_str(&managed_snapshot(&tunnel1, false).unwrap()).unwrap();
++        // The synthetic UDP row predates tunnel startup.
++        assert_eq!(ended["connections"].as_array().unwrap().len(), 1);
++        assert_eq!(ended["connections"][0]["domain"], "closed-tcp.example.test");
++        assert_eq!(managed_snapshot(&tunnel1, false).unwrap(), EMPTY_PAYLOAD);
++
+         // On-demand query collects real live + closed TCP and UDP flows.
+         let snap1 = flow_collector().lock().collect_snapshot(Some(&tunnel1));
+@@ -4121,5 +4175,5 @@
+         assert!(snap1.flows.iter().any(|r| r.id == udp_closed_id && r.network == FlowNetwork::Udp && r.status == FlowStatus::Blocked));
+
+-        // Remote diagnostics remains disabled even with real closed flows present.
++        // App IPC cannot read worker samples even with real closed flows present.
+         dingo_enable_diagnostics(1);
+         let ptr = dingo_recent_diagnostics();
+@@ -4134,4 +4188,6 @@
+         let tid2 = Arc::as_ptr(tunnel2.statistics()) as usize;
+         assert_ne!(tid1, tid2);
++        assert!(managed_snapshot(&tunnel1, true).is_none());
++        assert!(managed_snapshot(&tunnel1, false).is_none());
+         drop(live_tcp);
+         drop(udp_live);

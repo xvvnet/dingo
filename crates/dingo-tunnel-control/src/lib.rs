@@ -55,6 +55,9 @@ pub struct DingoTunnelControlCallbacks {
     >,
     pub on_renew_expiry: Option<unsafe extern "C" fn(*mut c_void, u64, u64) -> bool>,
     pub on_terminate_tunnel: Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char)>,
+    pub control_snapshot:
+        Option<unsafe extern "C" fn(*mut c_void, u64, bool, *mut u8, usize) -> usize>,
+    pub release_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
 /// C ABI struct matching `DingoTunnelControlConfig` in `include/dingo_tunnel_control.h`.
@@ -93,7 +96,28 @@ struct CCallbackAdapter {
 unsafe impl Send for CCallbackAdapter {}
 unsafe impl Sync for CCallbackAdapter {}
 
+impl Drop for CCallbackAdapter {
+    fn drop(&mut self) {
+        if let Some(release) = self.callbacks.release_ctx {
+            // SAFETY: successful creation transferred one retained callback context.
+            unsafe { release(self.callbacks.ctx) };
+        }
+    }
+}
+
 impl TunnelProviderAdapter for CCallbackAdapter {
+    fn control_snapshot(&self, epoch: u64, live: bool) -> Option<dingo_core::types::HostResponse> {
+        let callback = self.callbacks.control_snapshot?;
+        let mut buf = vec![0u8; 64 * 1024];
+        // SAFETY: writable buffer valid for the synchronous callback only.
+        let len = unsafe { callback(self.callbacks.ctx, epoch, live, buf.as_mut_ptr(), buf.len()) };
+        let mut page: serde_json::Value = serde_json::from_slice(buf.get(..len)?).ok()?;
+        // Use the desktop bridge's per-row deserialization and sanitization.
+        page.as_object_mut()?
+            .insert("state".into(), json!("connected"));
+        serde_json::from_value(page).ok()
+    }
+
     fn get_stats(&self) -> Option<EngineStats> {
         let cb = self.callbacks.get_stats?;
         let mut raw = DingoTunnelEngineStats::default();
@@ -126,7 +150,7 @@ impl TunnelProviderAdapter for CCallbackAdapter {
             .map_err(|_| "Configuration YAML contained an unexpected NUL byte.".to_owned())?;
         let mut err_buf = [0u8; 512];
         // SAFETY: `c_yaml` is NUL-terminated UTF-8 and `err_buf` is valid writable storage.
-        // Remote diagnostics are ALWAYS forced `false` on iOS.
+        // Managed samples use the private worker callback, independent of app IPC.
         let rc = unsafe {
             cb(
                 self.callbacks.ctx,

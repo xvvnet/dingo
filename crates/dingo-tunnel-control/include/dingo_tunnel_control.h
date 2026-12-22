@@ -95,6 +95,10 @@ typedef struct DingoTunnelControlCallbacks {
         uint32_t reason_code,
         const char *reason_utf8
     );
+    /** Private engine JSON page. Return bytes written, or zero on stale epoch/unavailable. */
+    size_t (*control_snapshot)(void *ctx, uint64_t epoch, bool live, uint8_t *out, size_t capacity);
+    /** Transfer one retained context reference on successful create. Released after all workers. */
+    void (*release_ctx)(void *ctx);
 } DingoTunnelControlCallbacks;
 
 /**
@@ -153,7 +157,8 @@ void dingo_tunnel_control_free_start_config(DingoTunnelStartConfig *cfg);
 /**
  * Start background management for an active tunnel session:
  * - Acquires the cross-process WebSocket ownership lease (so the iOS app pauses its WS while tunnel is up).
- * - Starts the authenticated `/v1/events` WebSocket worker (push config updates, revocation, heartbeats).
+ * - Starts the authenticated `/v1/events` WebSocket worker (push config updates, revocation, heartbeats, active flow watches).
+ * - Uploads bounded ended samples to the signed-in instance via POST /v1/diagnostics.
  * - Starts periodic config refresh, expiry enforcement, shared session/logout watcher, and aggregate
  *   traffic reporting (`POST /v1/reports` + local 35-day `hours` persistence).
  *

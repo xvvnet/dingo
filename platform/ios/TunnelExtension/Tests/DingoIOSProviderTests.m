@@ -128,6 +128,10 @@ void dingo_enable_diagnostics(int enabled) {
     }
 }
 
+char *dingo_ios_control_snapshot(bool live) {
+    return strdup(live ? gFlowsJSON : gDiagJSON);
+}
+
 char *dingo_recent_diagnostics(void) {
     gDiagRecentCalls++;
     return strdup(gDiagJSON);
@@ -469,6 +473,7 @@ void dingo_tunnel_control_destroy(DingoTunnelControl *handle) {
         gDestroyedWhileSyncActive = YES;
     }
     if (handle) {
+        handle->callbacks.release_ctx(handle->callbacks.ctx);
         handle->magic = 0;
         if (gLastControl == handle) {
             gLastControl = NULL;
@@ -840,7 +845,7 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
     CHECK(gTcpFirstPayloadWaitMs == 1000 && gUdpFirstReplyDeadlineMs == 10000 && gTcpIdleTtlMs == 300000,
           "mobile tun2socks deadlines applied (%d, %d, %d)",
           gTcpFirstPayloadWaitMs, gUdpFirstReplyDeadlineMs, gTcpIdleTtlMs);
-    CHECK(gDiagEnabledTrueCalls == 0, "remote diagnostics never enabled on iOS");
+    CHECK(gDiagEnabledTrueCalls == 0, "app IPC cannot enable diagnostics");
 
     // Ephemeral config & API credentials must be unlinked immediately in mobileMode.
     NSString *effPath = [homeDir stringByAppendingPathComponent:@"effective-config.yaml"];
@@ -871,7 +876,7 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
           "local IPC returns real local flow details when collect=true");
     NSArray *conns = statusOn[DingoIPCFieldConnections];
     CHECK([conns isKindOfClass:[NSArray class]] && conns.count == 0,
-          "remote diagnostics connections array always empty on iOS");
+          "app IPC connections array stays empty");
     CHECK(gDiagRecentCalls == 0 && gDiagEnabledTrueCalls == 0,
           "dingo_recent_diagnostics never invoked on iOS");
     CHECK(gFlowsRecentCalls == 1, "dingo_recent_flows invoked once for collect=true");
@@ -908,6 +913,17 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
           "get_stats callback returns accurate aggregate stats");
     CHECK(gFlowsRecentCalls == 1 && gDiagRecentCalls == 0,
           "get_stats never touches flows or diagnostics");
+
+    DingoTunnelControlCallbacks callbacks = gLastControl->callbacks;
+    uint8_t page[4096];
+    CHECK(callbacks.control_snapshot(callbacks.ctx, stats.session_epoch, false, page, sizeof(page)) ==
+          strlen(gDiagJSON) && memcmp(page, gDiagJSON, strlen(gDiagJSON)) == 0, "private diagnostics");
+    CHECK(callbacks.control_snapshot(callbacks.ctx, stats.session_epoch, true, page, sizeof(page)) ==
+          strlen(gFlowsJSON) && memcmp(page, gFlowsJSON, strlen(gFlowsJSON)) == 0, "private watch");
+    CHECK(callbacks.control_snapshot(callbacks.ctx, stats.session_epoch + 1, true, page, sizeof(page)) == 0,
+          "stale session cannot collect");
+    CHECK(callbacks.control_snapshot(callbacks.ctx, stats.session_epoch, false, page, 1) == 0,
+          "oversized page dropped");
 
     // IPC sync forwards to Rust control and frees returned string.
     NSDictionary *syncResp = SendAppMessageSync(provider, @{DingoIPCCommandKey: DingoIPCCommandSync});
@@ -969,7 +985,7 @@ static void TestSettingsOnDemandPrepareStartConfig(void) {
     CHECK(errC == nil && gCtrlPrepareCalls == 1 && gCtrlStartConfigFrees == 1 &&
           gCtrlStartCalls == 1 && gCtrlStartRev == 11 && gCtrlStartExp == (uint64_t)futureExp &&
           gDiagEnabledTrueCalls == 0,
-          "Settings start succeeds with verified Rust config and diagnostics forced OFF");
+          "Settings start succeeds with verified Rust config and IPC diagnostics forced OFF");
 
     StopProviderSync(provider);
     [[NSFileManager defaultManager] removeItemAtPath:base error:nil];
@@ -1016,7 +1032,7 @@ static void TestControlReloadIPv6RenewAndTerminate(void) {
           [provider.reassertingHistory[0] boolValue] == YES &&
           [provider.reassertingHistory.lastObject boolValue] == NO,
           "reasserting toggled YES then NO around live reload");
-    CHECK(gDiagEnabledTrueCalls == 0, "diagnostics stayed OFF after reload");
+    CHECK(gDiagEnabledTrueCalls == 0, "IPC diagnostics stayed OFF after reload");
     CHECK(![[NSFileManager defaultManager] fileExistsAtPath:[homeDir stringByAppendingPathComponent:@"effective-config.yaml"]],
           "effective-config.yaml unlinked after reload");
 

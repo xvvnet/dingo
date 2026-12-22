@@ -13,8 +13,7 @@
 //! - Cross-process logout / account-switch / server-switch detection via `SessionEpoch`, operator
 //!   override file, and shared Keychain token verification.
 //! - Proactive config renewal and hard expiration enforcement.
-//! - Privacy-minimal aggregate-only telemetry: periodic aggregate heartbeats (no device name, no
-//!   live connection watch rows, zero remote diagnostics), 35-day local `HourlyTracker` persistence
+//! - Managed connection samples, authenticated live watches, aggregate heartbeats, 35-day local `HourlyTracker` persistence
 //!   in App Group, and opt-in `POST /v1/reports` flushing with bounded shutdown teardown (`<= 2.5s`).
 
 use std::path::PathBuf;
@@ -38,8 +37,8 @@ use dingo_core::coordination::{
 };
 use dingo_core::operator::resolve_effective_operator;
 use dingo_core::service::realtime::{
-    ClientEvent, RealtimeConfig, ServerEvent, WsConnectOutcome, build_events_ws_url,
-    build_platform_tls_config, close_ws_best_effort, compute_backoff,
+    ClientEvent, RealtimeConfig, ServerEvent, WsConnectOutcome, build_connections_event,
+    build_events_ws_url, build_platform_tls_config, close_ws_best_effort, compute_backoff,
     connect_events_ws_with_timeout, flush_ws, parse_server_event, resolve_initial_device_info,
     send_ws_ping, send_ws_text,
 };
@@ -53,7 +52,7 @@ use dingo_core::storage::{
 };
 use dingo_core::telemetry::{HourlyTracker, TrafficDeltaTracker};
 use dingo_core::types::{
-    ControlPlaneStatus, ControlRequestId, TrafficReport, TunnelState, VerifiedConfig,
+    ControlPlaneStatus, ControlRequestId, HostResponse, TrafficReport, TunnelState, VerifiedConfig,
 };
 
 /// Termination reason code: session revoked by server (HTTP 401 or WS `session.revoked`).
@@ -97,14 +96,14 @@ pub trait TunnelProviderAdapter: Send + Sync {
     /// Fast, lock-safe aggregate stats read.
     fn get_stats(&self) -> Option<EngineStats>;
 
+    /// Read one bounded engine page under the owning tunnel epoch.
+    fn control_snapshot(&self, _epoch: u64, _live: bool) -> Option<HostResponse> {
+        None
+    }
+
     /// Apply a freshly verified signed YAML configuration (live reload).
-    /// Remote diagnostics are ALWAYS disabled on iOS (`diagnostics = false`).
-    fn reload_config(
-        &self,
-        yaml: &str,
-        revision: u64,
-        expires_at_secs: u64,
-    ) -> Result<(), String>;
+    /// App IPC diagnostics are independent of managed worker collection.
+    fn reload_config(&self, yaml: &str, revision: u64, expires_at_secs: u64) -> Result<(), String>;
 
     /// Renew expiry timestamp on the running engine when YAML/revision did not change.
     fn renew_expiry(&self, revision: u64, expires_at_secs: u64) -> bool;
@@ -220,6 +219,7 @@ struct SessionRuntime {
     hourly_tracker: HourlyTracker,
     active_interval: Option<ActiveReportInterval>,
     has_observed_stats: bool,
+    diagnostics_task: Option<JoinHandle<()>>,
 }
 
 impl SessionRuntime {
@@ -688,8 +688,10 @@ impl TunnelControlEngine {
                 cached_config.as_ref().map_or(0, |c| c.expires_at)
             };
 
-            if effective_rev > persisted.min_revision {
-                persisted.min_revision = effective_rev;
+            // Settings / On-Demand starts can precede the first app launch after upgrade.
+            if effective_rev > persisted.min_revision || !persisted.diagnostics_auto {
+                persisted.min_revision = persisted.min_revision.max(effective_rev);
+                persisted.diagnostics_auto = true;
                 let _ = ctx.state_store.save(&persisted);
             }
 
@@ -744,6 +746,7 @@ impl TunnelControlEngine {
             hourly_tracker,
             active_interval: None,
             has_observed_stats: false,
+            diagnostics_task: None,
         };
 
         if let Ok(mut guard) = self.session.lock() {
@@ -1041,11 +1044,92 @@ impl TunnelControlEngine {
         })
     }
 
+    fn snapshot_epoch(&self, session_id: &str) -> Option<u64> {
+        let lock = self.coordination.lock_session_epoch().ok()?;
+        let guard = self.session.lock().ok()?;
+        let rt = guard.as_ref()?;
+        if self.shutdown.load(Ordering::Acquire)
+            || rt.session_id != session_id
+            || rt.active_expires_at_secs <= self.clock.now_ms() / 1000
+            || !self.is_runtime_current(&lock, rt)
+        {
+            return None;
+        }
+        Some(rt.initial_epoch.as_ref().map_or(0, |ep| ep.epoch))
+    }
+
+    fn live_snapshot(&self, session_id: &str) -> Option<String> {
+        let epoch = self.snapshot_epoch(session_id)?;
+        let snapshot = self.provider.control_snapshot(epoch, true)?;
+        let (_, json) = build_connections_event(snapshot.flows, snapshot.partial);
+        self.snapshot_epoch(session_id)?;
+        Some(json)
+    }
+
+    // One in-flight POST per session. The engine retains its own bounded, deduplicated
+    // closed ring. Never queue samples on disk or delay WS lease renewal on network I/O.
+    fn schedule_diagnostics(self: &Arc<Self>, session_id: &str) {
+        let Ok(mut guard) = self.session.lock() else {
+            return;
+        };
+        let Some(rt) = guard.as_mut().filter(|rt| rt.session_id == session_id) else {
+            return;
+        };
+        if rt
+            .diagnostics_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        let engine = Arc::clone(self);
+        let sid = session_id.to_owned();
+        rt.diagnostics_task = Some(tokio::task::spawn_blocking(move || {
+            engine.upload_diagnostics(&sid);
+        }));
+    }
+
+    fn upload_diagnostics(&self, session_id: &str) {
+        let Some(epoch) = self.snapshot_epoch(session_id) else {
+            return;
+        };
+        let Some(snapshot) = self.provider.control_snapshot(epoch, false) else {
+            return;
+        };
+        let samples = snapshot.connections;
+        // HostResponse deserialization sanitizes each entry. The engine already
+        // paginates at the desktop envelope limits, recheck after normalization.
+        let payload = dingo_core::types::DiagnosticsApiRequest {
+            connections: &samples,
+        };
+        if samples.is_empty()
+            || samples.len() > dingo_core::service::MAX_DIAGNOSTIC_BATCH
+            || serde_json::to_vec(&payload).map_or(true, |json| {
+                json.len() > dingo_core::service::MAX_DIAGNOSTIC_PAYLOAD_BYTES
+            })
+        {
+            return;
+        }
+        let Some((url, token)) = self.session_ws_target(session_id) else {
+            return;
+        };
+        if self.snapshot_epoch(session_id).is_none() {
+            return;
+        }
+        if matches!(
+            self.api.post_diagnostics(&url, &token, &samples),
+            Err(ApiError::Unauthorized(_))
+        ) && !self.shutdown.load(Ordering::Acquire)
+        {
+            self.handle_revocation(session_id);
+        }
+    }
+
     /// Check cross-process logout / server switch / revocation, capture aggregate byte deltas into
     /// local 35-day `HourlyTracker` and opt-in `TrafficReport` queue, flush due reports, and check
     /// config renewal / expiry. Returns `true` if the worker should keep running, `false` if the
     /// session terminated or shut down.
-    fn run_monitor_tick(&self, session_id: &str) -> bool {
+    fn run_monitor_tick(self: &Arc<Self>, session_id: &str) -> bool {
         if self.shutdown.load(Ordering::Acquire) {
             return false;
         }
@@ -1094,6 +1178,7 @@ impl TunnelControlEngine {
             return false;
         }
 
+        self.schedule_diagnostics(session_id);
         !self.shutdown.load(Ordering::Acquire)
     }
 
@@ -2002,6 +2087,10 @@ impl TunnelControlEngine {
         );
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        // Each WebSocket must receive its own authenticated watch request.
+        let mut watching = false;
+        let mut watch_interval = tokio::time::interval(cfg.watch_interval);
+        watch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_rx_at = Instant::now();
         let mut awaiting_pong_since: Option<Instant> = None;
         let mut last_seen_signal = *signal_rx.borrow_and_update();
@@ -2104,9 +2193,13 @@ impl TunnelControlEngine {
                                         );
                                     }
                                 }
-                                // Privacy requirement: iOS extension NEVER streams live connection
-                                // rows remotely over `/v1/events`.
-                                Some(ServerEvent::Watch { .. }) | None => {}
+                                Some(ServerEvent::Watch { enabled }) => {
+                                    if enabled && !watching {
+                                        watch_interval.reset_immediately();
+                                    }
+                                    watching = enabled;
+                                }
+                                None => {}
                             }
                         }
                         Some(Ok(Message::Ping(_))) => {
@@ -2189,6 +2282,17 @@ impl TunnelControlEngine {
                             }),
                             true,
                         ));
+                    }
+                }
+
+                _ = watch_interval.tick(), if watching => {
+                    let engine = Arc::clone(self);
+                    let sid = session_id.to_owned();
+                    if let Ok(Some(json)) = tokio::task::spawn_blocking(move || engine.live_snapshot(&sid)).await
+                        && !self.shutdown.load(Ordering::Acquire)
+                        && !send_ws_text(ws, json, write_timeout).await
+                    {
+                        return true;
                     }
                 }
 
