@@ -107,7 +107,8 @@ function delta(before: WorkCounts, after: WorkCounts): WorkCounts {
 const EXPECTED = {
   "desktop.type-email": { ops: 1, commits: 0, mountItems: 0, layouts: 9, textMeasures: 2 },
   "desktop.type-password": { ops: 1, commits: 0, mountItems: 0, layouts: 9, textMeasures: 2 },
-  "desktop.sign-in": { ops: 440, commits: 3, mountItems: 332, layouts: 182, textMeasures: 29 },
+  // Removing the interactive privacy link on sign-in adds three ops and mount items over the old static text.
+  "desktop.sign-in": { ops: 443, commits: 3, mountItems: 335, layouts: 182, textMeasures: 29 },
   "desktop.connect": { ops: 47, commits: 2, mountItems: 54, layouts: 68, textMeasures: 13 },
   "desktop.disconnect": { ops: 29, commits: 2, mountItems: 46, layouts: 50, textMeasures: 0 },
   "desktop.open-flow": { ops: 981, commits: 6, mountItems: 949, layouts: 752, textMeasures: 67 },

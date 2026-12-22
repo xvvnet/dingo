@@ -126,9 +126,6 @@ function Form(props: { draft: Draft }) {
         <Text role="header" class="text-center text-glass-ink" style={{ fontSize: FONT_SIZE.headline, fontWeight: "600" }}>
           {configured() ? t("setup.changeTitle") : t("status.unconfigured")}
         </Text>
-        <Text testID="setup-help" class="text-center text-glass-muted" style={{ fontSize: FONT_SIZE.footnote, lineHeight: LEADING.help }}>
-          {manual() ? t("setup.manualHelp") : t("setup.linkHelp")}
-        </Text>
       </View>
 
       <If when={manual()} else={input("setup-link", t("setup.link"), "dingo://setup?url=…&key=…", link, (v) => link.set(v), true)}>
@@ -193,7 +190,6 @@ function Confirm() {
   const title = () => (changed() ? t("setup.changedTitle") : target() ? t("setup.confirmTitle") : t("setup.resetTitle"));
   const action = () =>
     signedIn() ? t("setup.confirmSwitch") : changed() ? t("setup.confirmTrustNew") : target() ? t("setup.confirmUse") : t("setup.confirmReset");
-  const body = () => (signedIn() ? t("setup.signOutNote") : target() ? t("setup.loginNote") : t("setup.resetNote"));
   // A key that replaces the one pinned for this very address, or that only the address itself vouches for, is
   // never accepted by a plain "Use service": the button says so and the page explains.
   const changed = () => target()?.changed === true;
@@ -235,9 +231,9 @@ function Confirm() {
             </DialogText>
           )}
         </If>
-        <DialogText testID="setup-confirm-body" tone={signedIn() ? "warn" : "muted"}>
-          {body()}
-        </DialogText>
+        <If when={signedIn()}>
+          <DialogText testID="setup-confirm-body" tone="warn">{t("setup.signOutNote")}</DialogText>
+        </If>
         <Notice inDialog />
       </View>
     </ConfirmDialog>

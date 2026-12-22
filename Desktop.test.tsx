@@ -197,7 +197,7 @@ describe("the glass follows the system's appearance", () => {
 
     test(`${scheme}: the sign-in page's fields and button are the controls', in the appearance shown`, async () => {
       const { app } = await desktop({ account: null }, { colorScheme: scheme });
-      const readings = () => [background(app, "window"), background(app, "login-submit"), ink(app, "id:login-submit >> text:Sign in"), ink(app, "id:login-notice >> text:Signing in uploads")];
+      const readings = () => [background(app, "window"), background(app, "login-submit"), ink(app, "id:login-submit >> text:Sign in"), ink(app, "id:login-privacy-link >> text:Privacy Notice")];
       const expected = (s: Scheme) => [token(s, "glass-surface"), token(s, "brand"), token(s, "primary-foreground"), token(s, "glass-muted")];
       same(scheme, JSON.stringify(readings()), JSON.stringify(expected(scheme)));
       await app.setColorScheme(other);
@@ -339,9 +339,9 @@ describe("the flow page follows the system's appearance", () => {
       const { app } = await desktop({ state: "connected", connectedAt: Date.now() }, { colorScheme: scheme });
       await app.press("id:tab-flow");
       await app.waitFor("id:flow-empty");
-      same(`${scheme} empty`, ink(app, "text:No connections yet"), token(scheme, "paper-muted"));
+      same(`${scheme} empty`, ink(app, "text:No records yet"), token(scheme, "paper-muted"));
       await app.setColorScheme(other);
-      same(`${other} empty`, ink(app, "text:No connections yet"), token(other, "paper-muted"));
+      same(`${other} empty`, ink(app, "text:No records yet"), token(other, "paper-muted"));
     });
 
     test(`${scheme}: every ink the page writes reaches 4.5:1 on the sheet and its cards, and the live chip keeps #2A649E over its 14% wash`, () => {

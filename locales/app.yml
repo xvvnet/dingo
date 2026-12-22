@@ -97,48 +97,36 @@ setup.title:
 setup.changeTitle:
   zh: "更换服务"
   en: "Change service"
-setup.linkHelp:
-  zh: "粘贴服务提供方发来的设置链接，或直接打开该链接。"
-  en: "Paste the setup link from your service provider, or open the link."
-setup.manualHelp:
-  zh: "输入服务地址。公钥可留空，稍后会读取并让你核对；有公钥时请填写以固定它。"
-  en: "Enter the service address. Leave the key empty to read it from the address and check it yourself; enter it to pin it."
 setup.link:
   zh: "设置链接"
   en: "Setup link"
 setup.url:
   zh: "服务地址"
   en: "Service address"
-setup.key:
-  zh: "服务公钥"
-  en: "Service public key"
-setup.keyPlaceholder:
-  zh: "公钥（Base64）"
-  en: "Public key (Base64)"
 setup.keyOptional:
   zh: "服务公钥（可选）"
   en: "Service public key (optional)"
 setup.keyOptionalPlaceholder:
-  zh: "公钥（Base64，可留空）"
-  en: "Public key (Base64, may be empty)"
+  zh: "公钥（Base64，可选）"
+  en: "Public key (Base64, optional)"
 setup.looking:
   zh: "正在读取公钥…"
   en: "Reading the key…"
 setup.discoverFailed:
-  zh: "无法从该地址读取公钥。请检查地址，或直接填写服务提供方给你的公钥。"
-  en: "Couldn't read a public key from this address. Check it, or enter the key your provider gave you."
+  zh: "无法读取公钥。请检查地址或手动输入公钥。"
+  en: "Couldn't read the key. Check the address or enter the key manually."
 setup.discoverMismatch:
-  zh: "该地址返回的内容与所填地址不符，已忽略。请直接填写公钥。"
-  en: "The reply didn't match the address you entered, so it was ignored. Enter the key instead."
+  zh: "服务响应不匹配。请手动输入公钥。"
+  en: "Unexpected service response. Enter the key manually."
 setup.continue:
   zh: "继续"
   en: "Continue"
 setup.useFields:
-  zh: "手动输入地址和公钥"
-  en: "Enter address and key instead"
+  zh: "手动输入"
+  en: "Enter manually"
 setup.useLink:
-  zh: "改用设置链接"
-  en: "Use a setup link instead"
+  zh: "使用设置链接"
+  en: "Use setup link"
 setup.badLink:
   zh: "这不是有效的 Dingo 设置链接。"
   en: "This isn't a valid Dingo setup link."
@@ -164,23 +152,17 @@ setup.changedTitle:
   zh: "该服务的公钥变了"
   en: "This service's key changed"
 setup.keyChanged:
-  zh: "此地址已固定的公钥与这里的不同。只有在服务提供方告诉你公钥已更换时才继续，否则可能是被冒充。"
-  en: "This address was pinned to a different key. Continue only if your provider told you the key was replaced; otherwise someone may be impersonating it."
+  zh: "服务可能被冒充。请先向服务方确认公钥变更并核对指纹。"
+  en: "Someone may be impersonating this service. Verify the key change and fingerprint with your provider first."
 setup.keyFound:
-  zh: "此公钥是从该地址直接读取的，尚未验证。请与服务提供方给你的指纹核对后再继续。"
-  en: "This key was read from the address itself and isn't verified. Compare the fingerprint with the one your provider gave you before continuing."
+  zh: "读取的公钥未经验证。请向服务方核对指纹。"
+  en: "This key is unverified. Check its fingerprint with your provider."
 setup.confirmTrustNew:
   zh: "信任新公钥"
   en: "Trust the new key"
-setup.loginNote:
-  zh: "确认后，请在此服务登录。确认前不会向它发送任何信息。"
-  en: "After confirming, sign in to this service. Nothing is sent to it before you confirm."
-setup.resetNote:
-  zh: "将改用安装包内置的服务。"
-  en: "Dingo will use the service this build came with."
 setup.signOutNote:
-  zh: "切换后将断开连接并退出当前账号，需要在新服务重新登录。"
-  en: "Switching disconnects and signs you out. You'll sign in again on the new service."
+  zh: "切换将断开连接并退出登录。"
+  en: "Switching disconnects and signs you out."
 setup.confirmUse:
   zh: "使用此服务"
   en: "Use service"
@@ -230,9 +212,15 @@ login.submit:
 login.submitting:
   zh: "正在登录…"
   en: "Signing in…"
-login.notice:
-  zh: "登录后，设备名称、设备信息及连接的时间、域名、线路和流量将上传至服务方。"
-  en: "Signing in uploads your device name and info, plus connection times, domains, routes and traffic, to your service provider."
+login.privacy:
+  zh: "隐私声明"
+  en: "Privacy Notice"
+login.privacyHint:
+  zh: "在浏览器中打开 GitHub 上的隐私声明"
+  en: "Opens the notice on GitHub in your browser"
+login.privacyUrl:
+  zh: "https://github.com/xvvnet/dingo/blob/main/PRIVACY.md"
+  en: "https://github.com/xvvnet/dingo/blob/main/PRIVACY.md#dingo-privacy-notice"
 
 # The connect switch
 connect.label:
@@ -381,10 +369,7 @@ settings.launchAtLoginFailed:
   en: "Couldn't change the startup setting: %{message}"
 settings.restoreConnection:
   zh: "启动时恢复连接"
-  en: "Restore connection at start"
-settings.restoreConnectionHint:
-  zh: "若上次退出时处于连接状态，Dingo 启动后会自动重新连接。"
-  en: "If Dingo was connected when it last exited, it reconnects when it starts."
+  en: "Restore connection on startup"
 settings.version:
   zh: "版本"
   en: "Version"
@@ -415,8 +400,8 @@ update.checking:
   zh: "检查中…"
   en: "Checking…"
 update.unconfigured:
-  zh: "此版本没有配置更新源。"
-  en: "This build has no update source."
+  zh: "未配置更新源。"
+  en: "No update source configured."
 update.latest:
   zh: "已是最新版本（%{version}）"
   en: "You're up to date (%{version})"
@@ -457,8 +442,8 @@ update.checkFailed:
   zh: "检查更新失败：%{message}"
   en: "Update check failed: %{message}"
 update.notReady:
-  zh: "Dingo 还在读取服务设置，请稍后再试。"
-  en: "Dingo is still loading its server settings; try again in a moment."
+  zh: "正在加载服务设置，请稍后重试。"
+  en: "Loading service settings. Try again shortly."
 update.checkFailedPlain:
   zh: "检查更新失败。"
   en: "Update check failed."
@@ -501,11 +486,11 @@ update.code.stagedObsolete:
   zh: "已下载的更新不再比当前版本新。"
   en: "The downloaded update is no longer newer than this app."
 update.code.permissionOpened:
-  zh: "请在系统设置中允许 Dingo 安装更新，然后回来继续安装。"
-  en: "Allow Dingo to install updates in system settings, then return to install."
+  zh: "请允许 Dingo 安装未知应用，然后返回安装。"
+  en: "Allow Dingo to install unknown apps, then return to install."
 update.code.permissionRequired:
-  zh: "需要“安装未知应用”权限。请在系统设置中开启后重试。"
-  en: "Permission to install unknown apps is required. Enable it in system settings and try again."
+  zh: "请在系统设置中允许 Dingo 安装未知应用后重试。"
+  en: "In Settings, allow Dingo to install unknown apps and retry."
 update.code.downloadEmpty:
   zh: "下载的更新包为空。"
   en: "The downloaded update package is empty."
@@ -562,12 +547,9 @@ update.code.notInitialized:
   en: "The updater isn't ready yet; try again in a moment."
 
 # The restart prompt of a downloaded update (shown on every page; "Restart to update" is update.restart)
-notice.ready:
-  zh: "新版本 %{version} 已下载，重启即可更新。"
-  en: "Version %{version} is ready. Restart to update."
 notice.readyConnected:
-  zh: "新版本 %{version} 已下载。重启会暂时中断 VPN 连接。"
-  en: "Version %{version} is ready. Restarting briefly interrupts the VPN."
+  zh: "%{version} 已下载。重启会短暂中断 VPN。"
+  en: "Version %{version} is ready. Restarting briefly disconnects the VPN."
 notice.later:
   zh: "稍后"
   en: "Later"

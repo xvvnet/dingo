@@ -1,4 +1,5 @@
-import { computed, signal, Text, untracked, View, type InputRef } from "nsh";
+import { computed, openUrl, signal, Text, untracked, View, type InputRef } from "nsh";
+import { Button as Link } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, login, snapshot } from "../client";
 import { displayUrl, openSetup } from "../setup";
@@ -6,11 +7,41 @@ import { Button } from "./controls/Button";
 import { TextInput } from "./controls/TextInput";
 import { DingoMark } from "./glyphs";
 import { LanguagePicker } from "./LanguagePicker";
-import { FONT_SIZE, LEADING, SPACE } from "./tokens";
+import { RING } from "./controls/base";
+import { FONT_SIZE, SPACE } from "./tokens";
 
-/** What signing in starts sending: said once, plainly, where the user decides (reactive: follows the language). */
-export function uploadNotice(): string {
-  return t("login.notice");
+function PrivacyLink() {
+  const failed = signal(false);
+  const open = async () => {
+    try {
+      const { opened } = await openUrl(t("login.privacyUrl"));
+      failed.set(!opened);
+    } catch {
+      failed.set(true);
+    }
+  };
+
+  return (
+    <View class="items-center">
+      <Link
+        testID="login-privacy-link"
+        role="link"
+        accessibilityLabel={t("login.privacy")}
+        accessibilityHint={t("login.privacyHint")}
+        onPress={() => void open()}
+        class={`justify-center min-h-[24px] px-2 hover:opacity-90 active:opacity-70 ${RING}`}
+      >
+        <Text class="text-glass-muted underline" style={{ fontSize: FONT_SIZE.footnote }}>{t("login.privacy")}</Text>
+      </Link>
+      <If when={failed()}>
+        <View selectable class="max-w-full">
+          <Text testID="login-privacy-link-url" role="alert" class="text-center text-glass-muted" style={{ fontSize: FONT_SIZE.micro }}>
+            {t("login.privacyUrl")}
+          </Text>
+        </View>
+      </If>
+    </View>
+  );
 }
 
 /** Email and password, for the service named under the mark (which the user can change before signing in). */
@@ -106,9 +137,7 @@ export function Login() {
           onPress={() => void submit()}
           class="mt-1.5"
         />
-        <Text testID="login-notice" class="mt-2 w-full px-1 text-center text-glass-muted" style={{ fontSize: FONT_SIZE.micro, lineHeight: LEADING.footnote }}>
-          {uploadNotice()}
-        </Text>
+        <PrivacyLink />
         <LanguagePicker />
       </View>
     </View>

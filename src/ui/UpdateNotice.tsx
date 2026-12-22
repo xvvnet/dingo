@@ -27,7 +27,7 @@ export function UpdateNotice(props: { surface: "glass" | "paper" }) {
     if (!n) return "";
     switch (n.kind) {
       case "ready":
-        return connected() ? t("notice.readyConnected", { version: n.version }) : t("notice.ready", { version: n.version });
+        return connected() ? t("notice.readyConnected", { version: n.version }) : t("update.downloaded", { version: n.version });
       case "installing":
         return t("update.installingVersion", { version: n.version });
       case "error":

@@ -246,11 +246,12 @@ describe("with no service set up", () => {
     await app.waitFor(SEL.link);
     await app.press(SEL.mode);
     await app.type(SEL.url, "https://vpn.example.net/");
-    expect(app.texts()).toContain("输入服务地址。公钥可留空，稍后会读取并让你核对；有公钥时请填写以固定它。");
+    expect(app.shows("id:setup-help")).toBe(false);
+    expect(app.accessibility(SEL.key)?.label).toBe("服务公钥（可选）");
     await app.press(SEL.next);
     await app.waitFor(SEL.confirm);
     expect(app.texts()).toContain(FP_B);
-    expect(app.texts()).toContain("此公钥是从该地址直接读取的，尚未验证。请与服务提供方给你的指纹核对后再继续。");
+    expect(app.texts()).toContain("读取的公钥未经验证。请向服务方核对指纹。");
     expect(native.actions()).toEqual(["discoverServer"]);
     expect(native.log.find((r) => r.action === "discoverServer")).toEqual({ action: "discoverServer", url: "https://vpn.example.net" });
 
@@ -281,7 +282,7 @@ describe("with no service set up", () => {
     await app.type(SEL.key, KEY_C);
     await app.press(SEL.next);
     await app.waitFor(SEL.confirm);
-    expect(app.texts()).not.toContain("此公钥是从该地址直接读取的，尚未验证。请与服务提供方给你的指纹核对后再继续。");
+    expect(app.texts()).not.toContain("读取的公钥未经验证。请向服务方核对指纹。");
     expect(native.actions()).toEqual([]);
   });
 
@@ -306,17 +307,17 @@ describe("with no service set up", () => {
     await app.press(SEL.mode);
     await app.type(SEL.url, "https://vpn.example.net");
     await app.press(SEL.next);
-    await app.waitFor("text:Couldn't read a public key from this address. Check it, or enter the key your provider gave you.");
+    await app.waitFor("text:Couldn't read the key. Check the address or enter the key manually.");
     expect(app.shows(SEL.confirm)).toBe(false);
 
     native.discovers(() => ({ ok: true, url: "https://elsewhere.example", key: KEY_B }));
     await app.press(SEL.next);
-    await app.waitFor("text:The reply didn't match the address you entered, so it was ignored. Enter the key instead.");
+    await app.waitFor("text:Unexpected service response. Enter the key manually.");
     expect(app.shows(SEL.confirm)).toBe(false);
 
     native.discovers(() => ({ ok: true, url: "https://vpn.example.net", key: "garbage" }));
     await app.press(SEL.next);
-    await app.waitFor("text:The reply didn't match the address you entered, so it was ignored. Enter the key instead.");
+    await app.waitFor("text:Unexpected service response. Enter the key manually.");
     expect(native.actions().every((a) => a === "discoverServer")).toBe(true);
 
     await app.clear(SEL.url);
@@ -339,7 +340,7 @@ describe("with no service set up", () => {
     const app = await open("./App.tsx", { ...EN, modules: native.modules });
     await app.waitFor(SEL.link);
     expect(app.texts()).toContain("Service not configured");
-    expect(app.texts()).toContain("Paste the setup link from your service provider, or open the link.");
+    expect(app.shows("id:setup-help")).toBe(false);
     await app.type(SEL.link, "hello");
     await app.press(SEL.next);
     await app.waitFor("text:This isn't a valid Dingo setup link.");
@@ -349,7 +350,8 @@ describe("with no service set up", () => {
     await app.waitFor("text:Use this service?");
     expect(app.texts()).toContain("Key fingerprint");
     expect(app.texts()).toContain("Use service");
-    expect(app.texts()).toContain("After confirming, sign in to this service. Nothing is sent to it before you confirm.");
+    expect(app.shows("id:setup-confirm-body")).toBe(false);
+    expect(app.texts()).toContain(FP_B);
   });
 });
 
@@ -365,7 +367,7 @@ describe("changing the service", () => {
     const { app, native } = await signedIn();
     await app.openWithUrl(link("https://other.example.org", KEY_B));
     await app.waitFor(SEL.confirm);
-    expect(app.texts()).toContain("切换后将断开连接并退出当前账号，需要在新服务重新登录。");
+    expect(app.texts()).toContain("切换将断开连接并退出登录。");
     expect(app.texts()).toContain("切换并退出登录");
     expect(app.texts()).toContain("other.example.org");
     expect(native.actions()).toEqual([]);
@@ -419,8 +421,9 @@ describe("changing the service", () => {
     await app.openWithUrl(link(DEFAULT.url, KEY_B));
     await app.waitFor(SEL.confirm);
     expect(app.texts()).toContain("This service's key changed");
+    expect(app.texts()).toContain(FP_B);
     expect(app.texts()).toContain(
-      "This address was pinned to a different key. Continue only if your provider told you the key was replaced; otherwise someone may be impersonating it.",
+      "Someone may be impersonating this service. Verify the key change and fingerprint with your provider first.",
     );
     expect(app.texts()).toContain("Switch and sign out");
     expect(native.actions()).toEqual([]);
@@ -548,7 +551,8 @@ describe("changing the service", () => {
     await app.type(SEL.link, link("https://other.example.org", KEY_B));
     await app.press(SEL.next);
     await app.waitFor(SEL.confirm);
-    expect(app.texts()).toContain("确认后，请在此服务登录。确认前不会向它发送任何信息。");
+    expect(app.shows("id:setup-confirm-body")).toBe(false);
+    expect(app.texts()).toContain(FP_B);
     await app.press(SEL.confirm);
     await app.waitFor(SEL.email);
     expect(native.actions()).toEqual(["setServer"]);
