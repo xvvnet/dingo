@@ -61,27 +61,15 @@ impl Clock for SystemClock {
     }
 }
 
-/// Platform behavior policy controlling remote privacy defaults and cross-process WS ownership.
-///
-/// Note: Local on-device flow visibility (`Snapshot.flows` / `activeTcp` / `partial`) via local
-/// foreground IPC is preserved on desktop and iOS App (`allow_local_flows: true`), while the iOS
-/// Tunnel Extension control plane stays aggregate-only (`allow_local_flows: false`). Remote
-/// per-connection reporting (`POST /v1/diagnostics` and `/v1/events` `watch` live rows) is
-/// disabled on iOS (`allow_remote_diagnostics: false`, `allow_live_watch_flows: false`).
+/// Platform behavior for managed sessions and cross-process ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServicePlatformPolicy {
-    /// Track and expose local on-device flow rows and `partial` truncation state in `Snapshot`
-    /// (`true` on desktop and iOS App, `false` in iOS Tunnel Extension).
     pub allow_local_flows: bool,
-    /// Automatically arm per-connection TCP diagnostics on new managed logins (`true` on desktop,
-    /// `false` on iOS).
     pub auto_enable_diagnostics_on_login: bool,
-    /// Allow remote `POST /v1/diagnostics` uploads and host-side remote diagnostics collection
-    /// (`true` on desktop, `false` on iOS).
     pub allow_remote_diagnostics: bool,
-    /// Allow `watch` live active connection rows to be streamed over `/v1/events` (`true` on
-    /// desktop, `false` on iOS).
     pub allow_live_watch_flows: bool,
+    /// Older mobile sessions could not enable diagnostics. Desktop keeps its existing preference.
+    pub migrate_mobile_diagnostics: bool,
     /// Yield `/v1/events` WebSocket ownership whenever the tunnel is active or an external
     /// Packet Tunnel Extension holds an active WS lease (`false` on desktop, `true` on iOS App).
     pub yield_ws_to_extension: bool,
@@ -104,31 +92,23 @@ impl ServicePlatformPolicy {
             auto_enable_diagnostics_on_login: true,
             allow_remote_diagnostics: true,
             allow_live_watch_flows: true,
+            migrate_mobile_diagnostics: false,
             yield_ws_to_extension: false,
         }
     }
 
-    /// Android mobile policy: single `:vpn` controller owns the persistent `/v1/events` WebSocket
-    /// directly (`yield_ws_to_extension: false`), retains local on-device flow visibility
-    /// (`allow_local_flows: true`), and enforces mobile privacy by disabling remote per-connection
-    /// diagnostics and live `watch` streaming.
+    /// The single :vpn controller owns the engine and both remote channels.
     pub fn android() -> Self {
         Self {
-            allow_local_flows: true,
-            auto_enable_diagnostics_on_login: false,
-            allow_remote_diagnostics: false,
-            allow_live_watch_flows: false,
-            yield_ws_to_extension: false,
+            migrate_mobile_diagnostics: true,
+            ..Self::desktop()
         }
     }
 
     pub fn ios_app() -> Self {
         Self {
-            allow_local_flows: true,
-            auto_enable_diagnostics_on_login: false,
-            allow_remote_diagnostics: false,
-            allow_live_watch_flows: false,
             yield_ws_to_extension: true,
+            ..Self::android()
         }
     }
 
@@ -138,6 +118,7 @@ impl ServicePlatformPolicy {
             auto_enable_diagnostics_on_login: false,
             allow_remote_diagnostics: false,
             allow_live_watch_flows: false,
+            migrate_mobile_diagnostics: false,
             yield_ws_to_extension: false,
         }
     }
@@ -275,11 +256,13 @@ impl DingoService {
                 && (persisted.account.is_some()
                     || persisted.reporting
                     || persisted.diagnostics_auto
+                    || persisted.diagnostics_opt_out
                     || !persisted.pending_reports.is_empty())
             {
                 persisted.account = None;
                 persisted.reporting = false;
                 persisted.diagnostics_auto = false;
+                persisted.diagnostics_opt_out = false;
                 persisted.pending_reports.clear();
                 if can_persist {
                     let _ = state_store.save(&persisted);
@@ -292,10 +275,12 @@ impl DingoService {
                 token = None;
                 if persisted.reporting
                     || persisted.diagnostics_auto
+                    || persisted.diagnostics_opt_out
                     || !persisted.pending_reports.is_empty()
                 {
                     persisted.reporting = false;
                     persisted.diagnostics_auto = false;
+                    persisted.diagnostics_opt_out = false;
                     persisted.pending_reports.clear();
                     if can_persist {
                         let _ = state_store.save(&persisted);
@@ -359,6 +344,14 @@ impl DingoService {
         {
             if let Ok(saved_hours) = state_store.load_hours(acct) {
                 hourly_tracker.load_from(saved_hours, clock.now_ms());
+            }
+            if policy.migrate_mobile_diagnostics
+                && can_persist
+                && operator.is_configured()
+                && persisted.migrate_mobile_diagnostics()
+                && let Err(err) = state_store.save(&persisted)
+            {
+                init_error = Some(err);
             }
             policy.allow_remote_diagnostics
                 && policy.auto_enable_diagnostics_on_login
@@ -625,6 +618,7 @@ impl DingoService {
                 st.persisted.account = None;
                 st.persisted.reporting = false;
                 st.persisted.diagnostics_auto = false;
+                st.persisted.diagnostics_opt_out = false;
                 st.persisted.min_revision = 0;
                 st.persisted.pending_reports.clear();
                 if ep.revoked {
@@ -988,11 +982,13 @@ impl DingoService {
                     && (st.persisted.account.is_some()
                         || st.persisted.reporting
                         || st.persisted.diagnostics_auto
+                        || st.persisted.diagnostics_opt_out
                         || !st.persisted.pending_reports.is_empty())
                 {
                     st.persisted.account = None;
                     st.persisted.reporting = false;
                     st.persisted.diagnostics_auto = false;
+                    st.persisted.diagnostics_opt_out = false;
                     st.persisted.pending_reports.clear();
                     st.diagnostics = false;
                     st.active_session = None;
@@ -1011,16 +1007,25 @@ impl DingoService {
                     delete_orphan_secrets = true;
                     if st.persisted.reporting
                         || st.persisted.diagnostics_auto
+                        || st.persisted.diagnostics_opt_out
                         || !st.persisted.pending_reports.is_empty()
                     {
                         st.persisted.reporting = false;
                         st.persisted.diagnostics_auto = false;
+                        st.persisted.diagnostics_opt_out = false;
                         st.persisted.pending_reports.clear();
                         let _ = self.state_store.save(&st.persisted);
                     }
                 } else if st.token.is_some()
                     && let Some(acct) = st.persisted.account.clone()
                 {
+                    if self.policy.migrate_mobile_diagnostics
+                        && self.operator.is_configured()
+                        && st.persisted.migrate_mobile_diagnostics()
+                        && let Err(err) = self.state_store.save(&st.persisted)
+                    {
+                        latest_err = Some(err);
+                    }
                     if self.policy.allow_remote_diagnostics
                         && self.policy.auto_enable_diagnostics_on_login
                         && st.persisted.diagnostics_auto
@@ -1313,7 +1318,8 @@ impl DingoService {
                     .last_report_flush_ms
                     .is_none_or(|t| now_ms.saturating_sub(t) >= REPORT_FLUSH_RETRY_MS);
 
-            let diag_payload = if signed_in
+            let diag_payload = if !extension_owns_control
+                && signed_in
                 && self.policy.allow_remote_diagnostics
                 && st.diagnostics
                 && st.last_host.state == TunnelState::Connected
@@ -1569,8 +1575,12 @@ impl DingoService {
             }
             st.persisted.account = Some(login_resp.account.clone());
             st.persisted.reporting = true;
-            st.persisted.diagnostics_auto =
-                self.policy.allow_remote_diagnostics && self.policy.auto_enable_diagnostics_on_login;
+            if switching_account {
+                st.persisted.diagnostics_opt_out = false;
+            }
+            st.persisted.diagnostics_auto = self.policy.allow_remote_diagnostics
+                && self.policy.auto_enable_diagnostics_on_login
+                && !st.persisted.diagnostics_opt_out;
             st.token = Some(login_resp.token.clone());
             st.token_load_failed = false;
             st.config_load_failed = false;
@@ -2136,6 +2146,7 @@ impl DingoService {
         st.persisted.account = None;
         st.persisted.reporting = false;
         st.persisted.diagnostics_auto = false;
+        st.persisted.diagnostics_opt_out = false;
         st.persisted.min_revision = 0;
         st.persisted.pending_reports.clear();
         if !st.state_load_failed && !superseded_by_newer_same_scope_login {
@@ -2250,6 +2261,14 @@ impl DingoService {
             }
         }
 
+        // Coordinate preference writes with extension revocation and server switches.
+        let epoch_lock = match self.coordination.as_ref() {
+            Some(coord) => match coord.lock_session_epoch() {
+                Ok(lock) => Some(lock),
+                Err(err) => return self.fail_and_snapshot(err),
+            },
+            None => None,
+        };
         let effective_enabled = enabled && self.policy.allow_remote_diagnostics;
 
         let now_ms = self.clock.now_ms();
@@ -2261,9 +2280,39 @@ impl DingoService {
                     "Dingo internal state lock failed.",
                 );
             };
+            if let Some(lock) = epoch_lock.as_ref()
+                && !self.epoch_lock_owns_session(lock, st.last_seen_epoch)
+            {
+                drop(st);
+                drop(epoch_lock);
+                return self.stale_snapshot();
+            }
             st.last_error = None;
             st.diagnostics = effective_enabled;
-            if !effective_enabled && st.persisted.diagnostics_auto {
+            if self.policy.migrate_mobile_diagnostics && st.token.is_some() && !st.state_load_failed
+            {
+                st.persisted.diagnostics_auto = effective_enabled;
+                st.persisted.diagnostics_opt_out = !effective_enabled;
+                // The extension may have advanced revision or reporting state since the app's
+                // last observation. Only replace the two preference fields in shared storage.
+                let saved = if epoch_lock.is_some() {
+                    self.state_store.load().and_then(|mut disk| {
+                        if disk.account != st.persisted.account
+                            || disk.device_id != st.persisted.device_id
+                        {
+                            return Err("Stale session. Tunnel control state changed.".to_owned());
+                        }
+                        disk.diagnostics_auto = effective_enabled;
+                        disk.diagnostics_opt_out = !effective_enabled;
+                        self.state_store.save(&disk)
+                    })
+                } else {
+                    self.state_store.save(&st.persisted)
+                };
+                if let Err(err) = saved {
+                    st.last_error = Some(err);
+                }
+            } else if !effective_enabled && st.persisted.diagnostics_auto {
                 st.persisted.diagnostics_auto = false;
                 if !st.state_load_failed {
                     let _ = self.state_store.save(&st.persisted);
@@ -2275,6 +2324,7 @@ impl DingoService {
             }
         };
 
+        drop(epoch_lock);
         let Some(mut host_resp) = self.request_host(
             request_id,
             HostRequest::status_with_renewal(effective_enabled, renewal_rev, renewal_exp),
@@ -2318,6 +2368,9 @@ impl DingoService {
         };
         let batches = build_diagnostic_batches(connections);
         for batch in batches {
+            if self.should_yield_ws_now() || self.session_superseded() {
+                return;
+            }
             if batch.is_empty() {
                 continue;
             }
@@ -2682,7 +2735,8 @@ impl DingoService {
                 {
                     st.diagnostics = false;
                 }
-                self.policy.allow_remote_diagnostics
+                !yielded
+                    && self.policy.allow_remote_diagnostics
                     && st.diagnostics
                     && st.last_host.state == TunnelState::Connected
                     && !batch.is_empty()
@@ -2785,6 +2839,7 @@ impl DingoService {
             st.persisted.account = None;
             st.persisted.reporting = false;
             st.persisted.diagnostics_auto = false;
+            st.persisted.diagnostics_opt_out = false;
             st.persisted.min_revision = 0;
             st.persisted.pending_reports.clear();
             if !st.state_load_failed {
@@ -3260,7 +3315,10 @@ impl DingoService {
     }
 
     pub(crate) fn realtime_active_flows(&self, expected_gen: u64) -> Option<(Vec<FlowRow>, bool)> {
-        if !self.policy.allow_live_watch_flows {
+        if !self.policy.allow_live_watch_flows
+            || self.should_yield_ws_now()
+            || self.session_superseded()
+        {
             return None;
         }
         let st = self.state.lock().ok()?;
@@ -3476,7 +3534,7 @@ impl DingoService {
 
 /// Sanitize and split diagnostic connection samples into valid wire batches:
 /// each batch has 1..=32 sanitized entries and serialized JSON strictly under 64 KiB.
-fn build_diagnostic_batches(raw: &[DiagnosticConnection]) -> Vec<Vec<DiagnosticConnection>> {
+pub fn build_diagnostic_batches(raw: &[DiagnosticConnection]) -> Vec<Vec<DiagnosticConnection>> {
     const ENVELOPE_BYTES: usize = 18;
 
     let mut batches: Vec<Vec<DiagnosticConnection>> = Vec::new();
