@@ -134,6 +134,16 @@ Platforms differ only where the platform itself asks it. Everything else, includ
 - **Tray icons** are separate assets per platform (`src/assets/tray-*.svg` for macOS, `tray-win-*.svg` for Windows).
 - A new exception is written here with its reason, not left as a bare `platform.os` check.
 
+## Interface text
+
+Use the same concise wording in Chinese and English across iOS, Android, macOS and Windows.
+
+- Link to the privacy notice from sign-in. Keep the full fingerprint and confirmation for a new or changed service key.
+- Use labels that name the action. Omit captions that repeat a button or explain the purpose of a page.
+- Give empty states and progress updates a short, specific label. When an action fails, include a recovery step if the controls do not make it obvious.
+- State the consequences of actions such as switching services or interrupting a VPN connection during an update.
+- Preserve screen reader names, hints, alerts and live regions when shortening visible text.
+
 ## Verification
 
 A change to a token, a control, an icon or a page is checked by what the tests can say and by looking:
