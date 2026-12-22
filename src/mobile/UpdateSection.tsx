@@ -39,15 +39,14 @@ async function confirm(title: string, description: string, label: string): Promi
 /** The release notes native passed on, kept short enough for an alert. */
 function notesText(notes: string | null): string {
   if (!notes) return "";
-  const text = notes.length > 600 ? `${notes.slice(0, 600).trimEnd()}…` : notes;
-  return `\n\n${t("mobile.update.notes", { notes: text })}`;
+  return notes.length > 600 ? `${notes.slice(0, 600).trimEnd()}…` : notes;
 }
 
 async function askDownload(): Promise<void> {
   const u = untracked(androidUpdate);
   if (u.state !== "available") return;
-  const body = t("mobile.update.downloadBody", { version: u.version ?? "" }) + notesText(u.notes);
-  if (await confirm(t("mobile.update.downloadAsk"), body, t("update.download"))) await runAndroidUpdate("download");
+  const title = t("update.available", { version: u.version ?? "" }).trim();
+  if (await confirm(title, notesText(u.notes), t("update.download"))) await runAndroidUpdate("download");
 }
 
 async function askInstall(): Promise<void> {
@@ -131,7 +130,7 @@ export function UpdateSection() {
         <Row first label={t("update.retry")} tone="accent" testID="update-retry" disabled={androidUpdateStepping()} onPress={() => void runAndroidUpdate("check")} />
       </If>
 
-      <If when={u().state === "idle" || u().state === "current" || u().state === "available"}>
+      <If when={u().state === "idle" || u().state === "current"}>
         <Row
           first={u().state === "idle"}
           tone="accent"

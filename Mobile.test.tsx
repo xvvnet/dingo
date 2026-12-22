@@ -1,6 +1,6 @@
 // `nsh test`: the iPhone and iPad client (src/mobile/**), opened headless as iOS. A fake native module stands
 // in for `Dingo.request` and records every request; every address, account and key here is synthetic.
-// What matters most: nothing of the user's is sent before they know what the service receives and trust it,
+// What matters most: nothing of the user's is sent before they trust the service,
 // a changed key is never taken quietly, the camera is asked for only on a tap, and polling stops in the background.
 
 import { describe, expect, open, test } from "nsh/test";
@@ -13,8 +13,10 @@ import { reachFor } from "./src/ui/controls/base";
 // Synthetic Ed25519 public keys (32 bytes each, standard base64) and their SHA-256 fingerprints.
 const KEY_A = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const FP_A = "630D CD29 66C4 3366";
+const FULL_FP_A = "630D CD29 66C4 3366 9112 5448 BBB2 5B4F F412 A49C 732D B2C8 ABC1 B858 1BD7 10DD";
 const KEY_B = "+//7//v/+//7//v/+//7//v/+//7//v/+//7//v/+/8=";
 const FP_B = "D25D EC8A EA68 03B4";
+const FULL_FP_B = "D25D EC8A EA68 03B4 2C7F E918 4FA2 7A5E 3C09 2DCA 0346 664F BD86 D1E2 AD04 1FF5";
 
 const DEFAULT_URL = "https://dingo.example.com";
 const OTHER_URL = "https://vpn.example.net";
@@ -214,14 +216,15 @@ describe("entry", () => {
 
 describe("privacy notice", () => {
   test("the sign-in page links the full notice, in the reader's language, and sends nothing", async () => {
-    for (const [options, url] of [
-      [ZH, PRIVACY_URL],
-      [EN, `${PRIVACY_URL}#dingo-privacy-notice`],
+    for (const [options, url, label] of [
+      [ZH, PRIVACY_URL, "隐私声明"],
+      [EN, `${PRIVACY_URL}#dingo-privacy-notice`, "Privacy Notice"],
     ] as const) {
       const native = fakeNative();
       const app = await open("./App.tsx", { ...options, modules: native.modules });
       await app.waitFor("id:login-privacy-link");
-      expect(app.texts().some((s) => s.includes("隐私声明") && s.includes("Privacy Notice"))).toBe(true);
+      expect(app.texts()).toContain(label);
+      expect(app.accessibility("id:login-privacy-link")?.label).toBe(label);
       await app.press("id:login-privacy-link");
       expect(app.openedUrls()).toEqual([url]);
       expect(app.shows("id:login-privacy-link-url")).toBe(false);
@@ -251,58 +254,8 @@ describe("privacy notice", () => {
   });
 });
 
-describe("what signing in sends is told once, before it is sent", () => {
-  test("the built-in service: one native alert names what is sent and why; cancelling sends nothing", async () => {
-    const native = fakeNative();
-    const app = await open("./App.tsx", { ...EN, modules: native.modules });
-    await app.waitFor("id:login-email");
-    await fillLogin(app, null);
-    app.onDialog(() => "Cancel");
-    await app.press("id:login-submit");
-    expect(app.dialogs()).toHaveLength(1);
-    const [alert] = app.dialogs();
-    expect(alert.title).toBe("Before you sign in");
-    expect(alert.buttons).toEqual(["Cancel", "Privacy Notice", "Agree and sign in"]);
-    for (const part of ["dingo.example.com", "email and password", "device's ID", "OS and app version", "processor architecture", "connection state", "traffic totals", "no device name", "live connection list"]) {
-      expect(alert.message).toContain(part);
-    }
-    expect(native.actions()).toEqual([]);
-    expect(native.sentPassword()).toBe(false);
-    expect(app.storage()[DISCLOSED_KEY]).toBeUndefined();
-    expect(app.shows("id:login-submit")).toBe(true);
-  });
-
-  test("the notice button opens the full notice and asks again; agreeing remembers the service", async () => {
-    const native = fakeNative();
-    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
-    await app.waitFor("id:login-email");
-    await fillLogin(app, null);
-    const answers = ["隐私声明", "同意并登录"];
-    app.onDialog(() => answers.shift() ?? null);
-    await app.press("id:login-submit");
-    await app.waitFor("id:connect-toggle");
-    expect(app.dialogs()).toHaveLength(2);
-    expect(app.dialogs()[1].title).toBe("登录前确认");
-    expect(app.openedUrls()).toEqual([PRIVACY_URL]);
-    expect(native.actions()).toEqual(["login"]);
-    expect(JSON.parse(app.storage()[DISCLOSED_KEY])).toEqual([DEFAULT_URL]);
-  });
-
-  test("when the notice cannot open, its address is added to the alert", async () => {
-    const native = fakeNative();
-    const app = await open("./App.tsx", { ...EN, modules: native.modules });
-    await app.waitFor("id:login-email");
-    await fillLogin(app, null);
-    await app.failOpenUrls("https://github.com/*");
-    const answers = ["Privacy Notice", "Cancel"];
-    app.onDialog(() => answers.shift() ?? null);
-    await app.press("id:login-submit");
-    expect(app.dialogs()[0].message).not.toContain("github.com");
-    expect(app.dialogs()[1].message).toContain(`${PRIVACY_URL}#dingo-privacy-notice`);
-    expect(native.actions()).toEqual([]);
-  });
-
-  test("a service already agreed to asks nothing, every time", async () => {
+describe("service trust", () => {
+  test("a trusted service signs in directly even with legacy consent data", async () => {
     const native = fakeNative();
     const app = await open("./App.tsx", { ...ZH, modules: native.modules, storage: { [DISCLOSED_KEY]: JSON.stringify([DEFAULT_URL]) } });
     await app.waitFor("id:login-email");
@@ -317,28 +270,11 @@ describe("what signing in sends is told once, before it is sent", () => {
       await app.waitFor("id:mobile-login");
     }
     expect(app.dialogs().map((d) => d.title)).toEqual(["退出登录？", "退出登录？"]);
+    expect(app.dialogs()[0].message).toBe("将断开当前连接。");
     expect(native.actions().filter((a) => a === "login")).toHaveLength(2);
   });
 
-  test("signing out and in again does not repeat the alert", async () => {
-    const native = fakeNative();
-    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
-    await app.waitFor("id:login-email");
-    await fillLogin(app, null);
-    app.onDialog(() => "同意并登录");
-    await app.press("id:login-submit");
-    await app.waitFor("id:connect-toggle");
-    await app.keyboard.press("mod+3");
-    app.onDialog(() => "退出登录");
-    await app.press("id:settings-logout");
-    await app.waitFor("id:mobile-login");
-    await fillLogin(app, null);
-    await app.press("id:login-submit");
-    await app.waitFor("id:connect-toggle");
-    expect(app.dialogs().map((d) => d.title)).toEqual(["登录前确认", "退出登录？"]);
-  });
-
-  test("a service not trusted yet gets one alert: the trust question with what is sent, never two", async () => {
+  test("a new service asks only for trust before signing in", async () => {
     const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
     native.onDiscover((url) => ({ ok: true, url, key: KEY_B }));
     const app = await open("./App.tsx", { ...ZH, modules: native.modules });
@@ -350,30 +286,15 @@ describe("what signing in sends is told once, before it is sent", () => {
     expect(app.dialogs()).toHaveLength(1);
     const [alert] = app.dialogs();
     expect(alert.title).toBe("信任此服务？");
-    expect(alert.buttons).toEqual(["取消", "隐私声明", "信任并继续"]);
-    for (const part of [FP_B, "vpn.example.net", "处理器架构", "按时段汇总的流量", "不发送设备名称"]) expect(alert.message).toContain(part);
-    expect(JSON.parse(app.storage()[DISCLOSED_KEY])).toEqual([OTHER_URL]);
+    expect(alert.buttons).toEqual(["取消", "信任并继续"]);
+    expect(alert.message).toContain(FULL_FP_B);
+    expect(alert.message).toContain("vpn.example.net");
+    expect(alert.message).not.toContain("处理器架构");
+    expect(app.storage()[DISCLOSED_KEY]).toBeUndefined();
+    expect(native.actions()).toEqual(["discoverServer", "setServer", "login"]);
   });
 
-  test("a changed key still gets its warning, with what is sent while that is new", async () => {
-    const native = fakeNative();
-    const app = await open("./App.tsx", { ...ZH, modules: native.modules });
-    await app.waitFor("id:login-email");
-    await fillLogin(app, null, KEY_B);
-    app.onDialog(() => "取消");
-    await app.press("id:login-submit");
-    expect(app.dialogs()).toHaveLength(1);
-    expect(app.dialogs()[0].title).toBe("服务公钥已变更");
-    expect(app.dialogs()[0].message).toContain("处理器架构");
-    expect(native.actions()).toEqual([]);
-
-    app.onDialog(() => "改用新公钥");
-    await app.press("id:login-submit");
-    await app.waitFor("id:connect-toggle");
-    expect(native.actions()).toEqual(["setServer", "login"]);
-  });
-
-  test("a service agreed to before asks only its trust question, without the disclosure again", async () => {
+  test("legacy consent cannot bypass a new service trust check", async () => {
     const native = fakeNative({ configured: false, serverUrl: "", serverKey: "", hasDefaultServer: false });
     native.onDiscover((url) => ({ ok: true, url, key: KEY_B }));
     const app = await open("./App.tsx", { ...ZH, modules: native.modules, storage: { [DISCLOSED_KEY]: JSON.stringify([OTHER_URL]) } });
@@ -394,11 +315,10 @@ describe("signing in", () => {
     await app.waitFor("id:login-email");
     expect(app.value("id:login-server")).toBe("dingo.example.com");
     await fillLogin(app, null);
-    app.onDialog(() => "同意并登录");
     await app.press("id:login-submit");
     await app.waitFor("id:connect-toggle");
-    // No trust question for a service already in use: only the one-time disclosure.
-    expect(app.dialogs().map((d) => d.title)).toEqual(["登录前确认"]);
+    expect(app.dialogs()).toEqual([]);
+    expect(app.storage()[DISCLOSED_KEY]).toBeUndefined();
     expect(native.actions()).toEqual(["login"]);
   });
 
@@ -414,9 +334,9 @@ describe("signing in", () => {
     await app.press("id:login-submit");
     expect(app.dialogs()).toHaveLength(1);
     expect(app.dialogs()[0].title).toBe("信任此服务？");
-    expect(app.dialogs()[0].message).toContain(FP_B);
-    expect(app.dialogs()[0].message).toContain("并未经过验证");
-    expect(app.dialogs()[0].message).toContain("邮箱和密码会发送给它");
+    expect(app.dialogs()[0].message).toContain(FULL_FP_B);
+    expect(app.dialogs()[0].message).toContain("未经验证");
+    expect(app.dialogs()[0].message).toContain("核对指纹");
     expect(native.actions()).toEqual(["discoverServer"]);
     expect(native.sentPassword()).toBe(false);
 
@@ -435,7 +355,7 @@ describe("signing in", () => {
     await fillLogin(app, "vpn.example.net");
     await app.press("id:login-submit");
     await app.waitFor("id:login-error");
-    expect(app.texts().some((s) => s.includes("与所填地址不符"))).toBe(true);
+    expect(app.texts().some((s) => s.includes("服务地址或公钥不符"))).toBe(true);
     expect(app.dialogs()).toEqual([]);
     expect(native.sentPassword()).toBe(false);
   });
@@ -447,7 +367,7 @@ describe("signing in", () => {
     await fillLogin(app, "vpn.example.net");
     await app.press("id:login-submit");
     await app.waitFor("id:login-error");
-    expect(app.texts().some((s) => s.includes("Couldn't read the key from this address: offline"))).toBe(true);
+    expect(app.texts().some((s) => s.includes("Couldn't read the key: offline"))).toBe(true);
     expect(native.sentPassword()).toBe(false);
   });
 
@@ -461,7 +381,8 @@ describe("signing in", () => {
     await app.press("id:login-submit");
     await app.waitFor("id:connect-toggle");
     expect(native.actions()).toEqual(["setServer", "login"]);
-    expect(app.dialogs()[0].message).not.toContain("并未经过验证");
+    expect(app.dialogs()[0].message).toContain(FULL_FP_B);
+    expect(app.dialogs()[0].message).not.toContain("未经验证");
     // Typed in is the default source: left out of the request, as before.
     expect(Object.keys(native.log.find((r) => r.action === "setServer") ?? {})).not.toContain("source");
   });
@@ -474,8 +395,8 @@ describe("signing in", () => {
     app.onDialog(() => "取消");
     await app.press("id:login-submit");
     expect(app.dialogs()[0].title).toBe("服务公钥已变更");
-    expect(app.dialogs()[0].message).toContain(FP_A);
-    expect(app.dialogs()[0].message).toContain(FP_B);
+    expect(app.dialogs()[0].message).toContain(FULL_FP_A);
+    expect(app.dialogs()[0].message).toContain(FULL_FP_B);
     expect(app.dialogs()[0].buttons).toContain("改用新公钥");
     expect(native.actions()).toEqual([]);
 
@@ -501,7 +422,6 @@ describe("signing in", () => {
     await app.waitFor("id:login-email");
     await app.type("id:login-email", "me@example.com");
     await app.type("id:login-password", "nope");
-    app.onDialog(() => "同意并登录");
     await app.press("id:login-submit");
     await app.waitFor("id:login-error");
     expect(app.texts()).toContain("邮箱或密码不正确");
@@ -601,7 +521,7 @@ describe("setup links and scanning", () => {
     await app.waitFor("id:login-qr-scanner");
     await app.nativeEvent("id:login-qr-scanner", "error", { reason: "unavailable" });
     await app.waitFor("id:login-error");
-    expect(app.texts().some((s) => s.includes("Scanning isn't available here"))).toBe(true);
+    expect(app.texts().some((s) => s.includes("Can't scan"))).toBe(true);
     expect(native.actions()).toEqual([]);
   });
 
@@ -613,7 +533,7 @@ describe("setup links and scanning", () => {
     await app.waitFor("id:login-qr-scanner");
     await app.nativeEvent("id:login-qr-scanner", "error", { reason: "permission" });
     await app.waitFor("id:login-error");
-    expect(app.texts()).toContain("Allow camera access for Dingo in iOS Settings or paste the setup link.");
+    expect(app.texts()).toContain("Enable camera access in iOS Settings or paste the setup link.");
     expect(app.nativeProps("id:login-qr-scanner")).toBeNull();
     await app.clear("id:login-server");
     await app.type("id:login-server", link(OTHER_URL, KEY_B));
@@ -629,7 +549,7 @@ describe("setup links and scanning", () => {
     await app.press("id:service-scan");
     await app.waitFor("id:service-qr-scanner");
     await app.nativeEvent("id:service-qr-scanner", "invalid", null);
-    expect(app.texts()).toContain("Scan the setup QR code shown by your Dingo server.");
+    expect(app.texts()).toContain("Scan a Dingo setup QR code.");
     await app.nativeEvent("id:service-qr-scanner", "scan", { link: link(OTHER_URL, KEY_B) });
     await app.waitFor("id:service-key");
     expect(app.value("id:service-server")).toBe("vpn.example.net");
@@ -790,7 +710,7 @@ describe("signed in", () => {
     await app.keyboard.press("mod+2");
     await app.waitFor("id:flow-week");
     expect(app.shows("id:flow-insight")).toBe(true);
-    expect(app.texts()).toContain("本周暂无流量");
+    expect(app.texts().filter((text) => text === "暂无流量数据")).toHaveLength(1);
     await app.press("id:flow-view-month");
     await app.waitFor("id:flow-month");
     await app.keyboard.press("mod+3");
@@ -814,30 +734,44 @@ describe("signed in", () => {
     expect(app.texts()).toContain(`${PRIVACY_URL}#dingo-privacy-notice`);
   });
 
+  test("empty monthly and daily views show one traffic message", async () => {
+    const { app } = await signedIn({}, EN);
+    await app.keyboard.press("mod+2");
+    await app.press("id:flow-view-month");
+    await app.waitFor("id:flow-month");
+    expect(app.texts().filter((text) => text === "No traffic data yet")).toHaveLength(1);
+    const now = new Date();
+    const lead = (new Date(now.getFullYear(), now.getMonth(), 1).getDay() + 6) % 7;
+    await app.press(`id:flow-day-${lead}`);
+    await app.waitFor("id:day-empty");
+    expect(app.texts()).toContain("No traffic data yet");
+    expect(app.texts().join("\n")).not.toMatch(/on this device|never uploaded/);
+  });
+
   test("flow shows the hours native keeps, and a day opens on its own page", async () => {
     const now = new Date();
     const at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0).getTime();
     const { app } = await signedIn({ hours: [{ at, uploaded: 1024, downloaded: 3 * 1024 * 1024 }] });
     await app.keyboard.press("mod+2");
     await app.waitFor("id:flow-week");
-    expect(app.texts()).toContain("只有按时段汇总的用量会发送给服务实例；连接明细只在本机查看，不会上传。");
+    expect(app.texts().join("\n")).not.toMatch(/只在|不会上传|发送给服务/);
     expect(app.shows("id:flow-connections")).toBe(false);
     await app.press("id:flow-view-month");
     const lead = (new Date(now.getFullYear(), now.getMonth(), 1).getDay() + 6) % 7;
     await app.press(`id:flow-day-${lead + now.getDate() - 1}`);
     await app.waitFor("id:day-total");
     expect(app.shows("id:day-hour-0")).toBe(true);
-    expect(app.texts()).toContain("只有按时段汇总的用量会发送给服务实例；连接明细只在本机查看，不会上传。");
+    expect(app.texts().join("\n")).not.toMatch(/只在|不会上传|发送给服务/);
     expect(app.texts().join("\n")).not.toContain("不记录");
   });
 
-  test("connections native records on the device open the flow view, said to stay on the device", async () => {
+  test("connections native records on the device open the flow view", async () => {
     const at = Date.now() - 5000;
     const row = { id: "r1", startedAt: at, endedAt: at + 1000, domain: "example.org", rule: "MATCH", policy: "Proxy", outbound: "node-a", uploaded: 10, downloaded: 2048, count: 1 };
     const { app } = await signedIn({ state: "connected", connectedAt: at, flows: [row] });
     await app.keyboard.press("mod+2");
     await app.waitFor("id:flow-connections");
-    expect(app.texts()).toContain("只有按时段汇总的用量会发送给服务实例；下方的连接流向只在本机查看，不会上传。");
+    expect(app.texts().join("\n")).not.toMatch(/只在|不会上传|发送给服务/);
     await app.press("id:flow-connections");
     await app.waitFor("id:mobile-connections");
   });
@@ -852,7 +786,8 @@ describe("signed in", () => {
     app.onDialog(() => "信任并继续");
     await app.press("id:service-continue");
     await app.waitFor("id:mobile-login");
-    expect(app.dialogs()[0].message).toContain("更换服务会退出当前账户并断开连接");
+    expect(app.dialogs()[0].message).toContain(FULL_FP_B);
+    expect(app.dialogs()[0].message).toContain("更换服务将退出登录并断开当前连接");
     expect(native.actions()).toEqual(["productInfo", "discoverServer", "setServer"]);
     expect(native.log.find((r) => r.action === "setServer")).toMatchObject({ url: OTHER_URL, publicKey: KEY_B, source: "discovered" });
   });
@@ -864,7 +799,7 @@ describe("signed in", () => {
     await app.type("id:service-server", "dingo.example.com");
     await app.press("id:service-continue");
     await app.waitFor("id:service-error");
-    expect(app.texts()).toContain("这已是当前使用的服务。");
+    expect(app.texts()).toContain("已是当前服务。");
     expect(native.actions()).not.toContain("setServer");
   });
 
@@ -914,6 +849,7 @@ describe("signed in", () => {
     await app.waitFor("id:settings-logout");
     app.onDialog(() => "Cancel");
     await app.press("id:settings-logout");
+    expect(app.dialogs()[0].message).toBe("This will disconnect the VPN.");
     expect(native.actions()).not.toContain("logout");
     app.onDialog(() => "Sign out");
     await app.press("id:settings-logout");

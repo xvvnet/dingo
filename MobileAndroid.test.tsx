@@ -144,8 +144,8 @@ describe("scanner", () => {
 
   test("denial allows retry, a blocked camera opens settings, and photos stay accessible in both languages", async () => {
     for (const [options, allow, settings, photo, denied] of [
-      [PHONE, "Allow camera access", "Open settings", "Choose a photo", "Camera access was denied."],
-      [PHONE_ZH, "允许使用相机", "打开系统设置", "从相册选图", "相机权限已被拒绝。"],
+      [PHONE, "Allow camera access", "Open settings", "Choose a photo", "Camera access denied."],
+      [PHONE_ZH, "允许使用相机", "打开系统设置", "从相册选图", "相机权限已拒绝。"],
     ] as const) {
       const native = fakeNative({ account: null });
       const app = await open("./App.tsx", { ...options, host: SCANNER, modules: native.modules });
@@ -201,7 +201,7 @@ describe("scanner", () => {
     await app.nativeEvent("id:service-qr-scanner", "image", { state: "reading" });
     expect(app.accessibility("id:scan-photo")?.disabled).toBe(true);
     await app.nativeEvent("id:service-qr-scanner", "image", { state: "invalid" });
-    expect(app.texts().join(" ")).toContain("Couldn't read a Dingo setup QR code");
+    expect(app.texts().join(" ")).toContain("No Dingo setup QR code found.");
     expect(app.accessibility("id:scan-photo")?.disabled).toBe(false);
     await app.press("id:scan-photo");
     await app.nativeEvent("id:service-qr-scanner", "scan", { link: link("https://vpn.example.net", KEY_A) });
@@ -221,7 +221,7 @@ describe("scanner", () => {
     await app.press("id:login-scan");
     await app.waitFor("id:login-qr-scanner");
     await app.nativeEvent("id:login-qr-scanner", "invalid", null);
-    expect(app.texts()).toContain("Scan the setup QR code shown by your Dingo server.");
+    expect(app.texts()).toContain("Scan a Dingo setup QR code.");
     await app.nativeEvent("id:login-qr-scanner", "scan", { link: link("https://vpn.example.net", "bad") });
     await app.waitFor("id:login-error");
     expect(app.texts()).toContain("Invalid public key. It should be 44 Base64 characters.");
@@ -331,12 +331,14 @@ describe("updates", () => {
     expect(app.texts()).toContain("1.6.5 (17)");
     expect(app.texts()).toContain("Version 1.7.0 available");
 
+    expect(app.shows("id:update-check")).toBe(false);
+
     // No: nothing is downloaded.
     app.onDialog(() => "Cancel");
     await app.press("id:update-download");
     expect(app.dialogs()).toHaveLength(1);
-    expect(app.dialogs()[0].title).toBe("Download the update?");
-    expect(app.dialogs()[0].message).toContain("Faster reconnects");
+    expect(app.dialogs()[0].title).toBe("Version 1.7.0 available");
+    expect(app.dialogs()[0].message).toBe("Faster reconnects");
     expect(native.steps).toEqual(["check"]);
 
     // Yes: it downloads, and the progress follows native until it is ready.
@@ -356,6 +358,7 @@ describe("updates", () => {
     app.onDialog(() => "Cancel");
     await app.press("id:update-install");
     expect(native.steps).toEqual(["check", "download"]);
+    expect(app.dialogs()[2].message).toBe("The VPN will briefly disconnect during installation.");
     app.onDialog(() => "Install update");
     await app.press("id:update-install");
     await app.waitUntil(() => native.steps.includes("install"));
@@ -408,8 +411,8 @@ describe("updates", () => {
     expect(app.texts()).toContain("发现新版本 1.7.0");
     app.onDialog(() => "取消");
     await app.press("id:update-download");
-    expect(app.dialogs()[0].title).toBe("下载更新？");
-    expect(app.dialogs()[0].message).toContain("更快的重连");
+    expect(app.dialogs()[0].title).toBe("发现新版本 1.7.0");
+    expect(app.dialogs()[0].message).toBe("更快的重连");
   });
 });
 
@@ -523,9 +526,9 @@ describe("notifications", () => {
   });
 
   test("it appears only when native reports notifications off, opens the system page, and goes away when they are on again", async () => {
-    for (const [options, title, footer, label] of [
-      [PHONE, "Notifications", "Notifications are off, so the connection status and update notices are not shown. The VPN is not affected.", "Turn on in system settings"],
-      [PHONE_ZH, "通知", "通知已关闭，连接状态和更新提示不会显示。VPN 不受影响。", "在系统设置中开启通知"],
+    for (const [options, title, value] of [
+      [PHONE, "Notifications", "Off"],
+      [PHONE_ZH, "通知", "已关闭"],
     ] as const) {
       const { app } = await signedIn({ ...options, host: NOTIFICATIONS });
       await toSettings(app);
@@ -540,8 +543,8 @@ describe("notifications", () => {
       await app.nativeEvent("id:notification-state", "state", { enabled: false });
       await app.waitFor("id:settings-notifications");
       expect(app.texts()).toContain(title);
-      expect(app.texts()).toContain(footer);
-      expect(app.accessibility("id:notification-open")?.label).toBe(label);
+      expect(app.texts()).toContain(value);
+      expect(app.accessibility("id:notification-open")?.label).toBe(`${title} ${value}`);
       expect(app.shows("id:settings-update")).toBe(true);
 
       // The row is the user's own press to open the system page; the component stays mounted to hear back.
@@ -636,7 +639,7 @@ describe("icons and the mark", () => {
     expect(nodes(app).find((n) => n.testID === "settings-privacy-icon")?.type).toBe("image");
     expect(app.layout("id:settings-privacy-icon")).toMatchObject({ width: 17, height: 17, hidden: false, clipped: false });
     // Decorative: the row's label already says where it goes.
-    expect(app.accessibility("id:settings-privacy")?.label).toBe("Privacy Notice, Opens the full notice on GitHub in your browser");
+    expect(app.accessibility("id:settings-privacy")?.label).toBe("Privacy Notice, Opens in your browser");
     expect(app.accessibility("id:settings-privacy")?.children ?? []).toEqual([]);
   });
 });
