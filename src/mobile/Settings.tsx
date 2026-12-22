@@ -11,7 +11,7 @@ import { languageName, languagePreference } from "../language";
 import { productInfo } from "../discovery";
 import { displayUrl, fingerprint } from "../setupLink";
 import { androidUpdatesAvailable } from "./capability";
-import { openNotice } from "./Consent";
+import { openNotice } from "./Privacy";
 import { Icon, Lucide } from "../ui/icons/Icon";
 import { Avatar, Banner, Caption, Page, PrimaryButton, Row, Section } from "./parts";
 import { confirmTrust, resolveService, useService, verdict } from "./service";
@@ -199,10 +199,7 @@ export function ServicePage() {
       <Section title={t("mobile.service.current")}>
         <Row first label={displayUrl(snapshot().serverUrl) || "—"} value={fingerprint(snapshot().serverKey)} mono stacked testID="service-current" />
       </Section>
-      <View style={{ gap: SPACE.compact }}>
-        <Caption size="help">{t("mobile.service.help")}</Caption>
-        <ServiceFields form={form} disabled={working()} onSubmit={() => void submit()} testPrefix="service" />
-      </View>
+      <ServiceFields form={form} disabled={working()} onSubmit={() => void submit()} testPrefix="service" />
       <If when={form.problem()?.() ?? snapshot().error}>{(m) => <Banner testID="service-error" message={m()} />}</If>
       <PrimaryButton testID="service-continue" label={t("mobile.service.continue")} busy={working()} disabled={working() || busy()} onPress={() => void submit()} />
     </Page>

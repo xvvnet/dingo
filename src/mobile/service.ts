@@ -13,7 +13,7 @@ import type { TranslationKey } from "nsh/i18n";
 import { setServer, snapshot } from "../client";
 import type { ServerSource } from "../client";
 import { discoverServer } from "../discovery";
-import { checkKey, checkUrl, displayUrl, fingerprint, parseLink } from "../setupLink";
+import { checkKey, checkUrl, displayUrl, parseLink } from "../setupLink";
 
 export interface Candidate {
   url: string;
@@ -103,6 +103,19 @@ export function verdict(c: Candidate): Verdict {
   return "new";
 }
 
+/** Trust dialogs show the full SHA-256 digest, grouped like the short fingerprint in Settings. */
+function fullFingerprint(key: string): string | null {
+  const checked = checkKey(key);
+  if (!checked) return null;
+  try {
+    const bytes = Uint8Array.from(atob(checked), (character) => character.charCodeAt(0));
+    const hex = crypto.createHash("sha256").update(bytes).digest("hex").toUpperCase();
+    return hex.match(/.{4}/g)?.join(" ") ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Asks the user to trust `c`, with its fingerprint. The same service needs no question. A changed key gets
  * its own warning, the new key's button marked destructive. `switching`: the user is signed in, and saving it
@@ -112,13 +125,14 @@ export async function confirmTrust(c: Candidate, switching = false): Promise<boo
   const v = verdict(c);
   if (v === "same") return true;
   const server = addressText(c.url);
-  const fp = fingerprint(c.key) ?? "—";
+  const fp = fullFingerprint(c.key);
+  if (!fp) return false;
   const note = switching ? `\n\n${t("mobile.trust.switchNote")}` : "";
   const options =
     v === "changed"
       ? {
           title: t("mobile.trust.changedTitle"),
-          description: t("mobile.trust.changedBody", { server, old: fingerprint(untracked(snapshot).serverKey) ?? "—", fingerprint: fp }) + note,
+          description: t("mobile.trust.changedBody", { server, old: fullFingerprint(untracked(snapshot).serverKey) ?? "—", fingerprint: fp }) + note,
           actions: [
             { id: "cancel", label: t("mobile.trust.cancel"), role: "cancel" as const },
             { id: "trust", label: t("mobile.trust.changedConfirm"), role: "destructive" as const },

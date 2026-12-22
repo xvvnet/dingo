@@ -1,7 +1,4 @@
-// Signing in on a phone: the service (address, optional key, or a scanned or opened setup link), then email
-// and password. The service is checked, and before the email and password are sent anywhere the user confirms
-// (once per service) what it receives and, if the service is new, that they trust it: one alert, see Consent.
-// The page itself carries no standing explanation, only a small link to the full privacy notice.
+// Verify new services and changed keys before sending credentials.
 
 import { keyboardFrame, signal, Text, untracked, View, windowSize, type InputRef } from "nsh";
 import { t } from "nsh/i18n";
@@ -10,9 +7,9 @@ import { TextInput } from "../ui/controls/TextInput";
 import { DingoMark } from "../ui/glyphs";
 import { colors, FONT_SIZE, SPACE } from "../ui/tokens";
 import { LanguageChoice } from "./LanguageChoice";
-import { confirmSend, NoticeLink } from "./Consent";
+import { NoticeLink } from "./Privacy";
 import { Banner, Page, PrimaryButton } from "./parts";
-import { resolveService, useService } from "./service";
+import { confirmTrust, resolveService, useService } from "./service";
 import { ServiceFields, serviceForm } from "./ServiceFields";
 
 type Stage = "idle" | "checking" | "signing";
@@ -50,8 +47,7 @@ export function Login() {
         form.problem.set(resolved.problem);
         return;
       }
-      // Nothing of the user's leaves the device before they know what is sent and trust the service.
-      if (!(await confirmSend(resolved.server))) return;
+      if (!(await confirmTrust(resolved.server))) return;
       if (!(await useService(resolved.server))) {
         if (!untracked(snapshot).error) form.problem.set(() => t("mobile.err.setServer"));
         return;

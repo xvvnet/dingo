@@ -1,7 +1,4 @@
-// 流向 on a phone. Only traffic summed by the hour goes to the service; connection details stay on the device, so
-// the tab shows the hours: this week by hour and this month by day on the ember heat ramp, a day's hours on a page
-// of its own, and the totals. Should native ever report connections recorded on the device, the flow graph opens
-// from here, shown on the device only: the desktop's model and drawing, in the system's grouped page.
+// The Flow tab shows weekly and monthly heat maps, daily details, totals and available connections.
 //
 // Every layout here follows the width the page really has (`onLayout`), not the screen's size class: an iPad
 // mini in Split View or a Stage Manager window can be anywhere from a phone's width to a full landscape screen.
@@ -115,7 +112,6 @@ export function FlowHome() {
   const week = computed(() => weekGrid(hourly(), now()));
   const month = computed(() => monthGrid(hourly(), now()));
   const sums = computed(() => totals(hourly(), now()));
-  const hasData = computed(() => hourly().some((h) => h.uploaded + h.downloaded > 0));
   const page = useWidth(PAGE_MAX);
   // From an iPad's full width the totals and the way to the connections sit beside the heat map.
   const split = computed(() => page.width() >= 760);
@@ -126,10 +122,10 @@ export function FlowHome() {
       const p = picked();
       const cell = p ? g.rows[p.day]?.[p.hour] : undefined;
       if (p && cell) return tr("tray.insight.weekCell", { day: weekdayShort(p.day), hour: p.hour, bytes: formatBytes(cell.bytes ?? 0) });
-      return g.peak ? tr("tray.insight.peak", { day: weekdayShort(g.peak.day), from: g.peak.hour, to: g.peak.hour + 1 }) : tr("tray.insight.noWeek");
+      return g.peak ? tr("tray.insight.peak", { day: weekdayShort(g.peak.day), from: g.peak.hour, to: g.peak.hour + 1 }) : t("mobile.flow.empty");
     }
     const g = month();
-    return g.activeDays > 0 ? trCount("tray.insight.days", g.activeDays, { bytes: formatBytes(g.total) }) : tr("tray.insight.noMonth");
+    return g.activeDays > 0 ? trCount("tray.insight.days", g.activeDays, { bytes: formatBytes(g.total) }) : t("mobile.flow.empty");
   });
 
   const openDay = (day: number) => {
@@ -143,7 +139,6 @@ export function FlowHome() {
         <View style={split() ? { flex: 3, minWidth: 0 } : undefined}>
           <Section
             title={view() === "week" ? t("mobile.flow.week") : monthName(month().month)}
-            footer={flows().length > 0 ? t("mobile.flow.localOnly") : hasData() ? t("mobile.flow.aggregateOnly") : t("mobile.flow.empty")}
             testID="flow-heat"
           >
             <View style={{ padding: SPACE.card, gap: SPACE.control }}>
@@ -357,8 +352,8 @@ export function DayPage(props: { year: number; month: number; day: number }) {
   return (
     <Page testID="mobile-day">
       <View onLayout={box.onLayout}>
-        <Section title={monthDay(props.month, props.day)} footer={total() > 0 ? t("mobile.flow.aggregateOnly") : null}>
-          <If when={total() > 0} else={<Row first label={t("mobile.flow.dayEmpty")} testID="day-empty" />}>
+        <Section title={monthDay(props.month, props.day)}>
+          <If when={total() > 0} else={<Row first label={t("mobile.flow.empty")} testID="day-empty" />}>
             <Row first label={t("mobile.flow.dayTotal", { bytes: formatBytes(total()) })} testID="day-total" />
             <Each of={rows().filter((r) => r.up + r.down > 0)}>
               {(r) => (

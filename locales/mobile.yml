@@ -34,14 +34,14 @@ mobile.login.key:
   zh: "服务公钥（可选）"
   en: "Service public key (optional)"
 mobile.login.keyPlaceholder:
-  zh: "Base64，留空则读取后让你核对"
-  en: "Base64; leave empty to read it and check"
+  zh: "Base64"
+  en: "Base64"
 mobile.login.keyShow:
-  zh: "填写服务公钥"
-  en: "Enter a public key"
+  zh: "添加公钥"
+  en: "Add public key"
 mobile.login.keyHide:
-  zh: "不填写公钥"
-  en: "Don't enter a key"
+  zh: "移除公钥"
+  en: "Remove public key"
 mobile.login.keyPinned:
   zh: "已固定公钥 %{fingerprint}"
   en: "Key pinned %{fingerprint}"
@@ -55,8 +55,8 @@ mobile.login.submit:
   zh: "登录"
   en: "Sign in"
 mobile.login.checking:
-  zh: "正在核对服务…"
-  en: "Checking the service…"
+  zh: "正在核对…"
+  en: "Checking…"
 mobile.login.submitting:
   zh: "正在登录…"
   en: "Signing in…"
@@ -66,11 +66,11 @@ mobile.trust.title:
   zh: "信任此服务？"
   en: "Trust this service?"
 mobile.trust.body:
-  zh: "%{server}\n公钥指纹 %{fingerprint}\n\n请与服务提供方给出的指纹核对。确认后才会发送你的登录信息。"
-  en: "%{server}\nKey fingerprint %{fingerprint}\n\nCompare it with the fingerprint your provider gave you. Your sign-in details are sent only after you confirm."
+  zh: "%{server}\n公钥指纹 %{fingerprint}\n\n请与服务提供方核对指纹。"
+  en: "%{server}\nKey fingerprint %{fingerprint}\n\nCheck the fingerprint with your provider."
 mobile.trust.bodyFound:
-  zh: "%{server}\n公钥指纹 %{fingerprint}\n\n此公钥是从该地址读取的，并未经过验证。请与服务提供方给出的指纹核对，确认后才会发送你的登录信息。"
-  en: "%{server}\nKey fingerprint %{fingerprint}\n\nThis key was read from the address and is not verified. Compare it with the fingerprint your provider gave you; your sign-in details are sent only after you confirm."
+  zh: "%{server}\n公钥指纹 %{fingerprint}\n\n自动获取的公钥未经验证，请与服务提供方核对指纹。"
+  en: "%{server}\nKey fingerprint %{fingerprint}\n\nThis key is unverified. Check the fingerprint with your provider."
 mobile.trust.confirm:
   zh: "信任并继续"
   en: "Trust and continue"
@@ -79,30 +79,16 @@ mobile.trust.cancel:
   en: "Cancel"
 mobile.trust.changedTitle:
   zh: "服务公钥已变更"
-  en: "The service's key has changed"
+  en: "Service key changed"
 mobile.trust.changedBody:
-  zh: "%{server}\n原公钥 %{old}\n新公钥 %{fingerprint}\n\n公钥变更可能意味着服务被冒充。只有在服务提供方明确告知更换公钥时才继续。"
-  en: "%{server}\nOld key %{old}\nNew key %{fingerprint}\n\nA changed key can mean someone is impersonating the service. Continue only if your provider told you the key changed."
+  zh: "%{server}\n原指纹 %{old}\n新指纹 %{fingerprint}\n\n服务可能被冒充。请向服务提供方确认变更并核对新指纹。"
+  en: "%{server}\nOld fingerprint %{old}\nNew fingerprint %{fingerprint}\n\nSomeone may be impersonating this service. Verify the change and new fingerprint with your provider."
 mobile.trust.changedConfirm:
   zh: "改用新公钥"
   en: "Use the new key"
 mobile.trust.switchNote:
-  zh: "更换服务会退出当前账户并断开连接。"
-  en: "Changing the service signs you out and disconnects."
-
-# Before an account is first sent to a service (one native alert; for a new service it is the trust alert too)
-mobile.consent.title:
-  zh: "登录前确认"
-  en: "Before you sign in"
-mobile.consent.details:
-  zh: "该服务由其管理员自行部署，你的账号归它管理。\n\n登录时，邮箱和密码会发送给它，用于验证账号。登录后，它还会收到本设备标识、系统与应用版本、处理器架构、连接状态和按时段汇总的流量，用于识别设备、下发配置和统计用量。\n\n默认不发送设备名称、逐条连接的域名与线路、实时连接列表。"
-  en: "It is run by its own administrator, who manages your account.\n\nSigning in sends your email and password to it, to verify your account. After that it also receives this device's ID, OS and app version, processor architecture, connection state and traffic totals by time span, to identify the device, deliver configuration and count usage.\n\nBy default no device name, per-connection domains and routes, or live connection list are sent."
-mobile.consent.notice:
-  zh: "隐私声明"
-  en: "Privacy Notice"
-mobile.consent.confirm:
-  zh: "同意并登录"
-  en: "Agree and sign in"
+  zh: "更换服务将退出登录并断开当前连接。"
+  en: "Changing services signs you out and disconnects the VPN."
 
 # Why a service was refused
 mobile.err.credentials:
@@ -112,35 +98,35 @@ mobile.err.server:
   zh: "请输入服务地址"
   en: "Enter the service address"
 mobile.err.discover:
-  zh: "无法从该地址读取公钥：%{message}"
-  en: "Couldn't read the key from this address: %{message}"
+  zh: "无法读取公钥：%{message}"
+  en: "Couldn't read the key: %{message}"
 mobile.err.discoverNoDetail:
-  zh: "无法从该地址读取公钥。请检查地址，或填写服务提供方给你的公钥。"
-  en: "Couldn't read the key from this address. Check it, or enter the key your provider gave you."
+  zh: "无法读取公钥，请检查地址或填写公钥。"
+  en: "Couldn't read the key. Check the address or enter the key."
 mobile.err.mismatch:
-  zh: "该地址的回复与所填地址不符，已忽略。请填写公钥。"
-  en: "The reply didn't match the address entered, so it was ignored. Enter the key instead."
+  zh: "服务地址或公钥不符，请手动填写公钥。"
+  en: "Address or key mismatch. Enter the key manually."
 mobile.scan.instruction:
-  zh: "将相机对准 Dingo 服务器的设置二维码。"
-  en: "Point the camera at a Dingo server setup QR code."
+  zh: "对准 Dingo 设置二维码"
+  en: "Point at the Dingo setup QR code"
 mobile.scan.invalid:
-  zh: "这不是 Dingo 设置二维码，请扫描服务器显示的二维码。"
-  en: "Scan the setup QR code shown by your Dingo server."
+  zh: "请扫描 Dingo 设置二维码"
+  en: "Scan a Dingo setup QR code."
 mobile.scan.permission:
-  zh: "请在 iOS 设置中允许 Dingo 使用相机，或粘贴设置链接。"
-  en: "Allow camera access for Dingo in iOS Settings or paste the setup link."
+  zh: "请在 iOS 设置中开启相机权限，或粘贴设置链接。"
+  en: "Enable camera access in iOS Settings or paste the setup link."
 mobile.scan.permissionAndroid:
-  zh: "请在系统设置中允许 Dingo 使用相机，或从相册选择二维码图片。"
-  en: "Allow camera access for Dingo in system settings or choose a photo of the QR code."
+  zh: "请在系统设置中开启相机权限。"
+  en: "Enable camera access in Settings."
 mobile.scan.cameraPrompt:
-  zh: "允许 Dingo 使用相机，即可扫描设置二维码。"
-  en: "Allow Dingo to use the camera to scan a setup QR code."
+  zh: "扫码需要相机权限。"
+  en: "Scanning requires camera access."
 mobile.scan.cameraDenied:
-  zh: "相机权限已被拒绝。你可以重新授权，或从相册选图。"
-  en: "Camera access was denied. Allow access to scan, or choose a photo."
+  zh: "相机权限已拒绝。"
+  en: "Camera access denied."
 mobile.scan.cameraUnavailable:
-  zh: "相机暂时无法使用。你可以重试，或从相册选图。"
-  en: "The camera is unavailable. Try again or choose a photo."
+  zh: "相机暂不可用。"
+  en: "Camera unavailable."
 mobile.scan.allowCamera:
   zh: "允许使用相机"
   en: "Allow camera access"
@@ -154,17 +140,17 @@ mobile.scan.pickImage:
   zh: "从相册选图"
   en: "Choose a photo"
 mobile.scan.reading:
-  zh: "正在识别图片中的二维码…"
-  en: "Reading the QR code in the photo…"
+  zh: "正在识别…"
+  en: "Reading code…"
 mobile.scan.invalidImage:
-  zh: "未能从图片中识别 Dingo 设置二维码。请换一张图片。"
-  en: "Couldn't read a Dingo setup QR code in this photo. Choose another photo."
+  zh: "未识别到 Dingo 设置二维码。"
+  en: "No Dingo setup QR code found."
 mobile.scan.pickerUnavailable:
-  zh: "无法打开系统相册。请重试，或返回粘贴设置链接。"
-  en: "Couldn't open the photo picker. Try again or go back and paste the setup link."
+  zh: "无法打开相册，请重试。"
+  en: "Couldn't open the photo picker. Try again."
 mobile.err.scanUnavailable:
-  zh: "此设备无法扫码。请粘贴设置链接，或手动填写。"
-  en: "Scanning isn't available here. Paste the setup link or fill in the fields."
+  zh: "无法扫码，请粘贴设置链接或手动填写。"
+  en: "Can't scan. Paste the setup link or enter details manually."
 mobile.err.setServer:
   zh: "未能保存服务。"
   en: "The service wasn't saved."
@@ -217,24 +203,15 @@ mobile.flow.view:
 mobile.flow.totals:
   zh: "用量"
   en: "Usage"
-mobile.flow.aggregateOnly:
-  zh: "只有按时段汇总的用量会发送给服务实例；连接明细只在本机查看，不会上传。"
-  en: "Only usage totals by time span are sent to your service; connection details are viewed on this device and never uploaded."
-mobile.flow.localOnly:
-  zh: "只有按时段汇总的用量会发送给服务实例；下方的连接流向只在本机查看，不会上传。"
-  en: "Only usage totals by time span are sent to your service; the connection flow below is viewed on this device and never uploaded."
 mobile.flow.empty:
-  zh: "连接后，流量会按小时汇总显示在这里。"
-  en: "Once connected, traffic shows here by the hour."
+  zh: "暂无流量数据"
+  en: "No traffic data yet"
 mobile.flow.connections:
   zh: "连接流向"
   en: "Connection flow"
 mobile.flow.dayTotal:
   zh: "全天 %{bytes}"
   en: "%{bytes} all day"
-mobile.flow.dayEmpty:
-  zh: "这一天没有流量。"
-  en: "No traffic on this day."
 mobile.flow.hourRow:
   zh: "%{hour}:00"
   en: "%{hour}:00"
@@ -257,10 +234,10 @@ mobile.settings.change:
   en: "Change service"
 mobile.settings.useDefault:
   zh: "恢复默认服务"
-  en: "Use the default service"
+  en: "Restore default service"
 mobile.settings.resetTitle:
   zh: "恢复默认服务？"
-  en: "Use the default service?"
+  en: "Restore default service?"
 mobile.settings.resetConfirm:
   zh: "恢复默认"
   en: "Use default"
@@ -268,7 +245,7 @@ mobile.settings.config:
   zh: "配置"
   en: "Configuration"
 mobile.settings.revision:
-  zh: "配置版本"
+  zh: "版本"
   en: "Revision"
 mobile.settings.syncNow:
   zh: "立即同步"
@@ -283,11 +260,11 @@ mobile.settings.notifications:
   zh: "通知"
   en: "Notifications"
 mobile.settings.notificationsOff:
-  zh: "通知已关闭，连接状态和更新提示不会显示。VPN 不受影响。"
-  en: "Notifications are off, so the connection status and update notices are not shown. The VPN is not affected."
+  zh: "已关闭"
+  en: "Off"
 mobile.settings.notificationsOpen:
-  zh: "在系统设置中开启通知"
-  en: "Turn on in system settings"
+  zh: "打开系统通知设置"
+  en: "Opens notification settings"
 mobile.settings.about:
   zh: "关于"
   en: "About"
@@ -304,8 +281,8 @@ mobile.settings.logoutQuestion:
   zh: "退出登录？"
   en: "Sign out?"
 mobile.settings.logoutBody:
-  zh: "将断开连接并撤销此设备的凭证。"
-  en: "This disconnects and revokes this device's credentials."
+  zh: "将断开当前连接。"
+  en: "This will disconnect the VPN."
 mobile.settings.cancel:
   zh: "取消"
   en: "Cancel"
@@ -317,32 +294,20 @@ mobile.settings.signedOut:
 mobile.service.title:
   zh: "更换服务"
   en: "Change service"
-mobile.service.help:
-  zh: "扫描二维码或填写地址，公钥可不填。"
-  en: "Scan a code or enter the address. The public key is optional."
 mobile.service.continue:
-  zh: "核对并更换"
-  en: "Check and change"
+  zh: "继续"
+  en: "Continue"
 mobile.service.current:
   zh: "当前服务"
   en: "Current service"
 mobile.service.same:
-  zh: "这已是当前使用的服务。"
-  en: "This is already the service in use."
+  zh: "已是当前服务。"
+  en: "Already using this service."
 
 # Updates (Android only: the signed app is downloaded and installed with the system installer)
 mobile.update.title:
   zh: "更新"
   en: "Updates"
-mobile.update.downloadAsk:
-  zh: "下载更新？"
-  en: "Download the update?"
-mobile.update.downloadBody:
-  zh: "新版本 %{version} 可用，下载前不会改动当前应用。"
-  en: "Version %{version} is available. Nothing changes until you install it."
-mobile.update.notes:
-  zh: "更新内容：\n%{notes}"
-  en: "What's new:\n%{notes}"
 mobile.update.cancelDownload:
   zh: "取消下载"
   en: "Cancel download"
@@ -353,19 +318,13 @@ mobile.update.installAsk:
   zh: "安装更新？"
   en: "Install the update?"
 mobile.update.installBody:
-  zh: "Android 会请你确认安装。安装期间 Dingo 会重启，VPN 连接会短暂中断。"
-  en: "Android asks you to confirm the install. Dingo restarts and the VPN is briefly interrupted."
+  zh: "安装期间 VPN 将短暂断开。"
+  en: "The VPN will briefly disconnect during installation."
 
 # Privacy notice: the public PRIVACY.md, opened in the browser
-mobile.privacy.link:
-  zh: "隐私声明 · Privacy Notice"
-  en: "Privacy Notice · 隐私声明"
-mobile.privacy.linkLabel:
-  zh: "隐私声明，Privacy Notice"
-  en: "Privacy Notice, 隐私声明"
 mobile.privacy.linkHint:
-  zh: "在浏览器中打开 GitHub 上的完整声明"
-  en: "Opens the full notice on GitHub in your browser"
+  zh: "在浏览器中打开"
+  en: "Opens in your browser"
 mobile.privacy.url:
   zh: "https://github.com/xvvnet/dingo/blob/main/PRIVACY.md"
   en: "https://github.com/xvvnet/dingo/blob/main/PRIVACY.md#dingo-privacy-notice"

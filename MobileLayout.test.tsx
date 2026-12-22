@@ -499,8 +499,10 @@ describe("pinned key line", () => {
 
   async function lay(app: App, prefix: "login" | "service", c: (typeof CASES)[number]) {
     await app.waitFor(`id:${prefix}-key-toggle`);
+    expect(app.accessibility(`id:${prefix}-key-toggle`)?.label).toBe(c.locale === "zh-CN" ? "添加公钥" : "Add public key");
     await app.press(`id:${prefix}-key-toggle`);
     await app.waitFor(`id:${prefix}-key`);
+    expect(app.accessibility(`id:${prefix}-key-toggle`)?.label).toBe(c.locale === "zh-CN" ? "移除公钥" : "Remove public key");
     await app.type(`id:${prefix}-key`, KEY);
     await app.waitUntil(() => app.accessibility(`id:${prefix}-pinned`)?.name === SAID[c.locale]);
     const pinned = box(app, `${prefix}-pinned`);

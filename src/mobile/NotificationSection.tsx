@@ -27,8 +27,16 @@ export function NotificationSection() {
         onState={({ enabled: on }) => enabled.set(on)}
       />
       <If when={enabled() === false}>
-        <Section testID="settings-notifications" title={t("mobile.settings.notifications")} footer={t("mobile.settings.notificationsOff")}>
-          <Row first chevron tone="accent" testID="notification-open" label={t("mobile.settings.notificationsOpen")} onPress={() => node?.command("openSettings")} />
+        <Section testID="settings-notifications">
+          <Row
+            first
+            chevron
+            testID="notification-open"
+            label={t("mobile.settings.notifications")}
+            value={t("mobile.settings.notificationsOff")}
+            accessibilityHint={t("mobile.settings.notificationsOpen")}
+            onPress={() => node?.command("openSettings")}
+          />
         </Section>
       </If>
     </If>
