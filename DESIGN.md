@@ -134,6 +134,17 @@ Platforms differ only where the platform itself asks it. Everything else, includ
 - **Tray icons** are separate assets per platform (`src/assets/tray-*.svg` for macOS, `tray-win-*.svg` for Windows).
 - A new exception is written here with its reason, not left as a bare `platform.os` check.
 
+## Interface text
+
+All four clients (iOS, Android, macOS, Windows) follow the same copy rules in Simplified Chinese and English. The text lives in `locales/mobile.yml` for the phones and `locales/app.yml` for the desktops; neither language gets a longer explanation than the other.
+
+- **Sign-in:** the page carries no standing privacy explanation, only a link to the public privacy notice (`PRIVACY.md`). Do not add a hosted-instance explanation, a paragraph about what is uploaded, or a separate consent dialog before sign-in. Keep the fingerprint check: a new or changed service key is shown in full and confirmed before the account is sent, and the service fingerprint stays visible in settings.
+- **Business pages:** remove helper text that explains why a feature exists or what it is for, and remove prompts that repeat the button or action.
+- **Empty states:** one short sentence. Say what is missing or what will appear here; do not add instructions or marketing.
+- **Consequences:** a confirmation or warning states only what the action will do (for example, changing the service signs out and disconnects; signing out disconnects and revokes the device; restarting for an update interrupts the VPN).
+- **Status:** short, specific progress, success and failure text. The result is visible without a generic filler line.
+- **Screen readers:** keep the complete accessible name and hint even when the visible text is shortened. The name says what the control does and the hint says what happens next; do not trim them to match the visible label. Keep alert and live-region roles for errors and status.
+
 ## Verification
 
 A change to a token, a control, an icon or a page is checked by what the tests can say and by looking:
@@ -167,6 +178,7 @@ over, so check `git log` before relying on it.
 | Desktop pages | The window's glass, the toolbar, the overview, settings, sign-in, setup, the restart prompt and the **flow page** follow the system's light or dark appearance live, from the tokens and the shared controls (`Segmented`, `TextInput`, `Button`, `Switch`, `IconButton`). The flow page's sheet is `page`, its cards `card`, its inks the adaptive `paper-*` family and its live blue `traffic().live`; the toolbar over it is the `paper` surface, and the status light and connect switch read the same tokens as on the glass. A step's chip is the paper's ink over `primary-soft` (the accent as text is 4.25:1 there in the light), with the accent only on its cross. The search field sits on a plate of the card's color, where its placeholder holds 4.5:1. The few literals left are the Windows caption close button's red and its white glyph, which the system's own close button draws too. `desktop.tsx` and `tray.tsx` use the tokens. |
 | Charts (`ui/Wave.tsx`, `flow/`, `ui/heat.ts`) | The desktop flow graph is drawn from `graphTheme` (`onSurface` over `LIGHT` or `DARK` with the paper's inks and the card's color) and draws again when the appearance changes, as the phone's does. Heat numbers (`heatInk`) follow their cell's own fill in both appearances; the desktop flow page has no heat map. The ember ramp, the series' bar tints (`flow/model.ts`'s warm and cool lists, lifted on the dark card by `LIFT`), `ui/heat.ts`'s ramp stops and the rate chart's amber pair and light-sheet download text (`ui/Wave.tsx`) remain chart-only literals, by design. |
 | Increased-contrast mode | Not built (see above). |
+| Interface text | The rules above are the target. The 1.7.0 desktop sign-in still shows the standing upload notice, mobile sign-in still shows a one-time consent alert, and some business pages still carry purpose-explaining footers or helper lines. |
 | Motion | Done, listed page by page below. |
 
 The mobile, desktop and chart migrations are running in parallel. Each moves a page onto the tokens, adaptive surfaces
