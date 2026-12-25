@@ -770,9 +770,9 @@ where
                 resource_source,
             } => {
                 if let Some(source) = resource_source
-                    && let Err(err) = self.update_resource_source(caller, &source)
+                    && let Some(failure) = self.update_resource_source(caller, &source)
                 {
-                    return self.connected_snapshot_with_error(err);
+                    return failure;
                 }
                 self.handle_status(caller, diagnostics, revision, expires_at)
             }
@@ -809,27 +809,29 @@ where
     }
 
     /// Apply a changed setting or login token to the running engine. Without one there is nothing
-    /// to update: the next connect carries it.
+    /// to update: the next connect carries it. Returns a reply only on failure. Another session's
+    /// caller changes nothing and is left to `handle_status`, which refuses it like any status.
     fn update_resource_source(
         &self,
         caller: &CallerIdentity,
         source: &ResourceSource,
-    ) -> Result<(), String> {
-        let _op_guard = self
-            .op_lock
-            .lock()
-            .map_err(|_| "Dingo service operation lock failed.".to_owned())?;
+    ) -> Option<HostResponse> {
+        let Ok(_op_guard) = self.op_lock.lock() else {
+            return Some(HostResponse::error("Dingo service operation lock failed."));
+        };
         {
-            let meta = self
-                .meta
-                .lock()
-                .map_err(|_| "Dingo service state lock failed.".to_owned())?;
-            meta.check_owner(caller).map_err(str::to_owned)?;
-            if meta.state != TunnelState::Connected {
-                return Ok(());
+            let Ok(meta) = self.meta.lock() else {
+                return Some(HostResponse::error("Dingo service state lock failed."));
+            };
+            if meta.check_owner(caller).is_err() || meta.state != TunnelState::Connected {
+                return None;
             }
         }
-        self.factory.set_resource_source(Some(source))
+        // Snapshot while `op_lock` is held, so the session is still the one checked above.
+        self.factory
+            .set_resource_source(Some(source))
+            .err()
+            .map(|err| self.connected_snapshot_with_error(err))
     }
 
     // Sample without draining flows or advancing the status/reload accounting baseline.
@@ -2315,9 +2317,17 @@ mod tests {
             Some("tok-1")
         );
 
-        // Another user's session cannot replace it; the owner can, while running.
+        // Another user's session cannot replace it or see the tunnel; the owner can, while running.
+        log.engine_up.store(1000, Ordering::SeqCst);
+        log.engine_down.store(2000, Ordering::SeqCst);
+        send(&alice(), r#"{"action":"status"}"#.to_owned());
         let direct = r#"{"action":"status","resourceSource":{"source":"direct"}}"#.to_owned();
-        send(&bob(), direct.clone());
+        let denied = send(&bob(), direct.clone());
+        assert_eq!(denied, send(&bob(), r#"{"action":"status"}"#.to_owned()));
+        assert_eq!(
+            denied,
+            HostResponse::error("Dingo tunnel is currently active in another Windows user session.")
+        );
         assert!(seen.lock().unwrap().is_empty());
         let reply = send(&alice(), direct);
         assert_eq!((reply.state, reply.error), (TunnelState::Connected, None));
