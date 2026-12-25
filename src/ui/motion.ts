@@ -22,6 +22,8 @@ export const DURATION = {
   quick: 150,
   /** Something arriving or leaving: a notice. */
   standard: 220,
+  /** A light coming up or dying away: it has no edge to follow, so it takes longer than a thing that moves. */
+  glow: 480,
   /** One breath of an idle light or halo. */
   pulse: 1600,
 } as const;

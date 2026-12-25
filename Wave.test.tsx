@@ -5,6 +5,7 @@
 // The chart is 358 points wide on the phone (60 s across it, so a point is about 0.17 s) and 410 on the desktop.
 
 import { describe, expect, open, test } from "nsh/test";
+import { DARK, drawLight, lightsAt, RESTING, stepLight, type Light } from "./src/ui/connectingLight";
 import { inkFor, keyCommand, sideways, stepReading } from "./src/ui/Wave";
 import { value } from "./src/ui/palette";
 import { fixed } from "./src/ui/tokens";
@@ -260,6 +261,78 @@ describe("the arithmetic", () => {
     expect(pd[1][0]).toBe(100);
     expect(pd[0][1]).toBe(pd[1][1]);
     expect(pu[1][1]).toBeGreaterThanOrEqual(pd[1][1]);
+  });
+});
+
+describe("the connecting light", () => {
+  /** Charts from a phone in a narrow split view to an iPad's column, and the desktop's. */
+  const SIZES = [
+    [240, 128],
+    [288, 128],
+    [358, 128],
+    [410, 132],
+    [560, 184],
+  ] as const;
+  const PHASES = Array.from({ length: 101 }, (_, i) => i / 100);
+
+  /** What `drawLight` fills, in the chart's own points, with the strength it is drawn at. */
+  function fills(light: Light, w: number, h: number) {
+    const out: { left: number; right: number; top: number; bottom: number; alpha: number }[] = [];
+    let at = { x: 0, y: 0, sy: 1 };
+    const gradient = { addColorStop() {} };
+    const cx = {
+      globalAlpha: 1,
+      fillStyle: "",
+      save: () => (at = { x: 0, y: 0, sy: 1 }),
+      restore: () => (at = { x: 0, y: 0, sy: 1 }),
+      translate: (x: number, y: number) => (at = { ...at, x, y }),
+      scale: (_: number, sy: number) => (at = { ...at, sy }),
+      createLinearGradient: () => gradient,
+      createRadialGradient: () => gradient,
+      fillRect(x: number, y: number, fw: number, fh: number) {
+        out.push({ left: at.x + x, right: at.x + x + fw, top: at.y + y * at.sy, bottom: at.y + (y + fh) * at.sy, alpha: this.globalAlpha });
+      },
+    };
+    drawLight(cx as unknown as Parameters<typeof drawLight>[0], light, w, h, inkFor(false));
+    return out;
+  }
+
+  test("no size of chart and no moment of its course cuts it off", () => {
+    for (const [w, h] of SIZES) {
+      for (const phase of PHASES) {
+        const drawn = fills({ level: 1, phase }, w, h);
+        expect(drawn.length).toBeGreaterThan(0);
+        for (const r of drawn) {
+          expect(r.left).toBeGreaterThanOrEqual(-0.001);
+          expect(r.right).toBeLessThanOrEqual(w + 0.001);
+          expect(r.top).toBeGreaterThanOrEqual(-0.001);
+          expect(r.bottom).toBeLessThanOrEqual(h + 0.001);
+        }
+      }
+    }
+    // The glow fades to nothing at its rim, in both appearances.
+    for (const light of [false, true]) expect(inkFor(light).connecting.at(-1)).toMatch(/,0\)$/);
+  });
+
+  test("it is as bright at every moment, and a light sets out and arrives unseen", () => {
+    for (const phase of PHASES) {
+      const { lights } = lightsAt(phase, 358, 128);
+      expect(near(lights[0].strength + lights[1].strength, 1, 1e-6)).toBe(true);
+    }
+    expect(near(lightsAt(0, 358, 128).lights[0].strength, 0, 1e-6)).toBe(true);
+    expect(near(lightsAt(0.9999, 358, 128).lights[0].strength, 0, 1e-6)).toBe(true);
+    // At rest: one whole light in the middle.
+    expect(lightsAt(RESTING.phase, 358, 128).lights[1]).toEqual({ x: 179, strength: 1 });
+  });
+
+  test("nothing is drawn without a connection coming up, and a stall or a clock set back does not make it jump", () => {
+    expect(fills(DARK, 358, 128)).toEqual([]);
+    expect(stepLight(DARK, false, 33)).toBe(DARK);
+    const lit = { level: 0.5, phase: 0.4 };
+    expect(stepLight(lit, true, -3_600_000)).toEqual(lit);
+    expect(stepLight(lit, true, 60_000).phase - lit.phase).toBeLessThan(0.05);
+    // The cycle goes round.
+    expect(stepLight({ level: 1, phase: 0.999 }, true, 33).phase).toBeLessThan(0.05);
   });
 });
 

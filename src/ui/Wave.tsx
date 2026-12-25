@@ -17,8 +17,9 @@
 // extends the span; Escape puts it all away. A screen reader's increment and decrement step the same way (the chart is an
 // `adjustable` element whose value is the moment read).
 // While a finger or the mouse drags, the window of time is held still, so the chart does not slide under it.
-// The chart is three canvases so that a drag redraws only the small ones: the selection behind, the lines in the
-// middle (drawn when the data or the window change), and the live head and the reading in front.
+// The chart is three canvases so that a drag redraws only the small ones: the selection behind (and the light that flows
+// along the baseline while the tunnel comes up, `connectingLight.ts`), the lines in the middle (drawn when the data or the
+// window change), and the live head and the reading in front.
 
 import { batch, Canvas, computed, effect, platform, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { ContentButton } from "./controls/Button";
@@ -27,6 +28,7 @@ import { snapshot } from "../client";
 import { formatBytes } from "../format";
 import { series } from "../telemetry";
 import { tunnel } from "./connection";
+import { drawLight, FALLOFF, useConnectingLight } from "./connectingLight";
 import { formatAgo, formatRate, formatSpan } from "./format";
 import { reduced, useTicker } from "./motion";
 import { COLD, EMBER, fixed, FONT_SIZE, RADIUS, SERIES, touchSlop } from "./tokens";
@@ -54,8 +56,10 @@ export interface Ink {
   downGlow: string;
   upFill: string;
   upLine: string;
-  connecting: string;
+  /** The light on the baseline while connecting: its glow from the middle out (`FALLOFF`), and the bright line through it. */
+  connecting: string[];
   connectingLine: string;
+  connectingLineClear: string;
   /** The live head's halo: its color, drawn at a strength that breathes. */
   halo: string;
   head: string;
@@ -63,9 +67,8 @@ export interface Ink {
   curveEdge: string;
   down: string;
   up: string;
-  /** The ends of the fills that fade to nothing, in their own hue (a gradient to clear black would pass through grey). */
+  /** The end of the fill that fades to nothing, in its own hue (a gradient to clear black would pass through grey). */
   upClear: string;
-  connectingClear: string;
   /** The chips over the chart: the reading's numbers and the selected span's. */
   chip: { fill: string; line: string; muted: string; down: string; up: string; ink: string; close: string; closeInk: string };
 }
@@ -104,8 +107,9 @@ export function inkFor(light: boolean): Ink {
     downGlow: tint(deep, light ? 0.32 : 0.65),
     upFill: tint(up, light ? 0.2 : 0.3),
     upLine: tint(up, 0.85),
-    connecting: tint(light ? mid : pale, light ? 0.34 : 0.5),
-    connectingLine: tint(light ? down : pale, light ? 0.85 : 0.9),
+    connecting: FALLOFF.map((f) => tint(mid, (light ? 0.4 : 0.5) * f)),
+    connectingLine: tint(light ? down : pale, light ? 0.85 : 0.95),
+    connectingLineClear: tint(light ? down : pale, 0),
     halo: light ? down : mid,
     head: light ? down : pale,
     cursor: tint(glass.ink, light ? 0.3 : 0.28),
@@ -113,7 +117,6 @@ export function inkFor(light: boolean): Ink {
     down: light ? down : pale,
     up: light ? up : COLD,
     upClear: tint(up, 0),
-    connectingClear: tint(light ? mid : pale, 0),
     chip: {
       fill: sheet.surface,
       line: sheet.line,
@@ -261,6 +264,8 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
   const width = signal(0);
   /** Ticks while the live head is on screen, to pulse its halo; it stops (and the halo rests) when the system asks for less motion, and starts again when it no longer does. Only the front canvas reads it. */
   const pulse = useTicker(() => tunnel.on() && props.range() !== "session", 66);
+  /** The light along the baseline while the tunnel comes up; only the back canvas reads it. */
+  const glow = useConnectingLight(() => tunnel.connecting());
   /** The moment being read (a pointer's, a finger's, the keyboard's), scoped to its range. */
   const cursorAt = signal<CursorState>(null);
   const cursor = computed(() => {
@@ -391,11 +396,12 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
 
   type Cx = Parameters<Parameters<typeof Canvas>[0]["draw"]>[0];
 
-  /** Behind the lines: the selected span. A drag redraws only this and the reading in front. */
+  /** Behind the lines: the light of a connection coming up, and the selected span. A drag redraws only this and the reading in front. */
   const drawSelection = (cx: Cx, size: { width: number; height: number }) => {
     const w = size.width;
     const h = size.height;
     cx.clearRect(0, 0, w, h);
+    drawLight(cx, glow(), w, h, ink());
     const s = selection();
     if (!s) return;
     const d = view();
@@ -506,17 +512,6 @@ export function Wave(props: { range: () => Range; now: () => number; /** Drawn f
       cx.lineWidth = 1.25;
       cx.stroke();
       cx.globalAlpha = 1;
-    }
-
-    // Connecting: a warm glow along the baseline.
-    if (tunnel.connecting()) {
-      const glow = cx.createRadialGradient(w / 2, base, 0, w / 2, base, 90);
-      glow.addColorStop(0, k.connecting);
-      glow.addColorStop(1, k.connectingClear);
-      cx.fillStyle = glow;
-      cx.fillRect(w / 2 - 90, base - 45, 180, 90);
-      cx.fillStyle = k.connectingLine;
-      cx.fillRect(w / 2 - 45, base, 90, 1);
     }
 
     // Fade in from the left edge, as the design's mask does.

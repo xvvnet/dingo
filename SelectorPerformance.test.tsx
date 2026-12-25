@@ -90,7 +90,9 @@ function delta(before: WorkCounts, after: WorkCounts): WorkCounts {
 // reason; its ops, mount items and layouts are unchanged.
 // On sign-in, reusing ZERO avoids publishing a fresh zero rate on account reset (441 -> 439 ops,
 // 333 -> 332 mount items, one fewer SetTray). Both connect steps now issue one immediate Dingo.traffic
-// read to seed the first 500 ms interval (desktop 46 -> 47 ops, mobile 57 -> 58).
+// read to seed the first 500 ms interval (desktop 46 -> 47 ops, mobile 57 -> 58). The connecting light moved off the
+// waveform's middle canvas, which no longer draws again for it (desktop 47 -> 46 ops, 54 -> 52 mount items; mobile
+// 58 -> 57, 94 -> 92).
 // Only the outer Switch receives keyboard focus. Applying its focus class costs one extra
 // op in desktop sign-in, open-flow and back as the Overview switch enters or leaves the tree.
 // The three input steps (desktop.type-email, desktop.type-password, desktop.flow-search) focus their field
@@ -109,7 +111,7 @@ const EXPECTED = {
   "desktop.type-password": { ops: 1, commits: 0, mountItems: 0, layouts: 9, textMeasures: 2 },
   // Removing the interactive privacy link on sign-in adds three ops and mount items over the old static text.
   "desktop.sign-in": { ops: 443, commits: 3, mountItems: 335, layouts: 182, textMeasures: 29 },
-  "desktop.connect": { ops: 47, commits: 2, mountItems: 54, layouts: 68, textMeasures: 13 },
+  "desktop.connect": { ops: 46, commits: 2, mountItems: 52, layouts: 68, textMeasures: 13 },
   "desktop.disconnect": { ops: 29, commits: 2, mountItems: 46, layouts: 50, textMeasures: 0 },
   "desktop.open-flow": { ops: 981, commits: 6, mountItems: 949, layouts: 752, textMeasures: 67 },
   "desktop.flow-search": { ops: 137, commits: 1, mountItems: 100, layouts: 53, textMeasures: 8 },
@@ -120,7 +122,7 @@ const EXPECTED = {
   "desktop.language-zh": { ops: 94, commits: 2, mountItems: 68, layouts: 205, textMeasures: 58 },
   // Leaving Settings also removes the engine resources group.
   "desktop.back": { ops: 481, commits: 2, mountItems: 355, layouts: 169, textMeasures: 27 },
-  "mobile.connect": { ops: 58, commits: 2, mountItems: 94, layouts: 134, textMeasures: 15 },
+  "mobile.connect": { ops: 57, commits: 2, mountItems: 92, layouts: 134, textMeasures: 15 },
   "mobile.range-5m": { ops: 13, commits: 1, mountItems: 10, layouts: 17, textMeasures: 4 },
   "mobile.open-language": { ops: 100, commits: 1, mountItems: 79, layouts: 33, textMeasures: 3 },
 } as const;
