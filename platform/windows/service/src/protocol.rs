@@ -38,6 +38,32 @@ pub enum TunnelState {
     Error,
 }
 
+/// Where the engine downloads rule sets and geodata from. Kept in memory only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResourceSource {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl fmt::Debug for ResourceSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceSource")
+            .field("source", &self.source)
+            .field("has_token", &self.token.is_some())
+            .finish()
+    }
+}
+
+impl Drop for ResourceSource {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
+}
+
 /// Wire request matching `ext/dingo-native/src/types.rs::HostRequest`.
 ///
 /// Intentionally omits `yaml` from `Debug` output so configuration secrets are never logged.
@@ -53,6 +79,8 @@ pub struct HostRequest {
     pub diagnostics: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_source: Option<ResourceSource>,
 }
 
 impl fmt::Debug for HostRequest {
@@ -63,6 +91,7 @@ impl fmt::Debug for HostRequest {
             .field("revision", &self.revision)
             .field("diagnostics", &self.diagnostics)
             .field("expires_at", &self.expires_at)
+            .field("resource_source", &self.resource_source)
             .finish()
     }
 }
@@ -145,18 +174,21 @@ pub enum ValidatedRequest {
         diagnostics: bool,
         revision: Option<u64>,
         expires_at: Option<u64>,
+        resource_source: Option<ResourceSource>,
     },
     Connect {
         yaml: Zeroizing<String>,
         revision: u64,
         diagnostics: bool,
         expires_at: Option<u64>,
+        resource_source: Option<ResourceSource>,
     },
     Reload {
         yaml: Zeroizing<String>,
         revision: u64,
         diagnostics: bool,
         expires_at: Option<u64>,
+        resource_source: Option<ResourceSource>,
     },
     Disconnect,
 }
@@ -168,35 +200,41 @@ impl fmt::Debug for ValidatedRequest {
                 diagnostics,
                 revision,
                 expires_at,
+                resource_source,
             } => f
                 .debug_struct("Status")
                 .field("diagnostics", diagnostics)
                 .field("revision", revision)
                 .field("expires_at", expires_at)
+                .field("resource_source", resource_source)
                 .finish(),
             Self::Connect {
                 yaml,
                 revision,
                 diagnostics,
                 expires_at,
+                resource_source,
             } => f
                 .debug_struct("Connect")
                 .field("yaml_bytes", &yaml.len())
                 .field("revision", revision)
                 .field("diagnostics", diagnostics)
                 .field("expires_at", expires_at)
+                .field("resource_source", resource_source)
                 .finish(),
             Self::Reload {
                 yaml,
                 revision,
                 diagnostics,
                 expires_at,
+                resource_source,
             } => f
                 .debug_struct("Reload")
                 .field("yaml_bytes", &yaml.len())
                 .field("revision", revision)
                 .field("diagnostics", diagnostics)
                 .field("expires_at", expires_at)
+                .field("resource_source", resource_source)
                 .finish(),
             Self::Traffic => write!(f, "Traffic"),
             Self::Disconnect => write!(f, "Disconnect"),
@@ -312,7 +350,7 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
     for key in map.keys() {
         if !matches!(
             key.as_str(),
-            "action" | "yaml" | "revision" | "diagnostics" | "expiresAt"
+            "action" | "yaml" | "revision" | "diagnostics" | "expiresAt" | "resourceSource"
         ) {
             return Err("Unexpected field in host request".to_owned());
         }
@@ -336,6 +374,7 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
                 diagnostics,
                 revision: revision.filter(|&r| r > 0),
                 expires_at,
+                resource_source: parse_resource_source(map.get("resourceSource"))?,
             })
         }
         "traffic" if map.len() == 1 => Ok(ValidatedRequest::Traffic),
@@ -344,6 +383,7 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
             reject_unexpected_field(map, "revision", "disconnect")?;
             reject_unexpected_field(map, "diagnostics", "disconnect")?;
             reject_unexpected_field(map, "expiresAt", "disconnect")?;
+            reject_unexpected_field(map, "resourceSource", "disconnect")?;
             Ok(ValidatedRequest::Disconnect)
         }
         "connect" | "reload" => {
@@ -351,12 +391,14 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
             let revision = parse_required_positive_u64(map.get("revision"), action)?;
             let diagnostics = parse_optional_bool(map.get("diagnostics"), action)?;
             let expires_at = parse_optional_positive_u64(map.get("expiresAt"), action)?;
+            let resource_source = parse_resource_source(map.get("resourceSource"))?;
             if action == "connect" {
                 Ok(ValidatedRequest::Connect {
                     yaml,
                     revision,
                     diagnostics,
                     expires_at,
+                    resource_source,
                 })
             } else {
                 Ok(ValidatedRequest::Reload {
@@ -364,6 +406,7 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
                     revision,
                     diagnostics,
                     expires_at,
+                    resource_source,
                 })
             }
         }
@@ -375,6 +418,18 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
                 .collect();
             Err(format!("Unknown action '{safe_action}'"))
         }
+    }
+}
+
+/// The engine checks the values. The error never echoes them.
+fn parse_resource_source(
+    val: Option<&serde_json::Value>,
+) -> Result<Option<ResourceSource>, String> {
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => ResourceSource::deserialize(value)
+            .map(Some)
+            .map_err(|_| "Invalid 'resourceSource' field".to_owned()),
     }
 }
 
@@ -570,7 +625,20 @@ mod tests {
             revision: Some(3),
             diagnostics: Some(true),
             expires_at: Some(2_000_000_000),
+            resource_source: Some(ResourceSource {
+                source: "dingo".to_owned(),
+                server_url: Some("https://dingo.example".to_owned()),
+                token: Some("super-sensitive-token".to_owned()),
+            }),
         };
+        let raw = serde_json::to_vec(&req).unwrap();
+        let validated = parse_and_validate_request(&raw).unwrap();
+        assert!(!format!("{validated:?}").contains("super-sensitive-token"));
+        let bad = br#"{"action":"status","resourceSource":{"source":"dingo","tok":"super-sensitive-token"}}"#;
+        assert_eq!(
+            parse_and_validate_request(bad).unwrap_err(),
+            "Invalid 'resourceSource' field"
+        );
         let rendered = format!("{req:?}");
         assert!(!rendered.contains("super-sensitive-token"));
         assert!(rendered.contains("yaml_bytes"));

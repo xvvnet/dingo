@@ -54,6 +54,7 @@ fn check_protocol_and_framing() -> Result<(), String> {
         revision: Some(42),
         diagnostics: Some(true),
         expires_at: Some(2_000_000_000),
+        resource_source: None,
     };
     if format!("{req:?}").contains("do-not-log") {
         return Err("HostRequest Debug output leaked YAML payload".to_owned());

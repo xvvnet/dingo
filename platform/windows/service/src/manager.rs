@@ -15,7 +15,8 @@ use zeroize::Zeroizing;
 
 use crate::logging;
 use crate::protocol::{
-    EngineTelemetry, HostResponse, TunnelState, ValidatedRequest, parse_and_validate_request,
+    EngineTelemetry, HostResponse, ResourceSource, TunnelState, ValidatedRequest,
+    parse_and_validate_request,
 };
 
 /// Maximum sleep slice for the expiry watchdog while a tunnel with an expiry deadline is active.
@@ -122,6 +123,19 @@ pub trait EngineFactory: Send + Sync {
     type Engine: EngineHandle;
 
     fn start(&self, yaml: &str, diagnostics: bool) -> Result<Self::Engine, String>;
+
+    /// Select where the engine's next resource download comes from; `None` forgets it.
+    fn set_resource_source(&self, source: Option<&ResourceSource>) -> Result<(), String> {
+        let Some(source) = source else {
+            dingo_engine::resource::clear();
+            return Ok(());
+        };
+        dingo_engine::resource::configure(
+            &source.source,
+            source.server_url.as_deref(),
+            source.token.as_deref(),
+        )
+    }
 }
 
 /// Synchronous recovery contract matching `dingo_recovery::{prepare, connected, restore}`.
@@ -321,6 +335,8 @@ impl LifecycleMeta {
         self.expires_at_secs = None;
         self.diagnostics = false;
         self.last_good_yaml = None;
+        // The login token must not outlive the session it was sent for.
+        dingo_engine::resource::clear();
         let prev_proc = self.replace_owner(None);
         self.last_error = error;
         self.traffic.reset();
@@ -751,21 +767,69 @@ where
                 diagnostics,
                 revision,
                 expires_at,
-            } => self.handle_status(caller, diagnostics, revision, expires_at),
+                resource_source,
+            } => {
+                if let Some(source) = resource_source
+                    && let Err(err) = self.update_resource_source(caller, &source)
+                {
+                    return self.connected_snapshot_with_error(err);
+                }
+                self.handle_status(caller, diagnostics, revision, expires_at)
+            }
             ValidatedRequest::Connect {
                 yaml,
                 revision,
                 diagnostics,
                 expires_at,
-            } => self.handle_connect(caller, yaml, revision, diagnostics, expires_at),
+                resource_source,
+            } => self.handle_connect(
+                caller,
+                yaml,
+                revision,
+                diagnostics,
+                expires_at,
+                resource_source.as_ref(),
+            ),
             ValidatedRequest::Reload {
                 yaml,
                 revision,
                 diagnostics,
                 expires_at,
-            } => self.handle_reload(caller, yaml, revision, diagnostics, expires_at),
+                resource_source,
+            } => self.handle_reload(
+                caller,
+                yaml,
+                revision,
+                diagnostics,
+                expires_at,
+                resource_source.as_ref(),
+            ),
             ValidatedRequest::Disconnect => self.handle_disconnect(caller),
         }
+    }
+
+    /// Apply a changed setting or login token to the running engine. Without one there is nothing
+    /// to update: the next connect carries it.
+    fn update_resource_source(
+        &self,
+        caller: &CallerIdentity,
+        source: &ResourceSource,
+    ) -> Result<(), String> {
+        let _op_guard = self
+            .op_lock
+            .lock()
+            .map_err(|_| "Dingo service operation lock failed.".to_owned())?;
+        {
+            let meta = self
+                .meta
+                .lock()
+                .map_err(|_| "Dingo service state lock failed.".to_owned())?;
+            meta.check_owner(caller).map_err(str::to_owned)?;
+            if meta.state != TunnelState::Connected {
+                return Ok(());
+            }
+        }
+        self.factory.set_resource_source(Some(source))
     }
 
     // Sample without draining flows or advancing the status/reload accounting baseline.
@@ -1076,6 +1140,7 @@ where
         revision: u64,
         diagnostics: bool,
         expires_at: Option<u64>,
+        resource_source: Option<&ResourceSource>,
     ) -> HostResponse {
         let now_secs = self.clock.now_secs();
         if let Some(exp) = expires_at
@@ -1137,7 +1202,14 @@ where
         }
 
         if already_connected {
-            return self.reload_locked(caller, yaml, revision, diagnostics, expires_at);
+            return self.reload_locked(
+                caller,
+                yaml,
+                revision,
+                diagnostics,
+                expires_at,
+                resource_source,
+            );
         }
 
         logging::info(&format!(
@@ -1145,6 +1217,11 @@ where
             yaml.len(),
             expires_at.unwrap_or(0)
         ));
+
+        if let Err(err) = self.factory.set_resource_source(resource_source) {
+            self.fail_connect_state(err.clone());
+            return HostResponse::error(err);
+        }
 
         // Step 1: Prepare durable recovery journal before starting the engine.
         if let Err(err) = self.recovery.prepare() {
@@ -1315,6 +1392,7 @@ where
         revision: u64,
         diagnostics: bool,
         expires_at: Option<u64>,
+        resource_source: Option<&ResourceSource>,
     ) -> HostResponse {
         let Ok(_op_guard) = self.op_lock.lock() else {
             return HostResponse::error("Dingo service operation lock failed.");
@@ -1354,7 +1432,14 @@ where
             );
         }
 
-        self.reload_locked(caller, yaml, revision, diagnostics, expires_at)
+        self.reload_locked(
+            caller,
+            yaml,
+            revision,
+            diagnostics,
+            expires_at,
+            resource_source,
+        )
     }
 
     /// Execute a reload while holding `op_lock`. Preserves last-good configuration on failure
@@ -1366,6 +1451,7 @@ where
         revision: u64,
         diagnostics: bool,
         expires_at: Option<u64>,
+        resource_source: Option<&ResourceSource>,
     ) -> HostResponse {
         let now_secs = self.clock.now_secs();
         if let Some(exp) = expires_at
@@ -1382,6 +1468,10 @@ where
                 );
             }
             return self.connected_snapshot_with_error("VPN configuration has expired.".to_owned());
+        }
+
+        if let Err(err) = self.factory.set_resource_source(resource_source) {
+            return self.connected_snapshot_with_error(err);
         }
 
         // Snapshot last-good state and mark `reloading = true`.
@@ -2189,6 +2279,57 @@ mod tests {
             FakeClock::new_secs(1_700_000_000),
         ));
         (mgr, log)
+    }
+
+    #[test]
+    fn resource_source_reaches_the_engine_and_is_cleared_with_the_session() {
+        struct SourceFactory(MockFactory, Arc<Mutex<Vec<Option<ResourceSource>>>>);
+        impl EngineFactory for SourceFactory {
+            type Engine = MockEngine;
+            fn start(&self, yaml: &str, diagnostics: bool) -> Result<MockEngine, String> {
+                self.0.start(yaml, diagnostics)
+            }
+            fn set_resource_source(&self, source: Option<&ResourceSource>) -> Result<(), String> {
+                self.1.lock().unwrap().push(source.cloned());
+                self.0.set_resource_source(source)
+            }
+        }
+        let log = Arc::new(MockLog::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mgr = TunnelManager::new(
+            SourceFactory(MockFactory(Arc::clone(&log)), Arc::clone(&seen)),
+            MockRecovery(Arc::clone(&log)),
+            FakeClock::new_secs(1_700_000_000),
+        );
+        let dingo = r#"{"source":"dingo","serverUrl":"https://dingo.example","token":"tok-1"}"#;
+        let send = |caller: &CallerIdentity, raw: String| mgr.handle_raw_request(caller, raw.as_bytes());
+
+        // Nothing runs: nothing is kept.
+        send(&alice(), format!(r#"{{"action":"status","resourceSource":{dingo}}}"#));
+        assert!(seen.lock().unwrap().is_empty());
+
+        let connect = format!(r#"{{"action":"connect","yaml":"v1","revision":1,"resourceSource":{dingo}}}"#);
+        assert_eq!(send(&alice(), connect).state, TunnelState::Connected);
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap().unwrap().token.as_deref(),
+            Some("tok-1")
+        );
+
+        // Another user's session cannot replace it; the owner can, while running.
+        let direct = r#"{"action":"status","resourceSource":{"source":"direct"}}"#.to_owned();
+        send(&bob(), direct.clone());
+        assert!(seen.lock().unwrap().is_empty());
+        let reply = send(&alice(), direct);
+        assert_eq!((reply.state, reply.error), (TunnelState::Connected, None));
+        assert_eq!(seen.lock().unwrap().pop().unwrap().unwrap().source, "direct");
+
+        let bad = r#"{"action":"status","resourceSource":{"source":"dingo"}}"#.to_owned();
+        let reply = send(&alice(), bad);
+        assert_eq!(reply.state, TunnelState::Connected);
+        assert!(reply.error.unwrap().contains("login token"));
+
+        send(&alice(), r#"{"action":"disconnect"}"#.to_owned());
+        assert!(!dingo_engine::resource::is_configured());
     }
 
     #[test]

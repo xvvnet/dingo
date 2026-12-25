@@ -25,7 +25,7 @@
 //!   (OS DNS configuration is coordinated with `dingo-recovery`).
 //! - Never logs YAML contents, passwords, tokens, or secrets.
 
-pub use dingo_engine_shared::{config, dns_hijack, routing, stats};
+pub use dingo_engine_shared::{config, dns_hijack, resource, routing, stats};
 
 #[cfg(target_os = "windows")]
 pub mod tun;
