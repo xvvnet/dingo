@@ -25,11 +25,11 @@ use dingo_core::service::realtime::RealtimeConfig;
 use dingo_core::service::{Clock, DingoService, ServicePlatformPolicy};
 use dingo_core::storage::{
     FileOperatorOverrideStore, FileStateStore, KeychainBackend, OperatorOverrideStore,
-    PersistedOperatorOverride, SecretStore, SharedKeychainSecretStore, StateStore, StorageScope,
+    PersistedOperatorOverride, ResourceSourceStore, SecretStore, SharedKeychainSecretStore, StateStore, StorageScope,
 };
 use dingo_core::types::{
-    ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, HostRequest, HostResponse,
-    LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
+    ClientRequest, ConfigApiResponse, DeviceInfo, DiagnosticConnection, EngineResourceSource,
+    HostRequest, HostResourceSource, HostResponse, LoginApiResponse, TrafficReport, TunnelState, VerifiedConfig,
 };
 use dingo_tunnel_control::engine::{
     ControlTiming, EngineStats, REASON_EXPIRED, REASON_LOGGED_OUT_OR_SWITCHED, REASON_REVOKED,
@@ -168,11 +168,13 @@ struct FakeProvider {
     fail_reload_for_rev: Mutex<Option<u64>>,
     renewals: Mutex<Vec<(u64, u64)>>,
     terminations: Mutex<Vec<(u32, String)>>,
+    resource_sources: Mutex<Vec<HostResourceSource>>,
 }
 
 impl Default for FakeProvider {
     fn default() -> Self {
         Self {
+            resource_sources: Mutex::new(Vec::new()),
             sample: Mutex::new(None),
             on_sample: Mutex::new(None),
             stats: Mutex::new(EngineStats {
@@ -224,6 +226,11 @@ fn diagnostic_page() -> HostResponse {
 }
 
 impl TunnelProviderAdapter for FakeProvider {
+    fn set_resource_source(&self, source: &HostResourceSource) -> Result<(), String> {
+        self.resource_sources.lock().unwrap().push(source.clone());
+        Ok(())
+    }
+
     fn control_snapshot(&self, epoch: u64, live: bool) -> Option<HostResponse> {
         assert!(epoch > 0);
         if !live {
@@ -1022,6 +1029,58 @@ fn ws_401_upgrade_rejection_wipes_keychain_and_terminates_tunnel() {
 }
 
 #[test]
+fn resource_source_comes_from_shared_storage_and_follows_the_app_setting() {
+    let ws = TestWsServer::start(false);
+    let now_secs = 1_700_000_000u64;
+    let cached = Some((1, now_secs + 3600, "port: 7890\n"));
+    let env = seed_shared_ios_session("resource", &ws.api_url, 62, now_secs * 1000, cached);
+    let rev1 = sign_config(&env.signing, &env.device_id, 1, now_secs + 3600, "port: 7890\n");
+    let api = Arc::new(MockApi::new(Ok(rev1)));
+    let provider = Arc::new(FakeProvider::default());
+    let eng = TunnelControlEngine::new_with_deps(
+        TunnelControlConfigInput {
+            data_dir: env.data_dir.clone(),
+            app_bundle_id: "net.xvv.dingo.ios".to_owned(),
+            default_server_url: None,
+            default_server_key: None,
+            product_version: None,
+        },
+        Arc::clone(&provider) as Arc<dyn TunnelProviderAdapter>,
+        Arc::clone(&api) as Arc<dyn ControlApi>,
+        Arc::clone(&api) as Arc<dyn ControlApi>,
+        Arc::new(SharedKeychainFactory {
+            backend: env.keychain.clone(),
+        }),
+        Arc::new(FakeClock::new(now_secs * 1000)),
+        fast_timing(),
+    );
+    let given = || provider.resource_sources.lock().unwrap().clone();
+    let expected =
+        |source| HostResourceSource::new(source, &env.op_cfg.api_url, "tok-shared");
+
+    eng.apply_resource_source().unwrap();
+    assert_eq!(given(), [expected(EngineResourceSource::Dingo)]);
+
+    // The app writes the setting; the running session passes it on once.
+    eng.start(1, now_secs + 3600).unwrap();
+    let store = ResourceSourceStore::new(&env.data_dir);
+    store.save(EngineResourceSource::Direct).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || given().len() == 2));
+    store.save(EngineResourceSource::Dingo).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || given().len() == 3));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        given()[1..],
+        [expected(EngineResourceSource::Direct), expected(EngineResourceSource::Dingo)]
+    );
+    assert_eq!(given()[1].token, None);
+    eng.stop();
+
+    env.secret_store.delete_token().unwrap();
+    assert!(eng.apply_resource_source().is_err());
+}
+
+#[test]
 fn cross_process_logout_and_server_switch_terminate_active_tunnel_promptly() {
     // Subcase A: explicit logout or a new session with the same account and token.
     for replacement in [None, Some("ios@example.com")] {
@@ -1591,6 +1650,7 @@ fn c_abi_symbols_handle_nulls_prepare_start_sync_wake_stop_and_destroy_safely() 
             on_renew_expiry: Some(cb_renew),
             on_terminate_tunnel: Some(cb_term),
             control_snapshot: None,
+            on_resource_source: None,
             release_ctx: None,
         };
 

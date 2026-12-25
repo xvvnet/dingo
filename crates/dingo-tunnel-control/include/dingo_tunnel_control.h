@@ -97,6 +97,17 @@ typedef struct DingoTunnelControlCallbacks {
     );
     /** Private engine JSON page. Return bytes written, or zero on stale epoch/unavailable. */
     size_t (*control_snapshot)(void *ctx, uint64_t epoch, bool live, uint8_t *out, size_t capacity);
+    /**
+     * Use this source for the engine's next rule-set and geodata downloads. `source` is "dingo"
+     * or "direct"; `server_url` and `token` are NULL for "direct". The strings are valid during
+     * the call only and must not be logged or stored. Return false if the engine rejects them.
+     */
+    bool (*on_resource_source)(
+        void *ctx,
+        const char *source,
+        const char *server_url,
+        const char *token
+    );
     /** Transfer one retained context reference on successful create. Released after all workers. */
     void (*release_ctx)(void *ctx);
 } DingoTunnelControlCallbacks;
@@ -153,6 +164,13 @@ DingoTunnelStartConfig *dingo_tunnel_control_prepare_start_config(
 );
 
 void dingo_tunnel_control_free_start_config(DingoTunnelStartConfig *cfg);
+
+/**
+ * Read this device's engine resource source and login token from shared storage and pass them to
+ * `on_resource_source`. Call before validating or starting a configuration; the running session
+ * passes later changes by itself. Returns false when signed out or rejected.
+ */
+bool dingo_tunnel_control_apply_resource_source(DingoTunnelControl *handle);
 
 /**
  * Start background management for an active tunnel session:

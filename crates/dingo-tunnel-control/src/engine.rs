@@ -47,13 +47,14 @@ use dingo_core::service::{
     REPORT_INTERVAL_MS, SYNC_INTERVAL_MS, SYNC_RETRY_BACKOFF_MS, SystemClock, build_diagnostic_batches,
 };
 use dingo_core::storage::{
-    FileOperatorOverrideStore, FileStateStore, OperatorOverrideStore, PersistedState, SecretStore,
-    StateStore, StorageScope, default_secret_store, normalize_ios_app_bundle_id,
+    FileOperatorOverrideStore, FileStateStore, OperatorOverrideStore, PersistedState,
+    ResourceSourceStore, SecretStore, StateStore, StorageScope, default_secret_store, normalize_ios_app_bundle_id,
 };
 use dingo_core::telemetry::{HourlyTracker, TrafficDeltaTracker};
 use dingo_core::types::{
     ConfigFailure, ConfigReason, ConfigResource, ConfigStage, ControlPlaneStatus, ControlRequestId,
-    HostResponse, TrafficReport, TunnelState, VerifiedConfig,
+    EngineResourceSource, HostResourceSource, HostResponse, TrafficReport, TunnelState,
+    VerifiedConfig,
 };
 
 /// Termination reason code: session revoked by server (HTTP 401 or WS `session.revoked`).
@@ -105,6 +106,11 @@ pub trait TunnelProviderAdapter: Send + Sync {
     /// Apply a freshly verified signed YAML configuration (live reload).
     /// App IPC diagnostics are independent of managed worker collection.
     fn reload_config(&self, yaml: &str, revision: u64, expires_at_secs: u64) -> Result<(), String>;
+
+    /// Hand the engine the source of its next rule-set and geodata downloads.
+    fn set_resource_source(&self, _source: &HostResourceSource) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Renew expiry timestamp on the running engine when YAML/revision did not change.
     fn renew_expiry(&self, revision: u64, expires_at_secs: u64) -> bool;
@@ -343,6 +349,8 @@ pub struct TunnelControlEngine {
     coordination: SharedCoordinationStore,
     op_lock: Mutex<()>,
     session: Mutex<Option<SessionRuntime>>,
+    /// What the engine was last given.
+    resource_source: Mutex<Option<EngineResourceSource>>,
     worker: Mutex<Option<RunningWorker>>,
     shutdown: AtomicBool,
     terminated: AtomicBool,
@@ -402,6 +410,7 @@ impl TunnelControlEngine {
             coordination,
             op_lock: Mutex::new(()),
             session: Mutex::new(None),
+            resource_source: Mutex::new(None),
             worker: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
@@ -453,6 +462,48 @@ impl TunnelControlEngine {
     /// has no inline YAML.
     pub fn prepare_start_config(&self, force_refresh: bool) -> Result<VerifiedConfig, String> {
         self.prepare_for_epoch(force_refresh, 0)
+    }
+
+    /// Give the engine this device's resource source, with the shared login token when it needs
+    /// one. Call before validating or starting a configuration.
+    pub fn apply_resource_source(&self) -> Result<(), String> {
+        let ctx = self.resolve_context()?;
+        let token = ctx
+            .secret_store
+            .get_token()?
+            .ok_or_else(|| "Not signed in. Please open the Dingo app to sign in.".to_owned())?;
+        let source = ResourceSourceStore::new(&self.config.data_dir)
+            .load()
+            .unwrap_or_default();
+        self.give_resource_source(source, &ctx.operator.api_url, &token)
+    }
+
+    /// The app saves a changed setting in the App Group. Pick it up for the next download; the
+    /// token cannot change here, because a new login ends this session.
+    fn refresh_resource_source(&self, session_id: &str) {
+        let Ok(source) = ResourceSourceStore::new(&self.config.data_dir).load() else {
+            return;
+        };
+        if self.resource_source.lock().is_ok_and(|last| *last == Some(source)) {
+            return;
+        }
+        if let Some((server_url, token)) = self.session_ws_target(session_id) {
+            let _ = self.give_resource_source(source, &server_url, &token);
+        }
+    }
+
+    fn give_resource_source(
+        &self,
+        source: EngineResourceSource,
+        server_url: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        self.provider
+            .set_resource_source(&HostResourceSource::new(source, server_url, token))?;
+        if let Ok(mut last) = self.resource_source.lock() {
+            *last = Some(source);
+        }
+        Ok(())
     }
 
     fn is_context_current(
@@ -1184,6 +1235,8 @@ impl TunnelControlEngine {
             self.trigger_terminate_once(code, &msg, session_id);
             return false;
         }
+
+        self.refresh_resource_source(session_id);
 
         // 2. Capture aggregate stats into 35-day local HourlyTracker and opt-in report intervals.
         let (should_sync, should_flush, expired_unrenewed) =

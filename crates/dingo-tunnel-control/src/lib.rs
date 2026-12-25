@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 
+use dingo_core::types::HostResourceSource;
 use serde_json::json;
 use zeroize::Zeroize as _;
 
@@ -57,6 +58,9 @@ pub struct DingoTunnelControlCallbacks {
     pub on_terminate_tunnel: Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char)>,
     pub control_snapshot:
         Option<unsafe extern "C" fn(*mut c_void, u64, bool, *mut u8, usize) -> usize>,
+    pub on_resource_source: Option<
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char) -> bool,
+    >,
     pub release_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
@@ -176,6 +180,36 @@ impl TunnelProviderAdapter for CCallbackAdapter {
                 Err(detail)
             }
         }
+    }
+
+    fn set_resource_source(&self, source: &HostResourceSource) -> Result<(), String> {
+        let Some(cb) = self.callbacks.on_resource_source else {
+            return Err("Resource source callback is not configured.".to_owned());
+        };
+        let c_string = |value: Option<&str>| {
+            value
+                .map(CString::new)
+                .transpose()
+                .map_err(|_| "Resource source contained an unexpected NUL byte.".to_owned())
+        };
+        let pointer = |value: &Option<CString>| value.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+        let name = c_string(Some(source.source.as_str()))?;
+        let server_url = c_string(source.server_url.as_deref())?;
+        let token = c_string(source.token.as_deref())?;
+        // SAFETY: each pointer is NULL or NUL-terminated UTF-8, valid for the callback only.
+        let ok = unsafe {
+            cb(
+                self.callbacks.ctx,
+                pointer(&name),
+                pointer(&server_url),
+                pointer(&token),
+            )
+        };
+        if let Some(token) = token {
+            token.into_bytes().zeroize();
+        }
+        ok.then_some(())
+            .ok_or_else(|| "The engine rejected the resource source.".to_owned())
     }
 
     fn renew_expiry(&self, revision: u64, expires_at_secs: u64) -> bool {
@@ -302,6 +336,22 @@ pub unsafe extern "C" fn dingo_tunnel_control_prepare_start_config(
         }),
     };
     Box::into_raw(boxed)
+}
+
+/// Pass this device's engine resource source to `on_resource_source` before the engine validates
+/// or starts a configuration. Later changes are passed while the session runs.
+///
+/// # Safety
+/// `handle` must be NULL or a valid pointer returned by `dingo_tunnel_control_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dingo_tunnel_control_apply_resource_source(
+    handle: *mut DingoTunnelControl,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let ctrl = unsafe { &*handle };
+    ctrl.engine.apply_resource_source().is_ok()
 }
 
 /// Free a `DingoTunnelStartConfig`, scrubbing YAML bytes before deallocation.
