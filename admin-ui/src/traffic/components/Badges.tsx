@@ -2,6 +2,7 @@ import { For, Show, type Accessor } from "solid-js";
 import { RefreshCw } from "lucide-solid";
 import type { Language } from "../../shared";
 import { t, type MsgKey } from "../i18n";
+import { failureText, type ConfigFailure } from "../../failure";
 import {
   APPLY_STATUS_TONE,
   FLOW_STATUS_TONE,
@@ -59,14 +60,15 @@ export function FlowStatusBadge(props: { status: FlowStatus | string; lang: Acce
   );
 }
 
-export function ApplyBadge(props: { apply: ApplyStatus | string; lang: Accessor<Language>; xsDot?: boolean }) {
+export function ApplyBadge(props: { apply: ApplyStatus | string; failure?: ConfigFailure; lang: Accessor<Language>; xsDot?: boolean }) {
+  const detail = () => (props.apply === "failed" ? failureText(props.failure, props.lang()) : "");
   const valid = (): ApplyStatus | null => (isApplyStatus(props.apply) ? props.apply : null);
   return (
     <Show when={valid()} fallback={<span class="tr-na">—</span>}>
       {(ap) => (
         <Pill
           tone={APPLY_STATUS_TONE[ap()]}
-          text={t(props.lang(), `ap.${ap()}` as MsgKey)}
+          text={[t(props.lang(), `ap.${ap()}` as MsgKey), detail()].filter(Boolean).join(" · ")}
           xsDot={props.xsDot}
         />
       )}

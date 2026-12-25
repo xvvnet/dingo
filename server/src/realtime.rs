@@ -131,7 +131,65 @@ enum ClientEvent {
     #[serde(rename = "config.applied")]
     ConfigApplied { revision: u64 },
     #[serde(rename = "config.failed")]
-    ConfigFailed { revision: u64 },
+    ConfigFailed {
+        revision: u64,
+        // Untyped so a missing (older client) or unrecognised value never rejects the report.
+        #[serde(default)]
+        resource: serde_json::Value,
+        #[serde(default)]
+        stage: serde_json::Value,
+        #[serde(default)]
+        reason: serde_json::Value,
+    },
+}
+
+/// Allowlisted `config.failed` diagnostics; client text outside these sets is discarded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigFailureDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+const FAILURE_RESOURCES: &[&str] = &["config", "ruleProvider", "proxyProvider", "geoData"];
+const FAILURE_STAGES: &[&str] = &["fetch", "verify", "apply", "store"];
+const FAILURE_REASONS: &[&str] = &[
+    "network",
+    "timeout",
+    "tls",
+    "server",
+    "invalid",
+    "signature",
+    "expired",
+    "outdated",
+    "device",
+    "tooLarge",
+    "permission",
+    "unknown",
+];
+
+impl ConfigFailureDto {
+    fn sanitize(
+        resource: &serde_json::Value,
+        stage: &serde_json::Value,
+        reason: &serde_json::Value,
+    ) -> Option<Self> {
+        let pick = |value: &serde_json::Value, allowed: &[&str]| {
+            value
+                .as_str()
+                .filter(|text| allowed.contains(text))
+                .map(str::to_owned)
+        };
+        let dto = Self {
+            resource: pick(resource, FAILURE_RESOURCES),
+            stage: pick(stage, FAILURE_STAGES),
+            reason: pick(reason, FAILURE_REASONS),
+        };
+        (dto != Self::default()).then_some(dto)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +224,9 @@ pub struct LiveDeviceDto {
     pub target_revision: u64,
     pub state: String,
     pub apply_status: String,
+    /// Present only while `apply_status` is `failed` and the client described the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ConfigFailureDto>,
     pub uploaded: u64,
     pub downloaded: u64,
     pub active_tcp: u64,
@@ -207,6 +268,8 @@ struct DeviceRuntime {
     last_seen_at_ms: i64,
     revision: u64,
     failed_revision: Option<u64>,
+    /// Describes `failed_revision`; only meaningful while that is set.
+    failure: Option<ConfigFailureDto>,
     state: &'static str,
     uploaded: u64,
     downloaded: u64,
@@ -489,6 +552,7 @@ impl RealtimeHub {
                         last_seen_at_ms: now,
                         revision: 0,
                         failed_revision: None,
+                        failure: None,
                         state: "disconnected",
                         uploaded: 0,
                         downloaded: 0,
@@ -597,6 +661,7 @@ impl RealtimeHub {
             last_seen_at_ms: now,
             revision: 0,
             failed_revision: None,
+            failure: None,
             state: "disconnected",
             uploaded: 0,
             downloaded: 0,
@@ -676,6 +741,7 @@ impl RealtimeHub {
             last_seen_at_ms: now,
             revision: 0,
             failed_revision: None,
+            failure: None,
             state: "disconnected",
             uploaded: 0,
             downloaded: 0,
@@ -718,6 +784,7 @@ impl RealtimeHub {
             last_seen_at_ms: now,
             revision: 0,
             failed_revision: None,
+            failure: None,
             state: "disconnected",
             uploaded: 0,
             downloaded: 0,
@@ -741,6 +808,7 @@ impl RealtimeHub {
         session_id: i64,
         conn_id: u64,
         revision: u64,
+        failure: Option<ConfigFailureDto>,
     ) {
         let key = DeviceKey {
             user_id,
@@ -762,6 +830,7 @@ impl RealtimeHub {
             last_seen_at_ms: now,
             revision: 0,
             failed_revision: None,
+            failure: None,
             state: "disconnected",
             uploaded: 0,
             downloaded: 0,
@@ -773,6 +842,7 @@ impl RealtimeHub {
         entry.session_id = session_id;
         entry.last_seen_at_ms = now;
         entry.failed_revision = Some(revision);
+        entry.failure = failure;
     }
 
     fn clear_stale_failure(&self, user_id: i64, device_id: &str, new_target_revision: u64) {
@@ -865,6 +935,12 @@ impl RealtimeHub {
                 "pending"
             };
 
+            let failure = if apply_status == "failed" {
+                rt.and_then(|r| r.failure.clone())
+            } else {
+                None
+            };
+
             let (uploaded, downloaded, active_tcp, partial, flows) = if online {
                 match rt {
                     Some(r) => (
@@ -889,6 +965,7 @@ impl RealtimeHub {
                 target_revision,
                 state: state.to_string(),
                 apply_status: apply_status.to_string(),
+                failure,
                 uploaded,
                 downloaded,
                 active_tcp,
@@ -1131,13 +1208,19 @@ pub async fn handle_ws_connection(
                                     revision,
                                 );
                             }
-                            Ok(ClientEvent::ConfigFailed { revision }) => {
+                            Ok(ClientEvent::ConfigFailed {
+                                revision,
+                                resource,
+                                stage,
+                                reason,
+                            }) => {
                                 hub.record_config_failed(
                                     session.user_id,
                                     &session.device_id,
                                     session.session_id,
                                     conn_id,
                                     revision,
+                                    ConfigFailureDto::sanitize(&resource, &stage, &reason),
                                 );
                             }
                             Err(_) => {

@@ -1,3 +1,5 @@
+import { readFailure, type ConfigFailure } from "../failure";
+
 export type FlowStatus = "active" | "closed" | "blocked" | "failed" | "timeout";
 export type ApplyStatus = "applied" | "pending" | "failed" | "offline";
 export type DeviceVpnState = "connected" | "connecting" | "disconnecting" | "disconnected" | "error";
@@ -103,6 +105,7 @@ export interface LiveDevice {
   target: number;
   state: string;
   apply: ApplyStatus | "";
+  failure?: ConfigFailure;
   uploaded: number;
   downloaded: number;
   activeTcp: number;
@@ -218,6 +221,7 @@ export function readLive(raw: unknown): LiveDevice[] {
       target: n0(d.targetRevision),
       state: str(d.state, 24),
       apply: isApplyStatus(rawApply) ? rawApply : "",
+      failure: readFailure(d.failure),
       uploaded: n0(d.uploaded),
       downloaded: n0(d.downloaded),
       activeTcp: n0(d.activeTcp),

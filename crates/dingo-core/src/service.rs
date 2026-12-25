@@ -19,8 +19,9 @@ use crate::service::realtime::{
 use crate::storage::{PersistedState, SecretStore, StateStore};
 use crate::telemetry::{FlowTracker, HourlyTracker, TrafficDeltaTracker};
 use crate::types::{
-    ClientRequest, ControlErrorKind, DeviceInfo, DiagnosticConnection, FlowRow, HostAction,
-    HostRequest, HostResponse, Snapshot, TrafficReport, TunnelState, VerifiedConfig,
+    ClientRequest, ConfigFailure, ConfigReason, ConfigResource, ConfigStage, ControlErrorKind,
+    DeviceInfo, DiagnosticConnection, FlowRow, HostAction, HostRequest, HostResponse, Snapshot,
+    TrafficReport, TunnelState, VerifiedConfig,
 };
 
 /// Background sync interval while signed in (5 minutes).
@@ -1773,7 +1774,9 @@ impl DingoService {
             Err(SyncFailure::Revoked) => {
                 return self.current_snapshot();
             }
-            Err(SyncFailure::Network(net_msg)) => {
+            Err(SyncFailure::Network {
+                message: net_msg, ..
+            }) => {
                 if let Some(cached) = valid_cached {
                     let now_secs = self.clock.now_secs();
                     let min_rev = self
@@ -2443,6 +2446,7 @@ impl DingoService {
                     st.last_error = Some(msg.clone());
                 }
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Fetch, &msg),
                     message: msg,
                     attempted_revision: None,
                 });
@@ -2461,6 +2465,7 @@ impl DingoService {
         ) = {
             let Ok(mut st) = self.state.lock() else {
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Fetch, "state lock"),
                     message: "Dingo internal state lock failed.".to_owned(),
                     attempted_revision: None,
                 });
@@ -2472,6 +2477,7 @@ impl DingoService {
                     .clone()
                     .unwrap_or_else(|| "Failed to read stored Dingo credentials.".to_owned());
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Fetch, &msg),
                     message: msg,
                     attempted_revision: None,
                 });
@@ -2482,6 +2488,7 @@ impl DingoService {
                     st.last_error = Some(msg.clone());
                 }
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Fetch, &msg),
                     message: msg,
                     attempted_revision: None,
                 });
@@ -2523,7 +2530,10 @@ impl DingoService {
                 if record_error && let Ok(mut st) = self.state.lock() {
                     st.last_error = Some(msg.clone());
                 }
-                return Err(SyncFailure::Network(msg));
+                return Err(SyncFailure::Network {
+                    failure: ConfigFailure::fetch(&ApiError::Network(msg.clone())),
+                    message: msg,
+                });
             }
             Err(err) => {
                 let msg = err.user_message();
@@ -2531,6 +2541,7 @@ impl DingoService {
                     st.last_error = Some(msg.clone());
                 }
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::fetch(&err),
                     message: msg,
                     attempted_revision: None,
                 });
@@ -2552,6 +2563,7 @@ impl DingoService {
                     st.last_error = Some(reason.clone());
                 }
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Verify, &reason),
                     message: reason,
                     attempted_revision: attempted_rev,
                 });
@@ -2618,6 +2630,7 @@ impl DingoService {
                     }
                 }
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Apply, &err_msg),
                     message: err_msg,
                     attempted_revision: Some(verified.revision),
                 });
@@ -2629,6 +2642,7 @@ impl DingoService {
                 .map(|c| c.lock_session_epoch())
                 .transpose()
                 .map_err(|message| SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Store, &message),
                     message,
                     attempted_revision: Some(verified.revision),
                 })?;
@@ -2655,6 +2669,7 @@ impl DingoService {
                     st.last_error = Some(err.clone());
                 }
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Store, &err),
                     message: err,
                     attempted_revision: Some(verified.revision),
                 });
@@ -2691,6 +2706,7 @@ impl DingoService {
                 .map(|c| c.lock_session_epoch())
                 .transpose()
                 .map_err(|message| SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Store, &message),
                     message,
                     attempted_revision: Some(verified.revision),
                 })?;
@@ -2706,6 +2722,7 @@ impl DingoService {
                     st.last_error = Some(err.clone());
                 }
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Store, &err),
                     message: err,
                     attempted_revision: Some(verified.revision),
                 });
@@ -2713,6 +2730,7 @@ impl DingoService {
 
             let Ok(mut st) = self.state.lock() else {
                 return Err(SyncFailure::Rejected {
+                    failure: ConfigFailure::classify(ConfigStage::Store, "state lock"),
                     message: "Dingo internal state lock failed.".to_owned(),
                     attempted_revision: Some(verified.revision),
                 });
@@ -3506,7 +3524,14 @@ impl DingoService {
 
                 if let Some(target) = pushed_revision {
                     if target > 0 && verified.revision < target {
-                        return ConfigSyncOutcome::Failed { revision: target };
+                        return ConfigSyncOutcome::Failed {
+                            revision: target,
+                            failure: ConfigFailure {
+                                resource: ConfigResource::Config,
+                                stage: ConfigStage::Verify,
+                                reason: ConfigReason::Outdated,
+                            },
+                        };
                     }
                     if state_now == TunnelState::Connecting
                         && live_rev_now > 0
@@ -3541,12 +3566,17 @@ impl DingoService {
             }
             Err(SyncFailure::StaleSession) => ConfigSyncOutcome::StaleSession,
             Err(SyncFailure::Revoked) => ConfigSyncOutcome::Revoked,
-            Err(SyncFailure::Network(_)) => match pushed_revision {
-                Some(target) => ConfigSyncOutcome::Failed { revision: target },
+            Err(SyncFailure::Network { failure, .. }) => match pushed_revision {
+                Some(target) => ConfigSyncOutcome::Failed {
+                    revision: target,
+                    failure,
+                },
                 None => ConfigSyncOutcome::Unchanged,
             },
             Err(SyncFailure::Rejected {
-                attempted_revision, ..
+                attempted_revision,
+                failure,
+                ..
             }) => {
                 let still_same = self.state.lock().ok().is_some_and(|st| {
                     st.session_generation == expected_gen
@@ -3561,7 +3591,10 @@ impl DingoService {
                     .or(pushed_revision)
                     .unwrap_or(0);
                 if rev > 0 {
-                    ConfigSyncOutcome::Failed { revision: rev }
+                    ConfigSyncOutcome::Failed {
+                        revision: rev,
+                        failure,
+                    }
                 } else {
                     ConfigSyncOutcome::Unchanged
                 }
@@ -3611,9 +3644,13 @@ pub fn build_diagnostic_batches(raw: &[DiagnosticConnection]) -> Vec<Vec<Diagnos
 enum SyncFailure {
     StaleSession,
     Revoked,
-    Network(String),
+    Network {
+        message: String,
+        failure: ConfigFailure,
+    },
     Rejected {
         message: String,
         attempted_revision: Option<u64>,
+        failure: ConfigFailure,
     },
 }

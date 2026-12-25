@@ -941,7 +941,9 @@ async fn publish_push_authenticated_matching_and_revision_feedback() {
 
     send_ws_json(
         &mut ws_a1,
-        json!({"type": "config.failed", "revision": 2, "error": "secret-yaml-line-99"}),
+        json!({"type": "config.failed", "revision": 2, "error": "secret-yaml-line-99",
+            "resource": "ruleProvider", "stage": "apply",
+            "reason": "https://secret-yaml-line-99.example/?token=1"}),
     )
     .await;
     send_ws_json(
@@ -964,6 +966,23 @@ async fn publish_push_authenticated_matching_and_revision_feedback() {
     assert_eq!(d_a1_fail["revision"], 1);
     assert_eq!(d_a1_fail["targetRevision"], 2);
     assert_eq!(d_a1_fail["applyStatus"], "failed");
+    assert_eq!(
+        d_a1_fail["failure"],
+        json!({"resource": "ruleProvider", "stage": "apply"})
+    );
+
+    // Older clients report only the revision: still failed, with no diagnostics.
+    send_ws_json(&mut ws_a1, json!({"type": "config.failed", "revision": 2})).await;
+    sleep(Duration::from_millis(50)).await;
+    let (_, live_legacy) = srv.admin_get("/admin/api/live?watch=0").await;
+    let d_a1_legacy = live_legacy["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["deviceId"] == "dev-a1")
+        .unwrap();
+    assert_eq!(d_a1_legacy["applyStatus"], "failed");
+    assert!(d_a1_legacy.get("failure").is_none());
 
     // Publish rev 3 -> clears prior failure -> pending -> config.applied(3) -> applied
     let (st, pub3) = srv

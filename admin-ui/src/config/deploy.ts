@@ -1,6 +1,8 @@
 /* 部署进度:只记录「本次发布」的目标用户(及服务器返回的目标修订),
  * 状态完全来自 GET /live?watch=0;没有的数据就显示为未知,不推断。 */
 
+import { readFailure, type ConfigFailure } from "../failure";
+
 export const POLL_MS = 3000;
 export const POLL_MAX_MS = 15_000;
 export const MAX_ROWS = 200;
@@ -22,6 +24,7 @@ export interface DeployDevice {
   targetRevision: number | null;
   state: string;
   applyStatus: string;
+  failure?: ConfigFailure;
 }
 
 export interface DeployRow {
@@ -74,6 +77,7 @@ export function cleanDevices(response: unknown): DeployDevice[] | null {
       targetRevision: isNum(d.targetRevision) ? d.targetRevision : null,
       state: typeof d.state === "string" ? d.state : "",
       applyStatus: typeof d.applyStatus === "string" ? d.applyStatus : "",
+      failure: readFailure(d.failure),
     });
   }
   return out;

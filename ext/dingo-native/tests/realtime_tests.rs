@@ -1300,8 +1300,9 @@ fn real_ws_config_updated_reports_truthful_applied_and_failed_without_sensitive_
     });
     assert_eq!(
         failed_reload,
-        serde_json::json!({"type": "config.failed", "revision": 3}),
-        "config.failed must omit sensitive error details"
+        serde_json::json!({"type": "config.failed", "revision": 3,
+            "resource": "config", "stage": "apply", "reason": "invalid"}),
+        "config.failed carries closed values only, never raw error text"
     );
     assert_eq!(svc.handle_request(ClientRequest::Status).revision, 2);
 

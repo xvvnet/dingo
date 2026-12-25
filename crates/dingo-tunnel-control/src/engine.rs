@@ -52,7 +52,8 @@ use dingo_core::storage::{
 };
 use dingo_core::telemetry::{HourlyTracker, TrafficDeltaTracker};
 use dingo_core::types::{
-    ControlPlaneStatus, ControlRequestId, HostResponse, TrafficReport, TunnelState, VerifiedConfig,
+    ConfigFailure, ConfigReason, ConfigResource, ConfigStage, ControlPlaneStatus, ControlRequestId,
+    HostResponse, TrafficReport, TunnelState, VerifiedConfig,
 };
 
 /// Termination reason code: session revoked by server (HTTP 401 or WS `session.revoked`).
@@ -315,6 +316,7 @@ enum ConfigSyncResult {
     Failed {
         revision: u64,
         message: String,
+        failure: ConfigFailure,
     },
     Stale,
     Revoked,
@@ -1712,6 +1714,7 @@ impl TunnelControlEngine {
         let Ok(_op) = self.op_lock.lock() else {
             return ConfigSyncResult::Failed {
                 revision: pushed_revision.unwrap_or(0),
+                failure: ConfigFailure::classify(ConfigStage::Fetch, "Tunnel control lock failed."),
                 message: "Tunnel control lock failed.".to_owned(),
             };
         };
@@ -1737,6 +1740,10 @@ impl TunnelControlEngine {
             let Ok(mut guard) = self.session.lock() else {
                 return ConfigSyncResult::Failed {
                     revision: pushed_revision.unwrap_or(0),
+                    failure: ConfigFailure::classify(
+                        ConfigStage::Fetch,
+                        "Tunnel control session lock failed.",
+                    ),
                     message: "Tunnel control session lock failed.".to_owned(),
                 };
             };
@@ -1787,6 +1794,7 @@ impl TunnelControlEngine {
             Err(err) => {
                 return ConfigSyncResult::Failed {
                     revision: pushed_revision.unwrap_or(0),
+                    failure: ConfigFailure::fetch(&err),
                     message: err.user_message(),
                 };
             }
@@ -1814,6 +1822,7 @@ impl TunnelControlEngine {
             Err(reason) => {
                 return ConfigSyncResult::Failed {
                     revision: attempted_rev,
+                    failure: ConfigFailure::classify(ConfigStage::Verify, &reason),
                     message: reason,
                 };
             }
@@ -1825,6 +1834,11 @@ impl TunnelControlEngine {
         {
             return ConfigSyncResult::Failed {
                 revision: target,
+                failure: ConfigFailure {
+                    resource: ConfigResource::Config,
+                    stage: ConfigStage::Verify,
+                    reason: ConfigReason::Outdated,
+                },
                 message: format!(
                     "Server returned revision {} older than pushed revision {target}.",
                     verified.revision
@@ -1856,6 +1870,7 @@ impl TunnelControlEngine {
             {
                 return ConfigSyncResult::Failed {
                     revision: verified.revision,
+                    failure: ConfigFailure::classify(ConfigStage::Apply, &err),
                     message: err,
                 };
             }
@@ -1869,6 +1884,10 @@ impl TunnelControlEngine {
             let Ok(epoch_lock) = self.coordination.lock_session_epoch() else {
                 return ConfigSyncResult::Failed {
                     revision: verified.revision,
+                    failure: ConfigFailure::classify(
+                        ConfigStage::Store,
+                        "Session epoch lock failed.",
+                    ),
                     message: "Session epoch lock failed.".to_owned(),
                 };
             };
@@ -2299,9 +2318,9 @@ impl TunnelControlEngine {
                                 return true;
                             }
                         }
-                        Ok(ConfigSyncResult::Failed { revision, .. }) => {
+                        Ok(ConfigSyncResult::Failed { revision, failure, .. }) => {
                             if revision > 0
-                                && let Ok(json) = serde_json::to_string(&ClientEvent::ConfigFailed { revision })
+                                && let Ok(json) = serde_json::to_string(&ClientEvent::ConfigFailed { revision, failure })
                                 && !send_ws_text(ws, json, write_timeout).await
                             {
                                 return true;

@@ -587,7 +587,7 @@ export function Live(props: PageProps) {
                             {rev()}
                           </td>
                           <td>
-                            <ApplyBadge apply={d.apply} lang={props.lang} xsDot />
+                            <ApplyBadge apply={d.apply} failure={d.failure} lang={props.lang} xsDot />
                           </td>
                           <td class="tr-hide-sm tr-num" classList={{ "tr-off": !d.online }}>
                             {d.online ? formatNum(d.activeTcp, props.lang()) : "—"}

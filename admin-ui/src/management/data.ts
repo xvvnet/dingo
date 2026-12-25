@@ -1,4 +1,5 @@
 import { qs, shortId } from "../format";
+import { readFailure, type ConfigFailure } from "../failure";
 
 export { qs, shortId };
 
@@ -100,6 +101,7 @@ export interface LiveDevice {
   revision: number;
   target: number;
   apply: ApplyStatus | "";
+  failure?: ConfigFailure;
 }
 
 export function readLive(raw: unknown): LiveDevice[] {
@@ -108,7 +110,7 @@ export function readLive(raw: unknown): LiveDevice[] {
   for (const d of list) {
     if (!isRecord(d) || typeof d.deviceId !== "string" || !d.deviceId) continue;
     const apply = (APPLY_STATUS as readonly string[]).includes(d.applyStatus as string) ? (d.applyStatus as ApplyStatus) : "";
-    out.push({ deviceId: str(d.deviceId, 64), online: d.online === true, revision: n0(d.revision), target: n0(d.targetRevision), apply });
+    out.push({ deviceId: str(d.deviceId, 64), online: d.online === true, revision: n0(d.revision), target: n0(d.targetRevision), apply, failure: readFailure(d.failure) });
   }
   return out;
 }

@@ -128,6 +128,136 @@ pub fn classify_control_error(message: &str) -> ControlErrorKind {
     }
 }
 
+/// What a failed configuration update was working on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfigResource {
+    Config,
+    RuleProvider,
+    ProxyProvider,
+    GeoData,
+}
+
+/// Where a configuration update failed. Always taken from the call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfigStage {
+    Fetch,
+    Verify,
+    Apply,
+    Store,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfigReason {
+    Network,
+    Timeout,
+    Tls,
+    Server,
+    Invalid,
+    Signature,
+    Expired,
+    Outdated,
+    Device,
+    TooLarge,
+    Permission,
+    Unknown,
+}
+
+/// Sanitized `config.failed` diagnostics. Only closed enum values: the raw error text is
+/// inspected on this device and never leaves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ConfigFailure {
+    pub resource: ConfigResource,
+    pub stage: ConfigStage,
+    pub reason: ConfigReason,
+}
+
+impl ConfigFailure {
+    pub fn classify(stage: ConfigStage, message: &str) -> Self {
+        // URL text (hosts, paths, queries) must not steer the classification.
+        let lower = message
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .filter(|word| !word.contains("://"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+
+        // Only the engine reload touches anything besides the configuration itself.
+        let resource = if stage != ConfigStage::Apply {
+            ConfigResource::Config
+        } else if has(&["rule provider", "rule-provider", "rule set", "ruleset"]) {
+            ConfigResource::RuleProvider
+        } else if has(&["proxy provider", "proxy-provider"]) {
+            ConfigResource::ProxyProvider
+        } else if has(&["geoip", "geosite", "geodata", "mmdb"]) {
+            ConfigResource::GeoData
+        } else {
+            ConfigResource::Config
+        };
+        let reason = if has(&["signature", "public key"]) {
+            ConfigReason::Signature
+        } else if has(&["older than"]) {
+            ConfigReason::Outdated
+        } else if has(&["different device", "does not match this device"]) {
+            ConfigReason::Device
+        } else if has(&["certificate", "tls", "x509"]) {
+            ConfigReason::Tls
+        } else if has(&["expired"]) {
+            ConfigReason::Expired
+        } else if has(&["timed out", "timeout", "deadline exceeded"]) {
+            ConfigReason::Timeout
+        } else if has(&["permission", "denied"]) {
+            ConfigReason::Permission
+        } else if has(&["maximum allowed size", "too large"]) {
+            ConfigReason::TooLarge
+        } else if has(&["http ", "status code", "server rejected"]) {
+            ConfigReason::Server
+        } else if has(&[
+            "network",
+            "connection",
+            "dns",
+            "no such host",
+            "unreachable",
+        ]) {
+            ConfigReason::Network
+        } else if has(&[
+            "invalid",
+            "parse",
+            "unmarshal",
+            "yaml",
+            "empty",
+            "malformed",
+        ]) {
+            ConfigReason::Invalid
+        } else {
+            ConfigReason::Unknown
+        };
+        Self {
+            resource,
+            stage,
+            reason,
+        }
+    }
+
+    /// A control-plane request failure; the typed error settles the reason where it can.
+    pub fn fetch(error: &crate::api::ApiError) -> Self {
+        use crate::api::ApiError;
+        let mut failure = Self::classify(ConfigStage::Fetch, &error.user_message());
+        match error {
+            ApiError::HttpStatus { .. } => failure.reason = ConfigReason::Server,
+            ApiError::Protocol(_) => failure.reason = ConfigReason::Invalid,
+            ApiError::Network(_) if failure.reason == ConfigReason::Unknown => {
+                failure.reason = ConfigReason::Network;
+            }
+            _ => {}
+        }
+        failure
+    }
+}
+
 /// Shared status shape used by the native bridge and the Packet Tunnel C ABI. Its fields are
 /// deliberately compatible with `Snapshot` and the existing Apple IPC status object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1083,4 +1213,48 @@ pub struct ApiErrorBody {
 pub struct DiscoveredService {
     pub url: String,
     pub key: String,
+}
+
+#[cfg(test)]
+mod config_failure_tests {
+    use super::{ConfigFailure, ConfigStage};
+    use crate::api::ApiError;
+
+    fn wire(failure: ConfigFailure) -> serde_json::Value {
+        serde_json::to_value(failure).unwrap()
+    }
+
+    #[test]
+    fn reduces_raw_errors_to_closed_values() {
+        let raw = "rule provider ads: Get \"https://user:secret@dns.example/geoip?token=abc\": context deadline exceeded";
+        assert_eq!(
+            wire(ConfigFailure::classify(ConfigStage::Apply, raw)),
+            serde_json::json!({"resource": "ruleProvider", "stage": "apply", "reason": "timeout"})
+        );
+        assert_eq!(
+            wire(ConfigFailure::classify(
+                ConfigStage::Apply,
+                "password: hunter2"
+            )),
+            serde_json::json!({"resource": "config", "stage": "apply", "reason": "unknown"})
+        );
+        assert_eq!(
+            wire(ConfigFailure::classify(
+                ConfigStage::Verify,
+                "Configuration signature verification failed."
+            )),
+            serde_json::json!({"resource": "config", "stage": "verify", "reason": "signature"})
+        );
+    }
+
+    #[test]
+    fn typed_fetch_errors_keep_their_reason() {
+        let http = ApiError::HttpStatus {
+            status: 502,
+            message: "signature".to_owned(),
+        };
+        assert_eq!(wire(ConfigFailure::fetch(&http))["reason"], "server");
+        let network = ApiError::Network("broken pipe".to_owned());
+        assert_eq!(wire(ConfigFailure::fetch(&network))["reason"], "network");
+    }
 }

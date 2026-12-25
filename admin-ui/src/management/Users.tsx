@@ -8,6 +8,7 @@ import { ConfirmModal, Spinner } from "./Modal";
 import { CreateUserModal, ResetPasswordModal } from "./UserDialogs";
 import { useI18n } from "./useI18n";
 import "./management.css";
+import { failureText } from "../failure";
 
 type DialogState =
   | null
@@ -228,6 +229,9 @@ export function Users(props: PageProps) {
               {t(live().target && live().target !== live().revision ? "us.revTo" : "us.revLine", { r: num(live().revision), t: num(live().target) })}
               <Show when={live().apply && (live().online || live().apply !== "offline")}>
                 {" · "}{t(`ap.${live().apply as (typeof APPLY_STATUS)[number]}`)}
+                <Show when={live().apply === "failed" && live().failure}>
+                  {" · "}{failureText(live().failure, props.lang())}
+                </Show>
               </Show>
             </span>
           </div>

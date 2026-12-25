@@ -38,7 +38,7 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use url::{Host, Url};
 
 use crate::service::DingoService;
-use crate::types::{DeviceInfo, FlowRow, TunnelState};
+use crate::types::{ConfigFailure, DeviceInfo, FlowRow, TunnelState};
 
 /// Maximum active flow rows included in one `connections` WebSocket message.
 pub const MAX_LIVE_CONNECTIONS_ROWS: usize = crate::types::MAX_STATUS_FLOW_ROWS;
@@ -180,7 +180,11 @@ pub enum ClientEvent {
     #[serde(rename = "config.applied")]
     ConfigApplied { revision: u64 },
     #[serde(rename = "config.failed")]
-    ConfigFailed { revision: u64 },
+    ConfigFailed {
+        revision: u64,
+        #[serde(flatten)]
+        failure: ConfigFailure,
+    },
 }
 
 /// Build a strictly bounded `connections` snapshot (`<= 128` sanitized active rows and
@@ -320,8 +324,14 @@ pub fn build_platform_tls_config() -> Result<Arc<ClientConfig>, String> {
 /// Result of handling a pushed `config.updated` event or reconnect reconciliation inside `DingoService`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigSyncOutcome {
-    Applied { revision: u64, emit_applied: bool },
-    Failed { revision: u64 },
+    Applied {
+        revision: u64,
+        emit_applied: bool,
+    },
+    Failed {
+        revision: u64,
+        failure: ConfigFailure,
+    },
     PendingApply,
     Unchanged,
     Revoked,
@@ -1026,9 +1036,9 @@ async fn run_connected_session(
                             }
                         }
                     }
-                    Ok(ConfigSyncOutcome::Failed { revision }) => {
+                    Ok(ConfigSyncOutcome::Failed { revision, failure }) => {
                         if revision > 0
-                            && let Ok(json) = serde_json::to_string(&ClientEvent::ConfigFailed { revision })
+                            && let Ok(json) = serde_json::to_string(&ClientEvent::ConfigFailed { revision, failure })
                         {
                             if !control.is_session_current(ws_gen) {
                                 close_ws_best_effort(ws).await;
