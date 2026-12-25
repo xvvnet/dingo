@@ -22,6 +22,7 @@ import { Login } from "./Login";
 import { Overview } from "./Overview";
 import { NoticeHost, PaneContext } from "./notices";
 import { readLink } from "./service";
+import { EngineResourcePage } from "./EngineResource";
 import { LanguagePage } from "./LanguageChoice";
 import { ServicePage, SettingsHome } from "./Settings";
 import { putOffer, resetNavigation, stacks, tab, tabBarInset, TABS, type TabId } from "./state";
@@ -315,6 +316,13 @@ function Tabs() {
                 return (
                   <NavPage title={t("mobile.settings.language")} testID="page-language">
                     <LanguagePage />
+                  </NavPage>
+                );
+              }
+              if (route.page === "engine-resources") {
+                return (
+                  <NavPage title={t("engineResources.title")} testID="page-engine-resources">
+                    <EngineResourcePage />
                   </NavPage>
                 );
               }

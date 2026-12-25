@@ -5,12 +5,14 @@ import { fontScale, Scroll, Text, View, signal } from "nsh";
 import { Progress } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, logout, snapshot, sync } from "./client";
+import { chooseEngineResourceSource, ENGINE_RESOURCE_SOURCES, engineResourceError, engineResourceName, engineResourceSaving, engineResourceSource, readEngineResourceSource, type EngineResourceSource } from "./engineResource";
 import { formatBytes } from "./format";
 import { Group, Pill } from "./settingsParts";
 import { checkUpdate, currentVersion, downloadFoundUpdate, installDownloadedUpdate, updateErrorText, updateState, type UpdateState } from "./update";
 import { askReset, displayUrl, fingerprint, openSetup } from "./setup";
 import { ConfirmDialog, DialogText } from "./ui/controls/Dialog";
 import { Row, STACK_SCALE } from "./ui/controls/Row";
+import { Segmented } from "./ui/controls/Segmented";
 import { Switch } from "./ui/controls/Switch";
 import { LanguagePicker } from "./ui/LanguagePicker";
 import { FONT_SIZE, HAIRLINE, LEADING, RADIUS, SPACE } from "./ui/tokens";
@@ -142,6 +144,8 @@ export function Settings() {
           </View>
         </Group>
 
+        <EngineResources />
+
         <If when={IS_WINDOWS}>
           <Startup />
         </If>
@@ -214,6 +218,44 @@ export function Settings() {
         <DialogText tone="muted">{t("settings.logoutBody")}</DialogText>
       </ConfirmDialog>
     </View>
+  );
+}
+
+/** Built once, as the language's options are, so a change relabels the segments without mounting them again. */
+const ENGINE_RESOURCE_OPTIONS = ENGINE_RESOURCE_SOURCES.map((id) => ({
+  id,
+  get label() {
+    return engineResourceName(id);
+  },
+}));
+
+/** Where engine resources are downloaded from, chosen as the language is; read again each time the page shows. */
+function EngineResources() {
+  void readEngineResourceSource();
+  return (
+    <Group testID="settings-engine-resources">
+      <View class="px-3 py-2.5" style={{ gap: SPACE.compact }}>
+        <Text class="text-glass-ink line-clamp-1" style={{ fontSize: FONT_SIZE.caption }}>{t("engineResources.title")}</Text>
+        <Segmented<EngineResourceSource | "">
+          testID="engine-resources-picker"
+          label={t("engineResources.title")}
+          surface="glass"
+          options={ENGINE_RESOURCE_OPTIONS}
+          value={engineResourceSource() ?? ""}
+          disabled={engineResourceSaving()}
+          onChange={(next) => {
+            if (next) void chooseEngineResourceSource(next);
+          }}
+        />
+        <If when={engineResourceError()}>
+          {(m) => (
+            <Text testID="engine-resources-error" role="alert" class="text-destructive" style={{ fontSize: FONT_SIZE.micro, lineHeight: LEADING.footnote }}>
+              {m()}
+            </Text>
+          )}
+        </If>
+      </View>
+    </Group>
   );
 }
 

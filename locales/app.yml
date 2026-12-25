@@ -20,6 +20,20 @@ lang.en:
   zh: "English"
   en: "English"
 
+# Where engine resources are downloaded from
+engineResources.title:
+  zh: "引擎资源下载"
+  en: "Engine Resources"
+engineResources.direct:
+  zh: "直连"
+  en: "Direct"
+engineResources.readFailed:
+  zh: "无法读取引擎资源下载设置。"
+  en: "Couldn't read the engine resources setting."
+engineResources.saveFailed:
+  zh: "无法保存引擎资源下载设置。"
+  en: "Couldn't save the engine resources setting."
+
 # Application menu
 menu.settings:
   zh: "设置…"

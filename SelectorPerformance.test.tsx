@@ -52,7 +52,7 @@ function fakeNative(initial: Record<string, unknown> = {}) {
     }
     return { kind: "snapshot", snapshot: wire };
   };
-  return { wire, modules: { "dingo-native": { "Dingo.request": request } } };
+  return { wire, modules: { "dingo-native": { "Dingo.request": request, "Dingo.getEngineResourceSource": () => "dingo" } } };
 }
 
 const DESKTOP = { platform: "macos", width: 380, height: 520, locale: "en-US", clock: {} } as const;
@@ -114,9 +114,12 @@ const EXPECTED = {
   "desktop.open-flow": { ops: 981, commits: 6, mountItems: 949, layouts: 752, textMeasures: 67 },
   "desktop.flow-search": { ops: 137, commits: 1, mountItems: 100, layouts: 53, textMeasures: 8 },
   "desktop.flow-clear": { ops: 315, commits: 2, mountItems: 254, layouts: 183, textMeasures: 0 },
-  "desktop.open-settings": { ops: 585, commits: 1, mountItems: 313, layouts: 175, textMeasures: 28 },
-  "desktop.language-zh": { ops: 87, commits: 2, mountItems: 60, layouts: 194, textMeasures: 50 },
-  "desktop.back": { ops: 468, commits: 2, mountItems: 342, layouts: 169, textMeasures: 27 },
+  // Settings has the engine resources group (title and two segments) and reads its stored choice, a second commit.
+  "desktop.open-settings": { ops: 652, commits: 2, mountItems: 359, layouts: 205, textMeasures: 35 },
+  // The engine resources title and options are relabelled with the rest.
+  "desktop.language-zh": { ops: 94, commits: 2, mountItems: 68, layouts: 205, textMeasures: 58 },
+  // Leaving Settings also removes the engine resources group.
+  "desktop.back": { ops: 481, commits: 2, mountItems: 355, layouts: 169, textMeasures: 27 },
   "mobile.connect": { ops: 58, commits: 2, mountItems: 94, layouts: 134, textMeasures: 15 },
   "mobile.range-5m": { ops: 13, commits: 1, mountItems: 10, layouts: 17, textMeasures: 4 },
   "mobile.open-language": { ops: 100, commits: 1, mountItems: 79, layouts: 33, textMeasures: 3 },

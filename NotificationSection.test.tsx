@@ -25,18 +25,18 @@ test("Android notification settings occupy a section only while notifications ar
     expect(lower.y - (upper.y + upper.height)).toBe(SPACE.section);
   }
 
-  expectGap("settings-language", "settings-update");
+  expectGap("settings-engine-resources", "settings-update");
   await app.nativeEvent("id:notification-state", "state", { enabled: true });
-  expectGap("settings-language", "settings-update");
+  expectGap("settings-engine-resources", "settings-update");
 
   await app.nativeEvent("id:notification-state", "state", { enabled: false });
   await app.waitFor("id:notification-open");
-  expectGap("settings-language", "settings-notifications");
+  expectGap("settings-engine-resources", "settings-notifications");
   expectGap("settings-notifications", "settings-update");
   await app.press("id:notification-open");
   await app.setLifecycle("background");
   await app.setLifecycle("active");
   await app.nativeEvent("id:notification-state", "state", { enabled: true });
   expect(app.shows("id:settings-notifications")).toBe(false);
-  expectGap("settings-language", "settings-update");
+  expectGap("settings-engine-resources", "settings-update");
 });

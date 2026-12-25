@@ -9,19 +9,13 @@ import { fontScale, Text, View, windowSize } from "nsh";
 import { Radio, RadioGroup } from "nsh/base";
 import { t } from "nsh/i18n";
 import { LANGUAGE_PREFERENCES, languageName, languagePreference, setLanguagePreference, type LanguagePreference } from "../language";
-import { touchMin } from "../ui/controls/base";
 import { Icon, Lucide } from "../ui/icons/Icon";
-import { colors, HAIRLINE, RADIUS, SPACE, TOUCH } from "../ui/tokens";
+import { colors, RADIUS, SPACE } from "../ui/tokens";
+import { ChoiceList, choiceHeight, topLine } from "./ChoiceList";
 import { Card, Page } from "./parts";
 import { TYPE } from "./theme";
 
 const name = languageName;
-
-/** The least height of a choice: a row's (44 on iOS, 48 on Android), which a larger text size only grows. */
-const choiceHeight = () => Math.max(TOUCH.min, touchMin());
-
-/** The hairline above a choice that follows another: the divider is the choice's own top edge. */
-const topLine = (on: boolean) => ({ borderTopWidth: on ? HAIRLINE : 0 });
 
 /** The round mark of a choice: empty when off, the accent with a drawn check, in the ink the accent's label takes, when on. */
 function Dot(props: { id: string; on: boolean }) {
@@ -112,39 +106,17 @@ export function LanguageChoice(props: { inCard?: boolean }) {
 
 /** The page the settings row opens: one row for each choice, the checked one with a check on the right. */
 export function LanguagePage() {
-  const pick = (id: LanguagePreference) => (e: { checked: boolean }) => {
-    if (e.checked) void setLanguagePreference(id);
-  };
   return (
     <Page testID="mobile-language">
-      <Card>
-        <RadioGroup testID="language-picker" axis="vertical" accessibilityLabel={t("lang.label")}>
-          <Each of={LANGUAGE_PREFERENCES}>
-            {(id) => {
-              const on = () => languagePreference() === id();
-              return (
-                <Radio
-                  testID={`language-picker-${id()}`}
-                  accessibilityLabel={name(id())}
-                  checked={on()}
-                  onChange={pick(id())}
-                  class="active:opacity-70"
-                  style={{ minHeight: choiceHeight(), paddingLeft: SPACE.card }}
-                >
-                  <View class="flex-row items-center border-border" style={{ minHeight: choiceHeight(), gap: SPACE.control, paddingRight: SPACE.card, ...topLine(id() !== LANGUAGE_PREFERENCES[0]) }}>
-                    <Text class={`flex-1 min-w-0 ${TYPE.body} text-foreground`}>
-                      {name(id())}
-                    </Text>
-                    <If when={on()}>
-                      <Icon icon={Lucide.Check} size={20} strokeWidth={2.4} color={() => colors().accent} testID={`language-check-${id()}`} />
-                    </If>
-                  </View>
-                </Radio>
-              );
-            }}
-          </Each>
-        </RadioGroup>
-      </Card>
+      <ChoiceList
+        testID="language-picker"
+        checkTestID="language-check"
+        label={t("lang.label")}
+        options={LANGUAGE_PREFERENCES}
+        name={name}
+        value={languagePreference()}
+        onChange={(id) => void setLanguagePreference(id)}
+      />
     </Page>
   );
 }

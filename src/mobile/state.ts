@@ -11,7 +11,7 @@ export const TABS: readonly TabId[] = ["overview", "flow", "settings"];
 
 export type OverviewRoute = { page: "home" };
 export type FlowRoute = { page: "home" } | { page: "day"; year: number; month: number; day: number } | { page: "connections" };
-export type SettingsRoute = { page: "home" } | { page: "service" } | { page: "language" };
+export type SettingsRoute = { page: "home" } | { page: "service" } | { page: "language" } | { page: "engine-resources" };
 
 export const tab = signal<TabId>("overview");
 

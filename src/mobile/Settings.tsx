@@ -1,12 +1,13 @@
-// 设置 on a phone: the account, the service and its key, configuration sync, the language, the privacy notice
-// (the public PRIVACY.md, opened in the browser), the version, and signing out. Changing the service, and the language
-// (one row with the current choice, opening the list), are pages of their own.
+// 设置 on a phone: the account, the service and its key, configuration sync, the language, where engine resources come from, the privacy notice
+// (the public PRIVACY.md, opened in the browser), the version, and signing out. Changing the service, the language and the
+// engine resources (each one row with the current choice, opening the list) are pages of their own.
 // Updates: on Android, a section of its own (`./UpdateSection`); the App Store and TestFlight update the iPhone and iPad.
 
 import { effect, signal, Text, untracked, View } from "nsh";
 import { AlertDialog } from "nsh/base";
 import { t } from "nsh/i18n";
 import { busy, dismissError, logout, resetServer, snapshot, sync } from "../client";
+import { engineResourceName, engineResourceSource, readEngineResourceSource } from "../engineResource";
 import { languageName, languagePreference } from "../language";
 import { productInfo } from "../discovery";
 import { displayUrl, fingerprint } from "../setupLink";
@@ -65,12 +66,18 @@ async function ask(title: string, description: string, confirm: string, destruct
 export function SettingsHome() {
   // Asked for when the tab is shown (and again on a later visit while it is still unknown), not at sign-in.
   effect(() => {
-    if (tab() === "settings") untracked(readProduct);
+    if (tab() !== "settings") return;
+    untracked(readProduct);
+    untracked(() => void readEngineResourceSource());
   });
   const signedIn = () => snapshot().account !== null;
   // The browser could not open the notice: its address is shown to copy.
   const noticeFailed = signal(false);
   const initial = () => Array.from(snapshot().account ?? "?")[0]?.toUpperCase() ?? "?";
+  const engineResource = () => {
+    const id = engineResourceSource();
+    return id ? engineResourceName(id) : "—";
+  };
   const version = () => {
     const p = product();
     return p ? t("mobile.settings.versionValue", { version: p.version, build: p.build }) : "—";
@@ -129,6 +136,15 @@ export function SettingsHome() {
           accessibilityLabel={`${t("mobile.settings.language")}, ${languageName(languagePreference())}`}
           testID="settings-language"
           onPress={() => stacks.settings.push({ page: "language" })}
+        />
+        <Row
+          first={false}
+          chevron
+          label={t("engineResources.title")}
+          value={engineResource()}
+          accessibilityLabel={`${t("engineResources.title")}, ${engineResource()}`}
+          testID="settings-engine-resources"
+          onPress={() => stacks.settings.push({ page: "engine-resources" })}
         />
       </Section>
 
