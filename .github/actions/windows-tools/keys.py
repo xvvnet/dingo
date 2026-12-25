@@ -29,6 +29,7 @@ def package_inputs(component):
         paths.extend([
             "platform/windows", ":(exclude)platform/windows/installer",
             "ext/dingo-native/src/windows_update.rs", "engine/pin.env",
+            "engine/meow-config", "crates/dingo-engine",
         ])
     tree = subprocess.check_output(["git", "ls-files", "--stage", "-z", "--", *paths])
     return fingerprint(tree.hex(), defaults)

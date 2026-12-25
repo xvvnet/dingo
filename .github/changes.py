@@ -96,8 +96,10 @@ def affected(path):
         ".github/workflows/ios.yml", ".github/workflows/testflight.yml",
     ):
         return IOS
+    if path.startswith("crates/dingo-engine/"):
+        return {"win_service", "android"}
     if path.startswith((
-        "platform/android/", "crates/dingo-engine/",
+        "platform/android/",
         "scripts/android-ci/", ".github/actions/android-cache/",
     )) or path in (
         "scripts/build-android.sh", ".github/workflows/android.yml",
