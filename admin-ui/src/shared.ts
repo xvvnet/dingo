@@ -2,7 +2,7 @@ import type { Accessor } from "solid-js";
 import type { AdminApi } from "./api/client";
 import type { User } from "./api/types";
 
-export type Route = "overview" | "live" | "connections" | "users" | "config" | "service";
+export type Route = "overview" | "live" | "connections" | "logs" | "users" | "config" | "service";
 export type Language = "zh" | "en";
 
 export interface PageProps {
