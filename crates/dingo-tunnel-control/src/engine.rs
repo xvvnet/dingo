@@ -2178,7 +2178,7 @@ impl TunnelControlEngine {
         let write_timeout = cfg.connect_timeout;
 
         // First heartbeat per connection/reconnect carries privacy-minimal `deviceInfo`
-        // (omitting name, model, and modelId on iOS).
+        // (on iOS, `model` is the generic device class; name and modelId are omitted).
         let initial_device_info = resolve_initial_device_info(cfg).await;
         if let Some(hb) = self.build_heartbeat_event(session_id, initial_device_info)
             && let Ok(json) = serde_json::to_string(&hb)

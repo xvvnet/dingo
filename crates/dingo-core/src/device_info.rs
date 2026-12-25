@@ -2,8 +2,10 @@
 //! authenticated `/v1/events` `heartbeat` on each connection/reconnect.
 //!
 //! Only non-identifying display/platform attributes are collected (never serial numbers,
-//! hardware UUIDs, usernames, or logs). On iOS, device name and hardware model identifiers are
-//! strictly omitted (`name: None`, `model: None`, `model_id: None`). Collection uses fast native
+//! hardware UUIDs, usernames, or logs). Mobile clients never report the device name or a hardware
+//! model identifier (`name: None`, `model_id: None`). `model` is only the generic class on iOS
+//! (`iPhone`, `iPad`, `iPod touch`) and the public manufacturer and product model on Android.
+//! Collection uses fast native
 //! APIs with no external commands and is cached once per process in a `OnceLock` so heartbeats
 //! never repeat system calls. Other targets return `None`.
 
@@ -20,7 +22,7 @@ static DEVICE_INFO: OnceLock<Option<DeviceInfo>> = OnceLock::new();
 static ANDROID_OS_VERSION_OVERRIDE: OnceLock<String> = OnceLock::new();
 
 /// Optional one-time runtime override for Android OS release string (e.g. `"15"` from
-/// `android.os.Build.VERSION.RELEASE`). Privacy-minimal: never accepts device name or model.
+/// `android.os.Build.VERSION.RELEASE`). Only sets `osVersion`.
 pub fn set_android_os_version(raw: &str) {
     if let Some(clean) = sanitize_field(Some(raw), MAX_DEVICE_FIELD_CHARS) {
         let _ = ANDROID_OS_VERSION_OVERRIDE.set(clean);
@@ -117,16 +119,32 @@ fn build_device_info(
     .sanitize()
 }
 
-/// Build privacy-minimal iOS `DeviceInfo`: strictly omits device name, model, and modelId.
+/// Reduce an Apple hardware identifier (e.g. `iPad13,4`) to its generic device class. The
+/// identifier itself is never reported. Unrecognized values (including a simulator's host
+/// architecture) return `None`.
+#[cfg(any(target_os = "ios", test))]
+fn ios_device_class(identifier: &str) -> Option<&'static str> {
+    [
+        ("iPhone", "iPhone"),
+        ("iPad", "iPad"),
+        ("iPod", "iPod touch"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, class)| identifier.starts_with(prefix).then_some(class))
+}
+
+/// Build privacy-minimal iOS `DeviceInfo`: `model` is the generic device class only; device name
+/// and modelId are strictly omitted.
 #[cfg(any(target_os = "ios", test))]
 pub(crate) fn build_ios_device_info(
+    device_class: Option<&str>,
     os_version: Option<String>,
     arch: Option<String>,
     app_version: Option<String>,
 ) -> Option<DeviceInfo> {
     build_device_info(
         None,
-        None,
+        device_class.map(str::to_owned),
         None,
         Some("iOS".to_owned()),
         os_version,
@@ -135,16 +153,19 @@ pub(crate) fn build_ios_device_info(
     )
 }
 
-/// Build privacy-minimal Android `DeviceInfo`: strictly omits device name, model, and modelId.
+/// Build privacy-minimal Android `DeviceInfo`: `model` is the public manufacturer and product
+/// model; device name and modelId are strictly omitted.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn build_android_device_info(
+    manufacturer: Option<&str>,
+    product: Option<&str>,
     os_version: Option<String>,
     arch: Option<String>,
     app_version: Option<String>,
 ) -> Option<DeviceInfo> {
     build_device_info(
         None,
-        None,
+        combine_hardware_model(manufacturer, product),
         None,
         Some("Android".to_owned()),
         os_version,
@@ -264,29 +285,57 @@ fn apple_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
 
 #[cfg(target_os = "android")]
 mod android {
+    use std::ffi::{CStr, c_char};
+
     use super::{ANDROID_OS_VERSION_OVERRIDE, build_android_device_info, normalize_arch};
     use crate::types::DeviceInfo;
 
     pub(super) fn collect() -> Option<DeviceInfo> {
-        // Privacy-minimal mobile defaults: never collect user-assigned device name or hardware model.
+        // Public build properties shared by every unit of a product; never the user-assigned name.
+        let manufacturer = system_property(c"ro.product.manufacturer");
+        let product = system_property(c"ro.product.model");
         let os_version = ANDROID_OS_VERSION_OVERRIDE.get().cloned();
         let arch = Some(normalize_arch(std::env::consts::ARCH).to_owned());
         let app_version = crate::runtime_bundle_short_version();
-        build_android_device_info(os_version, arch, app_version)
+        build_android_device_info(
+            manufacturer.as_deref(),
+            product.as_deref(),
+            os_version,
+            arch,
+            app_version,
+        )
+    }
+
+    fn system_property(name: &CStr) -> Option<String> {
+        let mut buf = [0 as c_char; libc::PROP_VALUE_MAX as usize];
+        // SAFETY: `name` is NUL-terminated and `buf` holds `PROP_VALUE_MAX` bytes, the most
+        // `__system_property_get` writes, including the terminating NUL.
+        let len = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
+        if len <= 0 {
+            return None;
+        }
+        // SAFETY: a successful call leaves a NUL-terminated string in `buf`.
+        let value = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        value.to_str().ok().map(str::to_owned)
     }
 }
 
 #[cfg(target_os = "ios")]
 mod ios {
-    use super::{apple_sysctl_string, build_ios_device_info, normalize_arch};
+    use super::{apple_sysctl_string, build_ios_device_info, ios_device_class, normalize_arch};
     use crate::types::DeviceInfo;
 
     pub(super) fn collect() -> Option<DeviceInfo> {
-        // Privacy-minimal iOS defaults: never collect user-assigned device name or hardware model.
+        // The simulator's `hw.machine` is the host architecture; it names the simulated device in
+        // the environment instead. Only the generic class leaves this function.
+        let identifier = std::env::var("SIMULATOR_MODEL_IDENTIFIER")
+            .ok()
+            .or_else(|| apple_sysctl_string(c"hw.machine"));
+        let device_class = identifier.as_deref().and_then(ios_device_class);
         let os_version = apple_sysctl_string(c"kern.osproductversion");
         let arch = Some(normalize_arch(std::env::consts::ARCH).to_owned());
         let app_version = crate::runtime_bundle_short_version();
-        build_ios_device_info(os_version, arch, app_version)
+        build_ios_device_info(device_class, os_version, arch, app_version)
     }
 }
 
@@ -429,7 +478,7 @@ mod macos {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "android", test))]
 fn is_placeholder_hardware_value(raw: &str) -> bool {
     let normalized = raw.trim().to_ascii_lowercase();
     normalized.is_empty()
@@ -452,8 +501,8 @@ fn is_placeholder_hardware_value(raw: &str) -> bool {
         )
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn combine_windows_model(manufacturer: Option<&str>, product: Option<&str>) -> Option<String> {
+#[cfg(any(target_os = "windows", target_os = "android", test))]
+fn combine_hardware_model(manufacturer: Option<&str>, product: Option<&str>) -> Option<String> {
     let prod = product
         .map(str::trim)
         .filter(|s| !is_placeholder_hardware_value(s))?;
@@ -510,7 +559,7 @@ mod windows {
     };
 
     use super::{
-        build_device_info, combine_windows_model, format_windows_os_version, normalize_arch,
+        build_device_info, combine_hardware_model, format_windows_os_version, normalize_arch,
         strip_local_suffix,
     };
     use crate::types::DeviceInfo;
@@ -525,7 +574,7 @@ mod windows {
         let bios_subkey = r"HARDWARE\DESCRIPTION\System\BIOS";
         let manufacturer = reg_sz(bios_subkey, "SystemManufacturer");
         let product = reg_sz(bios_subkey, "SystemProductName");
-        let model = combine_windows_model(manufacturer.as_deref(), product.as_deref());
+        let model = combine_hardware_model(manufacturer.as_deref(), product.as_deref());
 
         let cv_subkey = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
         let major = reg_dword(cv_subkey, "CurrentMajorVersionNumber");
@@ -651,32 +700,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn android_device_info_omits_name_and_model_identifiers() {
+    fn android_device_info_reports_product_model_without_name_or_model_id() {
         let info = build_android_device_info(
+            Some("Google"),
+            Some("Pixel 8"),
             Some("15".to_owned()),
             Some("arm64".to_owned()),
             Some("1.6.5".to_owned()),
         )
         .expect("android device info");
         assert_eq!(info.name, None);
-        assert_eq!(info.model, None);
+        assert_eq!(info.model.as_deref(), Some("Google Pixel 8"));
         assert_eq!(info.model_id, None);
         assert_eq!(info.os.as_deref(), Some("Android"));
         assert_eq!(info.os_version.as_deref(), Some("15"));
         assert_eq!(info.arch.as_deref(), Some("arm64"));
         assert_eq!(info.app_version.as_deref(), Some("1.6.5"));
+
+        let unknown = build_android_device_info(Some("unknown"), Some(""), None, None, None)
+            .expect("android device info");
+        assert_eq!(unknown.model, None);
     }
 
     #[test]
-    fn ios_device_info_omits_name_and_model_identifiers() {
+    fn ios_device_info_reports_only_the_generic_device_class() {
+        assert_eq!(ios_device_class("iPhone17,1"), Some("iPhone"));
+        assert_eq!(ios_device_class("iPad13,4"), Some("iPad"));
+        assert_eq!(ios_device_class("iPod9,1"), Some("iPod touch"));
+        assert_eq!(ios_device_class("arm64"), None);
+        assert_eq!(ios_device_class(""), None);
+
         let info = build_ios_device_info(
+            ios_device_class("iPad13,4"),
             Some("18.2".to_owned()),
             Some("arm64".to_owned()),
             Some("1.6.1".to_owned()),
         )
         .expect("ios device info");
         assert_eq!(info.name, None);
-        assert_eq!(info.model, None);
+        assert_eq!(info.model.as_deref(), Some("iPad"));
         assert_eq!(info.model_id, None);
         assert_eq!(info.os.as_deref(), Some("iOS"));
         assert_eq!(info.os_version.as_deref(), Some("18.2"));
@@ -851,22 +913,22 @@ mod tests {
     #[test]
     fn windows_device_info_helpers_format_and_filter_placeholders() {
         assert_eq!(
-            combine_windows_model(Some("Dell Inc."), Some("XPS 13 9320")).as_deref(),
+            combine_hardware_model(Some("Dell Inc."), Some("XPS 13 9320")).as_deref(),
             Some("Dell Inc. XPS 13 9320")
         );
         assert_eq!(
-            combine_windows_model(Some("Lenovo"), Some("Lenovo ThinkPad X1")).as_deref(),
+            combine_hardware_model(Some("Lenovo"), Some("Lenovo ThinkPad X1")).as_deref(),
             Some("Lenovo ThinkPad X1")
         );
         assert_eq!(
-            combine_windows_model(Some("To Be Filled By O.E.M."), Some("Custom PC")).as_deref(),
+            combine_hardware_model(Some("To Be Filled By O.E.M."), Some("Custom PC")).as_deref(),
             Some("Custom PC")
         );
         assert_eq!(
-            combine_windows_model(Some("ASUS"), Some("System Product Name")),
+            combine_hardware_model(Some("ASUS"), Some("System Product Name")),
             None
         );
-        assert_eq!(combine_windows_model(None, Some("Default string")), None);
+        assert_eq!(combine_hardware_model(None, Some("Default string")), None);
 
         assert_eq!(
             format_windows_os_version(Some(10), Some(0), Some(26100), Some(2605), Some("24H2"))
