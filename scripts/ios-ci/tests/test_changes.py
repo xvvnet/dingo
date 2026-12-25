@@ -1,7 +1,10 @@
 """Unit tests for .github/changes.py selective routing, events, warmups, and runner trust."""
 
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 
@@ -52,8 +55,6 @@ class ChangesTests(unittest.TestCase):
             "platform/android/app/src/main/kotlin/net/xvv/dingo/MainActivity.kt",
             "platform/android/runtime/Cargo.toml",
             "platform/android/runtime/src/lib.rs",
-            "crates/dingo-engine/Cargo.toml",
-            "crates/dingo-engine/src/lib.rs",
             "scripts/build-android.sh",
             "scripts/android-ci/verify-apk.py",
             "scripts/android-ci/sign-update-manifest.py",
@@ -65,6 +66,31 @@ class ChangesTests(unittest.TestCase):
         for path in android_paths:
             with self.subTest(path=path):
                 self.assertEqual(self.changes.affected(path), {"android"})
+
+    def test_shared_engine_rebuilds_the_windows_service_and_android(self):
+        for path in ("crates/dingo-engine/Cargo.toml", "crates/dingo-engine/src/lib.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(self.changes.affected(path), {"win_service", "android"})
+
+    def test_windows_service_key_covers_engine_sources(self):
+        spec = importlib.util.spec_from_file_location(
+            "windows_keys", REPO_ROOT / ".github" / "actions" / "windows-tools" / "keys.py"
+        )
+        keys = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(keys)
+
+        with tempfile.TemporaryDirectory() as repo:
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(repo)
+            subprocess.check_call(["git", "init", "-q"])
+            for path in ("engine/meow-config/src/lib.rs", "crates/dingo-engine/src/lib.rs"):
+                with self.subTest(path=path):
+                    before = keys.package_inputs("service")
+                    Path(path).parent.mkdir(parents=True)
+                    Path(path).write_text("// changed\n")
+                    subprocess.check_call(["git", "add", path])
+                    self.assertNotEqual(keys.package_inputs("service"), before)
+            os.chdir(REPO_ROOT)
 
     def test_mobile_tsx_and_locales_stay_linux_only_gui(self):
         self.assertEqual(self.changes.affected("Mobile.tsx"), {"client", "ios", "android"})
