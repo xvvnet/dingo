@@ -1,0 +1,132 @@
+diff --git a/core/rust/meow-ios-ffi/Cargo.lock b/core/rust/meow-ios-ffi/Cargo.lock
+index e4d2526..6a0a222 100644
+--- a/core/rust/meow-ios-ffi/Cargo.lock
++++ b/core/rust/meow-ios-ffi/Cargo.lock
+@@ -2001,7 +2001,6 @@ dependencies = [
+ [[package]]
+ name = "meow-config"
+ version = "0.32.0"
+-source = "git+https://github.com/meow-rs/meow-rs?rev=1409ded27b5c4c61ef68e96b4387102c9fc995d8#1409ded27b5c4c61ef68e96b4387102c9fc995d8"
+ dependencies = [
+  "anyhow",
+  "async-trait",
+diff --git a/core/rust/meow-ios-ffi/src/dingo_resource_source.rs b/core/rust/meow-ios-ffi/src/dingo_resource_source.rs
+new file mode 100644
+index 0000000..804acc1
+--- /dev/null
++++ b/core/rust/meow-ios-ffi/src/dingo_resource_source.rs
+@@ -0,0 +1,60 @@
++//! C ABI for `meow_config::resource_source`: where rule sets and geodata are downloaded from.
++
++use std::os::raw::{c_char, c_int};
++
++use anyhow::Result;
++use meow_config::resource_source;
++
++/// Select the source for the next download: `source` is `dingo` (which needs `server_url` and
++/// `token`) or `direct`. Returns 0, or -1 with `meow_core_last_error` set, which leaves no source.
++/// The error never contains the token.
++///
++/// # Safety
++/// Each pointer must be NULL or a NUL-terminated string valid for this call.
++#[no_mangle]
++pub unsafe extern "C" fn dingo_set_resource_source(
++    source: *const c_char,
++    server_url: *const c_char,
++    token: *const c_char,
++) -> c_int {
++    let result = resource_source::configure(
++        crate::cstr_to_str(source).unwrap_or_default(),
++        crate::cstr_to_str(server_url),
++        crate::cstr_to_str(token),
++    );
++    match result {
++        Ok(()) => 0,
++        Err(e) => {
++            crate::set_error(e);
++            -1
++        }
++    }
++}
++
++/// Forget the source and its token.
++#[no_mangle]
++pub extern "C" fn dingo_clear_resource_source() {
++    resource_source::clear();
++}
++
++/// Report why a geodata file could not be downloaded instead of the "no such file" that follows
++/// from it. Other errors pass through.
++pub(crate) fn explain<T>(result: Result<T>) -> Result<T> {
++    let mut failures = resource_source::take_geodata_failures();
++    result.map_err(|e| {
++        let text = format!("{e:#}");
++        // Each failure starts with "<kind> <file>: ".
++        failures.retain(|failure| {
++            failure
++                .split(": ")
++                .next()
++                .and_then(|label| label.rsplit(' ').next())
++                .is_some_and(|file| text.contains(file))
++        });
++        if failures.is_empty() {
++            e
++        } else {
++            anyhow::anyhow!(failures.join("; "))
++        }
++    })
++}
+diff --git a/core/rust/meow-ios-ffi/src/lib.rs b/core/rust/meow-ios-ffi/src/lib.rs
+index 25f6b42..66e2d64 100644
+--- a/core/rust/meow-ios-ffi/src/lib.rs
++++ b/core/rust/meow-ios-ffi/src/lib.rs
+@@ -21,6 +21,7 @@
+ 
+ mod diagnostics;
+ mod dingo_error;
++mod dingo_resource_source;
+ mod engine;
+ mod file_log;
+ mod ip_info;
+@@ -277,17 +278,14 @@ pub unsafe extern "C" fn meow_engine_start(config_path: *const c_char) -> c_int
+         return -1;
+     };
+     logging::bridge_log(&format!("meow_engine_start: {}", path));
+-    match engine::start(path) {
++    match dingo_resource_source::explain(engine::start(path)) {
+         Ok(()) => 0,
+         Err(e) => {
+-            meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Failed(&format!(
+-                "{e:#}"
+-            )));
+-            set_error(dingo_error::describe(
+-                "engine start failed",
+-                "start",
+-                &format!("{e:#}"),
+-            ));
++            // The logbook is kept on disk, so it gets the redacted text as well.
++            let message =
++                dingo_error::describe("engine start failed", "start", &format!("{e:#}"));
++            meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Failed(&message));
++            set_error(message);
+             -1
+         }
+     }
+@@ -327,7 +325,7 @@ pub unsafe extern "C" fn meow_engine_reload(config_path: *const c_char) -> c_int
+         return -1;
+     };
+     logging::bridge_log(&format!("meow_engine_reload: {}", path));
+-    match engine::reload(path) {
++    match dingo_resource_source::explain(engine::reload(path)) {
+         Ok(()) => 0,
+         Err(e) => {
+             set_error(dingo_error::describe(
+@@ -355,7 +353,7 @@ pub unsafe extern "C" fn meow_engine_validate_config(yaml: *const c_char, len: c
+         set_error("yaml is not utf-8".into());
+         return -1;
+     };
+-    match engine::validate(text) {
++    match dingo_resource_source::explain(engine::validate(text)) {
+         Ok(()) => 0,
+         Err(e) => {
+             set_error(dingo_error::describe(

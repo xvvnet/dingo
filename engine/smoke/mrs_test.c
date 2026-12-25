@@ -11,7 +11,7 @@
  *      no `path:` and no `proxy:`).
  *   3. Real loopback HTTP loading of `behavior: domain` and `behavior: ipcidr`
  *      binary `.mrs` payloads:
- *      - default `first_named_proxy` (`proxies[0]`) and explicit `proxy: DIRECT`
+ *      - downloads that never use `proxies[0]`, with and without `proxy: DIRECT`
  *      - HTTP `302 Found` redirect and `Transfer-Encoding: chunked` framing
  *      - non-ASCII / CJK + space provider name with implicit cache path
  *      - REST API `/providers/rules` metadata (`format: "MrsRule"`,
@@ -37,8 +37,8 @@
  *   6. Automatic `interval: 1` background refresh via `RefreshSupervisor`
  *      updating a live MRS ruleset and stopping cleanly on `meow_engine_stop`.
  *   7. Hot-reload (`meow_engine_reload`) switching MRS rule-sets, cache-first
- *      restart when origin returns 500, and default `proxies[0]` failure vs
- *      `proxy: DIRECT` isolation.
+ *      restart when origin returns 500, and a dead `proxies[0]` that must not
+ *      affect downloads.
  *
  * Runs completely unprivileged and offline against ephemeral 127.0.0.1 ports.
  */
@@ -47,6 +47,8 @@
 
 /* Dingo local flow overlay symbol (excluded from upstream meow_core.h). */
 extern char *dingo_recent_flows(void);
+extern int dingo_set_resource_source(const char *source, const char *server_url, const char *token);
+extern void dingo_clear_resource_source(void);
 
 /* Standard libzstd C API already bundled inside libmeow_core.a via zstd-sys. */
 extern size_t ZSTD_compress(void *dst, size_t dstCapacity, const void *src,
@@ -1249,8 +1251,8 @@ int main(void) {
     /*
      * Build YAML matching Dingo's config_compiler.rs shape:
      *   - mode: rule, ipv6: true (no `strict: true`)
-     *   - proxies[0] is FETCH_PROXY (live loopback relay), so rule-providers
-     *     that omit `proxy:` test meow-rs's default `first_named_proxy` policy.
+     *   - proxies[0] is FETCH_PROXY (live loopback relay). Downloads follow the
+     *     host's resource source, so none of them may go through it.
      *   - rule-providers omit `path:` to test implicit cache containment.
      *   - Also include `proxy: DIRECT`, 302 redirect, chunked encoding,
      *     CJK + space name, `interval: 1` auto-refresh, and all error providers.
@@ -1479,6 +1481,55 @@ int main(void) {
 
     printf("[3/9] Starting real engine (mixed=127.0.0.1:%u, dns=127.0.0.1:%u, api=127.0.0.1:%u)\n",
            mixed_port, dns_port, api_port);
+    /* A geodata file that cannot be downloaded: the error says what, how and why,
+     * and contains neither the token nor a full URL. */
+    const char *geo_yaml = "mode: rule\nproxies: []\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n";
+    CHECK(dingo_set_resource_source("dingo", "http://127.0.0.1:1", "smoke-token") == 0,
+          "dingo source rejected: %s", meow_core_last_error());
+    CHECK(meow_engine_validate_config(geo_yaml, (int)strlen(geo_yaml)) != 0,
+          "GEOIP config validated without its database");
+    const char *geo_err = meow_core_last_error();
+    printf("      geodata failure: %s\n", geo_err);
+    CHECK(strstr(geo_err, "resource=geoip") && strstr(geo_err, "reason=network") &&
+              !strstr(geo_err, "smoke-token") && !strstr(geo_err, "://"),
+          "unhelpful or unsafe geodata error: %s", geo_err);
+    CHECK(dingo_set_resource_source("dingo", "http://example.com", "smoke-token") != 0 &&
+              !strstr(meow_core_last_error(), "smoke-token"),
+          "a plain HTTP server must be rejected without echoing the token");
+
+    /* Neither the last error nor the on-disk logbook may hold the token or a URL. */
+    char leak_path[512];
+    snprintf(leak_path, sizeof(leak_path), "%s/effective-leak.yaml", home_dir);
+    const char *leak_yaml[] = {
+        "mode: rule\nproxies: []\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n",
+        "mode: rule\nproxies: []\nrule-providers:\n  leaky:\n    type: http\n    behavior: domain\n"
+        "    format: text\n    url: \"https://rules.example/secret-path?key=query-secret\"\n"
+        "rules:\n  - RULE-SET,leaky,DIRECT\n  - MATCH,DIRECT\n",
+    };
+    for (int i = 0; i < 2; i++) {
+        CHECK(dingo_set_resource_source("dingo", "http://127.0.0.1:1", "smoke-token") == 0,
+              "dingo source rejected: %s", meow_core_last_error());
+        write_file_str(leak_path, leak_yaml[i]);
+        int rc = meow_engine_start(leak_path);
+        CHECK(i == 1 ? rc == 0 : rc != 0, "unexpected start result %d for case %d", rc, i);
+        if (rc == 0) {
+            usleep(300000);
+            meow_engine_stop();
+        }
+    }
+    char engine_home[512];
+    snprintf(engine_home, sizeof(engine_home), "%s/meow", home_dir);
+    char *logbook = meow_logbook_read(engine_home, 0, 0, 100, NULL, NULL);
+    printf("      logbook: %s\n", logbook);
+    CHECK(strstr(logbook, "stage=start resource=geoip reason=network") && strstr(logbook, "leaky"),
+          "logbook lacks the redacted failures");
+    CHECK(!strstr(logbook, "smoke-token") && !strstr(logbook, "query-secret") &&
+              !strstr(logbook, "secret-path") && !strstr(logbook, "://"),
+          "logbook leaks a URL or token");
+    meow_string_free(logbook);
+
+    CHECK(dingo_set_resource_source("direct", NULL, NULL) == 0,
+          "direct source rejected: %s", meow_core_last_error());
     CHECK(meow_engine_start(cfg_v1_path) == 0,
           "meow_engine_start failed with HTTP MRS + error providers: %s", meow_core_last_error());
     CHECK(meow_engine_is_running() == 1, "engine not running after start");
@@ -1493,8 +1544,8 @@ int main(void) {
     CHECK(atomic_load(&g_http_ipcidr_hits) >= 2,
           "expected loopback HTTP fetches for /ipcidr.mrs, got %d",
           atomic_load(&g_http_ipcidr_hits));
-    CHECK(atomic_load(&g_fetch_proxy_connects) >= 2,
-          "expected default download_proxy (proxies[0]=FETCH_PROXY) to carry mrs_domain_default & mrs_ipcidr_default, got %d",
+    CHECK(atomic_load(&g_fetch_proxy_connects) == 0,
+          "rule-provider downloads must not use proxies[0]=FETCH_PROXY, got %d",
           atomic_load(&g_fetch_proxy_connects));
     printf("      loopback HTTP fetched OK (total=%d, domain=%d, ipcidr=%d, redir=%d, chunked=%d, via proxies[0]=%d)\n",
            atomic_load(&g_http_total_hits), atomic_load(&g_http_domain_hits),
@@ -1740,7 +1791,7 @@ int main(void) {
     expect_domain_route(mixed_port, "sub.reloaded-wild.mrs.test", true);
     printf("      reload -> new MRS active, old interval aborted & cache-first restart (origin=500) OK\n");
 
-    printf("[9/9] Verifying download-proxy policy when proxies[0] is dead vs proxy: DIRECT\n");
+    printf("[9/9] Verifying a dead proxies[0] does not affect downloads\n");
     meow_engine_stop();
     char raw_yaml_v3[4096];
     yn = snprintf(
@@ -1786,12 +1837,11 @@ int main(void) {
 
     CHECK(meow_engine_start(cfg_v3_path) == 0,
           "start with dead proxies[0] failed: %s", meow_core_last_error());
-    /* Without `proxy:`, meow-rs tries proxies[0] (dead) with no direct fallback -> ruleCount=0. */
-    check_provider_api(api_port, api_secret, "mrs_no_proxy_dead_first", "Domain", "MrsRule", 0);
-    /* With `proxy: DIRECT`, it succeeds independently of proxies[0]. */
+    /* Downloads follow the resource source, with or without `proxy:`. */
+    check_provider_api(api_port, api_secret, "mrs_no_proxy_dead_first", "Domain", "MrsRule", 5);
     check_provider_api(api_port, api_secret, "mrs_explicit_direct", "Domain", "MrsRule", 5);
     expect_domain_route(mixed_port, "exact-hit.mrs.test", true);
-    printf("      confirmed meow-rs default proxy policy: dead proxies[0] -> 0 rules, proxy: DIRECT -> 5 rules\n");
+    printf("      both providers loaded without proxies[0]\n");
 
     meow_engine_stop();
     CHECK(meow_engine_is_running() == 0, "engine still running at teardown");

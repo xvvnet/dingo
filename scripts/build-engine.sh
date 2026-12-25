@@ -287,7 +287,7 @@ wire_cbindgen_excludes() {
         {
             print
             if (in_export && !inserted && $0 == "prefix = \"\"") {
-                print "exclude = [\"dingo_enable_diagnostics\", \"dingo_recent_diagnostics\", \"dingo_recent_flows\"]"
+                print "exclude = [\"dingo_enable_diagnostics\", \"dingo_recent_diagnostics\", \"dingo_recent_flows\", \"dingo_set_resource_source\", \"dingo_clear_resource_source\"]"
                 inserted = 1
             }
         }
@@ -310,7 +310,7 @@ if [[ -d "$PATCH_DIR" ]]; then
     done < <(LC_ALL=C find "$PATCH_DIR" -maxdepth 1 -type f -name '*.patch' | sort)
 fi
 
-OVERLAY_WIRING_SPEC="overlay-v2:mod=dingo_diagnostics:cbindgen-exclude=dingo_enable_diagnostics,dingo_recent_diagnostics,dingo_recent_flows"
+OVERLAY_WIRING_SPEC="overlay-v3:mod=dingo_diagnostics:cbindgen-exclude=dingo_enable_diagnostics,dingo_recent_diagnostics,dingo_recent_flows,dingo_set_resource_source,dingo_clear_resource_source"
 
 compute_base_input_hash() {
     {
@@ -381,6 +381,22 @@ case "$SYNC_MODE" in
         echo "==> Upstream checkout, patches, and diagnostics overlay already up to date"
         ;;
 esac
+
+# Build against the repository's meow-config (engine/meow-config). A config file next to the
+# crate also covers `cargo metadata` in scripts/notices.py.
+wire_vendored_meow_config() {
+    refuse_if_symlink "$CRATE_DIR/.cargo"
+    mkdir -p "$CRATE_DIR/.cargo"
+    refuse_if_symlink "$CRATE_DIR/.cargo/config.toml"
+    python3 - "$ROOT/engine/meow-config" "$MEOW_RS_REPO" > "$CRATE_DIR/.cargo/config.toml" <<'PY'
+import json, sys
+
+path, repo = map(json.dumps, sys.argv[1:3])
+print(f"[patch.{repo}]\nmeow-config = {{ path = {path} }}")
+PY
+}
+
+wire_vendored_meow_config
 
 # Verify patched Cargo.lock pins every meow-rs crate to the exact MEOW_RS_COMMIT
 # and MEOW_RS_TAG declared in engine/pin.env before building with --locked.
@@ -524,7 +540,9 @@ for sym in \
     _meow_tun_health_probe \
     _dingo_enable_diagnostics \
     _dingo_recent_diagnostics \
-    _dingo_recent_flows; do
+    _dingo_recent_flows \
+    _dingo_set_resource_source \
+    _dingo_clear_resource_source; do
     if ! grep -qx "$sym" <<< "$DEFINED_SYMS"; then
         echo "error: required symbol missing from libmeow_core.a: $sym" >&2
         exit 1
