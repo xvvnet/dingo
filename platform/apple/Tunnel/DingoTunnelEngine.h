@@ -86,6 +86,13 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)validateYAML:(NSString *)yaml error:(NSError *_Nullable *_Nullable)error;
 
 /**
+ * Selects where the engine's next rule-set and geodata downloads come from. `resource` is
+ * `{source, serverUrl?, token?}`; anything else is an error and leaves no source. Set it before
+ * validating or starting. Process-wide; `stop` and a failed start forget it. Any thread.
+ */
++ (BOOL)setResourceSource:(nullable id)resource error:(NSError *_Nullable *_Nullable)error;
+
+/**
  * Patches YAML for loopback-only Fake-IP operation, validates it, starts the
  * meow engine + tun2socks bridge, applies opt-in diagnostics state (forced OFF
  * in mobileMode), schedules optional expiry (`expiresAt` Unix seconds, 0 = none),

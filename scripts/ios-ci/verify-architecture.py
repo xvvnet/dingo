@@ -161,6 +161,7 @@ REQUIRED_TUNNEL_BRIDGE_FUNCTIONS = (
     "dingo_tunnel_control_create",
     "dingo_tunnel_control_prepare_start_config",
     "dingo_tunnel_control_free_start_config",
+    "dingo_tunnel_control_apply_resource_source",
     "dingo_tunnel_control_start",
     "dingo_tunnel_control_notify_wake",
     "dingo_tunnel_control_sync_now",

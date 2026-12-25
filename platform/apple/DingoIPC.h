@@ -31,6 +31,7 @@ static NSString *const DingoTunnelOptionYAMLKey = @"yaml";
 static NSString *const DingoTunnelOptionRevisionKey = @"revision";
 static NSString *const DingoTunnelOptionDiagnosticsKey = @"diagnostics";
 static NSString *const DingoTunnelOptionExpiresAtKey = @"expiresAt";
+static NSString *const DingoTunnelOptionResourceSourceKey = @"resourceSource";
 
 // Provider app-message JSON keys (sendProviderMessage <-> handleAppMessage).
 static NSString *const DingoIPCCommandKey = @"cmd";
@@ -46,6 +47,9 @@ static NSString *const DingoIPCFieldYAML = @"yaml";
 static NSString *const DingoIPCFieldRevision = @"revision";
 static NSString *const DingoIPCFieldDiagnostics = @"diagnostics";
 static NSString *const DingoIPCFieldExpiresAt = @"expiresAt";
+/// macOS only: `{source, serverUrl?, token?}`. Carries the login token: never log or store it.
+/// The iOS extension reads the same values from shared storage instead.
+static NSString *const DingoIPCFieldResourceSource = @"resourceSource";
 static NSString *const DingoIPCFieldCollect = @"collect";
 static NSString *const DingoIPCFieldState = @"state";
 static NSString *const DingoIPCFieldUploaded = @"uploaded";

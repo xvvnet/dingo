@@ -79,6 +79,21 @@ void meow_core_set_home_dir(const char *dir) {
 const char *meow_core_last_error(void) { return gLastError; }
 void meow_string_free(char *s) { if (s) { gStringFrees++; free(s); } }
 
+// Last source given to the engine as "source|url|token"; empty while there is none.
+static char gResourceSource[256] = {0};
+int dingo_set_resource_source(const char *source, const char *server_url, const char *token) {
+    BOOL dingo = source && strcmp(source, "dingo") == 0;
+    if (!dingo && !(source && strcmp(source, "direct") == 0)) {
+        gResourceSource[0] = '\0';
+        snprintf(gLastError, sizeof(gLastError), "invalid resource source");
+        return -1;
+    }
+    snprintf(gResourceSource, sizeof(gResourceSource), "%s|%s|%s",
+             source, server_url ?: "", token ?: "");
+    return 0;
+}
+void dingo_clear_resource_source(void) { gResourceSource[0] = '\0'; }
+
 void dingo_enable_diagnostics(int enabled) {
     gDiagEnableCalls++;
     gDiagEnabled = enabled ? 1 : 0;
@@ -309,12 +324,27 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
         DingoTunnelOptionRevisionKey: @1,
         DingoTunnelOptionDiagnosticsKey: @NO,
         DingoTunnelOptionExpiresAtKey: @(exp1),
+        DingoTunnelOptionResourceSourceKey:
+            @{@"source": @"dingo", @"serverUrl": @"https://dingo.test", @"token": @"tok-1"},
     } completionHandler:^(NSError *err) {
         startErr = err;
         dispatch_semaphore_signal(sem);
     }];
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
     CHECK(startErr == nil, "start succeeded");
+    CHECK(strcmp(gResourceSource, "dingo|https://dingo.test|tok-1") == 0, "resource source set at start");
+    NSMutableDictionary *sourceCmd = DingoIPCStatusCommand(NO, @NO, 0, 0);
+    sourceCmd[DingoIPCFieldResourceSource] = @{@"source": @"direct"};
+    NSDictionary *sourceReply = SendAppMessageSync(provider, sourceCmd);
+    CHECK(strcmp(gResourceSource, "direct||") == 0 && sourceReply[DingoIPCFieldError] == [NSNull null],
+          "status replaced the source of the running engine");
+    sourceCmd[DingoIPCFieldResourceSource] = @{@"source": @"other", @"token": @"tok-2"};
+    sourceReply = SendAppMessageSync(provider, sourceCmd);
+    CHECK([sourceReply[DingoIPCFieldState] isEqualToString:DingoStateConnected] &&
+          [sourceReply[DingoIPCFieldError] isEqualToString:@"invalid resource source"] &&
+          ![sourceReply.description containsString:@"tok-"],
+          "a rejected source is reported without hiding the running tunnel");
+    [DingoTunnelEngine setResourceSource:@{@"source": @"direct"} error:NULL];
     CHECK(gDiagEnabled == 0 && gIpv6Flag == 0, "started with diagnostics off & ipv6 off");
     CHECK(provider.lastAppliedSettings.IPv6Settings == nil, "OS IPv6 off");
 
@@ -413,6 +443,11 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
     CHECK(provider.lastCancelError != nil && [provider.lastCancelError.localizedDescription containsString:@"expired"],
           "expiry cancel error reported");
     CHECK(gEngineRunning == 0 && gDiagEnabled == 0, "engine stopped and diagnostics forced OFF on expiry");
+    CHECK(gResourceSource[0] == '\0', "stopping the engine forgot its resource source");
+    SendAppMessageSync(provider, sourceCmd);
+    sourceCmd[DingoIPCFieldResourceSource] = @{@"source": @"direct"};
+    SendAppMessageSync(provider, sourceCmd);
+    CHECK(gResourceSource[0] == '\0', "a stopped tunnel keeps no resource source");
 
     // 8. Stop when engine already nil still forces diagnostics OFF cleanly
     gDiagEnabled = 1;

@@ -17,6 +17,14 @@ void dingo_enable_diagnostics(int enabled);
 char *dingo_recent_diagnostics(void);
 char *dingo_recent_flows(void);
 
+/**
+ * Where the engine's next rule-set and geodata downloads come from (engine/patches/0008).
+ * `source` is "dingo" (needs `server_url` and `token`) or "direct". Returns 0, or -1 with
+ * `meow_core_last_error` set and no source selected. Downloads fail while there is none.
+ */
+int dingo_set_resource_source(const char *source, const char *server_url, const char *token);
+void dingo_clear_resource_source(void);
+
 #ifdef __cplusplus
 }
 #endif

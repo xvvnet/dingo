@@ -124,6 +124,7 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
         return;
     }
 
+    id resourceSource = options[DingoTunnelOptionResourceSourceKey];
     BOOL ipv6Enabled = [DingoTunnelSettings configYAMLRequestsIPv6:yaml];
     NSString *remoteAddr = self.protocolConfiguration.serverAddress;
     NEPacketTunnelNetworkSettings *settings =
@@ -184,7 +185,11 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
             };
 
             NSError *startErr = nil;
-            if (![engine startWithYAML:yaml
+            // An app without the setting sends none: cached files still work, downloads say why not.
+            BOOL sourceOK = !resourceSource ||
+                [DingoTunnelEngine setResourceSource:resourceSource error:&startErr];
+            if (!sourceOK ||
+                ![engine startWithYAML:yaml
                               revision:revision
                            ipv6Enabled:ipv6Enabled
                     diagnosticsEnabled:diagnostics
@@ -231,6 +236,7 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
             [engine stop];
         } else {
             dingo_enable_diagnostics(0);
+            dingo_clear_resource_source();
         }
         os_log_info(DingoProviderLog(), "Tunnel stopped cleanly");
         completionHandler();
@@ -316,9 +322,16 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
 
         DingoTunnelEngine *engine = nil;
         NSString *lastErr = nil;
+        NSError *sourceErr = nil;
+        id resourceSource = msg[DingoIPCFieldResourceSource];
         @synchronized (self) {
             engine = _engine;
             lastErr = _lastError;
+            // Under the lock that retires `_engine` before it stops, so the token cannot be set
+            // again after a stop has cleared it.
+            if (engine && resourceSource) {
+                [DingoTunnelEngine setResourceSource:resourceSource error:&sourceErr];
+            }
         }
 
         if (engine && reqExpiresAt > 0 && reqRevision > 0) {
@@ -340,6 +353,9 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
                 DingoIPCFieldPartial: @NO,
             } mutableCopy];
         snap[DingoIPCFieldOK] = @YES;
+        if (sourceErr) {
+            snap[DingoIPCFieldError] = sourceErr.localizedDescription;
+        }
         completionHandler(DingoEncodeJSONResponse(snap));
         return;
     }
@@ -389,6 +405,7 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
         BOOL diagnostics = DingoExtractOptionalJSONBool(msg[DingoIPCFieldDiagnostics], NO);
         int64_t expiresAt = 0;
         DingoExtractPositiveInt64(msg[DingoIPCFieldExpiresAt], &expiresAt);
+        id resourceSource = msg[DingoIPCFieldResourceSource];
 
         __weak __typeof__(self) weak = self;
         dispatch_async(_controlQueue, ^{
@@ -428,7 +445,9 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
             BOOL restarted = NO;
             NSError *reloadErr = nil;
 
-            BOOL ok = [engine reloadWithYAML:yaml
+            BOOL ok = (!resourceSource ||
+                       [DingoTunnelEngine setResourceSource:resourceSource error:&reloadErr]) &&
+                      [engine reloadWithYAML:yaml
                                     revision:revision
                                  ipv6Enabled:engineTargetIPv6
                           diagnosticsEnabled:diagnostics

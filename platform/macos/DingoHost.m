@@ -96,6 +96,18 @@ static BOOL DingoExtractOptionalPositiveInt64(id _Nullable obj, int64_t *outValu
     return YES;
 }
 
+/// The engine checks the values; this only keeps other types off the provider IPC.
+static BOOL DingoExtractOptionalResourceSource(id _Nullable obj, NSDictionary *_Nullable *_Nonnull out) {
+    *out = nil;
+    if (!obj || obj == [NSNull null]) return YES;
+    if (![obj isKindOfClass:[NSDictionary class]]) return NO;
+    for (id value in [(NSDictionary *)obj allValues]) {
+        if (![value isKindOfClass:[NSString class]]) return NO;
+    }
+    *out = obj;
+    return YES;
+}
+
 static int64_t DingoNowUnixSeconds(void) {
     return (int64_t)time(NULL);
 }
@@ -589,7 +601,16 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                                          @"'status' field 'expiresAt' must be a positive integer",
                                                          0, @[]);
         }
-        return [self handleStatusWithDiagnostics:diagnostics revision:revision expiresAt:expiresAt];
+        NSDictionary *resourceSource = nil;
+        if (!DingoExtractOptionalResourceSource(req[DingoIPCFieldResourceSource], &resourceSource)) {
+            return DingoSerializeSnapshotWithConnections(DingoStateError, 0, 0, 0,
+                                                         @"'status' field 'resourceSource' is invalid",
+                                                         0, @[]);
+        }
+        return [self handleStatusWithDiagnostics:diagnostics
+                                        revision:revision
+                                       expiresAt:expiresAt
+                                  resourceSource:resourceSource];
     }
 
     if ([action isEqualToString:@"disconnect"]) {
@@ -635,6 +656,13 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                           0);
         }
 
+        NSDictionary *resourceSource = nil;
+        if (!DingoExtractOptionalResourceSource(req[DingoIPCFieldResourceSource], &resourceSource)) {
+            return DingoSerializeSnapshot(DingoStateError, 0, 0, 0,
+                                          [NSString stringWithFormat:@"'%@' field 'resourceSource' is invalid", action],
+                                          0);
+        }
+
         if ([action isEqualToString:@"connect"] && expiresAt > 0 && expiresAt <= DingoNowUnixSeconds()) {
             return DingoSerializeSnapshot(DingoStateError, 0, 0, 0,
                                           @"VPN configuration has expired.", 0);
@@ -646,12 +674,14 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                 result = [self handleConnectLockedWithYAML:yaml
                                                   revision:revision
                                                diagnostics:diagnostics
-                                                 expiresAt:expiresAt];
+                                                 expiresAt:expiresAt
+                                            resourceSource:resourceSource];
             } else {
                 result = [self handleReloadLockedWithYAML:yaml
                                                  revision:revision
                                               diagnostics:diagnostics
-                                                expiresAt:expiresAt];
+                                                expiresAt:expiresAt
+                                           resourceSource:resourceSource];
             }
         });
         return result;
@@ -1003,11 +1033,13 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                diagnostics:(BOOL)diagnostics
                                   revision:(int64_t)reqRevision
                                  expiresAt:(int64_t)expiresAt
-                        includeConnections:(BOOL)includeConnections {
-    NSDictionary *cmd = DingoIPCStatusCommand(diagnostics,
+                        includeConnections:(BOOL)includeConnections
+                            resourceSource:(nullable NSDictionary *)resourceSource {
+    NSMutableDictionary *cmd = DingoIPCStatusCommand(diagnostics,
                                               includeConnections ? nil : @NO,
                                               reqRevision,
                                               expiresAt);
+    cmd[DingoIPCFieldResourceSource] = resourceSource;
 
     NSError *ipcErr = nil;
     NSDictionary *reply = [self sendProviderJSON:cmd
@@ -1093,6 +1125,9 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
         if (includeConnections) {
             partial = YES;
         }
+        if (resourceSource) {
+            errorMsg = @"The running tunnel did not receive the new engine resource source.";
+        }
         @synchronized (self) {
             uploaded = _lastUploaded;
             downloaded = _lastDownloaded;
@@ -1122,7 +1157,8 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
 
 - (NSString *)handleStatusWithDiagnostics:(BOOL)diagnostics
                                  revision:(int64_t)reqRevision
-                                expiresAt:(int64_t)expiresAt {
+                                expiresAt:(int64_t)expiresAt
+                           resourceSource:(nullable NSDictionary *)resourceSource {
     BOOL approvalPending = NO;
     BOOL rebootRequired = NO;
     NSString *recordedError = nil;
@@ -1176,7 +1212,8 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                       diagnostics:diagnostics
                                          revision:reqRevision
                                         expiresAt:expiresAt
-                               includeConnections:YES];
+                               includeConnections:YES
+                                   resourceSource:resourceSource];
     }
 
     if (status == NEVPNStatusConnecting || status == NEVPNStatusReasserting) {
@@ -1231,7 +1268,8 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
 - (NSString *)handleConnectLockedWithYAML:(NSString *)yaml
                                  revision:(int64_t)revision
                               diagnostics:(BOOL)diagnostics
-                                expiresAt:(int64_t)expiresAt {
+                                expiresAt:(int64_t)expiresAt
+                           resourceSource:(nullable NSDictionary *)resourceSource {
     NSString *extBundleID = [self tunnelExtensionBundleIdentifier];
     os_log_info(DingoHostLog(), "connect requested (ext=%{public}@, revision=%lld, yamlBytes=%lu, diag=%d, expiresAt=%lld)",
                 extBundleID, revision, (unsigned long)[yaml lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
@@ -1273,7 +1311,8 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                     yaml:yaml
                                 revision:revision
                              diagnostics:diagnostics
-                               expiresAt:expiresAt];
+                               expiresAt:expiresAt
+                          resourceSource:resourceSource];
     }
 
     NSError *saveErr = nil;
@@ -1295,7 +1334,8 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                     yaml:yaml
                                 revision:revision
                              diagnostics:diagnostics
-                               expiresAt:expiresAt];
+                               expiresAt:expiresAt
+                          resourceSource:resourceSource];
     }
 
     // Wait briefly if a previous disconnect is finishing.
@@ -1316,6 +1356,7 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
     if (expiresAt > 0) {
         startOptions[DingoTunnelOptionExpiresAtKey] = @(expiresAt);
     }
+    startOptions[DingoTunnelOptionResourceSourceKey] = resourceSource;
 
     @synchronized (self) {
         _sawActiveSession = YES;
@@ -1353,7 +1394,8 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                       diagnostics:diagnostics
                                          revision:revision
                                         expiresAt:expiresAt
-                               includeConnections:NO];
+                               includeConnections:NO
+                                   resourceSource:nil];
     }
 
     if (finalStatus == NEVPNStatusConnecting || finalStatus == NEVPNStatusReasserting) {
@@ -1441,7 +1483,8 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
 - (NSString *)handleReloadLockedWithYAML:(NSString *)yaml
                                 revision:(int64_t)revision
                              diagnostics:(BOOL)diagnostics
-                               expiresAt:(int64_t)expiresAt {
+                               expiresAt:(int64_t)expiresAt
+                          resourceSource:(nullable NSDictionary *)resourceSource {
     NSString *extBundleID = [self tunnelExtensionBundleIdentifier];
     os_log_info(DingoHostLog(), "reload requested (ext=%{public}@, revision=%lld, yamlBytes=%lu, diag=%d, expiresAt=%lld)",
                 extBundleID, revision, (unsigned long)[yaml lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
@@ -1476,15 +1519,18 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
                                 yaml:yaml
                             revision:revision
                          diagnostics:diagnostics
-                           expiresAt:expiresAt];
+                           expiresAt:expiresAt
+                      resourceSource:resourceSource];
 }
 
 - (NSString *)sendReloadToSession:(NETunnelProviderSession *)session
                              yaml:(NSString *)yaml
                          revision:(int64_t)revision
                       diagnostics:(BOOL)diagnostics
-                        expiresAt:(int64_t)expiresAt {
-    NSDictionary *cmd = DingoIPCReloadCommand(yaml, revision, diagnostics, expiresAt);
+                        expiresAt:(int64_t)expiresAt
+                   resourceSource:(nullable NSDictionary *)resourceSource {
+    NSMutableDictionary *cmd = DingoIPCReloadCommand(yaml, revision, diagnostics, expiresAt);
+    cmd[DingoIPCFieldResourceSource] = resourceSource;
 
     NSError *ipcErr = nil;
     NSDictionary *reply = [self sendProviderJSON:cmd

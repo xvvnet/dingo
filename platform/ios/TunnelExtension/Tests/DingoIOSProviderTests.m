@@ -121,6 +121,21 @@ void meow_core_set_home_dir(const char *dir) {
 const char *meow_core_last_error(void) { return gLastError; }
 void meow_string_free(char *s) { free(s); }
 
+// Last source given to the engine as "source|url|token"; empty while there is none.
+static char gResourceSource[256] = {0};
+int dingo_set_resource_source(const char *source, const char *server_url, const char *token) {
+    BOOL dingo = source && strcmp(source, "dingo") == 0;
+    if (!dingo && !(source && strcmp(source, "direct") == 0)) {
+        gResourceSource[0] = '\0';
+        snprintf(gLastError, sizeof(gLastError), "invalid resource source");
+        return -1;
+    }
+    snprintf(gResourceSource, sizeof(gResourceSource), "%s|%s|%s",
+             source, server_url ?: "", token ?: "");
+    return 0;
+}
+void dingo_clear_resource_source(void) { gResourceSource[0] = '\0'; }
+
 void dingo_enable_diagnostics(int enabled) {
     gDiagEnableCalls++;
     if (enabled) {
@@ -379,6 +394,11 @@ DingoTunnelStartConfig *dingo_tunnel_control_prepare_start_config(
     cfg->expires_at_secs = gMockPrepareExp;
     cfg->diagnostics = gMockPrepareDiag;
     return cfg;
+}
+
+bool dingo_tunnel_control_apply_resource_source(DingoTunnelControl *handle) {
+    return handle->callbacks.on_resource_source(
+        handle->callbacks.ctx, "dingo", "https://dingo.test", "tok-1");
 }
 
 void dingo_tunnel_control_free_start_config(DingoTunnelStartConfig *cfg) {
@@ -840,6 +860,8 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
     CHECK(strcmp(gLastControl->default_server_url, "https://example.invalid") == 0, "embedded server URL forwarded");
     CHECK(strcmp(gLastControl->product_version, "1.6.1") == 0, "product version forwarded");
     CHECK(gCtrlPrepareCalls == 0, "prepare_start_config skipped when inline YAML provided");
+    CHECK(strcmp(gResourceSource, "dingo|https://dingo.test|tok-1") == 0,
+          "control plane supplied the resource source before the engine start");
     CHECK(gCtrlStartCalls == 1 && gCtrlStartRev == 5 && gCtrlStartExp == (uint64_t)futureExp,
           "dingo_tunnel_control_start called with revision and expiresAt");
     CHECK(gTcpFirstPayloadWaitMs == 1000 && gUdpFirstReplyDeadlineMs == 10000 && gTcpIdleTtlMs == 300000,

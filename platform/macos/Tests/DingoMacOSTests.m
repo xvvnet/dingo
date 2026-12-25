@@ -142,6 +142,20 @@ void meow_string_free(char *s) {
     }
 }
 
+static char gResourceSource[256] = {0};
+int dingo_set_resource_source(const char *source, const char *server_url, const char *token) {
+    BOOL dingo = source && strcmp(source, "dingo") == 0;
+    if (!dingo && !(source && strcmp(source, "direct") == 0)) {
+        gResourceSource[0] = '\0';
+        snprintf(gLastError, sizeof(gLastError), "invalid resource source");
+        return -1;
+    }
+    snprintf(gResourceSource, sizeof(gResourceSource), "%s|%s|%s",
+             source, server_url ?: "", token ?: "");
+    return 0;
+}
+void dingo_clear_resource_source(void) { gResourceSource[0] = '\0'; }
+
 void dingo_enable_diagnostics(int enabled) {
     gDiagEnableCalls++;
     gDiagEnabled = enabled ? 1 : 0;
@@ -1016,12 +1030,14 @@ static void TestHostCABIValidationAndLifecycle(void) {
                                diagnostics:(BOOL)diagnostics
                                   revision:(int64_t)reqRevision
                                  expiresAt:(int64_t)expiresAt
-                        includeConnections:(BOOL)includeConnections;
+                        includeConnections:(BOOL)includeConnections
+                            resourceSource:(NSDictionary *)resourceSource;
 - (NSString *)sendReloadToSession:(id)session
                              yaml:(NSString *)yaml
                          revision:(int64_t)revision
                       diagnostics:(BOOL)diagnostics
-                        expiresAt:(int64_t)expiresAt;
+                        expiresAt:(int64_t)expiresAt
+                   resourceSource:(NSDictionary *)resourceSource;
 @end
 
 static void TestHostConnectedSessionForwardsFlowsAndPartial(void) {
@@ -1096,7 +1112,8 @@ static void TestHostConnectedSessionForwardsFlowsAndPartial(void) {
                                                diagnostics:NO
                                                   revision:7
                                                  expiresAt:0
-                                        includeConnections:YES];
+                                        includeConnections:YES
+                                            resourceSource:nil];
     NSDictionary *dOff = [NSJSONSerialization JSONObjectWithData:[jsonOff dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     CHECK([dOff[DingoIPCFieldState] isEqualToString:DingoStateConnected], "state connected");
     CHECK([dOff[DingoIPCFieldConnections] isEqualToArray:@[]], "diagnostics=NO strips connections");
@@ -1119,7 +1136,8 @@ static void TestHostConnectedSessionForwardsFlowsAndPartial(void) {
                                               diagnostics:YES
                                                  revision:7
                                                 expiresAt:0
-                                       includeConnections:YES];
+                                       includeConnections:YES
+                                           resourceSource:nil];
     NSDictionary *dOn = [NSJSONSerialization JSONObjectWithData:[jsonOn dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     NSArray *connsOn = dOn[DingoIPCFieldConnections];
     CHECK(connsOn.count == 1 &&
@@ -1139,7 +1157,8 @@ static void TestHostConnectedSessionForwardsFlowsAndPartial(void) {
                                                diagnostics:YES
                                                   revision:7
                                                  expiresAt:0
-                                        includeConnections:YES];
+                                        includeConnections:YES
+                                            resourceSource:nil];
     NSDictionary *dErr = [NSJSONSerialization JSONObjectWithData:[jsonErr dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     CHECK([dErr[DingoIPCFieldState] isEqualToString:DingoStateConnected], "stays connected on transient IPC failure");
     CHECK([dErr[DingoIPCFieldUploaded] longLongValue] == 1024 && [dErr[DingoIPCFieldDownloaded] longLongValue] == 4096,
@@ -1219,7 +1238,8 @@ static void TestSharedProviderIPCCommandsAndLegacyReplies(void) {
                                                         diagnostics:NO
                                                            revision:7
                                                           expiresAt:0
-                                                 includeConnections:YES];
+                                                 includeConnections:YES
+                                                     resourceSource:nil];
     CHECK([session.lastSentMessage isEqualToDictionary:macStatusDefault],
           "host status (includeConnections=YES) sends exact macOS default payload");
     NSDictionary *legacyStatus = [NSJSONSerialization JSONObjectWithData:[legacyStatusJSON dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
@@ -1239,9 +1259,37 @@ static void TestSharedProviderIPCCommandsAndLegacyReplies(void) {
                                  diagnostics:YES
                                     revision:7
                                    expiresAt:4102444800
-                          includeConnections:NO];
+                          includeConnections:NO
+                              resourceSource:nil];
     CHECK([session.lastSentMessage isEqualToDictionary:macStatusNoCollect],
           "host status (includeConnections=NO) sends collect=false and renewal fields");
+
+    NSDictionary *source = @{@"source": @"dingo", @"serverUrl": @"https://dingo.test", @"token": @"tok-1"};
+    NSString *sourceJSON = [ctrl snapshotFromConnectedSession:session
+                                                  diagnostics:NO
+                                                     revision:0
+                                                    expiresAt:0
+                                           includeConnections:YES
+                                               resourceSource:source];
+    CHECK([session.lastSentMessage[DingoIPCFieldResourceSource] isEqualToDictionary:source] &&
+          ![sourceJSON containsString:@"tok-1"], "resource source reaches the provider and no reply");
+    (void)[ctrl sendReloadToSession:session
+                               yaml:@"proxies: []"
+                           revision:8
+                        diagnostics:NO
+                          expiresAt:0
+                     resourceSource:source];
+    CHECK([session.lastSentMessage[DingoIPCFieldResourceSource] isEqualToDictionary:source],
+          "reload carries the resource source");
+    session.failSend = YES;
+    sourceJSON = [ctrl snapshotFromConnectedSession:session
+                                        diagnostics:NO
+                                           revision:0
+                                          expiresAt:0
+                                 includeConnections:YES
+                                     resourceSource:source];
+    session.failSend = NO;
+    CHECK([sourceJSON containsString:@"resource source"], "an undelivered resource source is an error");
 
     // Reload: success + legacy minimal failure reply fallback.
     session.replyPayload = @{DingoIPCFieldOK: @YES, DingoIPCFieldRevision: @8};
@@ -1249,7 +1297,8 @@ static void TestSharedProviderIPCCommandsAndLegacyReplies(void) {
                                                   yaml:@"proxies: []"
                                               revision:8
                                            diagnostics:YES
-                                             expiresAt:4102444800];
+                                             expiresAt:4102444800
+                                        resourceSource:nil];
     CHECK([session.lastSentMessage isEqualToDictionary:reloadWithExp],
           "host reload sends exact macOS reload payload with expiresAt");
     NSDictionary *reloadOK = [NSJSONSerialization JSONObjectWithData:[reloadOKJSON dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
@@ -1263,7 +1312,8 @@ static void TestSharedProviderIPCCommandsAndLegacyReplies(void) {
                                                     yaml:@"proxies: []"
                                                 revision:8
                                              diagnostics:NO
-                                               expiresAt:0];
+                                               expiresAt:0
+                                          resourceSource:nil];
     CHECK([session.lastSentMessage isEqualToDictionary:reloadNoExp],
           "host reload omits expiresAt when 0");
     NSDictionary *reloadFail = [NSJSONSerialization JSONObjectWithData:[reloadFailJSON dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];

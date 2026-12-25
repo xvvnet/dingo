@@ -565,6 +565,19 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     return YES;
 }
 
++ (BOOL)setResourceSource:(nullable id)resource error:(NSError *_Nullable *_Nullable)error {
+    NSDictionary *fields = [resource isKindOfClass:[NSDictionary class]] ? resource : @{};
+    const char *(^text)(NSString *) = ^const char *(NSString *key) {
+        id value = fields[key];
+        return [value isKindOfClass:[NSString class]] ? [(NSString *)value UTF8String] : NULL;
+    };
+    if (dingo_set_resource_source(text(@"source"), text(@"serverUrl"), text(@"token")) != 0) {
+        if (error) *error = DingoMakeError(2024, DingoLastRustError() ?: @"Invalid engine resource source");
+        return NO;
+    }
+    return YES;
+}
+
 - (nullable NSString *)patchAndValidateYAML:(NSString *)sourceYAML
                                   mixedPort:(int)mixedPort
                                     dnsPort:(int)dnsPort
@@ -917,6 +930,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
                                         rotateAPICreds:YES
                                                  error:error];
     if (!patchedYAML) {
+        dingo_clear_resource_source();
         return NO;
     }
 
@@ -929,6 +943,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     }
 
     if (![self startRuntimeWithPatchedYAML:patchedYAML ipv6Enabled:ipv6Enabled error:error]) {
+        dingo_clear_resource_source();
         @synchronized (_diagnosticsLock) {
             _diagnosticsEnabled = NO;
             dingo_enable_diagnostics(0);
@@ -1320,6 +1335,7 @@ static BOOL DingoVerifyPatchedConfigSecurity(NSString *patchedYAML, NSError *_Nu
     }
 
     os_log_info(DingoEngineLog(), "Stopping meow tunnel engine");
+    dingo_clear_resource_source();
 
     atomic_store_explicit(&_ingressRunning, NO, memory_order_relaxed);
     atomic_fetch_add_explicit(&_ingressEpoch, 1, memory_order_relaxed);

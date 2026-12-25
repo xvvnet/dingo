@@ -414,6 +414,15 @@ static int32_t DingoIOSControlReloadConfigCB(void *ctx,
     }
 }
 
+static bool DingoIOSControlResourceSourceCB(void *ctx,
+                                            const char *source,
+                                            const char *server_url,
+                                            const char *token) {
+    (void)ctx;
+    // Process-wide in the engine, which forgets it when it stops.
+    return dingo_set_resource_source(source, server_url, token) == 0;
+}
+
 static bool DingoIOSControlRenewExpiryCB(void *ctx,
                                          uint64_t revision,
                                          uint64_t expires_at_secs) {
@@ -718,6 +727,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
     cbs.release_ctx = DingoIOSReleaseContext;
     cbs.on_reload_config = DingoIOSControlReloadConfigCB;
     cbs.on_renew_expiry = DingoIOSControlRenewExpiryCB;
+    cbs.on_resource_source = DingoIOSControlResourceSourceCB;
     cbs.on_terminate_tunnel = DingoIOSControlTerminateCB;
 
     DingoTunnelControl *ctrl = dingo_tunnel_control_create(&cfg, &cbs);
@@ -1634,6 +1644,10 @@ static void DingoIOSControlTerminateCB(void *ctx,
                     });
                 };
 
+                // Without a source, cached engine files still work and downloads report why not.
+                if (!dingo_tunnel_control_apply_resource_source(ctrlHandle.rawHandle)) {
+                    os_log_error(DingoIOSProviderLog(), "No engine resource source for this start");
+                }
                 NSError *startErr = nil;
                 if (![engine startWithYAML:yaml
                                   revision:revision
