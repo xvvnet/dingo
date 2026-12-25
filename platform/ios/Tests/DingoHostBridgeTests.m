@@ -715,6 +715,8 @@ static void TestSharedStructuralErrorKindAndTraceFormat(void) {
     CHECK(![line containsString:@"secret"] && ![line containsString:@"alice"] && ![line containsString:@"https"]);
 }
 
+int DingoRunConnectAttemptTests(void);
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSData *fixtureData = argc > 1 ? [NSData dataWithContentsOfFile:@(argv[1])] : nil;
@@ -736,6 +738,7 @@ int main(int argc, char **argv) {
         TestProviderReplyAndCorrelation();
         TestSharedStructuralErrorKindAndTraceFormat();
         TestControllerEpochGuardReplyProtectionAndRedactedTrace();
+        gFailures += DingoRunConnectAttemptTests(); // Replaces coordinator methods: keep last.
     }
     if (gFailures != 0) {
         fprintf(stderr, "%d host bridge check(s) failed\n", gFailures);

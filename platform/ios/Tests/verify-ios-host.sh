@@ -281,6 +281,7 @@ env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET -u XCODE_XCCONFIG_FILE \
     "$REPO_ROOT/platform/ios/App/DingoHostRequest.m" \
     "$REPO_ROOT/platform/ios/App/DingoHostTunnelCoordinator.m" \
     "$REPO_ROOT/platform/ios/Tests/DingoHostBridgeTests.m" \
+    "$REPO_ROOT/platform/ios/Tests/DingoHostConnectTests.m" \
     -o "$TMP_DIR/DingoHostBridgeTests"
 "$TMP_DIR/DingoHostBridgeTests" "$REPO_ROOT/crates/dingo-core/tests/fixtures/host_protocol_contract.json"
 

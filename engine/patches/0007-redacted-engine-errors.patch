@@ -1,0 +1,297 @@
+diff --git a/core/rust/meow-ios-ffi/src/dingo_error.rs b/core/rust/meow-ios-ffi/src/dingo_error.rs
+new file mode 100644
+index 0000000..89da69b
+--- /dev/null
++++ b/core/rust/meow-ios-ffi/src/dingo_error.rs
+@@ -0,0 +1,214 @@
++//! Dingo: engine failures cross the FFI as fixed tokens only.
++//!
++//! Upstream error chains quote configuration values, subscription URLs, proxy
++//! names, credentials and paths, so none of that text is ever copied out. The
++//! chain is read only to choose a `resource` and a `reason` from the tables
++//! below: `<summary>: stage=<stage> resource=<resource> reason=<reason>`.
++
++/// First match wins, so specific names come before the sections containing them.
++/// Tokens keep the words that the Dingo core matches when it classifies a
++/// message (`geoip`, `mmdb`, `rule-provider`, `timeout`, `tls`, `permission`,
++/// `parse`, `network`), and avoid `dns`, which it reads as a network failure.
++const RESOURCES: &[(&str, &[&str])] = &[
++    ("geoip", &["geoip", "country.mmdb", "country database"]),
++    ("geosite", &["geosite"]),
++    (
++        "asn-mmdb",
++        &["asn database", "asn.mmdb", "asn index", "ip-asn"],
++    ),
++    ("rule-provider", &["rule-provider", "rule provider"]),
++    ("proxy-provider", &["proxy-provider", "proxy provider"]),
++    ("proxy-group", &["proxy-group", "proxy group"]),
++    ("proxy", &["proxies", "proxy "]),
++    ("rules", &["rules", "rule "]),
++    ("resolver", &["dns", "nameserver", "fake-ip"]),
++    ("sniffer", &["sniffer"]),
++    ("tun", &["tun.", "tun:"]),
++    (
++        "listener",
++        &["listener", "listen ", "bind", "address already in use"],
++    ),
++    ("config", &["config", "yaml"]),
++];
++
++const REASONS: &[(&str, &[&str])] = &[
++    ("file-missing", &["no such file", "os error 2)"]),
++    (
++        "permission",
++        &[
++            "permission denied",
++            "operation not permitted",
++            "401 unauthorized",
++            "403 forbidden",
++            "status 401",
++            "status 403",
++        ],
++    ),
++    ("address-in-use", &["address already in use"]),
++    ("timeout", &["timed out", "timeout", "deadline"]),
++    ("tls", &["certificate", "tls handshake", "x509"]),
++    (
++        "unknown-reference",
++        &["not found", "not a known", "unknown proxy"],
++    ),
++    ("reference-cycle", &["cycle"]),
++    ("duplicate", &["duplicate"]),
++    (
++        "unsupported",
++        &[
++            "unsupported",
++            "unknown variant",
++            "not supported",
++            "unknown rule-set behavior",
++            "provider type",
++        ],
++    ),
++    ("network", &["fetch", "download", "connect", "resolve"]),
++    ("missing-field", &["missing", "requires"]),
++    ("parse", &["parse", "parsing", "deserializ", "syntax"]),
++    ("invalid-value", &["invalid", "expected", "must "]),
++    ("not-running", &["not running"]),
++];
++
++/// Lower-cased text without quoted values, URLs or paths, so that a proxy name
++/// or URL cannot steer the classification.
++fn searchable(error: &str) -> String {
++    let mut unquoted = String::with_capacity(error.len());
++    let mut quote = None;
++    for c in error.chars() {
++        match quote {
++            Some(q) if c == q => quote = None,
++            Some(_) => {}
++            None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
++            None => unquoted.push(c.to_ascii_lowercase()),
++        }
++    }
++    unquoted
++        .split_whitespace()
++        .filter(|word| !word.contains('/'))
++        .collect::<Vec<_>>()
++        .join(" ")
++}
++
++fn token(table: &[(&'static str, &[&str])], text: &str) -> &'static str {
++    table
++        .iter()
++        .find(|(_, needles)| needles.iter().any(|needle| text.contains(needle)))
++        .map_or("unknown", |(token, _)| token)
++}
++
++pub(crate) fn describe(summary: &'static str, stage: &'static str, error: &str) -> String {
++    let text = searchable(error);
++    format!(
++        "{summary}: stage={stage} resource={} reason={}",
++        token(RESOURCES, &text),
++        token(REASONS, &text)
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::describe;
++
++    fn invalid(error: &str) -> String {
++        describe("invalid config", "validate", error)
++    }
++
++    #[test]
++    fn reports_resource_and_reason() {
++        for (error, expected) in [
++            (
++                "Failed to load GeoIP database at /private/var/x/Country.mmdb\n  required by rule: GEOIP,CN\n  underlying error: No such file or directory (os error 2)",
++                "resource=geoip reason=file-missing",
++            ),
++            (
++                "load_config_from_str (validation): rule-provider 'ads' failed to load: fetching https://example.com/a: connection refused",
++                "resource=rule-provider reason=network",
++            ),
++            (
++                "proxy-group 'auto': proxy 'gone' not found",
++                "resource=proxy-group reason=unknown-reference",
++            ),
++            (
++                "engine start: bind 127.0.0.1:53: Address already in use (os error 48)",
++                "resource=listener reason=address-in-use",
++            ),
++            (
++                "Failed to load ASN database at /x/ASN.mmdb: Permission denied (os error 13)",
++                "resource=asn-mmdb reason=permission",
++            ),
++            (
++                "geosite: download timed out",
++                "resource=geosite reason=timeout",
++            ),
++            (
++                "proxy-provider 'p': invalid peer certificate",
++                "resource=proxy-provider reason=tls",
++            ),
++            ("parsing config YAML: line 3", "resource=config reason=parse"),
++            (
++                "rule-provider 'a': unknown rule-set behavior: x",
++                "resource=rule-provider reason=unsupported",
++            ),
++            ("something new", "resource=unknown reason=unknown"),
++        ] {
++            assert_eq!(
++                invalid(error),
++                format!("invalid config: stage=validate {expected}"),
++                "{error}"
++            );
++        }
++    }
++
++    #[test]
++    fn never_copies_input_text() {
++        let secrets = "load: proxies[0] 'geoip-node' (type 'ss'): password \"hunter2\" at \
++                       https://user:tok3n@sub.example.com/geosite?key=abc is invalid; uuid=1234-secret";
++        assert_eq!(
++            invalid(secrets),
++            "invalid config: stage=validate resource=proxy reason=invalid-value"
++        );
++    }
++
++    #[test]
++    fn ffi_errors_omit_configuration_text() {
++        let last_error = || {
++            // SAFETY: the pointer is a NUL-terminated string owned by this thread.
++            unsafe { std::ffi::CStr::from_ptr(crate::meow_core_last_error()) }
++                .to_str()
++                .unwrap()
++                .to_owned()
++        };
++        for yaml in [
++            "rules: \"https://user:s3cret@example.com\"\n",
++            "mode: rule\nproxies: s3cret-proxies\n",
++            "a: \"s3cret",
++        ] {
++            let c = std::ffi::CString::new(yaml).unwrap();
++            // SAFETY: `c` is valid UTF-8 of the passed length.
++            let rc = unsafe { crate::meow_engine_validate_config(c.as_ptr(), yaml.len() as _) };
++            assert_eq!(rc, -1, "{yaml}");
++            let message = last_error();
++            println!("{message}");
++            assert!(
++                message.starts_with("invalid config: stage=validate resource="),
++                "{message}"
++            );
++            assert!(!message.contains("s3cret"), "{message}");
++        }
++
++        let broken = std::ffi::CString::new("a: \"s3cret").unwrap();
++        // SAFETY: NUL-terminated input, and no output buffer.
++        let rc = unsafe {
++            crate::meow_patch_config(broken.as_ptr(), 17890, 0, 11053, std::ptr::null_mut(), 0)
++        };
++        assert_eq!(rc, -1);
++        let message = last_error();
++        println!("{message}");
++        assert!(
++            message.starts_with("config patch failed: stage=patch "),
++            "{message}"
++        );
++        assert!(!message.contains("s3cret"), "{message}");
++    }
++}
+diff --git a/core/rust/meow-ios-ffi/src/lib.rs b/core/rust/meow-ios-ffi/src/lib.rs
+index 3744303..25f6b42 100644
+--- a/core/rust/meow-ios-ffi/src/lib.rs
++++ b/core/rust/meow-ios-ffi/src/lib.rs
+@@ -20,6 +20,7 @@
+ //! cache, or in-FFI TCP-DNS client.
+ 
+ mod diagnostics;
++mod dingo_error;
+ mod engine;
+ mod file_log;
+ mod ip_info;
+@@ -282,7 +283,11 @@ pub unsafe extern "C" fn meow_engine_start(config_path: *const c_char) -> c_int
+             meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Failed(&format!(
+                 "{e:#}"
+             )));
+-            set_error(format!("engine start failed: {}", e));
++            set_error(dingo_error::describe(
++                "engine start failed",
++                "start",
++                &format!("{e:#}"),
++            ));
+             -1
+         }
+     }
+@@ -325,7 +330,11 @@ pub unsafe extern "C" fn meow_engine_reload(config_path: *const c_char) -> c_int
+     match engine::reload(path) {
+         Ok(()) => 0,
+         Err(e) => {
+-            set_error(format!("engine reload failed: {}", e));
++            set_error(dingo_error::describe(
++                "engine reload failed",
++                "reload",
++                &format!("{e:#}"),
++            ));
+             -1
+         }
+     }
+@@ -349,7 +358,11 @@ pub unsafe extern "C" fn meow_engine_validate_config(yaml: *const c_char, len: c
+     match engine::validate(text) {
+         Ok(()) => 0,
+         Err(e) => {
+-            set_error(format!("invalid config: {}", e));
++            set_error(dingo_error::describe(
++                "invalid config",
++                "validate",
++                &format!("{e:#}"),
++            ));
+             -1
+         }
+     }
+@@ -1262,7 +1275,11 @@ pub unsafe extern "C" fn meow_patch_config(
+     let mut doc: serde_yaml::Value = match serde_yaml::from_str(yaml) {
+         Ok(v) => v,
+         Err(e) => {
+-            set_error(format!("yaml parse error: {e}"));
++            set_error(dingo_error::describe(
++                "config patch failed",
++                "patch",
++                &format!("yaml parse error: {e}"),
++            ));
+             return -1;
+         }
+     };
+@@ -1455,7 +1472,11 @@ pub unsafe extern "C" fn meow_patch_config(
+     match serde_yaml::to_string(&doc) {
+         Ok(s) => write_out(s.as_bytes(), out, out_cap),
+         Err(e) => {
+-            set_error(format!("yaml serialize error: {e}"));
++            set_error(dingo_error::describe(
++                "config patch failed",
++                "patch",
++                &format!("yaml serialize error: {e}"),
++            ));
+             -1
+         }
+     }

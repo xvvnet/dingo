@@ -208,6 +208,8 @@ static inline NSString *_Nullable DingoIOSErrorKindForError(NSError *_Nullable e
             case 3010: return DingoIOSErrorKindExpired;
             case 3011: return DingoIOSErrorKindRevoked;
             case 3012: return DingoIOSErrorKindStaleSession;
+            // 20xx: engine validation, patch and start. Their text must not pick the kind.
+            case 2023: case 2032: case 2034: case 2040: case 2041:
             case 3005: case 3020: return DingoIOSErrorKindEngine;
             default: return nil;
         }

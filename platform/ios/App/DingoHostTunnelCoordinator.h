@@ -48,7 +48,7 @@ DINGO_HOST_INTERNAL
                                 didObserveActive:(BOOL *_Nullable)outObservedActive
                                          timeout:(NSTimeInterval)timeout;
 
-+ (nullable NSString *)lastDisconnectErrorStringForConnection:(NEVPNConnection *)connection;
++ (nullable NSError *)lastDisconnectErrorForConnection:(NEVPNConnection *)connection;
 
 /// In-memory start options passed to `startTunnelWithOptions:` (never persisted).
 + (NSDictionary<NSString *, NSObject *> *)startOptionsWithYAML:(NSString *)yaml

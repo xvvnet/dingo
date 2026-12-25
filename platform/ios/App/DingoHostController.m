@@ -26,6 +26,8 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
     BOOL _userInitiatedDisconnect;
     BOOL _sawActiveSession;
     BOOL _connectAttemptActive;
+    // The pending attempt has been seen Connecting, so a later Disconnected is its failure.
+    BOOL _connectAttemptObservedActive;
     // Local connect/disconnect operation counter used only to guard concurrent
     // status observations inside this process. Strictly separate from the shared
     // persistent auth `sessionEpoch` (`_knownSharedSessionEpoch`).
@@ -619,12 +621,7 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
                                            requestId:request.requestId
                                         sessionEpoch:currentEpoch];
 #else
-    uint64_t statusOpGen = 0;
-    BOOL connectAttemptActive = NO;
-    @synchronized (self) {
-        statusOpGen = _operationGeneration;
-        connectAttemptActive = _connectAttemptActive;
-    }
+    uint64_t statusOpGen = [self currentOperationGeneration];
     NSString *extBundleID = [DingoHostTunnelCoordinator tunnelExtensionBundleIdentifier];
     if (![DingoHostTunnelCoordinator hasEmbeddedTunnelExtension]) {
         [self recordState:DingoIdleState(recordedError) request:request source:@"host.status"
@@ -662,6 +659,16 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
         _trafficManager = manager;
     }
     NETunnelProviderSession *session = (NETunnelProviderSession *)manager.connection;
+    // Snapshot the attempt before reading the status: loading preferences can take
+    // seconds, and an older Disconnected must never fail a newer attempt.
+    uint64_t attemptGen = 0;
+    BOOL connectAttemptActive = NO;
+    BOOL attemptObservedActive = NO;
+    @synchronized (self) {
+        attemptGen = _operationGeneration;
+        connectAttemptActive = _connectAttemptActive;
+        attemptObservedActive = _connectAttemptObservedActive;
+    }
     NEVPNStatus status = session.status;
 
     if (status == NEVPNStatusConnected) {
@@ -673,7 +680,9 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
             return supersededStatus;
         }
         @synchronized (self) {
-            _connectAttemptActive = NO;
+            if (attemptGen == _operationGeneration) {
+                _connectAttemptActive = NO;
+            }
             _sawActiveSession = YES;
             _lastError = nil;
             _lastErrorKind = nil;
@@ -688,12 +697,23 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
         int64_t rev = 0;
         @synchronized (self) {
             _sawActiveSession = YES;
+            if (attemptGen == _operationGeneration && _connectAttemptActive) {
+                _connectAttemptObservedActive = YES;
+            }
             rev = _pendingRevision > 0 ? _pendingRevision : _lastRevision;
         }
         [self recordState:DingoStateConnecting request:request source:@"host.status"
                     epoch:currentEpoch opGen:statusOpGen revision:rev];
         return DingoHostSerializeSimpleSnapshotWithContext(
             request.requestId, currentEpoch, DingoStateConnecting, 0, 0, 0, nil, nil, rev, YES);
+    }
+
+    if (connectAttemptActive && attemptObservedActive &&
+        (status == NEVPNStatusDisconnected || status == NEVPNStatusInvalid)) {
+        return [self failedConnectAttemptSnapshotForSession:session
+                                                    request:request
+                                                      epoch:currentEpoch
+                                                 generation:attemptGen];
     }
 
     if (connectAttemptActive) {
@@ -703,7 +723,7 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
         }
         // A start request can leave NETunnelProviderSession at Disconnected until the
         // asynchronous status notification for Connecting is delivered. Keep that
-        // intermediate observation inside the current attempt.
+        // intermediate observation inside the current attempt; the connect call bounds it.
         [self recordState:DingoStateConnecting request:request source:@"host.status"
                     epoch:currentEpoch opGen:statusOpGen revision:rev];
         return DingoHostSerializeSimpleSnapshotWithContext(
@@ -727,7 +747,8 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
     BOOL checkUnexpectedDisconnect = NO;
     BOOL staleOp = NO;
     @synchronized (self) {
-        staleOp = statusOpGen != _operationGeneration;
+        // An attempt that started after the snapshot above also supersedes this status.
+        staleOp = statusOpGen != _operationGeneration || _connectAttemptActive;
         if (!staleOp && _sawActiveSession && !_userInitiatedDisconnect) {
             checkUnexpectedDisconnect = YES;
         }
@@ -757,15 +778,17 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
     }
 
     if (checkUnexpectedDisconnect) {
-        NSString *disconnectErr = [DingoHostTunnelCoordinator lastDisconnectErrorStringForConnection:session];
-        if (disconnectErr.length > 0) {
-            // The NE disconnect error is free text: leave `errorKind` to the Rust core.
+        NSError *disconnect = [DingoHostTunnelCoordinator lastDisconnectErrorForConnection:session];
+        if (disconnect) {
+            NSString *disconnectErr = DingoHostFormatNEError(disconnect, @"VPN tunnel disconnected");
+            // Unknown codes leave `errorKind` to the Rust core.
+            NSString *disconnectKind = DingoIOSErrorKindForError(disconnect);
             @synchronized (self) {
                 if (statusOpGen == _operationGeneration && !_connectAttemptActive && !_userInitiatedDisconnect) {
                     _lastError = disconnectErr;
-                    _lastErrorKind = nil;
+                    _lastErrorKind = disconnectKind;
                     recordedError = disconnectErr;
-                    recordedKind = nil;
+                    recordedKind = disconnectKind;
                 }
             }
             DingoHostEmitTrace(YES,
@@ -784,6 +807,58 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
                                         sessionEpoch:currentEpoch];
 #endif
 }
+
+#if !TARGET_OS_SIMULATOR
+/// Ends a pending attempt that reached Connecting and then dropped. The disconnect
+/// reason is fetched outside the lock, so commit only if the attempt is still current.
+- (NSString *)failedConnectAttemptSnapshotForSession:(NETunnelProviderSession *)session
+                                             request:(DingoHostRequest *)request
+                                               epoch:(uint64_t)epoch
+                                          generation:(uint64_t)generation {
+    NSError *disconnect = [DingoHostTunnelCoordinator lastDisconnectErrorForConnection:session];
+    NSString *msg = disconnect
+        ? DingoHostFormatNEError(disconnect, @"VPN tunnel failed to start")
+        : @"VPN tunnel failed to start. Check VPN permissions and network connectivity.";
+    NSString *kind = DingoIOSErrorKindForError(disconnect);
+
+    BOOL committed = NO;
+    BOOL active = NO;
+    NSString *recordedError = nil;
+    NSString *recordedKind = nil;
+    int64_t rev = 0;
+    @synchronized (self) {
+        if (generation == _operationGeneration && _connectAttemptActive) {
+            committed = YES;
+            _connectAttemptActive = NO;
+            _sawActiveSession = NO;
+            _lastError = msg;
+            _lastErrorKind = kind;
+            [self clearObservedCounters];
+        }
+        active = _connectAttemptActive;
+        recordedError = _lastError;
+        recordedKind = _lastErrorKind;
+        rev = _pendingRevision;
+    }
+    if (active) {
+        return DingoHostSerializeSimpleSnapshotWithContext(
+            request.requestId, epoch, DingoStateConnecting, 0, 0, 0, nil, nil, rev, YES);
+    }
+    if (committed) {
+        DingoHostEmitTrace(YES,
+                           @"host.status",
+                           request.requestId, request.sessionEpoch, epoch, generation,
+                           nil, DingoStateError, DingoHostTimeoutNone, kind,
+                           @"failed", rev, (long)disconnect.code);
+    }
+    [self recordState:DingoIdleState(recordedError) request:request source:@"host.status"
+                epoch:epoch opGen:generation revision:0];
+    return [self idleStatusSnapshotWithRecordedError:recordedError
+                                        recordedKind:recordedKind
+                                           requestId:request.requestId
+                                        sessionEpoch:epoch];
+}
+#endif
 
 - (NSString *)handleConnectLockedWithRequest:(DingoHostRequest *)request {
     uint64_t currentEpoch = 0;
@@ -936,6 +1011,7 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
     @synchronized (self) {
         _sawActiveSession = YES;
         _connectAttemptActive = YES;
+        _connectAttemptObservedActive = NO;
         _lastUploaded = 0;
         _lastDownloaded = 0;
         _lastConnectedAtMs = 0;
@@ -982,6 +1058,10 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
     }
 
     if (outcome == DingoConnectObservationActive) {
+        // Still connecting: the attempt stays pending and status polls settle it.
+        @synchronized (self) {
+            _connectAttemptObservedActive = YES;
+        }
         [self recordState:DingoStateConnecting request:request source:@"host.connect"
                     epoch:currentEpoch opGen:opGen revision:request.revision];
         return DingoHostSerializeSimpleSnapshotWithContext(
@@ -989,16 +1069,18 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
     }
 
     BOOL timedOutBeforeActivation = outcome == DingoConnectObservationWaiting && !observedActive;
-    NSString *disconnectErr = !timedOutBeforeActivation
-        ? [DingoHostTunnelCoordinator lastDisconnectErrorStringForConnection:session]
+    NSError *disconnect = !timedOutBeforeActivation
+        ? [DingoHostTunnelCoordinator lastDisconnectErrorForConnection:session]
         : nil;
-    NSString *msg = disconnectErr.length > 0
-        ? disconnectErr
+    NSString *msg = disconnect
+        ? DingoHostFormatNEError(disconnect, @"VPN tunnel failed to start")
         : (!timedOutBeforeActivation
             ? @"VPN tunnel failed to start. Check VPN permissions and network connectivity."
             : @"VPN tunnel did not start before the connection timeout. Check VPN permissions and network connectivity.");
-    // Free-text start failures are classified by the Rust core (no `errorKind` sent).
-    NSString *errKind = timedOutBeforeActivation ? DingoIOSErrorKindNetwork : nil;
+    // Unknown start failures are classified by the Rust core (no `errorKind` sent).
+    NSString *errKind = timedOutBeforeActivation
+        ? DingoIOSErrorKindNetwork
+        : DingoIOSErrorKindForError(disconnect);
     @synchronized (self) {
         _connectAttemptActive = NO;
         _sawActiveSession = NO;

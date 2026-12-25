@@ -220,7 +220,7 @@ NSString *DingoHostStateStringForVPNStatus(NEVPNStatus status) {
 
 #pragma mark - Session waits
 
-+ (nullable NSString *)lastDisconnectErrorStringForConnection:(NEVPNConnection *)connection {
++ (nullable NSError *)lastDisconnectErrorForConnection:(NEVPNConnection *)connection {
     if (@available(iOS 16.0, macOS 13.0, *)) {
         DingoHostAsyncBox *box = [[DingoHostAsyncBox alloc] init];
         [connection fetchLastDisconnectErrorWithCompletionHandler:^(NSError *_Nullable error) {
@@ -243,13 +243,13 @@ NSString *DingoHostStateStringForVPNStatus(NEVPNStatus status) {
             return nil;
         }
         NSError *err = [box.value isKindOfClass:[NSError class]] ? (NSError *)box.value : nil;
-        if (!err) {
-            return nil;
+        // iOS may wrap the provider's error. Prefer ours: it names the failure.
+        for (NSError *cause = err; cause; cause = cause.userInfo[NSUnderlyingErrorKey]) {
+            if ([cause.domain isEqualToString:DingoTunnelErrorDomain]) {
+                return cause;
+            }
         }
-        if (err.localizedDescription.length > 0) {
-            return err.localizedDescription;
-        }
-        return [NSString stringWithFormat:@"Tunnel disconnected (%@:%ld)", err.domain, (long)err.code];
+        return err;
     }
     return nil;
 }
