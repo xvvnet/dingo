@@ -24,7 +24,8 @@ use crate::types::{
     HostResponse, Snapshot, TrafficReport, TunnelState, VerifiedConfig,
 };
 
-/// How long a status reply can still be attributed to the connect that preceded it.
+/// How long a status reply can still be attributed to the connect that preceded it, counted from
+/// the connect or the last reply showing it still connecting.
 const CONNECT_ATTEMPT_TTL_MS: u64 = 2 * 60 * 1000;
 
 /// Background sync interval while signed in (5 minutes).
@@ -152,7 +153,10 @@ struct ObserveOpts {
 struct ConnectAttempt {
     generation: u64,
     revision: u64,
-    started_ms: u64,
+    active_ms: u64,
+    seen_connecting: bool,
+    /// Stopped connecting without a result, so connecting again is another connection.
+    interrupted: bool,
 }
 
 /// The engine rejected `revision` while connecting. Held until that revision connects, a newer
@@ -1963,7 +1967,9 @@ impl DingoService {
         st.connect_attempt = Some(ConnectAttempt {
             generation: st.session_generation,
             revision: config_to_apply.revision,
-            started_ms: now_ms,
+            active_ms: now_ms,
+            seen_connecting: false,
+            interrupted: false,
         });
         self.observe_host_response(
             &mut st,
@@ -3245,25 +3251,32 @@ impl DingoService {
             st.engine_failure = None;
         }
 
-        let Some(attempt) = st.connect_attempt else {
+        let Some(mut attempt) = st.connect_attempt else {
             return;
         };
         if attempt.generation != st.session_generation
-            || now_ms.saturating_sub(attempt.started_ms) > CONNECT_ATTEMPT_TTL_MS
+            || now_ms.saturating_sub(attempt.active_ms) > CONNECT_ATTEMPT_TTL_MS
             || resp.state == TunnelState::Connected
             || resp.error_kind == Some(ControlErrorKind::Cancelled)
         {
             st.connect_attempt = None;
             return;
         }
-        if !matches!(
-            resp.state,
-            TunnelState::Error | TunnelState::Disconnected
-        ) || (resp.revision != 0 && resp.revision != attempt.revision)
-        {
+        let same_revision = resp.revision == 0 || resp.revision == attempt.revision;
+        if resp.state == TunnelState::Connecting && same_revision {
+            // Sequential downloads can keep one start going for longer than the TTL.
+            attempt.active_ms = now_ms;
+            attempt.seen_connecting = true;
+            st.connect_attempt = (!attempt.interrupted).then_some(attempt);
             return;
         }
-        let Some(failure) = resp.error.as_deref().and_then(ConfigFailure::engine_start) else {
+        let failure = (same_revision
+            && matches!(resp.state, TunnelState::Error | TunnelState::Disconnected))
+        .then(|| resp.error.as_deref().and_then(ConfigFailure::engine_start))
+        .flatten();
+        let Some(failure) = failure else {
+            attempt.interrupted = attempt.seen_connecting;
+            st.connect_attempt = Some(attempt);
             return;
         };
         st.connect_attempt = None;

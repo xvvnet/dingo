@@ -1463,6 +1463,77 @@ fn real_ws_late_engine_rejection_is_attributed_to_the_connecting_revision() {
 }
 
 #[test]
+fn real_ws_rejection_after_a_long_connect_is_still_attributed_once() {
+    let server = TestWsServer::start_plain();
+    let (svc, _api, host, _secrets, clock) = build_service_for_url(&server.http_url(), 35);
+    svc.start_realtime_with_config(fast_realtime_config());
+    login(&svc, "alice@example.test");
+    let conn = server.wait_for_conn(0, Duration::from_secs(3));
+
+    let pending = HostResponse {
+        revision: 1,
+        ..connecting()
+    };
+    host.set_next_connect(pending);
+    let _ = svc.handle_request(ClientRequest::Connect);
+    for _ in 0..3 {
+        clock.advance_ms(90_000);
+        let _ = svc.handle_request(ClientRequest::Status);
+    }
+
+    host.set_reply(HostResponse::error(ENGINE_REJECTION));
+    clock.advance_ms(90_000);
+    let _ = svc.handle_request(ClientRequest::Status);
+    let failed = conn.wait_for_text(Duration::from_secs(2), |m| m["type"] == "config.failed");
+    assert_eq!(failed["revision"], 1);
+    let _ = svc.handle_request(ClientRequest::Status);
+    settle();
+    assert_eq!(failures(&conn).len(), 1);
+}
+
+#[test]
+fn real_ws_expired_or_restarted_connects_are_not_attributed() {
+    let server = TestWsServer::start_plain();
+    let (svc, _api, host, _secrets, clock) = build_service_for_url(&server.http_url(), 36);
+    svc.start_realtime_with_config(fast_realtime_config());
+    login(&svc, "alice@example.test");
+    let conn = server.wait_for_conn(0, Duration::from_secs(3));
+    let poll = |reply: HostResponse| {
+        host.set_reply(reply);
+        let _ = svc.handle_request(ClientRequest::Status);
+    };
+
+    // A later Connecting reply cannot revive an expired attempt. The heartbeat polls too, so
+    // the host must not read as connecting while the clock moves.
+    host.set_next_connect(connecting());
+    let _ = svc.handle_request(ClientRequest::Connect);
+    host.set_reply(HostResponse::default());
+    clock.advance_ms(121_000);
+    poll(connecting());
+    poll(HostResponse::error(ENGINE_REJECTION));
+
+    // The tunnel stopped, then the system started it again.
+    host.set_next_connect(connecting());
+    let _ = svc.handle_request(ClientRequest::Connect);
+    poll(HostResponse::default());
+    poll(connecting());
+    poll(HostResponse::error(ENGINE_REJECTION));
+
+    // Another revision connecting is not this attempt either.
+    host.set_next_connect(connecting());
+    let _ = svc.handle_request(ClientRequest::Connect);
+    poll(HostResponse {
+        revision: 2,
+        ..connecting()
+    });
+    poll(connecting());
+    poll(HostResponse::error(ENGINE_REJECTION));
+
+    settle();
+    assert!(failures(&conn).is_empty(), "{:?}", failures(&conn));
+}
+
+#[test]
 fn real_ws_cancel_permission_and_disconnect_are_not_config_failures() {
     let server = TestWsServer::start_plain();
     let (svc, _api, host, _secrets, _clock) = build_service_for_url(&server.http_url(), 33);
