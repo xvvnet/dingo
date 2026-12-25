@@ -19,10 +19,11 @@ use crate::i18n::{self, Locale};
 use crate::service::{DingoService, ServicePlatformPolicy, SystemClock};
 use crate::storage::{
     FileOperatorOverrideStore, FileStateStore, OperatorOverrideStore, PersistedOperatorOverride,
-    PinSource, SecretStore, StorageScope, default_secret_store, resolve_bundle_id,
+    PinSource, ResourceSourceStore, SecretStore, StorageScope, default_secret_store, resolve_bundle_id,
 };
 use crate::types::{
-    ClientRequest, ControlErrorKind, DiscoveredService, Snapshot, classify_control_error,
+    ClientRequest, ControlErrorKind, DiscoveredService, EngineResourceSource, Snapshot,
+    classify_control_error,
 };
 
 /// Server metadata attached to each operator snapshot.
@@ -229,6 +230,7 @@ pub struct OperatorManager {
     discovery: Arc<dyn ServiceDiscovery>,
     product_info_provider: Arc<ProductInfoProvider>,
     coordination: Option<SharedCoordinationStore>,
+    resource_sources: Option<ResourceSourceStore>,
     switch_lock: Mutex<()>,
     gate: Arc<SharedGate>,
 }
@@ -369,6 +371,7 @@ impl OperatorManager {
             discovery,
             product_info_provider,
             coordination,
+            resource_sources: None,
             switch_lock: Mutex::new(()),
             gate: Arc::new(SharedGate::default()),
         }
@@ -385,6 +388,8 @@ impl OperatorManager {
         let coordination = cfg!(any(target_os = "ios", target_os = "android"))
             .then(|| SharedCoordinationStore::new(&data_dir));
         let coord_for_builder = coordination.clone();
+        let resource_sources = ResourceSourceStore::new(&data_dir);
+        let sources_for_builder = resource_sources.clone();
         let service_builder: Arc<ServiceBuilder> = Arc::new(move |operator| {
             let scope = StorageScope::new(bundle_id.clone(), &operator);
             let state_store = Arc::new(FileStateStore::new_scoped(data_dir.clone(), &scope));
@@ -393,16 +398,19 @@ impl OperatorManager {
             let api = Arc::new(UreqApiClient::new());
             let host: Arc<dyn HostBridge> = Arc::from(default_host_bridge());
             let clock = Arc::new(SystemClock);
-            Arc::new(DingoService::new_with_options(
-                operator,
-                api,
-                host,
-                state_store,
-                secret_store,
-                clock,
-                ServicePlatformPolicy::for_current_target(),
-                coord_for_builder.clone(),
-            ))
+            Arc::new(
+                DingoService::new_with_options(
+                    operator,
+                    api,
+                    host,
+                    state_store,
+                    secret_store,
+                    clock,
+                    ServicePlatformPolicy::for_current_target(),
+                    coord_for_builder.clone(),
+                )
+                .with_resource_source_store(sources_for_builder.clone()),
+            )
         });
         Self::new_with_extras(
             override_store,
@@ -412,6 +420,49 @@ impl OperatorManager {
             Arc::new(crate::product_info),
             coordination,
         )
+        .with_resource_source_store(resource_sources)
+    }
+
+    /// Persist the device's engine resource source in `store`.
+    pub fn with_resource_source_store(mut self, store: ResourceSourceStore) -> Self {
+        self.resource_sources = Some(store);
+        self
+    }
+
+    /// Where the engine downloads its rule sets and geodata from on this device.
+    pub fn engine_resource_source(&self) -> Result<EngineResourceSource, String> {
+        self.resource_source_store()?.load()
+    }
+
+    /// Save the engine resource source and hand it to a running engine, whose next download uses
+    /// it. An error after saving means only the running engine still has the old one.
+    pub fn set_engine_resource_source(&self, source: EngineResourceSource) -> Result<(), String> {
+        self.resource_source_store()?.save(source)?;
+        // Without a service yet there may still be a tunnel from an earlier app process.
+        self.ensure_initialized().map_err(str::to_owned)?;
+        let (service, _in_flight) = {
+            let mut gate = self
+                .gate
+                .state
+                .lock()
+                .map_err(|_| "Dingo internal operator lock failed.".to_owned())?;
+            // A server switch ends the tunnel; the next connect reads the saved value.
+            let Some(active) = gate.active.as_ref().filter(|_| !gate.switching) else {
+                return Ok(());
+            };
+            let service = Arc::clone(&active.service);
+            gate.in_flight += 1;
+            (service, InFlightGuard::new(Arc::clone(&self.gate)))
+        };
+        let applied = service.apply_resource_source();
+        drop(service);
+        applied
+    }
+
+    fn resource_source_store(&self) -> Result<&ResourceSourceStore, String> {
+        self.resource_sources
+            .as_ref()
+            .ok_or_else(|| "Engine resource settings are unavailable.".to_owned())
     }
 
     /// The Dingo server in use (`Ok(Some(url))`) or none (`Ok(None)`), loading the settings first if

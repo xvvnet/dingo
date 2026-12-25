@@ -29,7 +29,9 @@ use crate::baseline::{Baselines, Plan};
 use crate::i18n::Locale;
 use crate::operator::{OperatorManager, OperatorRequest, OperatorResponse, RequestContext};
 use crate::storage::PinSource;
-use crate::types::{ClientRequest, ControlErrorKind, FlowRow, Hour, Snapshot, TunnelState};
+use crate::types::{
+    ClientRequest, ControlErrorKind, EngineResourceSource, FlowRow, Hour, Snapshot, TunnelState,
+};
 
 static MANAGER: OnceLock<OperatorManager> = OnceLock::new();
 /// The one list state a status reply may be measured against (see `baseline.rs`).
@@ -1019,6 +1021,16 @@ mod contract_tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+async fn resource_source_worker<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, JsError> {
+    blocking(work)
+        .await
+        .unwrap_or_else(|_| Err("Engine resource settings worker stopped.".to_owned()))
+        .map_err(JsError::Error)
+}
+
 #[module]
 impl Dingo {
     /// A missed sample is silent. Only full status replies can change the connection state.
@@ -1103,6 +1115,52 @@ impl Dingo {
         {
             let _ = action;
             AndroidUpdateResponse::error("Android updates are not supported on this platform.")
+        }
+    }
+
+    /// Where the engine downloads rule sets and geodata from on this device: `dingo` or `direct`.
+    pub async fn get_engine_resource_source() -> Result<String, JsError> {
+        #[cfg(target_arch = "wasm32")]
+        return Ok("dingo".to_owned());
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(not(target_os = "android"))]
+            let nsh_data_dir = nsh_core::data_dir();
+            resource_source_worker(move || {
+                #[cfg(target_os = "android")]
+                return android_ipc::engine_resource_source(None);
+
+                #[cfg(not(target_os = "android"))]
+                global_manager_on_worker(nsh_data_dir)
+                    .engine_resource_source()
+                    .map(|source| source.as_str().to_owned())
+            })
+            .await
+        }
+    }
+
+    /// Save `dingo` or `direct` for this device. The next download uses it, also in a running
+    /// engine. Rejects any other value, and when saving fails.
+    pub async fn set_engine_resource_source(source: String) -> Result<(), JsError> {
+        #[cfg(target_arch = "wasm32")]
+        return EngineResourceSource::parse(&source)
+            .map(|_| ())
+            .map_err(JsError::Error);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(not(target_os = "android"))]
+            let nsh_data_dir = nsh_core::data_dir();
+            resource_source_worker(move || {
+                let source = EngineResourceSource::parse(&source)?;
+                #[cfg(target_os = "android")]
+                return android_ipc::engine_resource_source(Some(source)).map(|_| ());
+
+                #[cfg(not(target_os = "android"))]
+                global_manager_on_worker(nsh_data_dir).set_engine_resource_source(source)
+            })
+            .await
         }
     }
 

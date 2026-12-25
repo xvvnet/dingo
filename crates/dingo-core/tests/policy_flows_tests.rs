@@ -1100,3 +1100,129 @@ fn desktop_diagnostics_disable_still_applies_when_the_write_fails() {
     let sent = fx.host.seen_requests().pop().unwrap();
     assert_eq!(sent.diagnostics, Some(false));
 }
+
+/// The engine resource source: a device setting, whose login token reaches the engine host only
+/// where the dingo source needs it.
+#[test]
+fn resource_source_and_token_follow_the_setting_and_login() {
+    use dingo_core::api::ServiceDiscovery;
+    use dingo_core::operator::{OperatorManager, OperatorRequest, RequestContext};
+    use dingo_core::storage::{MemoryOperatorOverrideStore, ResourceSourceStore};
+    use dingo_core::types::{DiscoveredService, EngineResourceSource, HostResourceSource};
+
+    struct NoDiscovery;
+    impl ServiceDiscovery for NoDiscovery {
+        fn discover_service(&self, _: &str) -> Result<DiscoveredService, ApiError> {
+            Err(ApiError::Network("unused".to_owned()))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("dingo-resource-source-{}", uuid::Uuid::new_v4()));
+    let store = ResourceSourceStore::new(&dir);
+    assert_eq!(store.load(), Ok(EngineResourceSource::Dingo));
+
+    for policy in [ServicePlatformPolicy::desktop(), ServicePlatformPolicy::ios_app()] {
+        store.save(EngineResourceSource::Dingo).unwrap();
+        let ios = policy.yield_ws_to_extension;
+        let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+        let signer = TestSigner::from_seed([7; 32]);
+        let operator = OperatorConfigState::Configured(OperatorConfig {
+            api_url: "https://dingo.example/base".to_owned(),
+            config_key: signer.public_key_bytes(),
+        });
+        let host = Arc::new(FakeHostBridge::new());
+        let api = Arc::new(MockControlApi::new(signer, Arc::clone(&clock)));
+        let (build_host, build_store) = (Arc::clone(&host), store.clone());
+        let default = operator.clone();
+        let manager = OperatorManager::new_with_extras(
+            Arc::new(MemoryOperatorOverrideStore::new(None)),
+            Arc::new(move || default.clone()),
+            Arc::new(move |operator| {
+                Arc::new(
+                    DingoService::new_with_options(
+                        operator,
+                        api.clone(),
+                        build_host.clone(),
+                        Arc::new(MemoryStateStore::new(PersistedState::default())),
+                        Arc::new(MemorySecretStore::new()),
+                        clock.clone(),
+                        policy,
+                        None,
+                    )
+                    .with_resource_source_store(build_store.clone()),
+                )
+            }),
+            Arc::new(NoDiscovery),
+            Arc::new(dingo_core::product_info),
+            None,
+        )
+        .with_resource_source_store(store.clone());
+        let send = |request| {
+            let ctx = RequestContext {
+                request_id: 1,
+                locale: dingo_core::i18n::Locale::En,
+            };
+            format!("{:?}", manager.handle_request(OperatorRequest::Service(request), ctx))
+        };
+        let last = |action: HostAction| -> HostRequest {
+            let seen = host.seen_requests();
+            seen.into_iter().rev().find(|r| r.action == action).unwrap()
+        };
+        let expect = |source, token: &str| {
+            // The iOS extension reads both from shared storage; requests never carry them.
+            (!ios).then(|| HostResourceSource::new(source, "https://dingo.example/base", token))
+        };
+        let login = |email: &str| {
+            send(ClientRequest::Login {
+                email: email.to_owned(),
+                password: "pw".to_owned(),
+            })
+        };
+
+        // Signed out: saved, nothing to hand over.
+        manager.set_engine_resource_source(EngineResourceSource::Direct).unwrap();
+        manager.set_engine_resource_source(EngineResourceSource::Dingo).unwrap();
+        assert!(host.seen_requests().is_empty());
+
+        login("a@example.com");
+        let mut replies = send(ClientRequest::Connect);
+        let connect = last(HostAction::Connect);
+        assert_eq!(
+            connect.resource_source,
+            expect(EngineResourceSource::Dingo, "tok-a@example.com")
+        );
+        assert!(!format!("{connect:?}").contains("tok-a@"));
+
+        // Ordinary polls never carry it.
+        replies += &send(ClientRequest::Status);
+        assert_eq!(last(HostAction::Status).resource_source, None);
+
+        // A change reaches the running engine at once, and direct drops the token.
+        manager.set_engine_resource_source(EngineResourceSource::Direct).unwrap();
+        let pushed = last(HostAction::Status).resource_source;
+        assert_eq!(pushed, expect(EngineResourceSource::Direct, ""));
+        assert!(pushed.is_none_or(|p| p.token.is_none()));
+        assert_eq!(manager.engine_resource_source(), Ok(EngineResourceSource::Direct));
+        assert_eq!(store.load(), Ok(EngineResourceSource::Direct));
+
+        // A new login replaces the token without waiting for a reconnect.
+        manager.set_engine_resource_source(EngineResourceSource::Dingo).unwrap();
+        replies += &login("b@example.com");
+        assert_eq!(
+            last(HostAction::Status).resource_source,
+            expect(EngineResourceSource::Dingo, "tok-b@example.com")
+        );
+        assert!(!replies.contains("tok-"), "{replies}");
+
+        // Signing out ends the tunnel, which is what clears the engine's copy.
+        send(ClientRequest::Connect);
+        send(ClientRequest::Logout);
+        assert_eq!(host.seen_requests().last().unwrap().action, HostAction::Disconnect);
+        let saved = std::fs::read_to_string(dir.join("engine-resource-source.json")).unwrap();
+        assert_eq!(saved, r#"{"source":"dingo"}"#);
+    }
+
+    std::fs::write(dir.join("engine-resource-source.json"), "{").unwrap();
+    assert!(store.load().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

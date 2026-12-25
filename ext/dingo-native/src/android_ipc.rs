@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use dingo_core::i18n::Locale;
 use dingo_core::operator::{self, OperatorManager, OperatorRequest, RequestContext, ServerMeta};
-use dingo_core::types::{ControlErrorKind, Snapshot};
+use dingo_core::types::{ControlErrorKind, EngineResourceSource, Snapshot};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -137,6 +137,9 @@ pub enum IpcResponse {
         #[serde(rename = "requestId")]
         request_id: u64,
         sample: Option<NativeTraffic>,
+    },
+    ResourceSource {
+        source: EngineResourceSource,
     },
     UpdateServer {
         #[serde(rename = "serverUrl")]
@@ -321,7 +324,9 @@ pub fn dispatch_ui_request(bridge: &dyn AndroidUiBridge, payload: Request) -> Re
             let effective_id = if reply_id != 0 { reply_id } else { request_id };
             ui_error_response(effective_id, locale, utility, error, error_kind)
         }
-        IpcResponse::Traffic { .. } | IpcResponse::UpdateServer { .. } => ui_error_response(
+        IpcResponse::Traffic { .. }
+        | IpcResponse::UpdateServer { .. }
+        | IpcResponse::ResourceSource { .. } => ui_error_response(
             request_id,
             locale,
             utility,
@@ -338,6 +343,48 @@ pub fn parse_android_update_json(raw: &str) -> AndroidUpdateResponse {
         Ok(_) => AndroidUpdateResponse::error("Android updater returned an unknown update state."),
         Err(_) => AndroidUpdateResponse::error("Android updater returned invalid JSON response."),
     }
+}
+
+/// Read the engine resource source from the `:vpn` process, or save `set` there first.
+#[cfg(target_os = "android")]
+pub(crate) fn engine_resource_source(set: Option<EngineResourceSource>) -> Result<String, String> {
+    let bridge = android_ui_bridge().ok_or("Android runtime UI bridge is not initialized.")?;
+    resource_source_over(bridge.as_ref(), set)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn resource_source_over(
+    bridge: &dyn AndroidUiBridge,
+    set: Option<EngineResourceSource>,
+) -> Result<String, String> {
+    let payload = match set {
+        None => serde_json::json!({"action": "getEngineResourceSource"}),
+        Some(source) => {
+            serde_json::json!({"action": "setEngineResourceSource", "source": source})
+        }
+    };
+    let bytes = bridge.vpn_request(payload.to_string().as_bytes())?;
+    match serde_json::from_slice::<IpcResponse>(&bytes) {
+        Ok(IpcResponse::ResourceSource { source }) => Ok(source.as_str().to_owned()),
+        Ok(IpcResponse::Error { error, .. }) => Err(error),
+        _ => Err("Android background service returned invalid JSON response.".to_owned()),
+    }
+}
+
+/// `source` is what a set request asks for; absent on a get.
+fn handle_resource_source(
+    manager: &OperatorManager,
+    action: &str,
+    text: &str,
+) -> Result<EngineResourceSource, String> {
+    if action == "setEngineResourceSource" {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| "Invalid request payload.".to_owned())?;
+        let source = EngineResourceSource::parse(value["source"].as_str().unwrap_or_default())?;
+        manager.set_engine_resource_source(source)?;
+        return Ok(source);
+    }
+    manager.engine_resource_source()
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -502,6 +549,19 @@ pub fn handle_vpn_ipc_request(
         return encode_bounded_ipc_response(IpcResponse::Traffic {
             request_id,
             sample: NativeTraffic::read(manager, request_id),
+        });
+    }
+
+    if let Some(action @ ("getEngineResourceSource" | "setEngineResourceSource")) =
+        meta.action.as_deref()
+    {
+        return encode_bounded_ipc_response(match handle_resource_source(manager, action, text) {
+            Ok(source) => IpcResponse::ResourceSource { source },
+            Err(error) => IpcResponse::Error {
+                error,
+                request_id,
+                error_kind: Some(NativeControlErrorKind::Internal),
+            },
         });
     }
 
@@ -694,6 +754,31 @@ mod tests {
         let bad_json: serde_json::Value = serde_json::from_slice(&bad).unwrap();
         assert_eq!(bad_json["kind"], "error");
         assert_eq!(bad_json["errorKind"], "invalidRequest");
+    }
+
+    #[test]
+    fn engine_resource_source_is_read_and_saved_in_the_vpn_process() {
+        let dir = std::env::temp_dir().join(format!("dingo-ipc-source-{}", std::process::id()));
+        let store = dingo_core::storage::ResourceSourceStore::new(&dir);
+        let bridge = LoopbackBridge {
+            manager: Arc::new(
+                test_manager(OperatorConfigState::Unconfigured("unset".into()))
+                    .with_resource_source_store(store.clone()),
+            ),
+            baselines: Arc::new(Baselines::new()),
+            update_handler: Box::new(|_, _| Err("unused".into())),
+        };
+        assert_eq!(resource_source_over(&bridge, None).as_deref(), Ok("dingo"));
+        let direct = Some(EngineResourceSource::Direct);
+        assert_eq!(resource_source_over(&bridge, direct).as_deref(), Ok("direct"));
+        assert_eq!(resource_source_over(&bridge, None).as_deref(), Ok("direct"));
+        let bad = bridge
+            .vpn_request(br#"{"action":"setEngineResourceSource","source":"proxy"}"#)
+            .unwrap();
+        let bad: serde_json::Value = serde_json::from_slice(&bad).unwrap();
+        assert_eq!(bad["kind"], "error");
+        assert_eq!(store.load(), Ok(EngineResourceSource::Direct));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

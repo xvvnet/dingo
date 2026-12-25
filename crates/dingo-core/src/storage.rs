@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::config::{OperatorConfigState, sha256};
-use crate::types::{Hour, TrafficReport, VerifiedConfig};
+use crate::types::{EngineResourceSource, Hour, TrafficReport, VerifiedConfig};
 
 const DEFAULT_BUNDLE_ID: &str = "net.xvv.dingo";
 const DEFAULT_IOS_BUNDLE_ID: &str = "net.xvv.dingo.ios";
@@ -1570,6 +1570,44 @@ impl OperatorOverrideStore for FileOperatorOverrideStore {
 
     fn clear(&self) -> Result<(), String> {
         remove_file_if_exists(&self.path)
+    }
+}
+
+/// The device's engine resource source, shared by every server and account on it. Holds no
+/// credentials. The iOS Packet Tunnel Extension reads the same App Group file.
+#[derive(Debug, Clone)]
+pub struct ResourceSourceStore {
+    path: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedResourceSource {
+    source: EngineResourceSource,
+}
+
+impl ResourceSourceStore {
+    pub fn new(base_dir: &Path) -> Self {
+        Self {
+            path: base_dir.join("engine-resource-source.json"),
+        }
+    }
+
+    /// The saved choice, or the default when none was ever saved.
+    pub fn load(&self) -> Result<EngineResourceSource, String> {
+        let raw = read_bounded_regular_file(&self.path, 1024)
+            .map_err(|_| "Saved engine resource source cannot be read.".to_owned())?;
+        match raw {
+            None => Ok(EngineResourceSource::default()),
+            Some(raw) => serde_json::from_slice::<PersistedResourceSource>(&raw)
+                .map(|saved| saved.source)
+                .map_err(|_| "Saved engine resource source is invalid.".to_owned()),
+        }
+    }
+
+    pub fn save(&self, source: EngineResourceSource) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&PersistedResourceSource { source })
+            .map_err(|e| format!("Failed to serialize engine resource source: {e}"))?;
+        atomic_write_private(&self.path, &bytes)
     }
 }
 

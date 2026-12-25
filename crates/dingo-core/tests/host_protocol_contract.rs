@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dingo_core::types::{
-    ControlErrorKind, ControlPlaneStatus, HostAction, HostRequest, HostResponse, Snapshot,
+    ControlErrorKind, ControlPlaneStatus, EngineResourceSource, HostAction, HostRequest,
+    HostResourceSource, HostResponse, Snapshot,
     TunnelState, classify_control_error,
 };
 use serde::Deserialize;
@@ -137,6 +138,27 @@ fn host_request_constructors_and_fixture_round_trip() {
             serde_json::from_value(expected.clone()).expect("deserialize fixture HostRequest");
         assert_eq!(decoded, built, "round-trip mismatch for {name}");
     }
+
+    // The engine resource source: only the dingo source carries a server and token, neither shows
+    // in Debug output, and unknown fields are refused.
+    let source = |source| {
+        let resource = HostResourceSource::new(source, "https://dingo.example", "secret-token");
+        assert!(!format!("{resource:?}").contains("secret-token"));
+        serde_json::to_value(resource).unwrap()
+    };
+    assert_eq!(
+        source(EngineResourceSource::Dingo),
+        json!({"source": "dingo", "serverUrl": "https://dingo.example", "token": "secret-token"})
+    );
+    assert_eq!(source(EngineResourceSource::Direct), json!({"source": "direct"}));
+    let request: HostRequest = serde_json::from_value(
+        json!({"action": "status", "resourceSource": {"source": "direct"}}),
+    )
+    .unwrap();
+    assert_eq!(request.resource_source.unwrap().source, EngineResourceSource::Direct);
+    assert!(
+        serde_json::from_value::<HostResourceSource>(json!({"source": "direct", "x": 1})).is_err()
+    );
 
     // status_with_renewal drops incomplete or zero renewal pairs cleanly.
     let zero_renewal = HostRequest::status_with_renewal(false, Some(0), Some(4_102_444_800));

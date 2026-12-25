@@ -16,12 +16,12 @@ use crate::i18n::Locale;
 use crate::service::realtime::{
     ClientEvent, ConfigSyncOutcome, RealtimeConfig, RealtimeControl, RealtimeCredentials,
 };
-use crate::storage::{PersistedState, SecretStore, StateStore};
+use crate::storage::{PersistedState, ResourceSourceStore, SecretStore, StateStore};
 use crate::telemetry::{FlowTracker, HourlyTracker, TrafficDeltaTracker};
 use crate::types::{
     ClientRequest, ConfigFailure, ConfigReason, ConfigResource, ConfigStage, ControlErrorKind,
-    DeviceInfo, DiagnosticConnection, FlowRow, HostAction, HostRequest, HostResponse, Snapshot,
-    TrafficReport, TunnelState, VerifiedConfig,
+    DeviceInfo, DiagnosticConnection, FlowRow, HostAction, HostRequest, HostResourceSource,
+    HostResponse, Snapshot, TrafficReport, TunnelState, VerifiedConfig,
 };
 
 /// Background sync interval while signed in (5 minutes).
@@ -182,6 +182,7 @@ pub struct DingoService {
     clock: Arc<dyn Clock>,
     policy: ServicePlatformPolicy,
     coordination: Option<SharedCoordinationStore>,
+    resource_sources: Option<ResourceSourceStore>,
     op_lock: Mutex<()>,
     state: Mutex<ServiceState>,
     realtime_control: Arc<RealtimeControl>,
@@ -426,11 +427,83 @@ impl DingoService {
             clock,
             policy,
             coordination,
+            resource_sources: None,
             op_lock: Mutex::new(()),
             state: Mutex::new(service_state),
             realtime_control,
             realtime_started: AtomicBool::new(false),
         }
+    }
+
+    /// Read the device's engine resource source from `store` instead of using the default.
+    pub fn with_resource_source_store(mut self, store: ResourceSourceStore) -> Self {
+        self.resource_sources = Some(store);
+        self
+    }
+
+    /// What the engine host needs for its next resource download. `None` when signed out, and on
+    /// iOS, whose extension reads the setting and token from shared storage itself.
+    fn host_resource_source(&self) -> Option<HostResourceSource> {
+        if self.policy.yield_ws_to_extension {
+            return None;
+        }
+        let source = self
+            .resource_sources
+            .as_ref()
+            .and_then(|store| store.load().ok())
+            .unwrap_or_default();
+        let server_url = &self.operator.as_configured()?.api_url;
+        let st = self.state.lock().ok()?;
+        Some(HostResourceSource::new(source, server_url, st.token.as_deref()?))
+    }
+
+    /// Hand a changed resource source to the running engine. Its next download uses it.
+    pub(crate) fn apply_resource_source(&self) -> Result<(), String> {
+        let _guard = self
+            .op_lock
+            .lock()
+            .map_err(|_| "Dingo internal operation lock failed.".to_owned())?;
+        let Some(resource_source) = self.host_resource_source() else {
+            return Ok(());
+        };
+        let now_ms = self.clock.now_ms();
+        let request = {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| "Dingo internal state lock failed.".to_owned())?;
+            let diagnostics = self.policy.allow_remote_diagnostics && st.diagnostics;
+            let (revision, expires_at) = self
+                .valid_renewal_deadline(&st, now_ms / 1000)
+                .map_or((None, None), |(r, e)| (Some(r), Some(e)));
+            HostRequest {
+                resource_source: Some(resource_source),
+                ..HostRequest::status_with_renewal(diagnostics, revision, expires_at)
+            }
+        };
+        let Some(mut reply) = self.request_host(0, request) else {
+            return Ok(()); // The session was replaced: its next connect carries the setting.
+        };
+        // A stopped tunnel has nothing to update. A running one answers as connected.
+        let failure = (reply.state == TunnelState::Connected)
+            .then(|| reply.error.clone())
+            .flatten();
+        reply.connections.clear();
+        let yielded = self.sync_ws_yield_state(reply.state, now_ms);
+        if let Ok(mut st) = self.state.lock() {
+            let baseline_only = !st.has_observed_host;
+            self.observe_host_response(
+                &mut st,
+                reply,
+                now_ms,
+                ObserveOpts {
+                    apply_flows: true,
+                    baseline_only,
+                },
+                yielded,
+            );
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     pub fn start_realtime(self: &Arc<Self>) {
@@ -839,6 +912,9 @@ impl DingoService {
     }
 
     fn request_host(&self, request_id: u64, mut request: HostRequest) -> Option<HostResponse> {
+        if matches!(request.action, HostAction::Connect | HostAction::Reload) {
+            request.resource_source = self.host_resource_source();
+        }
         if self.coordination.is_none() {
             return Some(self.host.request(&request));
         }
@@ -1688,7 +1764,11 @@ impl DingoService {
             .map_or((None, None), |(r, e)| (Some(r), Some(e)));
         let Some(host_resp) = self.request_host(
             request_id,
-            HostRequest::status_with_renewal(false, renewal_rev, renewal_exp),
+            // A desktop tunnel can outlive a re-login; replace the token its engine holds.
+            HostRequest {
+                resource_source: self.host_resource_source(),
+                ..HostRequest::status_with_renewal(false, renewal_rev, renewal_exp)
+            },
         ) else {
             if let Ok(mut st) = self.state.lock() {
                 self.finish_auth_transition(&mut st);

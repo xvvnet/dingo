@@ -825,6 +825,73 @@ impl std::fmt::Display for HostAction {
     }
 }
 
+/// Where the engine downloads rule sets and GEOIP/ASN/GeoSite files from. A device setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineResourceSource {
+    /// Through the signed-in instance's `/v1/resources/proxy`.
+    #[default]
+    Dingo,
+    /// Straight from the origin.
+    Direct,
+}
+
+impl EngineResourceSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dingo => "dingo",
+            Self::Direct => "direct",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "dingo" => Ok(Self::Dingo),
+            "direct" => Ok(Self::Direct),
+            _ => Err("Engine resource source must be 'dingo' or 'direct'.".to_owned()),
+        }
+    }
+}
+
+/// The source with what the engine needs to use it. Lives in memory and local host IPC only:
+/// never persisted, never in a response, redacted in `Debug` and overwritten on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostResourceSource {
+    pub source: EngineResourceSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl HostResourceSource {
+    /// Direct downloads need no server, so they never carry the token.
+    pub fn new(source: EngineResourceSource, server_url: &str, token: &str) -> Self {
+        let dingo = source == EngineResourceSource::Dingo;
+        Self {
+            source,
+            server_url: dingo.then(|| server_url.to_owned()),
+            token: dingo.then(|| token.to_owned()),
+        }
+    }
+}
+
+impl std::fmt::Debug for HostResourceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostResourceSource")
+            .field("source", &self.source)
+            .field("has_token", &self.token.is_some())
+            .finish()
+    }
+}
+
+impl Drop for HostResourceSource {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
+}
+
 /// Request sent to `dingo_host_request` (ObjC/Swift host bridge or Windows named pipe).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -842,6 +909,10 @@ pub struct HostRequest {
     pub diagnostics: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// On connect and reload, and on the status request that applies a changed setting or token
+    /// to a running engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_source: Option<HostResourceSource>,
 }
 
 impl HostRequest {
@@ -862,6 +933,7 @@ impl HostRequest {
             revision: None,
             diagnostics: Some(diagnostics),
             expires_at: None,
+            resource_source: None,
         }
     }
 
@@ -882,6 +954,7 @@ impl HostRequest {
             revision: rev,
             diagnostics: Some(diagnostics),
             expires_at: exp,
+            resource_source: None,
         }
     }
 
@@ -894,6 +967,7 @@ impl HostRequest {
             revision: Some(revision),
             diagnostics: Some(diagnostics),
             expires_at: (expires_at > 0).then_some(expires_at),
+            resource_source: None,
         }
     }
 
@@ -906,6 +980,7 @@ impl HostRequest {
             revision: None,
             diagnostics: None,
             expires_at: None,
+            resource_source: None,
         }
     }
 
@@ -918,6 +993,7 @@ impl HostRequest {
             revision: Some(revision),
             diagnostics: Some(diagnostics),
             expires_at: (expires_at > 0).then_some(expires_at),
+            resource_source: None,
         }
     }
 }
@@ -1245,6 +1321,33 @@ mod config_failure_tests {
             )),
             serde_json::json!({"resource": "config", "stage": "verify", "reason": "signature"})
         );
+    }
+
+    /// Engine messages as they reach `HostResponse.error` (see `engine/meow-config`).
+    #[test]
+    fn engine_download_failures_keep_their_resource_and_reason() {
+        for (download, reason) in [
+            ("HTTP 502", "server"),
+            ("HTTP 401 (status 401, login token rejected)", "server"),
+            ("HTTP 504 (resource timed out)", "timeout"),
+            ("HTTP 413 (resource too large)", "tooLarge"),
+            ("TLS handshake to dingo.example: certificate verify failed", "tls"),
+            ("network error: connect to dingo.example:443: Connection refused (os error 61)", "network"),
+            ("network error: connect to dingo.example:443 timed out after 15s", "timeout"),
+            ("network error: connect to dingo.example:443: Operation not permitted; permission denied", "permission"),
+            ("invalid resource URL: unsupported scheme, only https can be proxied; change it or use the direct source", "invalid"),
+        ] {
+            for file in ["geoip mmdb Country.mmdb", "ASN mmdb GeoLite2-ASN.mmdb", "geosite database GeoSite.dat"] {
+                let raw = format!(
+                    "engine reload failed: {file}: Dingo resource proxy download for github.com failed: {download} (missing file)"
+                );
+                assert_eq!(
+                    wire(ConfigFailure::classify(ConfigStage::Apply, &raw)),
+                    serde_json::json!({"resource": "geoData", "stage": "apply", "reason": reason}),
+                    "{raw}"
+                );
+            }
+        }
     }
 
     #[test]
