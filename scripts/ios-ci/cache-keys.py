@@ -14,6 +14,7 @@ ENGINE_PATHS = (
     "LICENSE",
     "engine/pin.env",
     "engine/patches",
+    "engine/meow-config",
     "engine/diagnostics.rs",
     "engine/ios",
     "platform/ios/Patches/managed-samples.patch",

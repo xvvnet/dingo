@@ -119,6 +119,10 @@ class ChangesTests(unittest.TestCase):
             {"engine", "win_service", "ios", "android"},
         )
         self.assertEqual(
+            self.changes.affected("engine/meow-config/src/resource_source.rs"),
+            {"engine", "win_service", "ios", "android"},
+        )
+        self.assertEqual(
             self.changes.affected("engine/patches/0001-reconcile-health-checks.patch"),
             {"engine", "ios"},
         )

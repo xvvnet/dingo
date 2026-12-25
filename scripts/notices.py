@@ -98,8 +98,16 @@ def dependencies(directory, target, *, include_engine_root=False):
             continue
         if package["source"]:
             yield package
+        elif package["name"] == "meow-config":
+            yield _vendored_meow_config(package)
         elif include_engine_root and package["name"] == "meow-ios-ffi":
             yield _meow_ios_package(package)
+
+
+def _vendored_meow_config(package):
+    # engine/meow-config: pinned upstream sources with Dingo changes.
+    pins = read_pin_env()
+    return {**package, "source": f"git+{pins['MEOW_RS_REPO'].rstrip('/')}#{pins['MEOW_RS_COMMIT']}"}
 
 
 def _meow_ios_package(package):

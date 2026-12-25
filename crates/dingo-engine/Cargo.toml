@@ -77,3 +77,7 @@ libc = "0.2"
 hickory-proto = "0.26"
 meow-rules = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
 meow-trie = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
+
+# Pinned upstream source plus Dingo's resource-source hook (engine/meow-config/README.md).
+[patch."https://github.com/meow-rs/meow-rs"]
+meow-config = { path = "../../engine/meow-config" }

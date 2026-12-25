@@ -37,3 +37,7 @@ lto = "thin"
 codegen-units = 1
 opt-level = "s"
 strip = "debuginfo"
+
+# Pinned upstream source plus Dingo's resource-source hook (engine/meow-config/README.md).
+[patch."https://github.com/meow-rs/meow-rs"]
+meow-config = { path = "../../../engine/meow-config" }

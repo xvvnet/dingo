@@ -21,6 +21,7 @@
 pub mod config;
 pub mod dns_hijack;
 pub mod netstack;
+pub mod resource;
 pub mod routing;
 pub mod stats;
 
@@ -108,9 +109,8 @@ impl EngineCore {
 
         // Pass `cache_dir = None` so untrusted HTTP rule-providers stay strictly
         // in-memory and never create/read config-controlled disk paths.
-        let cfg = meow_config::build_config(sanitized.raw.clone(), None)
-            .await
-            .map_err(|e| format!("failed to build meow configuration: {}", sanitize_error_message(&e.to_string())))?;
+        let cfg = resource::explain(meow_config::build_config(sanitized.raw.clone(), None).await)
+            .map_err(|e| format!("failed to build meow configuration: {e}"))?;
 
         // Always route proxy-server hostname resolution through meow-dns over
         // our physical-interface-bound sockets so upstreams never loop via OS DNS.
@@ -203,7 +203,7 @@ impl EngineCore {
 
         let rebuilt = tokio::task::spawn_blocking(move || {
             let empty_proxy_providers = HashMap::new();
-            meow_config::rebuild_from_raw_runtime(
+            resource::explain(meow_config::rebuild_from_raw_runtime(
                 &raw_for_rebuild,
                 Some(&resolver_slot),
                 &empty_proxy_providers,
@@ -211,11 +211,11 @@ impl EngineCore {
                 &provider_dialer_registry,
                 &selection,
                 &dns_cell,
-            )
+            ))
         })
         .await
         .map_err(|e| format!("reload rebuild task panicked: {e}"))?
-        .map_err(|e| format!("failed to rebuild routing config: {}", sanitize_error_message(&e.to_string())))?;
+        .map_err(|e| format!("failed to rebuild routing config: {e}"))?;
 
         let prior_resolver = self.tunnel.resolver();
         let new_dns = meow_config::parse_dns_from_raw(
@@ -573,6 +573,7 @@ rules:
         let _guard = ENGINE_TEST_LOCK.lock().await;
         // `set_home_dir` is first-write-wins process-wide, so use the shared
         // test home and keep only the ASN cache file under test clean.
+        resource::clear();
         let home = crate::test_util::test_home().to_path_buf();
         let _ = std::fs::remove_file(home.join("GeoLite2-ASN.mmdb"));
         let _cleanup = TempHomeGuard(home.join("GeoLite2-ASN.mmdb"));
@@ -607,7 +608,7 @@ rules:
         };
 
         // 2. Hot reload introducing IP-ASN when GeoLite2-ASN.mmdb is absent and
-        // download egress is REJECT (zero network wait): must fail closed and
+        // no resource source is configured (zero network wait): must fail closed and
         // leave the running V1 tunnel + Fake-IP pool untouched.
         let yaml_with_asn = r#"
 mode: rule
@@ -653,6 +654,10 @@ rules:
         assert!(
             err.contains("GeoLite2-ASN"),
             "reload error should name GeoLite2-ASN: {err}"
+        );
+        assert!(
+            err.contains("no engine resource source"),
+            "reload error should say why the download failed: {err}"
         );
         // V1 Fake-IP and rules must remain completely intact after failed reload.
         assert_eq!(

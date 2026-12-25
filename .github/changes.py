@@ -105,7 +105,9 @@ def affected(path):
         return ANDROID
     if path == ".github/workflows/apple.yml":
         return MAC
-    if path in ("engine/pin.env", "scripts/check-engine-pins.py"):
+    if path.startswith("engine/meow-config/") or path in (
+        "engine/pin.env", "scripts/check-engine-pins.py",
+    ):
         return {"engine", "win_service", "ios", "android"}
     if path.startswith("engine/smoke/") or path == "scripts/build-engine.sh":
         return {"engine"}

@@ -25,6 +25,7 @@ pub mod proxy_parser;
 pub mod proxy_provider;
 pub mod proxy_provider_refresh;
 pub mod raw;
+pub mod resource_source;
 pub mod rule_parser;
 pub mod rule_provider;
 pub mod rule_provider_refresh;
@@ -5890,6 +5891,7 @@ pub fn chained_provider_names<'a>(
 
 /// The tunnel mode a config starts in — `mode:`, `rule` when absent or
 /// unparseable (as `build_config` falls back).
+#[allow(dead_code)] // Dingo: geodata goes through `resource_source`.
 fn configured_mode(raw: &raw::RawConfig) -> TunnelMode {
     raw.mode
         .as_deref()
@@ -5965,23 +5967,14 @@ async fn ensure_geodata(
         return;
     }
 
-    // No layer means no `proxies:`/`proxy-groups:` at all, so a named
-    // outbound can never resolve — but a `geodata.proxy`/`MATCH` builtin
-    // (`REJECT`, `REJECT-DROP`, `DIRECT`) still must, since it needs no
-    // map entry to classify (issue #974 review).
-    let empty = HashMap::new();
-    let egress = resolve_geodata_egress(
-        raw,
-        geo,
-        configured_mode(raw),
-        map.unwrap_or(&empty),
-        chained_providers,
-    );
-
+    // Dingo: the host's resource source decides the route, never `MATCH` or a proxy.
+    let _ = (map, chained_providers);
     for (url, dest) in downloads {
-        info!("geodata: downloading {} to {}", url, dest.display());
-        if let Err(e) = geodata::download_and_replace(url, &dest, &egress).await {
-            warn!("geodata: failed to download {} — {:#}", url, e);
+        if let Err(e) =
+            geodata::download_and_replace(url, &dest, &GeodataEgress::Direct).await
+        {
+            warn!("geodata: {e:#}");
+            resource_source::record_geodata_failure(&dest, &e);
         }
     }
 }

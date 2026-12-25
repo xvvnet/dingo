@@ -33,3 +33,7 @@ windows-sys = "0.60"
 # adapter itself calls (outbound interface binding, tunnel flush) are listed.
 meow-common = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
 meow-tunnel = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
+
+# Pinned upstream source plus Dingo's resource-source hook (engine/meow-config/README.md).
+[patch."https://github.com/meow-rs/meow-rs"]
+meow-config = { path = "../../engine/meow-config" }

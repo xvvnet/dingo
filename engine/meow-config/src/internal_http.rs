@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
 
-const MAX_REDIRECTS: u8 = 5;
+pub(crate) const MAX_REDIRECTS: u8 = 5;
 /// Bounds the proxy dial and the TLS handshake. Without it, a fetch through
 /// an unreachable upstream (e.g. rule-provider load at startup while the
 /// network is down) inherits the adapter's connect behaviour — which for some
@@ -256,6 +256,7 @@ pub async fn fetch_response(
 ///
 /// Deliberately NOT used by provider/subscription fetches: an explicit
 /// `proxy:` there loud-fails instead of degrading to direct (issue #625).
+#[allow(dead_code)] // Dingo: geodata goes through `resource_source`.
 pub(crate) async fn fetch_or_direct(
     url: &str,
     proxy: Option<&Arc<dyn Proxy>>,
@@ -338,7 +339,7 @@ async fn fetch_capped(
     bail!("too many redirects (> {MAX_REDIRECTS})")
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Body(Response),
     Redirect(String),
 }
@@ -365,7 +366,7 @@ impl std::error::Error for ProxyDialFailed {
     }
 }
 
-async fn fetch_one(
+pub(crate) async fn fetch_one(
     url: &Url,
     proxy: Option<&Arc<dyn Proxy>>,
     headers: &[(String, String)],

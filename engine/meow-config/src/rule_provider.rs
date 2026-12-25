@@ -33,6 +33,7 @@ use std::sync::atomic::Ordering;
 use tracing::{debug, info, warn};
 
 use crate::dropped_providers::DroppedProviders;
+#[cfg(test)]
 use crate::internal_http;
 use crate::proxy_provider::{
     BACKGROUND_RETRY_MAX, BACKGROUND_RETRY_MIN, MAX_REVALIDATION_ATTEMPTS,
@@ -934,7 +935,6 @@ impl PendingFetch {
 struct Download {
     name: String,
     url: String,
-    proxy: Option<Arc<dyn Proxy>>,
     headers: Vec<(String, String)>,
 }
 
@@ -1024,7 +1024,7 @@ fn download_all(downloads: Vec<Download>, deadline: Option<Duration>) -> Vec<(St
                         let slots = MAX_CONCURRENT_RULE_DOWNLOADS - tasks.len();
                         for (index, d) in downloads.by_ref().take(slots) {
                             let task = tasks.spawn(async move {
-                                internal_http::fetch(&d.url, d.proxy.as_ref(), &d.headers).await
+                                crate::resource_source::fetch(&d.url, &d.headers).await
                             });
                             indexes.insert(task.id(), index);
                         }
@@ -1183,8 +1183,9 @@ pub fn prefetch_payloads_within(
         let entry = match cfg.provider_type.as_str() {
             "file" => read_file_payload(name, cfg, cache_dir).map(Prefetched::Fresh),
             "http" => {
-                let proxy = match effective_download_proxy(cfg, default_proxy, lookup) {
-                    Ok(p) => p,
+                // Dingo: still reports an unknown `proxy:` name; the download ignores it.
+                match effective_download_proxy(cfg, default_proxy, lookup) {
+                    Ok(_) => {}
                     Err(e) => {
                         debug!(
                             "rule-provider '{}': prefetch skipped ({:#}); \
@@ -1193,7 +1194,7 @@ pub fn prefetch_payloads_within(
                         );
                         continue;
                     }
-                };
+                }
                 match http_source(name, cfg, cache_dir) {
                     Err(e) => Err(e),
                     Ok((url, cache_path)) => match read_cache(cache_path.as_deref()) {
@@ -1205,7 +1206,6 @@ pub fn prefetch_payloads_within(
                             downloads.push(Download {
                                 name: name.clone(),
                                 url: url.to_string(),
-                                proxy,
                                 headers: with_user_agent(provider_headers(cfg), user_agent),
                             });
                             continue;
@@ -1279,7 +1279,10 @@ fn read_cache(cache_path: Option<&Path>) -> Option<Prefetched> {
 }
 
 fn offline_miss(url: &str) -> String {
-    format!("offline validation: no cached payload for rule provider {url}")
+    format!(
+        "offline validation: no cached payload for rule provider at {}",
+        crate::resource_source::host_of(url)
+    )
 }
 
 /// Whether a cache the load served needs a background refetch: always
@@ -1898,7 +1901,7 @@ fn load_http(
     // bad URL on every interval (issue #533 review).
     if strict && url::Url::parse(url).is_err() {
         return Err(LoadError::Defect(anyhow!(
-            "rule-provider '{name}': invalid url '{url}' (strict mode)"
+            "rule-provider '{name}': invalid url (strict mode)"
         )));
     }
     let cache_path = resolve_path(cfg, cache_dir, name, false).map_err(LoadError::Defect)?;
@@ -2415,7 +2418,8 @@ fn fetch_http_blocking(
     .join()
     .map_err(|payload| {
         anyhow!(
-            "rule-provider HTTP fetch thread panicked while fetching {url}: {}",
+            "rule-provider HTTP fetch thread panicked while fetching from {}: {}",
+            crate::resource_source::host_of(&url),
             panic_message(payload.as_ref())
         )
     })?
@@ -2437,7 +2441,9 @@ pub(crate) async fn fetch_http_async(
     proxy: Option<&Arc<dyn Proxy>>,
     headers: &[(String, String)],
 ) -> Result<Vec<u8>> {
-    internal_http::fetch(url, proxy, headers).await
+    // Dingo: the host's resource source decides the route, never the config's proxy.
+    let _ = proxy;
+    crate::resource_source::fetch(url, headers).await
 }
 
 /// Test-only synchronization point inside the cache writer. Hooks are keyed

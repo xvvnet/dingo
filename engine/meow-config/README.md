@@ -16,3 +16,10 @@ Dingo tests the changes from `crates/dingo-engine`.
 
 To update, copy the new upstream sources in one commit, then reapply the Dingo changes in
 another. `diff -r` against the upstream directory must show only the Dingo changes.
+
+## Dingo changes
+
+`src/resource_source.rs` lets the host choose where rule sets and GEOIP/ASN/GeoSite files are
+downloaded from. `rule_provider.rs`, `geodata.rs` and `lib.rs` call it instead of picking a
+proxy, `MATCH` or a direct fallback, and their messages name only the resource host.
+`internal_http.rs` only exposes its request function to that module.

@@ -494,7 +494,7 @@ impl ProxyProvider {
                 // retries forever (issue #533 review).
                 if strict && url::Url::parse(&url).is_err() {
                     return Err(format!(
-                        "proxy-provider '{name}': invalid url '{url}' (strict mode)"
+                        "proxy-provider '{name}': invalid url (strict mode)"
                     ));
                 }
                 let cache_path = match (raw.path.as_deref(), cache_dir) {

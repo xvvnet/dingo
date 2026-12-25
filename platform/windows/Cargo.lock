@@ -1842,7 +1842,6 @@ dependencies = [
 [[package]]
 name = "meow-config"
 version = "0.32.0"
-source = "git+https://github.com/meow-rs/meow-rs?rev=1409ded27b5c4c61ef68e96b4387102c9fc995d8#1409ded27b5c4c61ef68e96b4387102c9fc995d8"
 dependencies = [
  "anyhow",
  "async-trait",

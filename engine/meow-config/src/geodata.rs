@@ -1,4 +1,3 @@
-use crate::internal_http;
 use crate::raw::{RawConfig, RawGeoDataConfig};
 use anyhow::anyhow;
 use meow_common::adapter::Proxy;
@@ -298,11 +297,8 @@ pub async fn download_and_replace(
     dest: &Path,
     egress: &GeodataEgress,
 ) -> Result<(), anyhow::Error> {
-    if let GeodataEgress::Rejected(name) = egress {
-        return Err(anyhow!(
-            "not fetching {url}: the config routes geodata downloads to {name}"
-        ));
-    }
+    // Dingo: the host's resource source decides the route, never the config's egress.
+    let _ = egress;
     // Unique scratch, not `with_extension("tmp")` — same-stem targets
     // (`Country.mmdb`/`Country.yaml` → `Country.tmp`) and concurrent
     // downloaders (auto-update vs rebuild-time `ensure_geodata`) must not
@@ -336,32 +332,12 @@ pub async fn download_and_replace(
     }
     let tmp = crate::unique_scratch_path(dest);
 
-    let fetched = match egress {
-        GeodataEgress::Proxy {
-            proxy,
-            direct_fallback,
-        } => {
-            info!(
-                "auto-update: downloading {} from {} via proxy '{}'",
-                dest.display(),
-                url,
-                proxy.name()
-            );
-            if *direct_fallback {
-                // A failed proxy dial retries direct — see
-                // `internal_http::fetch_or_direct` for the
-                // connect-phase-only contract.
-                internal_http::fetch_or_direct(url, Some(proxy), &[]).await
-            } else {
-                internal_http::fetch(url, Some(proxy), &[]).await
-            }
-        }
-        _ => {
-            info!("auto-update: downloading {} from {}", dest.display(), url);
-            internal_http::fetch(url, None, &[]).await
-        }
-    };
-    let bytes = fetched.map_err(|e| anyhow!("fetching {url}: {e}"))?;
+    info!(
+        "geodata: downloading {} from {}",
+        dest.display(),
+        crate::resource_source::host_of(url)
+    );
+    let bytes = crate::resource_source::fetch(url, &[]).await?;
 
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;

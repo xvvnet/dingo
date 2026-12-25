@@ -48,7 +48,7 @@ jobs:
         id: engine
         if: inputs.engine
         with:
-          key: engine-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('engine/pin.env', 'engine/patches/**', 'engine/diagnostics.rs', 'scripts/build-engine.sh', 'scripts/notices.py') }}
+          key: engine-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('engine/pin.env', 'engine/patches/**', 'engine/meow-config/**', 'engine/diagnostics.rs', 'scripts/build-engine.sh', 'scripts/notices.py') }}
           path: |
             target/engine/libmeow_core.a
             target/engine/meow_core.h

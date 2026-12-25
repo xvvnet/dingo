@@ -20,6 +20,12 @@ def check_lock(path, version, revision):
         if not name.startswith("meow-") or name == "meow-ios-ffi":
             continue
         source = fields.get("source", "")
+        # Vendored in engine/meow-config, so Cargo records no source for it.
+        if name == "meow-config" and not source:
+            if fields.get("version") != version:
+                raise ValueError(f"{path}: engine/meow-config must be meow-rs {version}")
+            seen.add(name)
+            continue
         repo = source.partition("?")[0].partition("#")[0].removesuffix(".git")
         if (repo != "git+https://github.com/meow-rs/meow-rs"
                 or source.partition("#")[2] != revision or fields.get("version") != version):

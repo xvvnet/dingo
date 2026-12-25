@@ -25,6 +25,7 @@ LOCK_FILES = (
     "crates/dingo-core/Cargo.lock",
     "crates/dingo-engine/Cargo.toml",
     "crates/dingo-engine/Cargo.lock",
+    "engine/meow-config/Cargo.toml",
     "platform/android/runtime/Cargo.toml",
     "platform/android/runtime/Cargo.lock",
     ".github/actions/android-cache/action.yml",
