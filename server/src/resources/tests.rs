@@ -1,3 +1,4 @@
+use std::future::IntoFuture;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::extract::State;
@@ -5,7 +6,8 @@ use axum::http::Uri;
 use axum::routing::any;
 use axum::Router;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 use super::*;
 use crate::api::{build_router, AppState};
@@ -13,6 +15,10 @@ use crate::crypto::{hash_session_token, ProfileSigner};
 use crate::store::{Store, SIGNING_KEY_FILENAME};
 
 const TOKEN: &str = "resource-test-token";
+/// Larger than every buffer between the source and a client that is not reading.
+const LARGE: usize = 8 * 1024 * 1024;
+/// Small enough to be pumped completely, too large to fit in the socket of an unread connection.
+const MEDIUM: usize = 384 * 1024;
 
 #[derive(Default)]
 struct Upstream {
@@ -69,6 +75,8 @@ async fn upstream(State(up): State<Arc<Upstream>>, uri: Uri, headers: HeaderMap)
             Body::from("x"),
         ),
         "/chunked-big" => reply(StatusCode::OK, &[], chunked(100, false)),
+        "/large" => reply(StatusCode::OK, &[], Body::from(vec![7u8; LARGE])),
+        "/medium" => reply(StatusCode::OK, &[], Body::from(vec![7u8; MEDIUM])),
         "/stall" => reply(StatusCode::OK, &[], chunked(1, true)),
         "/slow-headers" => {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -177,7 +185,10 @@ async fn stack_with(tune: impl FnOnce(&mut ResourceProxy)) -> Stack {
     let resources = Arc::new(resources);
     let mut state = AppState::new(store.clone(), Arc::new(signer), 3600, None);
     state.resource_proxy = resources.clone();
-    let proxy = serve(build_router(state)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let app = build_router(state);
+    tokio::spawn(async move { crate::connection::serve(listener, app).await.unwrap() });
 
     Stack {
         proxy: format!("http://{proxy}"),
@@ -446,4 +457,160 @@ async fn bounds_time() {
     let unread = total.get("/stall").await;
     total.drained().await;
     assert!(unread.bytes().await.is_err());
+}
+
+/// A client on a bare socket with a small receive buffer, which reads only when told to.
+async fn raw_get(s: &Stack, path: &str) -> TcpStream {
+    let addr: SocketAddr = s.proxy.strip_prefix("http://").unwrap().parse().unwrap();
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4 * 1024).unwrap();
+    let mut client = socket.connect(addr).await.unwrap();
+    send_get(&mut client, s, path).await;
+    client
+}
+
+async fn send_get(client: &mut TcpStream, s: &Stack, path: &str) {
+    let target = format!("{}{path}", s.origin);
+    let query: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+    let request = format!(
+        "GET /v1/resources/proxy?url={query} HTTP/1.1\r\nHost: proxy\r\n\
+         Authorization: Bearer {TOKEN}\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+}
+
+/// Waits for the server to drop the connection, without reading and so without unblocking it.
+async fn reset(client: &TcpStream) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.take_error().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connection reset");
+}
+
+#[tokio::test]
+async fn resets_a_client_that_stops_reading_and_only_then_frees_its_slot() {
+    let stall = Duration::from_millis(700);
+    // `/medium` is pumped to the end at once; `/large` never is.
+    for path in ["/large", "/medium"] {
+        let s = stack_with(|p| {
+            p.max_per_user = 1;
+            p.idle_timeout = stall;
+        })
+        .await;
+        let started = Instant::now();
+        let client = raw_get(&s, path).await;
+        tokio::time::sleep(stall / 2).await;
+        assert_eq!(s.get("/file").await.status(), 429, "{path}");
+        reset(&client).await;
+        assert!(started.elapsed() >= stall, "{path}");
+        s.drained().await;
+        assert_eq!(s.get("/file").await.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn resets_an_unread_connection_at_the_transfer_deadline() {
+    let s = stack_with(|p| p.transfer_timeout = Duration::from_millis(500)).await;
+    for path in ["/large", "/medium"] {
+        let client = raw_get(&s, path).await;
+        reset(&client).await;
+        s.drained().await;
+    }
+}
+
+#[tokio::test]
+async fn a_slow_but_steady_client_gets_everything() {
+    let stall = Duration::from_millis(500);
+    let s = stack_with(|p| p.idle_timeout = stall).await;
+    let mut client = raw_get(&s, "/large").await;
+    let started = Instant::now();
+    let (mut received, mut pause_at) = (Vec::new(), 0);
+    let mut buf = vec![0u8; 64 * 1024];
+    let body = |received: &[u8]| {
+        let head = received.windows(4).position(|w| w == b"\r\n\r\n");
+        head.map_or(0, |end| received.len() - end - 4)
+    };
+    while body(&received) < LARGE {
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(n > 0, "cut off after {} bytes", received.len());
+        received.extend_from_slice(&buf[..n]);
+        if received.len() >= pause_at {
+            pause_at += 512 * 1024;
+            tokio::time::sleep(stall / 5).await;
+        }
+    }
+    assert!(started.elapsed() > 2 * stall);
+    assert_eq!(body(&received), LARGE);
+    s.drained().await;
+
+    // The connection is kept, and with nothing held it may sit idle past the limit.
+    tokio::time::sleep(2 * stall).await;
+    send_get(&mut client, &s, "/file").await;
+    let n = client.read(&mut buf).await.unwrap();
+    assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn graceful_shutdown_does_not_wait_for_a_client_that_stops_reading() {
+    let s = stack_with(|p| p.idle_timeout = Duration::from_millis(500)).await;
+    let mut state = AppState::new(
+        s.store.clone(),
+        Arc::new(
+            ProfileSigner::load_or_create(&s._dir.path().join(SIGNING_KEY_FILENAME))
+                .unwrap()
+                .0,
+        ),
+        3600,
+        None,
+    );
+    state.resource_proxy = s.resources.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(
+        crate::connection::serve(listener, build_router(state))
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .into_future(),
+    );
+    let s = Stack { proxy, ..s };
+
+    let client = raw_get(&s, "/large").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server stopped")
+        .unwrap()
+        .unwrap();
+    reset(&client).await;
+    s.drained().await;
+}
+
+#[tokio::test]
+async fn head_does_not_invent_a_length() {
+    // A bare socket, as axum would itself add `Content-Length: 0` to a `HEAD` answer.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let _ = peer.read(&mut [0u8; 4096]).await.unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let s = stack_with(|p| p.test_origin = Some(origin)).await;
+    let head = s
+        .request(reqwest::Method::HEAD, &format!("http://{origin}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert!(head.headers().get("content-length").is_none());
+    assert!(head.headers().get("transfer-encoding").is_none());
+    s.drained().await;
 }
