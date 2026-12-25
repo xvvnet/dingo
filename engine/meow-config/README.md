@@ -1,0 +1,18 @@
+# Vendored meow-config
+
+`src/` is copied from `crates/meow-config/src` of
+[meow-rs](https://github.com/meow-rs/meow-rs) v0.32.0
+(`1409ded27b5c4c61ef68e96b4387102c9fc995d8`), MIT licensed (`LICENSE`).
+`Cargo.toml` is the upstream manifest with workspace inheritance resolved and every
+sibling crate pinned to the same commit.
+
+Only the sources needed to build are included. The upstream test-only files
+(`lib_tests.rs`, `proxy_parser/tests.rs`, `test_support.rs`, `tests/`) and
+dev-dependencies are left out, so run upstream's own tests in an upstream checkout.
+
+Windows and Android let Cargo fetch meow-rs directly and have no patch step, so all four
+platforms replace the crate through `[patch."https://github.com/meow-rs/meow-rs"]`.
+Dingo tests the changes from `crates/dingo-engine`.
+
+To update, copy the new upstream sources in one commit, then reapply the Dingo changes in
+another. `diff -r` against the upstream directory must show only the Dingo changes.
