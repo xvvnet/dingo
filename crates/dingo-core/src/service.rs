@@ -24,6 +24,9 @@ use crate::types::{
     TrafficReport, TunnelState, VerifiedConfig,
 };
 
+/// How long a status reply can still be attributed to the connect that preceded it.
+const CONNECT_ATTEMPT_TTL_MS: u64 = 2 * 60 * 1000;
+
 /// Background sync interval while signed in (5 minutes).
 pub const SYNC_INTERVAL_MS: u64 = 5 * 60 * 1000;
 /// Minimum spacing between automatic sync attempts after an error (60 seconds).
@@ -144,8 +147,27 @@ struct ObserveOpts {
     baseline_only: bool,
 }
 
+/// A connect this process started and has not yet seen succeed or fail.
+#[derive(Debug, Clone, Copy)]
+struct ConnectAttempt {
+    generation: u64,
+    revision: u64,
+    started_ms: u64,
+}
+
+/// The engine rejected `revision` while connecting. Held until that revision connects, a newer
+/// one replaces it or the session changes, so a reconnecting WebSocket can still report it.
+#[derive(Debug, Clone, Copy)]
+struct EngineFailure {
+    generation: u64,
+    revision: u64,
+    failure: ConfigFailure,
+}
+
 #[derive(Debug)]
 struct ServiceState {
+    connect_attempt: Option<ConnectAttempt>,
+    engine_failure: Option<EngineFailure>,
     persisted: PersistedState,
     token: Option<String>,
     cached_config: Option<VerifiedConfig>,
@@ -412,6 +434,8 @@ impl DingoService {
             config_load_failed,
             expired_config_pending_disconnect,
             session_generation: initial_generation,
+            connect_attempt: None,
+            engine_failure: None,
             auth_transition: false,
             last_host_observed_at: None,
             last_seen_epoch,
@@ -1856,6 +1880,11 @@ impl DingoService {
             st.diagnostics = true;
         }
         let has_flows = !host_resp.flows.is_empty() || host_resp.active_tcp > 0;
+        st.connect_attempt = Some(ConnectAttempt {
+            generation: st.session_generation,
+            revision: config_to_apply.revision,
+            started_ms: now_ms,
+        });
         self.observe_host_response(
             &mut st,
             host_resp,
@@ -1886,6 +1915,8 @@ impl DingoService {
             return self.stale_snapshot();
         }
         if let Ok(mut st) = self.state.lock() {
+            // Whatever the tunnel reports after the user cancels is not a configuration error.
+            st.connect_attempt = None;
             st.last_error = None;
             if !st.persisted.diagnostics_auto {
                 st.diagnostics = false;
@@ -2947,6 +2978,8 @@ impl DingoService {
             return;
         }
 
+        self.observe_connect_outcome(st, &resp, now_ms);
+
         // 1. Update local-only on-device flow history (bounded in memory, never written to disk).
         //    Preserved on desktop and iOS App (`allow_local_flows: true`) for foreground local UI
         //    visibility, while skipped in iOS Tunnel Extension aggregate-only mode
@@ -3119,6 +3152,69 @@ impl DingoService {
             }
             TunnelState::Connecting | TunnelState::Disconnecting => {}
         }
+    }
+
+    /// Attributes an engine rejection, immediate or seen by a later status poll, to the
+    /// revision this process asked the host to connect with.
+    fn observe_connect_outcome(&self, st: &mut ServiceState, resp: &HostResponse, now_ms: u64) {
+        if resp.state == TunnelState::Connected
+            && st
+                .engine_failure
+                .is_some_and(|f| resp.revision == 0 || resp.revision == f.revision)
+        {
+            st.engine_failure = None;
+        }
+
+        let Some(attempt) = st.connect_attempt else {
+            return;
+        };
+        if attempt.generation != st.session_generation
+            || now_ms.saturating_sub(attempt.started_ms) > CONNECT_ATTEMPT_TTL_MS
+            || resp.state == TunnelState::Connected
+            || resp.error_kind == Some(ControlErrorKind::Cancelled)
+        {
+            st.connect_attempt = None;
+            return;
+        }
+        if !matches!(
+            resp.state,
+            TunnelState::Error | TunnelState::Disconnected
+        ) || (resp.revision != 0 && resp.revision != attempt.revision)
+        {
+            return;
+        }
+        let Some(failure) = resp.error.as_deref().and_then(ConfigFailure::engine_start) else {
+            return;
+        };
+        st.connect_attempt = None;
+        st.engine_failure = Some(EngineFailure {
+            generation: attempt.generation,
+            revision: attempt.revision,
+            failure,
+        });
+        self.realtime_control.notify_state_changed();
+    }
+
+    /// The engine failure that still describes this session's current configuration.
+    fn current_engine_failure(st: &ServiceState) -> Option<EngineFailure> {
+        st.engine_failure.filter(|f| {
+            f.generation == st.session_generation
+                && st
+                    .cached_config
+                    .as_ref()
+                    .is_some_and(|c| c.revision == f.revision)
+        })
+    }
+
+    pub(crate) fn realtime_engine_failure(
+        &self,
+        expected_gen: u64,
+    ) -> Option<(u64, ConfigFailure)> {
+        let st = self.state.lock().ok()?;
+        if st.session_generation != expected_gen || st.auth_transition || st.token.is_none() {
+            return None;
+        }
+        Self::current_engine_failure(&st).map(|f| (f.revision, f.failure))
     }
 
     fn finalize_active_session(&self, st: &mut ServiceState, now_ms: u64) {
@@ -3329,7 +3425,13 @@ impl DingoService {
             return None;
         }
         let state = st.last_host.state;
-        let revision = Self::effective_revision(&st);
+        let mut revision = Self::effective_revision(&st);
+        // The server takes a heartbeat at the failed revision as proof that it was applied.
+        if state != TunnelState::Connected
+            && Self::current_engine_failure(&st).is_some_and(|f| revision >= f.revision)
+        {
+            revision = 0;
+        }
         let active_tcp = if state == TunnelState::Connected {
             if self.policy.allow_local_flows {
                 st.flow_tracker.active_tcp()
@@ -3508,7 +3610,7 @@ impl DingoService {
 
         match sync_res {
             Ok(verified) => {
-                let (state_now, live_rev_now) = {
+                let (state_now, live_rev_now, engine_rejected) = {
                     let Ok(st) = self.state.lock() else {
                         return ConfigSyncOutcome::StaleSession;
                     };
@@ -3519,8 +3621,15 @@ impl DingoService {
                     {
                         return ConfigSyncOutcome::StaleSession;
                     }
-                    (st.last_host.state, st.last_host.revision)
+                    let engine_rejected = st.last_host.state != TunnelState::Connected
+                        && Self::current_engine_failure(&st)
+                            .is_some_and(|f| f.revision == verified.revision);
+                    (st.last_host.state, st.last_host.revision, engine_rejected)
                 };
+                // Storing the same revision again must not report it as applied.
+                if engine_rejected && pushed_revision.is_none_or(|t| verified.revision >= t) {
+                    return ConfigSyncOutcome::PendingApply;
+                }
 
                 if let Some(target) = pushed_revision {
                     if target > 0 && verified.revision < target {

@@ -28,6 +28,8 @@ const REASON: Labels = {
   device: ["设备不符", "Wrong device"],
   tooLarge: ["超出大小", "Too large"],
   permission: ["权限不足", "Permission denied"],
+  unsupported: ["不支持", "Unsupported"],
+  fileMissing: ["文件缺失", "File missing"],
 };
 
 export interface ConfigFailure {

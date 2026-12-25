@@ -162,8 +162,24 @@ pub enum ConfigReason {
     Device,
     TooLarge,
     Permission,
+    Unsupported,
+    FileMissing,
     Unknown,
 }
+
+/// Summaries that only the tunnel engine writes when it rejects a configuration. A failed
+/// connect is reported only on a positive match, so cancellations, denied VPN permission and
+/// dropped connections never read as configuration errors.
+const ENGINE_CONFIG_ERRORS: &[&str] = &[
+    "engine start failed",
+    "engine reload failed",
+    "invalid config: stage=",
+    "config patch failed: stage=",
+    "configuration validation failed",
+    "failed to patch configuration yaml",
+    "failed to build meow configuration",
+    "invalid tcp-idle-timeout",
+];
 
 /// Sanitized `config.failed` diagnostics. Only closed enum values: the raw error text is
 /// inspected on this device and never leaves it.
@@ -175,6 +191,15 @@ pub struct ConfigFailure {
 }
 
 impl ConfigFailure {
+    /// The failure behind a connect attempt, or `None` when the engine did not reject it.
+    pub fn engine_start(message: &str) -> Option<Self> {
+        let lower = message.to_ascii_lowercase();
+        ENGINE_CONFIG_ERRORS
+            .iter()
+            .any(|summary| lower.contains(summary))
+            .then(|| Self::classify(ConfigStage::Apply, message))
+    }
+
     pub fn classify(stage: ConfigStage, message: &str) -> Self {
         // URL text (hosts, paths, queries) must not steer the classification.
         let lower = message
@@ -185,9 +210,24 @@ impl ConfigFailure {
             .join(" ");
         let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
 
+        // Redacted engine errors name their own `resource=` and `reason=` tokens.
+        let token = |key: &str| {
+            lower.split_whitespace().find_map(|word| {
+                word.strip_prefix(key)
+                    .map(|value| value.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()))
+            })
+        };
+
         // Only the engine reload touches anything besides the configuration itself.
         let resource = if stage != ConfigStage::Apply {
             ConfigResource::Config
+        } else if let Some(resource) = token("resource=") {
+            match resource {
+                "rule-provider" => ConfigResource::RuleProvider,
+                "proxy-provider" => ConfigResource::ProxyProvider,
+                "geoip" | "geosite" | "asn-mmdb" => ConfigResource::GeoData,
+                _ => ConfigResource::Config,
+            }
         } else if has(&["rule provider", "rule-provider", "rule set", "ruleset"]) {
             ConfigResource::RuleProvider
         } else if has(&["proxy provider", "proxy-provider"]) {
@@ -197,7 +237,19 @@ impl ConfigFailure {
         } else {
             ConfigResource::Config
         };
-        let reason = if has(&["signature", "public key"]) {
+        let reason = if let Some(reason) = token("reason=") {
+            match reason {
+                "timeout" => ConfigReason::Timeout,
+                "tls" => ConfigReason::Tls,
+                "network" => ConfigReason::Network,
+                "permission" => ConfigReason::Permission,
+                "unsupported" => ConfigReason::Unsupported,
+                "file-missing" => ConfigReason::FileMissing,
+                "parse" | "invalid-value" | "missing-field" | "unknown-reference"
+                | "reference-cycle" | "duplicate" => ConfigReason::Invalid,
+                _ => ConfigReason::Unknown,
+            }
+        } else if has(&["signature", "public key"]) {
             ConfigReason::Signature
         } else if has(&["older than"]) {
             ConfigReason::Outdated
@@ -209,6 +261,10 @@ impl ConfigFailure {
             ConfigReason::Expired
         } else if has(&["timed out", "timeout", "deadline exceeded"]) {
             ConfigReason::Timeout
+        } else if has(&["no such file", "os error 2)"]) {
+            ConfigReason::FileMissing
+        } else if has(&["unsupported", "not supported", "unknown variant"]) {
+            ConfigReason::Unsupported
         } else if has(&["permission", "denied"]) {
             ConfigReason::Permission
         } else if has(&["maximum allowed size", "too large"]) {
@@ -1245,6 +1301,45 @@ mod config_failure_tests {
             )),
             serde_json::json!({"resource": "config", "stage": "verify", "reason": "signature"})
         );
+    }
+
+    #[test]
+    fn engine_tokens_map_to_closed_values() {
+        for (resource, reason, expected_resource, expected_reason) in [
+            ("asn-mmdb", "file-missing", "geoData", "fileMissing"),
+            ("geoip", "timeout", "geoData", "timeout"),
+            ("rule-provider", "unsupported", "ruleProvider", "unsupported"),
+            ("proxy-provider", "tls", "proxyProvider", "tls"),
+            ("proxy-group", "unknown-reference", "config", "invalid"),
+            ("unknown", "unknown", "config", "unknown"),
+        ] {
+            let message = format!(
+                "engine start failed: stage=start resource={resource} reason={reason}"
+            );
+            assert_eq!(
+                wire(ConfigFailure::engine_start(&message).unwrap()),
+                serde_json::json!({
+                    "resource": expected_resource,
+                    "stage": "apply",
+                    "reason": expected_reason
+                }),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_engine_rejections_count_as_start_failures() {
+        for message in [
+            "VPN permission was not granted; the connection was cancelled.",
+            "the VPN permission was revoked",
+            "VPN tunnel failed to start (check system extension status and configuration).",
+            "VPN tunnel closed unexpectedly: broken pipe",
+            "Failed to read VPN status: connection timed out",
+            "Dingo service is shutting down.",
+        ] {
+            assert_eq!(ConfigFailure::engine_start(message), None, "{message}");
+        }
     }
 
     #[test]
