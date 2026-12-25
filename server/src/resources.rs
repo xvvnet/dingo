@@ -19,8 +19,9 @@
 //!   proxy would resolve names out of our sight.
 //! - Only `Range` and `If-Range` go upstream; no credentials, cookies or custom headers. Validators
 //!   (`If-None-Match`, ...) are not forwarded, as they would invite a `304`.
-//! - Size, concurrency (server-wide and per user) and time are bounded. Bodies are streamed, never
-//!   stored or cached.
+//! - Size, concurrency (server-wide and per user) and time are bounded. A client that stops reading
+//!   has its connection reset (see [`crate::connection`]), and a slot stays taken until the response
+//!   has left the server or the connection is gone. Bodies are streamed, never stored or cached.
 //! - Nothing here logs, and no error message carries the requested URL.
 
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use url::{Host, Url};
 
+use crate::connection::{BodyGuard, Connection};
 use crate::updates::{
     copy_headers, error_response, finish_headers, FORWARDED_RESPONSE_HEADERS,
     MAX_FORWARDED_HEADER_BYTES,
@@ -385,15 +387,15 @@ impl ResourceProxy {
         length.max(full).is_some_and(|size| size > self.max_bytes)
     }
 
-    /// Pumps the upstream body in its own task, so the time limits (and the release of `slot`) do
-    /// not depend on the client reading. Anything but a complete transfer ends the body in an
-    /// error, so a truncated resource cannot pass for a whole one.
-    fn stream(&self, upstream: reqwest::Response, slot: Slot) -> Body {
+    /// Pumps the upstream body in its own task. Anything but a complete transfer ends the body in
+    /// an error, so a truncated resource cannot pass for a whole one. A client that is not reading
+    /// is the connection's to deal with: it holds `slot` and watches the socket.
+    fn stream(&self, upstream: reqwest::Response, connection: &Connection, slot: Slot) -> Body {
         let (tx, rx) = mpsc::channel::<Option<Bytes>>(1);
         let (max, idle) = (self.max_bytes, self.idle_timeout);
         let deadline = Instant::now() + self.transfer_timeout;
+        let guard: BodyGuard = connection.hold(slot, idle, deadline);
         tokio::spawn(async move {
-            let _slot = slot;
             let transfer = async {
                 let mut chunks = upstream.bytes_stream();
                 let mut total = 0u64;
@@ -414,27 +416,30 @@ impl ResourceProxy {
                         _ => return,
                     };
                     let done = item.is_none();
-                    let sent = tokio::time::timeout(idle, tx.send(item)).await;
-                    if done || !matches!(sent, Ok(Ok(()))) {
+                    if tx.send(item).await.is_err() || done {
                         return;
                     }
                 }
             };
             let _ = tokio::time::timeout_at(deadline, transfer).await;
         });
-        Body::from_stream(futures_util::stream::unfold(Some(rx), |rx| async {
-            let mut rx = rx?;
-            match rx.recv().await {
-                Some(Some(chunk)) => Some((Ok(chunk), Some(rx))),
-                Some(None) => None,
-                None => Some((Err(std::io::Error::other("transfer aborted")), None)),
-            }
-        }))
+        Body::from_stream(futures_util::stream::unfold(
+            Some((rx, guard)),
+            |state| async {
+                let (mut rx, guard) = state?;
+                match rx.recv().await {
+                    Some(Some(chunk)) => Some((Ok(chunk), Some((rx, guard)))),
+                    Some(None) => None,
+                    None => Some((Err(std::io::Error::other("transfer aborted")), None)),
+                }
+            },
+        ))
     }
 
     /// Proxies one request for an already authenticated user.
     pub(crate) async fn serve(
         &self,
+        connection: &Connection,
         user_id: i64,
         method: Method,
         query: Option<&str>,
@@ -486,9 +491,11 @@ impl ResourceProxy {
             HeaderValue::from_static("default-src 'none'; sandbox"),
         );
         let body = if method == Method::HEAD {
-            Body::empty()
+            // Of unknown size: an empty body would be announced as `Content-Length: 0` when the
+            // source named no length.
+            Body::from_stream(futures_util::stream::empty::<std::io::Result<Bytes>>())
         } else {
-            self.stream(upstream, slot)
+            self.stream(upstream, connection, slot)
         };
         let mut resp = Response::new(body);
         *resp.status_mut() = status;

@@ -15,6 +15,7 @@ use tokio::time::{self, MissedTickBehavior};
 use zeroize::Zeroizing;
 
 use crate::api::{build_router, validate_public_url, AppState, DEFAULT_CONFIG_TTL_SECS};
+use crate::connection;
 use crate::crypto::{hash_password, sha256_hex, AdminTokenVerifier, ProfileSigner};
 use crate::store::{now_ms, Store, SIGNING_KEY_FILENAME};
 
@@ -722,7 +723,7 @@ async fn cmd_serve(
         AppState::new(store, signer, config_ttl_secs, admin_token).with_public_url(public_url),
     );
 
-    let serve_result = axum::serve(listener, app)
+    let serve_result = connection::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("HTTP server error");

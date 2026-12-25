@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
@@ -20,6 +20,7 @@ use tokio::task;
 use url::{Host, Url};
 use uuid::Uuid;
 
+use crate::connection::Connection;
 use crate::crypto::{
     dummy_verify_password, generate_session_token, hash_session_token, verify_password,
     AdminTokenVerifier, ProfileSigner,
@@ -560,6 +561,7 @@ pub(crate) fn parse_bearer_token(header: &str) -> Option<&str> {
     Some(token)
 }
 
+/// Serve the result with [`crate::connection::serve`]; the resource proxy needs its connections.
 pub fn build_router(state: AppState) -> Router {
     let client_routes = Router::new()
         .route("/healthz", get(healthz))
@@ -642,13 +644,14 @@ async fn ws_events(
 async fn proxy_resource(
     State(state): State<AppState>,
     AuthSession(session, _): AuthSession,
+    ConnectInfo(connection): ConnectInfo<Connection>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
     state
         .resource_proxy
-        .serve(session.user_id, method, uri.query(), &headers)
+        .serve(&connection, session.user_id, method, uri.query(), &headers)
         .await
 }
 
