@@ -1391,7 +1391,7 @@ mod config_failure_tests {
             ("network error: connect to dingo.example:443: Connection refused (os error 61)", "network"),
             ("network error: connect to dingo.example:443 timed out after 15s", "timeout"),
             ("network error: connect to dingo.example:443: Operation not permitted; permission denied", "permission"),
-            ("invalid resource URL: unsupported scheme, only https can be proxied; change it or use the direct source", "invalid"),
+            ("invalid resource URL: unsupported scheme, only https can be proxied; change it or use the direct source", "unsupported"),
         ] {
             for file in ["geoip mmdb Country.mmdb", "ASN mmdb GeoLite2-ASN.mmdb", "geosite database GeoSite.dat"] {
                 let raw = format!(
