@@ -1,10 +1,10 @@
 {
   "bundleId": "net.xvv.dingo.ios",
-  "highestReservedBuild": 16,
+  "highestReservedBuild": 17,
   "schema": 1,
   "trains": {
     "0.1.0": {
-      "lastReservedBuild": 16,
+      "lastReservedBuild": 17,
       "reservations": [
         {
           "appleVersion": "0.1.0",
@@ -153,6 +153,16 @@
           "productVersion": "1.8.0",
           "reservedAt": "2026-12-25T19:43:09Z",
           "runAttempt": 1,
+          "runId": "51838234458",
+          "sha": "1c4a5c3b48e485bfd6125ecb991d5b494081869a"
+        },
+        {
+          "appleVersion": "0.1.0",
+          "ascMaxObserved": 15,
+          "build": 17,
+          "productVersion": "1.8.0",
+          "reservedAt": "2026-12-25T20:00:48Z",
+          "runAttempt": 2,
           "runId": "51838234458",
           "sha": "1c4a5c3b48e485bfd6125ecb991d5b494081869a"
         }
