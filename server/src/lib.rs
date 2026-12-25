@@ -5,5 +5,6 @@ pub mod config_compiler;
 pub mod crypto;
 pub mod i18n;
 pub mod realtime;
+pub mod resources;
 pub mod store;
 pub mod updates;

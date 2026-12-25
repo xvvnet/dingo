@@ -57,13 +57,13 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Concurrent proxied transfers; more are told to retry shortly instead of piling up.
 pub const DEFAULT_MAX_STREAMS: usize = 16;
-const MAX_FORWARDED_HEADER_BYTES: usize = 512;
+pub(crate) const MAX_FORWARDED_HEADER_BYTES: usize = 512;
 
 /// Request headers passed upstream. Nothing else (cookies, authorization, ...) is.
 const FORWARDED_REQUEST_HEADERS: &[HeaderName] =
     &[RANGE, IF_RANGE, IF_NONE_MATCH, IF_MODIFIED_SINCE];
 /// Response headers passed back to the client.
-const FORWARDED_RESPONSE_HEADERS: &[HeaderName] = &[
+pub(crate) const FORWARDED_RESPONSE_HEADERS: &[HeaderName] = &[
     CONTENT_TYPE,
     CONTENT_LENGTH,
     CONTENT_RANGE,
@@ -323,7 +323,7 @@ impl UpdateProxy {
     }
 }
 
-fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[HeaderName]) {
+pub(crate) fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[HeaderName]) {
     for name in names {
         if let Some(value) = from.get(name) {
             to.insert(name.clone(), value.clone());
@@ -332,12 +332,12 @@ fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[HeaderName]) {
 }
 
 /// The proxy keeps nothing: tell every cache between here and the client the same.
-fn finish_headers(headers: &mut HeaderMap) {
+pub(crate) fn finish_headers(headers: &mut HeaderMap) {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 }
 
-fn error_response(status: StatusCode, message: &'static str) -> Response {
+pub(crate) fn error_response(status: StatusCode, message: &'static str) -> Response {
     let mut resp = (status, axum::Json(serde_json::json!({ "error": message }))).into_response();
     finish_headers(resp.headers_mut());
     resp

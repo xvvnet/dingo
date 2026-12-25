@@ -9,7 +9,7 @@ use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,6 +26,7 @@ use crate::crypto::{
 };
 use crate::i18n::{ApiMessage, Locale};
 use crate::realtime::{handle_ws_connection, RealtimeHub, MAX_WS_MESSAGE_BYTES};
+use crate::resources::ResourceProxy;
 use crate::updates::{self, UpdateProxy};
 use crate::store::{
     normalize_email, now_secs, sanitize_device_info, validate_device_id, AuthenticatedSession,
@@ -233,6 +234,7 @@ pub struct AppState {
     pub realtime: Arc<RealtimeHub>,
     pub login_limiter: Arc<LoginLimiter>,
     pub update_proxy: Arc<UpdateProxy>,
+    pub resource_proxy: Arc<ResourceProxy>,
 }
 
 impl AppState {
@@ -251,6 +253,7 @@ impl AppState {
             realtime: Arc::new(RealtimeHub::default()),
             login_limiter: Arc::new(LoginLimiter::default()),
             update_proxy: Arc::new(UpdateProxy::official()),
+            resource_proxy: Arc::default(),
         }
     }
 
@@ -567,6 +570,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/reports", post(post_report))
         .route("/v1/diagnostics", post(post_diagnostics))
         .route("/v1/logout", post(logout))
+        .route("/v1/resources/proxy", get(proxy_resource))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         // Public, read-only reverse proxy of the official update feed (`crate::updates`).
         .route("/v1/updates/latest.json", get(updates::latest_manifest))
@@ -633,6 +637,19 @@ async fn ws_events(
         .on_upgrade(move |socket| {
             handle_ws_connection(socket, session, token_hash, store, hub)
         }))
+}
+
+async fn proxy_resource(
+    State(state): State<AppState>,
+    AuthSession(session, _): AuthSession,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    state
+        .resource_proxy
+        .serve(session.user_id, method, uri.query(), &headers)
+        .await
 }
 
 async fn login(
