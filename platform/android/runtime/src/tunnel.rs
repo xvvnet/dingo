@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dingo_core::host::HostBridge;
 use dingo_core::types::{
-    ControlErrorKind, DiagnosticConnection, FlowRow, HostAction, HostRequest, HostResponse,
-    MAX_STATUS_FLOW_BYTES, MAX_STATUS_FLOW_ROWS, TunnelState,
+    ControlErrorKind, DiagnosticConnection, FlowRow, HostAction, HostRequest, HostResourceSource,
+    HostResponse, MAX_STATUS_FLOW_BYTES, MAX_STATUS_FLOW_ROWS, TunnelState,
 };
 use zeroize::Zeroizing;
 
@@ -81,6 +81,19 @@ pub trait TunnelEngineFactory: Send + Sync {
         home: &Path,
         protect: Arc<dyn Fn(i32) -> bool + Send + Sync>,
     ) -> Result<Self::Engine, String>;
+
+    /// Select where the engine's next resource download comes from; `None` forgets it.
+    fn set_resource_source(&self, source: Option<&HostResourceSource>) -> Result<(), String> {
+        let Some(source) = source else {
+            dingo_engine::resource::clear();
+            return Ok(());
+        };
+        dingo_engine::resource::configure(
+            source.source.as_str(),
+            source.server_url.as_deref(),
+            source.token.as_deref(),
+        )
+    }
 }
 
 /// Production adapter wrapping `dingo_engine::AndroidEngine`.
@@ -243,6 +256,8 @@ impl LifecycleMeta {
         self.expires_at_secs = None;
         self.ipv6 = false;
         self.last_good_yaml = None;
+        // The login token must not outlive the session it was sent for.
+        dingo_engine::resource::clear();
         self.last_error = error;
         self.traffic.reset();
         self.session_gen = self.session_gen.wrapping_add(1);
@@ -734,6 +749,7 @@ where
         revision: u64,
         expires_at: Option<u64>,
         diagnostics: bool,
+        resource_source: Option<&HostResourceSource>,
     ) -> HostResponse {
         if yaml.trim().is_empty() || revision == 0 {
             return HostResponse::error("Invalid tunnel configuration.");
@@ -758,6 +774,10 @@ where
             && exp <= self.clock.now_secs()
         {
             return HostResponse::error("VPN configuration has expired.");
+        }
+
+        if let Err(err) = self.factory.set_resource_source(resource_source) {
+            return self.connected_or_error(err);
         }
 
         let already_connected = {
@@ -861,6 +881,7 @@ where
         revision: u64,
         expires_at: Option<u64>,
         diagnostics: bool,
+        resource_source: Option<&HostResourceSource>,
     ) -> HostResponse {
         if yaml.trim().is_empty() || revision == 0 {
             return HostResponse::error("Invalid tunnel configuration.");
@@ -892,7 +913,39 @@ where
             };
         }
 
+        if let Err(err) = self.factory.set_resource_source(resource_source) {
+            return self.connected_or_error(err);
+        }
         self.reload_locked(yaml, revision, expires_at, new_ipv6, diagnostics)
+    }
+
+    /// Report `error` without hiding a tunnel that keeps running.
+    fn connected_or_error(&self, error: String) -> HostResponse {
+        let status = self.query_status(None, None, None);
+        if status.state != TunnelState::Connected {
+            return HostResponse::error(error);
+        }
+        HostResponse {
+            error: Some(error),
+            ..status
+        }
+    }
+
+    /// Apply a changed setting or login token to the running engine. Without one there is nothing
+    /// to update: the next connect carries it.
+    fn update_resource_source(&self, source: &HostResourceSource) -> Result<(), String> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| "Dingo service operation lock failed.".to_owned())?;
+        let connected = self
+            .meta
+            .lock()
+            .is_ok_and(|m| m.state == TunnelState::Connected);
+        if connected {
+            self.factory.set_resource_source(Some(source))?;
+        }
+        Ok(())
     }
 
     fn reload_locked(
@@ -1109,17 +1162,36 @@ where
         let mut resp = match req.action {
             HostAction::Traffic => self.read_traffic().unwrap_or_default(),
             HostAction::Status => {
-                self.query_status(req.revision, req.expires_at, Some(diagnostics))
+                let updated = req
+                    .resource_source
+                    .as_ref()
+                    .map_or(Ok(()), |source| self.update_resource_source(source));
+                match updated {
+                    Ok(()) => self.query_status(req.revision, req.expires_at, Some(diagnostics)),
+                    Err(err) => self.connected_or_error(err),
+                }
             }
             HostAction::Connect => {
                 let yaml = Zeroizing::new(req.yaml.clone().unwrap_or_default());
                 let revision = req.revision.unwrap_or(0);
-                self.handle_connect(yaml, revision, req.expires_at, diagnostics)
+                self.handle_connect(
+                    yaml,
+                    revision,
+                    req.expires_at,
+                    diagnostics,
+                    req.resource_source.as_ref(),
+                )
             }
             HostAction::Reload => {
                 let yaml = Zeroizing::new(req.yaml.clone().unwrap_or_default());
                 let revision = req.revision.unwrap_or(0);
-                self.handle_reload(yaml, revision, req.expires_at, diagnostics)
+                self.handle_reload(
+                    yaml,
+                    revision,
+                    req.expires_at,
+                    diagnostics,
+                    req.resource_source.as_ref(),
+                )
             }
             HostAction::Disconnect => self.handle_disconnect(),
         };
@@ -1359,6 +1431,40 @@ mod tests {
                 fail_reload: false,
             })
         }
+    }
+
+    #[test]
+    fn resource_source_updates_only_a_running_engine_and_ends_with_the_session() {
+        use dingo_core::types::EngineResourceSource::{Dingo, Direct};
+        let mgr = AndroidTunnelManager::new(
+            FakeFactory::default(),
+            Arc::new(FakeVpnHost::default()),
+            FakeClock::new(1_700_000_000_000),
+            PathBuf::from("/tmp/dingo-test-home"),
+        );
+        let with = |request: HostRequest, source, token: &str| HostRequest {
+            resource_source: Some(HostResourceSource::new(source, "https://dingo.example", token)),
+            ..request
+        };
+        let connect = || HostRequest::connect("ipv6: false\n".into(), 1, false, 1_700_001_000);
+
+        // The engine refuses an unusable token, so nothing starts and it is not repeated.
+        let refused = mgr.request(&with(connect(), Dingo, "bad\ntoken"));
+        assert_eq!(refused.state, TunnelState::Error);
+        assert!(!refused.error.unwrap().contains("bad"));
+        let idle = mgr.request(&with(HostRequest::status(false), Dingo, "bad\ntoken"));
+        assert_eq!((idle.state, idle.error), (TunnelState::Disconnected, None));
+
+        let connected = mgr.request(&with(connect(), Dingo, "tok-1"));
+        assert_eq!(connected.state, TunnelState::Connected);
+        let pushed = mgr.request(&with(HostRequest::status(false), Direct, ""));
+        assert_eq!((pushed.state, pushed.error), (TunnelState::Connected, None));
+        let failed = mgr.request(&with(HostRequest::status(false), Dingo, ""));
+        assert_eq!(failed.state, TunnelState::Connected);
+        assert!(failed.error.unwrap().contains("login token"));
+
+        mgr.request(&HostRequest::disconnect());
+        assert!(!dingo_engine::resource::is_configured());
     }
 
     #[test]
