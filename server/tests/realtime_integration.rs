@@ -984,6 +984,33 @@ async fn publish_push_authenticated_matching_and_revision_feedback() {
     assert_eq!(d_a1_legacy["applyStatus"], "failed");
     assert!(d_a1_legacy.get("failure").is_none());
 
+    // A rejected engine start: the revision 0 heartbeat must not clear the failure.
+    send_ws_json(
+        &mut ws_a1,
+        json!({"type": "config.failed", "revision": 2,
+            "resource": "geoData", "stage": "apply", "reason": "fileMissing"}),
+    )
+    .await;
+    send_ws_json(
+        &mut ws_a1,
+        json!({"type": "heartbeat", "revision": 0, "state": "error", "uploaded": 0, "downloaded": 0, "activeTcp": 0}),
+    )
+    .await;
+    sleep(Duration::from_millis(60)).await;
+    let (_, live_start) = srv.admin_get("/admin/api/live?watch=0").await;
+    let d_a1_start = live_start["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["deviceId"] == "dev-a1")
+        .unwrap();
+    assert_eq!(d_a1_start["applyStatus"], "failed");
+    assert_eq!(d_a1_start["state"], "error");
+    assert_eq!(
+        d_a1_start["failure"],
+        json!({"resource": "geoData", "stage": "apply", "reason": "fileMissing"})
+    );
+
     // Publish rev 3 -> clears prior failure -> pending -> config.applied(3) -> applied
     let (st, pub3) = srv
         .admin_post(

@@ -100,6 +100,7 @@ impl TestSigner {
 struct FakeHostBridge {
     state: Mutex<HostResponse>,
     fail_next_reload: Mutex<Option<String>>,
+    next_connect: Mutex<Option<HostResponse>>,
     reload_calls: AtomicUsize,
     disconnect_calls: AtomicUsize,
 }
@@ -109,6 +110,7 @@ impl FakeHostBridge {
         Self {
             state: Mutex::new(HostResponse::default()),
             fail_next_reload: Mutex::new(None),
+            next_connect: Mutex::new(None),
             reload_calls: AtomicUsize::new(0),
             disconnect_calls: AtomicUsize::new(0),
         }
@@ -116,6 +118,15 @@ impl FakeHostBridge {
 
     fn set_fail_next_reload(&self, reason: &str) {
         *self.fail_next_reload.lock().unwrap() = Some(reason.to_owned());
+    }
+
+    fn set_next_connect(&self, reply: HostResponse) {
+        *self.next_connect.lock().unwrap() = Some(reply);
+    }
+
+    /// What later status polls read, as after an asynchronous tunnel start.
+    fn set_reply(&self, reply: HostResponse) {
+        *self.state.lock().unwrap() = reply;
     }
 
     fn set_flows(&self, active_tcp: u64, flows: Vec<FlowRow>, partial: bool) {
@@ -150,6 +161,10 @@ impl HostBridge for FakeHostBridge {
         let mut st = self.state.lock().unwrap();
         match req.action {
             HostAction::Connect => {
+                if let Some(reply) = self.next_connect.lock().unwrap().take() {
+                    *st = reply;
+                    return st.clone();
+                }
                 st.state = TunnelState::Connected;
                 st.connected_at = Some(1_700_000_000_000);
                 st.revision = req.revision.unwrap_or(0);
@@ -1346,6 +1361,154 @@ fn real_ws_config_updated_reports_truthful_applied_and_failed_without_sensitive_
             .iter()
             .any(|m| m["type"] == "config.applied" && m["revision"] == 9)
     );
+}
+
+const ENGINE_REJECTION: &str =
+    "engine start failed: stage=start resource=asn-mmdb reason=file-missing";
+
+fn connecting() -> HostResponse {
+    HostResponse {
+        state: TunnelState::Connecting,
+        ..HostResponse::default()
+    }
+}
+
+fn login(svc: &DingoService, email: &str) {
+    let _ = svc.handle_request(ClientRequest::Login {
+        email: email.to_owned(),
+        password: "pw".to_owned(),
+    });
+}
+
+fn failures(conn: &WsConnHandle) -> Vec<serde_json::Value> {
+    conn.text_messages()
+        .into_iter()
+        .filter(|m| m["type"] == "config.failed")
+        .collect()
+}
+
+/// Lets several heartbeats, and the status polls behind them, run.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+#[test]
+fn real_ws_engine_rejection_at_connect_is_reported_once_and_not_as_applied() {
+    let server = TestWsServer::start_plain();
+    let (svc, _api, host, _secrets, _clock) = build_service_for_url(&server.http_url(), 31);
+    svc.start_realtime_with_config(fast_realtime_config());
+    login(&svc, "alice@example.test");
+    let conn = server.wait_for_conn(0, Duration::from_secs(3));
+
+    host.set_next_connect(HostResponse::error(ENGINE_REJECTION));
+    let _ = svc.handle_request(ClientRequest::Connect);
+    let failed = conn.wait_for_text(Duration::from_secs(2), |m| m["type"] == "config.failed");
+    assert_eq!(
+        failed,
+        serde_json::json!({"type": "config.failed", "revision": 1,
+            "resource": "geoData", "stage": "apply", "reason": "fileMissing"})
+    );
+
+    // The same revision pushed again must not turn into config.applied while disconnected.
+    conn.send_json(&serde_json::json!({"type": "config.updated", "revision": 1}));
+    settle();
+    let _ = svc.handle_request(ClientRequest::Status);
+    settle();
+    assert_eq!(failures(&conn).len(), 1, "status polls must not repeat it");
+    let messages = conn.text_messages();
+    let after = messages.iter().skip_while(|m| m["type"] != "config.failed");
+    for message in after {
+        assert_ne!(message["type"], "config.applied");
+        if message["type"] == "heartbeat" {
+            assert_eq!(message["revision"], 0, "{message}");
+        }
+    }
+
+    // A later successful connect clears it and reports the revision again.
+    let _ = svc.handle_request(ClientRequest::Connect);
+    let _ = conn.wait_for_text(Duration::from_secs(2), |m| {
+        m["type"] == "heartbeat" && m["state"] == "connected" && m["revision"] == 1
+    });
+    assert_eq!(failures(&conn).len(), 1);
+}
+
+#[test]
+fn real_ws_late_engine_rejection_is_attributed_to_the_connecting_revision() {
+    let server = TestWsServer::start_plain();
+    let (svc, _api, host, _secrets, _clock) = build_service_for_url(&server.http_url(), 32);
+    svc.start_realtime_with_config(fast_realtime_config());
+    login(&svc, "alice@example.test");
+    let conn = server.wait_for_conn(0, Duration::from_secs(3));
+
+    host.set_next_connect(connecting());
+    let _ = svc.handle_request(ClientRequest::Connect);
+    settle();
+    assert!(failures(&conn).is_empty());
+
+    host.set_reply(HostResponse::error(ENGINE_REJECTION));
+    let _ = svc.handle_request(ClientRequest::Status);
+    let failed = conn.wait_for_text(Duration::from_secs(2), |m| m["type"] == "config.failed");
+    assert_eq!(failed["revision"], 1);
+    settle();
+    assert_eq!(failures(&conn).len(), 1);
+
+    // Another account never inherits the previous account's failure.
+    let _ = svc.handle_request(ClientRequest::Logout);
+    host.set_reply(HostResponse::default());
+    login(&svc, "bob@example.test");
+    let next = server.wait_for_conn(1, Duration::from_secs(3));
+    let _ = next.wait_for_text(Duration::from_secs(2), |m| m["type"] == "heartbeat");
+    settle();
+    assert!(failures(&next).is_empty());
+}
+
+#[test]
+fn real_ws_cancel_permission_and_disconnect_are_not_config_failures() {
+    let server = TestWsServer::start_plain();
+    let (svc, _api, host, _secrets, _clock) = build_service_for_url(&server.http_url(), 33);
+    svc.start_realtime_with_config(fast_realtime_config());
+    login(&svc, "alice@example.test");
+    let conn = server.wait_for_conn(0, Duration::from_secs(3));
+
+    for message in [
+        "VPN permission was not granted; the connection was cancelled.",
+        "VPN tunnel closed unexpectedly: connection reset",
+    ] {
+        host.set_next_connect(HostResponse::error(message));
+        let _ = svc.handle_request(ClientRequest::Connect);
+        settle();
+    }
+
+    // An engine error that only appears after the user cancelled is ignored.
+    host.set_next_connect(connecting());
+    let _ = svc.handle_request(ClientRequest::Connect);
+    let _ = svc.handle_request(ClientRequest::Disconnect);
+    host.set_reply(HostResponse::error(ENGINE_REJECTION));
+    let _ = svc.handle_request(ClientRequest::Status);
+    settle();
+    assert!(failures(&conn).is_empty(), "{:?}", failures(&conn));
+}
+
+#[test]
+fn real_ws_engine_rejection_of_a_replaced_revision_is_dropped() {
+    let server = TestWsServer::start_plain();
+    let (svc, api, host, _secrets, _clock) = build_service_for_url(&server.http_url(), 34);
+    svc.start_realtime_with_config(fast_realtime_config());
+    login(&svc, "alice@example.test");
+    let conn = server.wait_for_conn(0, Duration::from_secs(3));
+
+    host.set_next_connect(connecting());
+    let _ = svc.handle_request(ClientRequest::Connect);
+    api.bump_profile(2, "mode: rule\nproxies:\n  - name: jp\n");
+    conn.send_json(&serde_json::json!({"type": "config.updated", "revision": 2}));
+    let _ = conn.wait_for_text(Duration::from_secs(2), |m| {
+        m["type"] == "config.applied" && m["revision"] == 2
+    });
+
+    host.set_reply(HostResponse::error(ENGINE_REJECTION));
+    let _ = svc.handle_request(ClientRequest::Status);
+    settle();
+    assert!(failures(&conn).is_empty(), "{:?}", failures(&conn));
 }
 
 #[test]

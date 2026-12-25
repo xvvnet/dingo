@@ -168,6 +168,8 @@ const FAILURE_REASONS: &[&str] = &[
     "device",
     "tooLarge",
     "permission",
+    "unsupported",
+    "fileMissing",
     "unknown",
 ];
 

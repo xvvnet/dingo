@@ -815,6 +815,12 @@ async fn run_connected_session(
         };
     }
 
+    // Sent once per connection; a new socket repeats it in case the server lost the last one.
+    let mut reported_failure = None;
+    if !send_engine_failure(weak, control, ws, ws_gen, write_timeout, &mut reported_failure).await {
+        return SessionExit::Disconnected;
+    }
+
     let mut config_task: Option<JoinHandle<ConfigSyncOutcome>> = None;
     let mut pending_config_revision: Option<u64> = None;
 
@@ -898,6 +904,18 @@ async fn run_connected_session(
                         return SessionExit::SessionChanged;
                     }
                     if !send_ws_text(ws, hb_json, write_timeout).await {
+                        return SessionExit::Disconnected;
+                    }
+                    if !send_engine_failure(
+                        weak,
+                        control,
+                        ws,
+                        ws_gen,
+                        write_timeout,
+                        &mut reported_failure,
+                    )
+                    .await
+                    {
                         return SessionExit::Disconnected;
                     }
                     if watch_enabled
@@ -1203,6 +1221,31 @@ async fn run_connected_session(
             }
         }
     }
+}
+
+/// Returns `false` when the socket failed. A stale session sends nothing.
+async fn send_engine_failure(
+    weak: &Weak<DingoService>,
+    control: &RealtimeControl,
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws_gen: u64,
+    write_timeout: Duration,
+    reported: &mut Option<(u64, ConfigFailure)>,
+) -> bool {
+    let pending = weak
+        .upgrade()
+        .and_then(|svc| svc.realtime_engine_failure(ws_gen));
+    let Some((revision, failure)) = pending else {
+        return true;
+    };
+    if *reported == Some((revision, failure)) || !control.is_session_current(ws_gen) {
+        return true;
+    }
+    let Ok(json) = serde_json::to_string(&ClientEvent::ConfigFailed { revision, failure }) else {
+        return true;
+    };
+    *reported = Some((revision, failure));
+    send_ws_text(ws, json, write_timeout).await
 }
 
 fn spawn_config_sync_task(
