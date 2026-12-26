@@ -8,6 +8,7 @@ pub mod api;
 pub mod config;
 pub mod coordination;
 pub mod device_info;
+mod flow_detail;
 pub mod host;
 pub mod i18n;
 pub mod operator;

@@ -267,6 +267,7 @@ impl ControlApi for MockControlApi {
 
 fn sample_flow(id: &str, domain: &str, status: &str, network: &str) -> FlowRow {
     FlowRow {
+        detail: None,
         id: id.to_owned(),
         started_at: 1_700_000_000_100,
         ended_at: if status == "active" {
@@ -289,6 +290,7 @@ fn sample_flow(id: &str, domain: &str, status: &str, network: &str) -> FlowRow {
 
 fn sample_diag() -> DiagnosticConnection {
     DiagnosticConnection {
+        detail: None,
         id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
         started_at: 1_700_000_000_100,
         ended_at: 1_700_000_000_500,

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub use crate::flow_detail::FlowDetail;
+
 /// Tunnel lifecycle state exposed to the frontend and returned by the Apple host bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -399,6 +401,12 @@ pub struct FlowRow {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::flow_detail::deserialize_lenient"
+    )]
+    pub detail: Option<FlowDetail>,
 }
 
 impl Default for FlowRow {
@@ -417,6 +425,7 @@ impl Default for FlowRow {
             network: None,
             status: None,
             latency_ms: None,
+            detail: None,
         }
     }
 }
@@ -451,6 +460,10 @@ impl FlowRow {
             .as_deref()
             .and_then(|s| sanitize_flow_status(s, ended_at == 0));
         let latency_ms = self.latency_ms.filter(|&ms| i64::try_from(ms).is_ok());
+        let detail = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.sanitize(status.as_deref()));
 
         Some(Self {
             id,
@@ -466,6 +479,7 @@ impl FlowRow {
             network,
             status,
             latency_ms,
+            detail,
         })
     }
 
@@ -693,6 +707,12 @@ pub struct DiagnosticConnection {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::flow_detail::deserialize_lenient"
+    )]
+    pub detail: Option<FlowDetail>,
 }
 
 /// Wire request body for `POST /v1/diagnostics`.
@@ -745,6 +765,10 @@ impl DiagnosticConnection {
             .as_deref()
             .and_then(|s| sanitize_flow_status(s, false));
         let latency_ms = self.latency_ms.filter(|&ms| i64::try_from(ms).is_ok());
+        let detail = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.sanitize(status.as_deref()));
 
         Some(Self {
             id: parsed_id.hyphenated().to_string(),
@@ -760,6 +784,7 @@ impl DiagnosticConnection {
             network,
             status,
             latency_ms,
+            detail,
         })
     }
 }

@@ -22,6 +22,7 @@ use crate::config_compiler::{
 use crate::crypto::hash_password;
 use crate::i18n::ApiMessage;
 use crate::realtime::LiveDeviceDto;
+use crate::flow_detail::FlowDetail;
 use crate::store::{
     normalize_email, now_ms, validate_device_id, ConnectionsQuery, DeviceInfo, StatsQuery,
     StoreError,
@@ -554,6 +555,18 @@ struct ConnectionsQueryParams {
     network: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    app_protocol: Option<String>,
+    #[serde(default)]
+    proxy_protocol: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_usize")]
+    port: Option<usize>,
+    #[serde(default)]
+    connection_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_usize")]
     limit: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_opt_usize")]
@@ -563,6 +576,8 @@ struct ConnectionsQueryParams {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConnectionItemDto {
+    /// Unique per `(email, deviceId)`.
+    id: String,
     email: String,
     device_id: String,
     started_at: i64,
@@ -583,6 +598,8 @@ struct ConnectionItemDto {
     status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<FlowDetail>,
 }
 
 #[derive(Debug, Serialize)]
@@ -954,6 +971,13 @@ async fn get_connections(
     let outbound = clean_filter_str(params.outbound);
     let network = clean_filter_str(params.network);
     let status = clean_filter_str(params.status);
+    let stage = clean_filter_str(params.stage);
+    let reason = clean_filter_str(params.reason);
+    let app_protocol = clean_filter_str(params.app_protocol);
+    let proxy_protocol = clean_filter_str(params.proxy_protocol);
+    let connection_id = clean_filter_str(params.connection_id);
+    // Out-of-range values become 0, which the store rejects.
+    let port = params.port.map(|p| u16::try_from(p).unwrap_or(0));
     let limit = match params.limit {
         Some(0) => return Err(ApiError::bad_request(ApiMessage::LimitMustBeAtLeastOne)),
         Some(n) => n.min(MAX_CONNECTIONS_LIMIT),
@@ -973,6 +997,12 @@ async fn get_connections(
         outbound,
         network,
         status,
+        stage,
+        reason,
+        app_protocol,
+        proxy_protocol,
+        port,
+        connection_id,
         limit,
         offset,
     };
@@ -995,6 +1025,7 @@ async fn get_connections(
             .connections
             .into_iter()
             .map(|c| ConnectionItemDto {
+                id: c.sample_id,
                 email: c.email,
                 device_id: c.device_id,
                 started_at: c.started_at_ms,
@@ -1009,6 +1040,7 @@ async fn get_connections(
                 network: c.network,
                 status: c.status,
                 latency_ms: c.latency_ms,
+                detail: c.detail,
             })
             .collect(),
     };

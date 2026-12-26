@@ -90,6 +90,10 @@ pub struct DingoTunnelControl {
     engine: Arc<TunnelControlEngine>,
 }
 
+/// Room for one engine page: the engine's flow payload budget plus its envelope. The provider
+/// drops a larger page whole, and rows with `detail` outgrow 64 KiB.
+const CONTROL_PAGE_BYTES: usize = dingo_core::types::MAX_STATUS_FLOW_BYTES + 1024;
+
 struct CCallbackAdapter {
     callbacks: DingoTunnelControlCallbacks,
 }
@@ -112,7 +116,7 @@ impl Drop for CCallbackAdapter {
 impl TunnelProviderAdapter for CCallbackAdapter {
     fn control_snapshot(&self, epoch: u64, live: bool) -> Option<dingo_core::types::HostResponse> {
         let callback = self.callbacks.control_snapshot?;
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; CONTROL_PAGE_BYTES];
         // SAFETY: writable buffer valid for the synchronous callback only.
         let len = unsafe { callback(self.callbacks.ctx, epoch, live, buf.as_mut_ptr(), buf.len()) };
         let mut page: serde_json::Value = serde_json::from_slice(buf.get(..len)?).ok()?;

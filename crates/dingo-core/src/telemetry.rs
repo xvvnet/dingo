@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::config::sha256;
-use crate::types::{FlowRow, Hour};
+use crate::types::{FlowDetail, FlowRow, Hour};
 
 /// Milliseconds in one UTC hour.
 pub const HOUR_MS: u64 = 3_600 * 1000;
@@ -181,6 +181,7 @@ struct GroupKey {
     outbound: String,
     network: Option<String>,
     status: Option<String>,
+    detail: Option<FlowDetail>,
 }
 
 impl GroupKey {
@@ -194,6 +195,7 @@ impl GroupKey {
             outbound: row.outbound.clone(),
             network: row.network.clone(),
             status: row.status.clone(),
+            detail: row.detail.clone(),
         }
     }
 
@@ -218,6 +220,11 @@ impl GroupKey {
         buf.push(0);
         if let Some(st) = self.status.as_deref() {
             buf.extend_from_slice(st.as_bytes());
+        }
+        // Appended only when present, so ids of groups without detail are unchanged.
+        if let Some(json) = self.detail.as_ref().and_then(|d| serde_json::to_vec(d).ok()) {
+            buf.push(0);
+            buf.extend_from_slice(&json);
         }
         let digest = sha256(&buf);
         let mut hex = String::with_capacity(24);
@@ -398,6 +405,7 @@ impl FlowTracker {
         self.active_last_poll.clear();
         for (id, mut row) in drained {
             row.ended_at = now_ms.max(row.started_at).max(1);
+            row.detail = row.detail.take().and_then(FlowDetail::without_outcome);
             if row.status.as_deref() == Some("active") {
                 row.status = None;
             }
@@ -473,6 +481,7 @@ impl FlowTracker {
                 if let Some(mut row) = self.active.remove(&id) {
                     self.active_last_poll.remove(&id);
                     row.ended_at = now_ms.max(row.started_at).max(1);
+                    row.detail = row.detail.take().and_then(FlowDetail::without_outcome);
                     if row.status.as_deref() == Some("active") {
                         row.status = None;
                     }
@@ -501,6 +510,7 @@ impl FlowTracker {
                     if let Some(mut row) = self.active.remove(&id) {
                         self.active_last_poll.remove(&id);
                         row.ended_at = now_ms.max(row.started_at).max(1);
+                        row.detail = row.detail.take().and_then(FlowDetail::without_outcome);
                         if row.status.as_deref() == Some("active") {
                             row.status = None;
                         }
@@ -593,6 +603,7 @@ impl FlowTracker {
                                 network: row.network,
                                 status: row.status,
                                 latency_ms: if count == 1 { row.latency_ms } else { None },
+                                detail: row.detail,
                             },
                         );
                     }
@@ -700,6 +711,13 @@ fn merge_flow_in_place(existing: &mut FlowRow, incoming: &FlowRow, closed: bool)
     }
     if incoming.latency_ms.is_some() {
         existing.latency_ms = incoming.latency_ms;
+    }
+    // Each engine row is a full view, so its detail replaces the old one and fields are never
+    // mixed. A terminal row without detail cannot confirm an outcome seen while it was active.
+    if incoming.detail.is_some() {
+        existing.detail = incoming.detail.clone();
+    } else if closed {
+        existing.detail = existing.detail.take().and_then(FlowDetail::without_outcome);
     }
     existing.count = existing.count.max(incoming.count).max(1);
 }

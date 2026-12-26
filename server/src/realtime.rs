@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use tokio::task;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
+use crate::flow_detail::FlowDetail;
 use crate::store::{
     now_ms, sanitize_device_info, sanitize_diagnostic_domain, sanitize_diagnostic_label,
     sanitize_diagnostic_network, sanitize_diagnostic_status, AuthenticatedSession, DeviceInfo,
@@ -103,6 +104,9 @@ struct LiveFlowInput {
     status: Option<String>,
     #[serde(default)]
     latency_ms: Option<u64>,
+    /// Untyped so an unrecognised value never rejects the snapshot.
+    #[serde(default)]
+    detail: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -213,6 +217,8 @@ pub struct LiveFlowRow {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<FlowDetail>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1417,6 +1423,8 @@ fn sanitize_live_flow_row(input: LiveFlowInput) -> Option<LiveFlowRow> {
     let outbound = sanitize_live_label("outbound", &input.outbound);
     let network = input.network.as_deref().and_then(sanitize_network);
     let status = input.status.as_deref().and_then(sanitize_live_status);
+    let detail = FlowDetail::sanitize(&input.detail, status.as_deref());
+    let status = FlowDetail::admin_status(status, detail.as_ref());
 
     Some(LiveFlowRow {
         id,
@@ -1432,6 +1440,7 @@ fn sanitize_live_flow_row(input: LiveFlowInput) -> Option<LiveFlowRow> {
         network,
         status,
         latency_ms: input.latency_ms,
+        detail,
     })
 }
 
@@ -1455,6 +1464,7 @@ mod tests {
             network: Some("ICMP".into()),
             status: Some("pwned".into()),
             latency_ms: Some(42),
+            detail: serde_json::Value::Null,
         })
         .expect("valid id keeps row");
 
@@ -1484,6 +1494,7 @@ mod tests {
             network: Some("TCP".into()),
             status: Some("active".into()),
             latency_ms: None,
+            detail: serde_json::Value::Null,
         })
         .is_none());
 
@@ -1501,6 +1512,7 @@ mod tests {
             network: Some("UDP".into()),
             status: Some("ACTIVE".into()),
             latency_ms: None,
+            detail: serde_json::Value::Null,
         })
         .expect("valid flow");
 
