@@ -1,8 +1,9 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
-import { ChevronLeft, ChevronRight, ListFilter, RefreshCw, Search } from "lucide-solid";
+import { ChevronLeft, ChevronRight, ListFilter, RefreshCw, Search, X } from "lucide-solid";
 import type { PageProps } from "../shared";
 import { ErrorState, FlowStatusBadge, RouteView, Spinner, Tag } from "./components/Badges";
 import { DeviceSelect } from "./components/DeviceSelect";
+import { DiagnosticItems, DomainCell } from "./components/FlowInfo";
 import { RangeControl } from "./components/RangeControl";
 import { useVisibleColumns } from "./components/useVisibleColumns";
 import {
@@ -13,27 +14,49 @@ import {
   formatNum,
   isAbortError,
   latencyText,
-  networkText,
   qs,
   shortId,
-  textOrDash,
   when,
 } from "./format";
-import { t, type MsgKey } from "./i18n";
+import { t } from "./i18n";
+import {
+  NO_FILTERS,
+  displayRoute,
+  displayRouteLabel,
+  fromLive,
+  fromRecord,
+  matchesFilters,
+  mergeRows,
+  parsePort,
+  rangeIncludesNow,
+  type ConnectionFilters,
+  type Row,
+} from "./connLogic";
 import { parseRangeParams, plainWindow } from "./timeRange";
 import {
+  APP_PROTOCOLS,
+  FLOW_REASONS,
+  FLOW_STAGES,
   FLOW_STATUS_KEYS,
   arr,
-  isFlowStatus,
   isNetworkKind,
   n0,
-  str,
+  oneOf,
   type ConnectionRecord,
   type ConnectionsResponse,
+  type FlowStatus,
+  type LiveDevice,
   type TimeRange,
 } from "./types";
+import { useLivePoll } from "./useLivePoll";
 
 const PAGE_SIZES = [50, 100, 200] as const;
+const HISTORY_REFRESH_MS = 10_000;
+const HISTORY_TIMEOUT_MS = 8000;
+const MAX_ACTIVE = 300;
+
+const sameKeys = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((k, i) => k === b[i]);
 const SKELETON_ROWS = [0, 1, 2, 3, 4, 5, 6, 7] as const;
 const COL_CLASSES = [
   "tr-hide-xs",
@@ -54,12 +77,21 @@ export function Connections(props: PageProps) {
   const [ruleInput, setRuleInput] = createSignal("");
   const [policyInput, setPolicyInput] = createSignal("");
   const [outboundInput, setOutboundInput] = createSignal("");
+  const [portInput, setPortInput] = createSignal("");
+  const [proxyInput, setProxyInput] = createSignal("");
 
   const [domain, setDomain] = createSignal("");
   const [route, setRoute] = createSignal("");
   const [rule, setRule] = createSignal("");
   const [policy, setPolicy] = createSignal("");
   const [outbound, setOutbound] = createSignal("");
+  const [port, setPort] = createSignal("");
+  const [proxyProtocol, setProxyProtocol] = createSignal("");
+  // A whole route picked elsewhere: shown group → node, sent to the server as it came.
+  const [pinnedRoute, setPinnedRoute] = createSignal("");
+  const [stage, setStage] = createSignal("");
+  const [reason, setReason] = createSignal("");
+  const [appProtocol, setAppProtocol] = createSignal("");
 
   const [email, setEmail] = createSignal("");
   const [deviceId, setDeviceId] = createSignal("");
@@ -70,7 +102,8 @@ export function Connections(props: PageProps) {
   const [limit, setLimit] = createSignal(50);
   const [offset, setOffset] = createSignal(0);
   const [total, setTotal] = createSignal(0);
-  const [rows, setRows] = createSignal<ConnectionRecord[]>([]);
+  const [rows, setRows] = createSignal<Row[]>([]);
+  const [devices, setDevices] = createSignal<LiveDevice[]>([]);
   const [openRows, setOpenRows] = createSignal<ReadonlySet<string>>(new Set());
 
   const [loaded, setLoaded] = createSignal(false);
@@ -83,6 +116,8 @@ export function Connections(props: PageProps) {
   let ctrl: AbortController | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let wasActive = false;
+  let requestedAt = 0;
+  let silentRequest = false;
 
   const cancelDebounce = () => {
     if (debounceTimer !== undefined) {
@@ -100,38 +135,84 @@ export function Connections(props: PageProps) {
   };
 
   const extraCount = createMemo(
-    () => [status(), network(), rule(), policy(), outbound()].filter(Boolean).length,
+    () =>
+      [status(), network(), rule(), policy(), outbound(), stage(), reason(), port(), appProtocol(), proxyProtocol()]
+        .filter(Boolean).length,
   );
 
-  const anyFilter = createMemo(() =>
-    Boolean(domain() || route() || email() || deviceId() || extraCount() > 0),
-  );
+  const filters = createMemo<ConnectionFilters>(() => ({
+    email: email(),
+    deviceId: deviceId(),
+    domain: domain(),
+    route: pinnedRoute() || route(),
+    rule: rule(),
+    policy: policy(),
+    outbound: outbound(),
+    network: network(),
+    status: status(),
+    stage: stage(),
+    reason: reason(),
+    port: port(),
+    appProtocol: appProtocol(),
+    proxyProtocol: proxyProtocol(),
+  }));
 
-  const load = () => {
-    // A route change or a control click can happen before the debounce fires.
-    if (debounceTimer !== undefined) applyTextFilters();
+  const anyFilter = createMemo(() => Object.values(filters()).some(Boolean));
+
+  // Active connections are pinned to the first page of a range that reaches the present.
+  const atHead = () => props.active() && offset() === 0 && rangeIncludesNow(range());
+  const liveWanted = createMemo(() => atHead() && (status() === "" || status() === "active"));
+
+  const live = useLivePoll(props, liveWanted, setDevices);
+  // Never show an earlier snapshot when the live view comes back.
+  createEffect(() => {
+    if (!liveWanted()) setDevices([]);
+  });
+
+  const merged = createMemo(() => {
+    const active: Row[] = [];
+    if (liveWanted() && !live.error()) {
+      const f = filters();
+      for (const d of devices()) {
+        for (const flow of d.flows) {
+          const row = fromLive(flow, d);
+          if (matchesFilters(row, f)) active.push(row);
+        }
+      }
+    }
+    return mergeRows(active.slice(0, MAX_ACTIVE), rows());
+  });
+  const keys = createMemo(() => merged().keys, [] as string[], { equals: sameKeys });
+
+  // A silent load is the periodic refresh: it keeps the view as it is and never preempts a user's request.
+  const load = (silent = false) => {
+    if (silent) {
+      if (debounceTimer !== undefined) return;
+      if (ctrl && (!silentRequest || Date.now() - requestedAt < HISTORY_TIMEOUT_MS)) return;
+    } else if (debounceTimer !== undefined) {
+      // A route change or a control click can happen before the debounce fires.
+      applyTextFilters();
+    }
     const my = ++seq;
     if (ctrl) ctrl.abort();
     const ac = new AbortController();
     ctrl = ac;
+    requestedAt = Date.now();
+    silentRequest = silent;
     const w = plainWindow(range());
-    setBusy(true);
-    setError(null);
+    if (!silent) {
+      setBusy(true);
+      setError(null);
+    }
 
+    const f = filters();
     props.api
       .get<ConnectionsResponse>(
         `/connections${qs({
           from: w.from,
           to: w.to,
-          email: email(),
-          deviceId: deviceId(),
-          domain: domain(),
-          route: route(),
-          status: status(),
-          network: network(),
-          rule: rule(),
-          policy: policy(),
-          outbound: outbound(),
+          ...f,
+          port: parsePort(f.port),
           limit: limit(),
           offset: offset(),
         })}`,
@@ -142,12 +223,13 @@ export function Connections(props: PageProps) {
           if (my !== seq) return;
           ctrl = null;
           setBusy(false);
+          setError(null);
           const nextTotal = n0(res?.total);
-          const nextRows = arr<ConnectionRecord>(res?.connections);
+          const nextRows = arr<ConnectionRecord>(res?.connections).map(fromRecord);
           setLoaded(true);
           setTotal(nextTotal);
           setRows(nextRows);
-          setOpenRows(new Set<string>());
+          if (!silent) setOpenRows(new Set<string>());
           if (offset() > 0 && offset() >= nextTotal) {
             const clamped = Math.max(0, Math.floor((nextTotal - 1) / limit()) * limit());
             setOffset(clamped);
@@ -157,11 +239,20 @@ export function Connections(props: PageProps) {
         (e: unknown) => {
           if (my !== seq || isAbortError(e)) return;
           ctrl = null;
+          if (silent) return;
           setBusy(false);
           setError(errMessage(e, props.lang()));
         },
       );
   };
+
+  createEffect(() => {
+    if (!atHead()) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) load(true);
+    }, HISTORY_REFRESH_MS);
+    onCleanup(() => clearInterval(timer));
+  });
 
   const applyTextFilters = () => {
     cancelDebounce();
@@ -170,6 +261,8 @@ export function Connections(props: PageProps) {
     setRule(ruleInput().trim());
     setPolicy(policyInput().trim());
     setOutbound(outboundInput().trim());
+    setPort(portInput().trim() && String(parsePort(portInput()) ?? ""));
+    setProxyProtocol(proxyInput().trim());
     setOffset(0);
   };
 
@@ -193,22 +286,37 @@ export function Connections(props: PageProps) {
     }
   };
 
+  // Text filters keep an input and an applied value; setting a filter from outside sets both.
+  const setters: Record<keyof ConnectionFilters, (v: string) => void> = {
+    email: setEmail,
+    deviceId: setDeviceId,
+    domain: (v) => (setDomain(v), setDomainInput(v)),
+    route: (v) => {
+      const whole = v.includes(" → ");
+      setPinnedRoute(whole ? v : "");
+      setRoute(whole ? "" : v);
+      setRouteInput(whole ? "" : v);
+    },
+    rule: (v) => (setRule(v), setRuleInput(v)),
+    policy: (v) => (setPolicy(v), setPolicyInput(v)),
+    outbound: (v) => (setOutbound(v), setOutboundInput(v)),
+    network: (v) => setNetwork(isNetworkKind(v) ? v : ""),
+    status: (v) => setStatus(oneOf(FLOW_STATUS_KEYS, v) ?? ""),
+    stage: (v) => setStage(oneOf(FLOW_STAGES, v) ?? ""),
+    reason: (v) => setReason(oneOf(FLOW_REASONS, v) ?? ""),
+    port: (v) => {
+      const p = String(parsePort(v) ?? "");
+      setPort(p);
+      setPortInput(p);
+    },
+    appProtocol: (v) => setAppProtocol(oneOf(APP_PROTOCOLS, v) ?? ""),
+    proxyProtocol: (v) => (setProxyProtocol(v), setProxyInput(v)),
+  };
+  const filterKeys = Object.keys(NO_FILTERS) as (keyof ConnectionFilters)[];
+
   const clearAllFilters = () => {
     cancelDebounce();
-    setDomainInput("");
-    setRouteInput("");
-    setRuleInput("");
-    setPolicyInput("");
-    setOutboundInput("");
-    setDomain("");
-    setRoute("");
-    setRule("");
-    setPolicy("");
-    setOutbound("");
-    setEmail("");
-    setDeviceId("");
-    setStatus("");
-    setNetwork("");
+    for (const k of filterKeys) setters[k]("");
     setOffset(0);
     load();
   };
@@ -217,41 +325,16 @@ export function Connections(props: PageProps) {
   createEffect(on(props.params, (p) => {
     if (!p || Object.keys(p).length === 0) return;
     cancelDebounce();
-    if ("domain" in p) {
-      const v = p.domain || "";
-      setDomain(v);
-      setDomainInput(v);
+    for (const k of filterKeys) {
+      if (k in p) setters[k](p[k] || "");
     }
-    if ("route" in p) {
-      const v = p.route || "";
-      setRoute(v);
-      setRouteInput(v);
-    }
-    if ("rule" in p) {
-      const v = p.rule || "";
-      setRule(v);
-      setRuleInput(v);
-    }
-    if ("policy" in p) {
-      const v = p.policy || "";
-      setPolicy(v);
-      setPolicyInput(v);
-    }
-    if ("outbound" in p) {
-      const v = p.outbound || "";
-      setOutbound(v);
-      setOutboundInput(v);
-    }
-    if ("status" in p) setStatus(p.status || "");
-    if ("network" in p) setNetwork(p.network || "");
-    if ("email" in p) setEmail(p.email || "");
-    if ("deviceId" in p) setDeviceId(p.deviceId || "");
-    else if ("email" in p) setDeviceId("");
+    if (!("deviceId" in p) && "email" in p) setDeviceId("");
 
     const parsedRange = parseRangeParams(p);
     if (parsedRange) setRange(parsedRange);
 
-    if ([p.status, p.network, p.rule, p.policy, p.outbound].some(Boolean)) {
+    const inPanel = filterKeys.filter((k) => !["email", "deviceId", "domain", "route"].includes(k));
+    if (inPanel.some((k) => p[k])) {
       setMoreOpen(true);
     }
     setOffset(0);
@@ -273,9 +356,6 @@ export function Connections(props: PageProps) {
     cancelDebounce();
     abortInflight();
   });
-
-  const rowKey = (c: ConnectionRecord, i: number) =>
-    `${c.deviceId}|${c.startedAt}|${c.domain}|${offset() + i}`;
 
   const toggleRow = (k: string) => {
     setOpenRows((prev) => {
@@ -305,6 +385,29 @@ export function Connections(props: PageProps) {
   const prevDisabled = () => Boolean(error()) || offset() <= 0;
   const nextDisabled = () => Boolean(error()) || offset() + rows().length >= total() || rows().length === 0;
 
+  const select = (
+    aria: "cx.stageAria" | "cx.reasonAria" | "cx.appAria",
+    all: "cx.allStage" | "cx.allReason" | "cx.allApp",
+    value: () => string,
+    set: (v: string) => void,
+    values: readonly string[],
+    label: (v: string) => string,
+  ) => (
+    <select
+      class="tr-sel"
+      aria-label={t(props.lang(), aria)}
+      value={value()}
+      onChange={(e) => {
+        set(e.currentTarget.value);
+        setOffset(0);
+        load();
+      }}
+    >
+      <option value="">{t(props.lang(), all)}</option>
+      <For each={values}>{(v) => <option value={v}>{label(v)}</option>}</For>
+    </select>
+  );
+
   return (
     <section class="page tr-page" aria-labelledby="tr-h-cx">
       <header class="page-header tr-head">
@@ -313,6 +416,9 @@ export function Connections(props: PageProps) {
         <Show when={loaded()}>
           <span class="tr-sub muted">
             {t(props.lang(), "cx.count", { n: formatNum(total(), props.lang()) })}
+            <Show when={merged().active > 0}>
+              {` · ${t(props.lang(), "cx.active", { n: formatNum(merged().active, props.lang()) })}`}
+            </Show>
           </span>
         </Show>
         <Show when={busy()}>
@@ -337,7 +443,10 @@ export function Connections(props: PageProps) {
             class="tr-btn tr-btn-icon tr-btn-ghost"
             aria-label={t(props.lang(), "refresh")}
             title={t(props.lang(), "refresh")}
-            onClick={load}
+            onClick={() => {
+              load();
+              live.retry();
+            }}
           >
             <RefreshCw size={15} aria-hidden="true" />
           </button>
@@ -375,6 +484,7 @@ export function Connections(props: PageProps) {
             value={routeInput()}
             onKeyDown={onSearchKeyDown}
             onInput={(e) => {
+              setPinnedRoute("");
               setRouteInput(e.currentTarget.value);
               scheduleTextRefilter();
             }}
@@ -419,6 +529,24 @@ export function Connections(props: PageProps) {
           }}
         />
 
+        <Show when={pinnedRoute()}>
+          <button
+            type="button"
+            class="tr-chip"
+            onClick={() => {
+              setPinnedRoute("");
+              setOffset(0);
+              load();
+            }}
+          >
+            <span>{t(props.lang(), "cx.routeChip", { r: displayRouteLabel(pinnedRoute()) })}</span>
+            <i aria-hidden="true">
+              <X size={11} />
+            </i>
+            <span class="tr-vh">{t(props.lang(), "cx.clearRoute")}</span>
+          </button>
+        </Show>
+
         <button
           type="button"
           class="tr-btn"
@@ -451,7 +579,7 @@ export function Connections(props: PageProps) {
           >
             <option value="">{t(props.lang(), "cx.allStatus")}</option>
             <For each={FLOW_STATUS_KEYS}>
-              {(k) => <option value={k}>{t(props.lang(), `fs.${k}` as MsgKey)}</option>}
+              {(k) => <option value={k}>{t(props.lang(), `fs.${k}`)}</option>}
             </For>
           </select>
 
@@ -523,7 +651,58 @@ export function Connections(props: PageProps) {
               }}
             />
           </label>
+
+          {select("cx.stageAria", "cx.allStage", stage, setStage, FLOW_STAGES, (v) =>
+            t(props.lang(), `st.${v as (typeof FLOW_STAGES)[number]}`))}
+          {select("cx.reasonAria", "cx.allReason", reason, setReason, FLOW_REASONS, (v) =>
+            t(props.lang(), `re.${v as (typeof FLOW_REASONS)[number]}`))}
+          {select("cx.appAria", "cx.allApp", appProtocol, setAppProtocol, APP_PROTOCOLS, (v) => v.toUpperCase())}
+
+          <input
+            class="tr-field tr-port"
+            type="text"
+            inputmode="numeric"
+            maxlength={5}
+            placeholder={t(props.lang(), "cx.portPh")}
+            aria-label={t(props.lang(), "cx.portAria")}
+            aria-invalid={portInput().trim() !== "" && parsePort(portInput()) === undefined}
+            value={portInput()}
+            onKeyDown={onSearchKeyDown}
+            onInput={(e) => {
+              setPortInput(e.currentTarget.value);
+              scheduleTextRefilter();
+            }}
+          />
+
+          <label class="tr-search">
+            <Search size={14} aria-hidden="true" />
+            <input
+              class="tr-field"
+              type="search"
+              placeholder={t(props.lang(), "cx.proxyPh")}
+              aria-label={t(props.lang(), "cx.proxyAria")}
+              autocomplete="off"
+              spellcheck={false}
+              value={proxyInput()}
+              onKeyDown={onSearchKeyDown}
+              onInput={(e) => {
+                setProxyInput(e.currentTarget.value);
+                scheduleTextRefilter();
+              }}
+            />
+          </label>
         </div>
+      </Show>
+
+      <Show when={liveWanted() && live.error()}>
+        {(msg) => (
+          <div class="tr-errbar" role="alert">
+            <span>{t(props.lang(), "lv.err", { m: msg() })}</span>
+            <button type="button" class="tr-btn" onClick={live.retry}>
+              {t(props.lang(), "retry")}
+            </button>
+          </div>
+        )}
       </Show>
 
       <section class="panel tr-panel-flush" aria-label={t(props.lang(), "cx.list")}>
@@ -543,7 +722,9 @@ export function Connections(props: PageProps) {
             </colgroup>
             <thead>
               <tr>
-                <th scope="col" class="tr-hide-xs">{t(props.lang(), "cx.time")}</th>
+                <th scope="col" class="tr-hide-xs" title={t(props.lang(), "cx.timeTitle")}>
+                  {t(props.lang(), "cx.time")}
+                </th>
                 <th scope="col">{t(props.lang(), "cx.domain")}</th>
                 <th scope="col" class="tr-hide-sm">{t(props.lang(), "cx.route")}</th>
                 <th scope="col" class="tr-hide-sm tr-hide-m2">{t(props.lang(), "cx.user")}</th>
@@ -560,7 +741,7 @@ export function Connections(props: PageProps) {
                 fallback={
                   <tr>
                     <td colSpan={tableCols.cols()}>
-                      <ErrorState message={error()!} lang={props.lang} onRetry={load} />
+                      <ErrorState message={error()!} lang={props.lang} onRetry={() => load()} />
                     </td>
                   </tr>
                 }
@@ -589,7 +770,7 @@ export function Connections(props: PageProps) {
                   }
                 >
                   <For
-                    each={rows()}
+                    each={keys()}
                     fallback={
                       <tr>
                         <td colSpan={tableCols.cols()}>
@@ -607,24 +788,23 @@ export function Connections(props: PageProps) {
                       </tr>
                     }
                   >
-                    {(c, i) => {
-                      const k = rowKey(c, i());
+                    {(k, i) => {
+                      // Rows are keyed by identity, so a refresh updates cells without losing focus.
+                      const row = createMemo<Row>((prev) => merged().byKey.get(k) ?? prev!);
+                      const c = () => row();
                       const isOpen = () => openRows().has(k);
                       const detId = () => `tr-cx-d-${i()}`;
-                      const fst = isFlowStatus(c.status) ? c.status : "";
-                      const net = isNetworkKind(c.network) ? c.network : "";
-                      const lat =
-                        typeof c.latencyMs === "number" && Number.isFinite(c.latencyMs) && c.latencyMs >= 0
-                          ? c.latencyMs
-                          : null;
-                      const routeParts = arr<unknown>(c.route).map(String);
+                      const shownAt = () => c().endedAt || c().startedAt;
                       const sep = () => (props.lang() === "en" ? "   " : "　");
+                      const duration = () => {
+                        const end = c().endedAt || (c().live ? live.updatedAt() : 0);
+                        return end && c().startedAt ? dur(end - c().startedAt, props.lang()) : "";
+                      };
                       const endedText = () => {
-                        if (!c.endedAt) return t(props.lang(), "ongoing");
-                        const d = dur(c.endedAt - c.startedAt, props.lang());
+                        if (!c().endedAt) return t(props.lang(), "ongoing");
                         return props.lang() === "en"
-                          ? `${dateLong(c.endedAt, props.lang(), true)} (${d})`
-                          : `${dateLong(c.endedAt, props.lang(), true)}（${d}）`;
+                          ? `${dateLong(c().endedAt, props.lang(), true)} (${duration()})`
+                          : `${dateLong(c().endedAt, props.lang(), true)}（${duration()}）`;
                       };
 
                       return (
@@ -642,69 +822,63 @@ export function Connections(props: PageProps) {
                               }
                             }}
                           >
-                            <td class="tr-hide-xs" title={dateLong(c.startedAt, props.lang(), true)}>
-                              {when(c.startedAt, props.lang())}
+                            <td class="tr-hide-xs" title={dateLong(shownAt(), props.lang(), true)}>
+                              {when(shownAt(), props.lang())}
                             </td>
-                            <td class="tr-mono" title={c.domain || ""}>
-                              {c.domain || "—"}
+                            <td title={c().domain}>
+                              <DomainCell row={c()} lang={props.lang} />
                             </td>
                             <td class="tr-hide-sm">
-                              <RouteView route={c.route} />
+                              <RouteView route={displayRoute(c().route)} />
+                              <Show when={c().detail.routeState === "planned"}>
+                                <span class="tr-planned">{t(props.lang(), "planned")}</span>
+                              </Show>
                             </td>
                             <td class="tr-hide-sm tr-hide-m2">
                               <div class="tr-who">
-                                <span title={c.email || ""}>{c.email || "—"}</span>
-                                <span class="tr-mono">{shortId(c.deviceId)}</span>
+                                <span title={c().email || ""}>{c().email || "—"}</span>
+                                <span class="tr-mono">{shortId(c().deviceId)}</span>
                               </div>
                             </td>
                             <td>
-                              <FlowStatusBadge status={fst} lang={props.lang} xsDot />
+                              <FlowStatusBadge status={c().status} lang={props.lang} />
                             </td>
                             <td
                               class="tr-hide-sm tr-hide-md tr-num"
-                              classList={{ "tr-na": lat == null }}
+                              classList={{ "tr-na": c().latency == null }}
                             >
-                              {latencyText(lat, props.lang())}
+                              {latencyText(c().latency, props.lang())}
                             </td>
                             <td class="tr-hide-sm tr-hide-md tr-num muted">
-                              {c.endedAt
-                                ? dur(c.endedAt - c.startedAt, props.lang())
-                                : t(props.lang(), "ongoing")}
+                              {duration() || "—"}
                             </td>
-                            <td class="tr-num">{formatBytes(c.uploaded)}</td>
-                            <td class="tr-num">{formatBytes(c.downloaded)}</td>
+                            <td class="tr-num">{formatBytes(c().uploaded)}</td>
+                            <td class="tr-num">{formatBytes(c().downloaded)}</td>
                           </tr>
                           <Show when={isOpen()}>
                             <tr class="tr-det" id={detId()}>
                               <td colSpan={tableCols.cols()}>
                                 <dl class="tr-kv">
                                   <dt>{t(props.lang(), "cx.domain")}</dt>
-                                  <dd class="tr-mono">{c.domain || "—"}</dd>
+                                  <dd class="tr-mono">{c().domain || "—"}</dd>
                                   <dt>{t(props.lang(), "cx.route")}</dt>
-                                  <dd>{routeParts.length ? routeParts.join(" → ") : "—"}</dd>
-                                  <dt>{t(props.lang(), "kv.rule")}</dt>
-                                  <dd>{textOrDash(str(c.rule))}</dd>
-                                  <dt>{t(props.lang(), "kv.policy")}</dt>
-                                  <dd>{textOrDash(str(c.policy))}</dd>
-                                  <dt>{t(props.lang(), "kv.outbound")}</dt>
-                                  <dd>{textOrDash(str(c.outbound))}</dd>
-                                  <dt>{t(props.lang(), "kv.network")}</dt>
-                                  <dd>{textOrDash(networkText(net))}</dd>
+                                  <dd>{displayRoute(c().route).join(" → ") || "—"}</dd>
+                                  <DiagnosticItems row={c()} lang={props.lang} />
                                   <dt>{t(props.lang(), "kv.status")}</dt>
-                                  <dd>{fst ? t(props.lang(), `fs.${fst}` as MsgKey) : "—"}</dd>
+                                  <dd>{c().status ? t(props.lang(), `fs.${c().status as FlowStatus}`) : "—"}</dd>
                                   <dt>{t(props.lang(), "kv.latency")}</dt>
-                                  <dd>{latencyText(lat, props.lang())}</dd>
+                                  <dd>{latencyText(c().latency, props.lang())}</dd>
                                   <dt>{t(props.lang(), "cx.user")}</dt>
-                                  <dd>{c.email || "—"}</dd>
+                                  <dd>{c().email || "—"}</dd>
                                   <dt>{t(props.lang(), "kv.device")}</dt>
-                                  <dd class="tr-mono">{c.deviceId || "—"}</dd>
+                                  <dd class="tr-mono">{c().deviceId || "—"}</dd>
                                   <dt>{t(props.lang(), "kv.start")}</dt>
-                                  <dd>{dateLong(c.startedAt, props.lang(), true)}</dd>
+                                  <dd>{c().startedAt ? dateLong(c().startedAt, props.lang(), true) : "—"}</dd>
                                   <dt>{t(props.lang(), "kv.end")}</dt>
                                   <dd>{endedText()}</dd>
                                   <dt>{t(props.lang(), "ov.traffic")}</dt>
                                   <dd>
-                                    {`↑ ${formatBytes(c.uploaded)}${sep()}↓ ${formatBytes(c.downloaded)}`}
+                                    {`↑ ${formatBytes(c().uploaded)}${sep()}↓ ${formatBytes(c().downloaded)}`}
                                   </dd>
                                 </dl>
                               </td>
@@ -719,6 +893,10 @@ export function Connections(props: PageProps) {
             </tbody>
           </table>
         </div>
+
+        <Show when={liveWanted() && devices().some((d) => d.partial)}>
+          <div class="tr-more">{t(props.lang(), "lv.partialNote")}</div>
+        </Show>
 
         <div class="tr-pager">
           <span>{pageInfo()}</span>

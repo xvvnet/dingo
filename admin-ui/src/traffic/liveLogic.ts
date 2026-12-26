@@ -17,6 +17,7 @@ export interface LiveFlowFilterCriteria {
   policy: string;
   outbound: string;
   minLatency: number;
+  appProtocol?: string;
   query: string;
 }
 
@@ -62,11 +63,12 @@ export function matchesLiveFlow(f: LiveFlowWithDevice, c: LiveFlowFilterCriteria
   if (c.selectedDev && f.device.deviceId !== c.selectedDev) return false;
   if (c.flowStatus && f.status !== c.flowStatus) return false;
   if (c.network && f.network !== c.network) return false;
+  if (c.appProtocol && f.detail.appProtocol !== c.appProtocol) return false;
   if (c.policy && f.policy !== c.policy) return false;
   if (c.outbound && f.outbound !== c.outbound) return false;
   if (c.minLatency && !(f.latency != null && f.latency >= c.minLatency)) return false;
   if (!c.query) return true;
-  return `${f.domain}\n${f.device.email}\n${f.device.deviceId}\n${f.rule}\n${f.policy}\n${f.outbound}`
+  return `${f.domain}\n${f.device.email}\n${f.device.deviceId}\n${f.rule}\n${f.policy}\n${f.outbound}\n${f.detail.group ?? ""}\n${f.detail.node ?? ""}`
     .toLowerCase()
     .includes(c.query);
 }

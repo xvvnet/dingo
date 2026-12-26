@@ -16,6 +16,7 @@ import {
   qs,
 } from "./format";
 import { t } from "./i18n";
+import { NO_FILTERS, displayRouteLabel } from "./connLogic";
 import {
   buildSeries,
   isLiveRange,
@@ -44,6 +45,8 @@ interface OverviewSnapshot {
 
 interface TopItem {
   name: string;
+  /** Shown instead of `name`, which stays the filter value. */
+  label?: string;
   downloaded: number;
   uploaded: number;
   count?: number;
@@ -205,13 +208,9 @@ export function Overview(props: PageProps) {
       return;
     }
     props.go("connections", {
+      ...NO_FILTERS,
       domain: kind === "domain" ? name : "",
       route: kind === "route" ? name : "",
-      rule: "",
-      policy: "",
-      outbound: "",
-      status: "",
-      network: "",
       email: email(),
       deviceId: deviceId(),
       ...rangeToParams(range()),
@@ -249,6 +248,7 @@ export function Overview(props: PageProps) {
   const topRoutes = createMemo<TopItem[]>(() =>
     arr<StatsTopRoute>(snap()?.r.topRoutes).map((x) => ({
       name: x.route == null || x.route === "" ? "—" : String(x.route),
+      label: displayRouteLabel(x.route == null || x.route === "" ? "—" : String(x.route)),
       downloaded: n0(x.downloaded),
       uploaded: n0(x.uploaded),
       count: x.count,
@@ -304,11 +304,12 @@ export function Overview(props: PageProps) {
           >
             <For each={items()} fallback={<li class="tr-top-empty">{t(props.lang(), "ov.none")}</li>}>
               {(item) => {
+                const shown = item.label ?? item.name;
                 const pressed = () => kind === "user" && email() === item.name;
                 const actionLabel = () =>
                   kind === "user"
-                    ? t(props.lang(), pressed() ? "ov.unfilter" : "ov.filterUser", { n: item.name })
-                    : t(props.lang(), "ov.viewConn", { n: item.name });
+                    ? t(props.lang(), pressed() ? "ov.unfilter" : "ov.filterUser", { n: shown })
+                    : t(props.lang(), "ov.viewConn", { n: shown });
                 const total = item.downloaded + item.uploaded;
                 const downPct = () => (maxTotal() ? (item.downloaded / maxTotal()) * 100 : 0);
                 const upPct = () => (maxTotal() ? (item.uploaded / maxTotal()) * 100 : 0);
@@ -317,7 +318,7 @@ export function Overview(props: PageProps) {
                     <button
                       type="button"
                       class="tr-trow"
-                      title={item.name}
+                      title={shown}
                       aria-label={t(props.lang(), "ov.rowAria", {
                         l: actionLabel(),
                         d: formatBytes(item.downloaded),
@@ -327,7 +328,7 @@ export function Overview(props: PageProps) {
                       onClick={() => pickTop(kind, item.name)}
                     >
                       <span class="tr-trow-n" classList={{ "tr-mono": kind === "domain" }}>
-                        {item.name}
+                        {shown}
                       </span>
                       <span class="tr-trow-v">
                         <Show when={item.count != null}>

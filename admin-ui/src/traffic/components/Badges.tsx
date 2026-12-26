@@ -6,7 +6,6 @@ import { failureText, type ConfigFailure } from "../../failure";
 import {
   APPLY_STATUS_TONE,
   FLOW_STATUS_TONE,
-  arr,
   isApplyStatus,
   isFlowStatus,
   type ApplyStatus,
@@ -35,6 +34,9 @@ export function Pill(props: { tone: BadgeTone; text: string; title?: string; xsD
         "tr-badge-info": props.tone === "info",
         "tr-badge-warn": props.tone === "warn",
         "tr-badge-bad": props.tone === "bad",
+        "tr-badge-active": props.tone === "active",
+        "tr-badge-timeout": props.tone === "timeout",
+        "tr-badge-block": props.tone === "block",
         "tr-badge-xsd": Boolean(props.xsDot),
       }}
       title={props.title || props.text}
@@ -86,16 +88,12 @@ export function OnlineBadge(props: { online: boolean; lang: Accessor<Language>; 
   );
 }
 
-export function RouteView(props: { route: readonly string[] | undefined }) {
-  const parts = () =>
-    arr<unknown>(props.route)
-      .filter((x) => x != null && x !== "")
-      .map(String);
-
+/** `route` is in display order (group → node); see `displayRoute`. */
+export function RouteView(props: { route: readonly string[] }) {
   return (
-    <Show when={parts().length > 0} fallback={<span class="tr-na">—</span>}>
-      <span class="tr-route" title={parts().join(" → ")}>
-        <For each={parts()}>
+    <Show when={props.route.length > 0} fallback={<span class="tr-na">—</span>}>
+      <span class="tr-route" title={props.route.join(" → ")}>
+        <For each={props.route}>
           {(part, idx) => (
             <>
               <Show when={idx() > 0}>
@@ -103,7 +101,7 @@ export function RouteView(props: { route: readonly string[] | undefined }) {
                   ›
                 </span>
               </Show>
-              <span classList={{ "tr-route-last": idx() === parts().length - 1 }}>{part}</span>
+              <span classList={{ "tr-route-last": idx() === props.route.length - 1 }}>{part}</span>
             </>
           )}
         </For>
