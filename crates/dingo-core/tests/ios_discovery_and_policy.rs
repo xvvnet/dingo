@@ -704,6 +704,7 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
             rule: "DOMAIN-SUFFIX".to_owned(),
             policy: "PROXY".to_owned(),
             outbound: "Tokyo".to_owned(),
+            route: Vec::new(),
             uploaded: 512,
             downloaded: 1024,
             count: 1,

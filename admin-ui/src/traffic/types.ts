@@ -128,6 +128,8 @@ export interface LiveFlow {
   rule: string;
   policy: string;
   outbound: string;
+  /** Leaf first; empty when the client reports no chain. */
+  route: string[];
   count: number;
   network: NetworkKind;
   status: FlowStatus | "";
@@ -241,6 +243,12 @@ export function readLatency(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
 }
 
+/** A chain is kept whole or not at all: dropping a hop would describe another path. */
+function readRoute(v: unknown): string[] {
+  const hops = arr<unknown>(v);
+  return hops.length <= 16 && hops.every((h) => typeof h === "string" && h !== "") ? (hops as string[]) : [];
+}
+
 export function readFlow(raw: unknown): LiveFlow {
   const f = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   return {
@@ -253,6 +261,7 @@ export function readFlow(raw: unknown): LiveFlow {
     rule: str(f.rule),
     policy: str(f.policy),
     outbound: str(f.outbound),
+    route: readRoute(f.route),
     count: n0(f.count),
     network: isNetworkKind(f.network) ? f.network : "",
     status: isFlowStatus(f.status) ? f.status : "",

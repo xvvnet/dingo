@@ -64,10 +64,16 @@ export function fromRecord(c: ConnectionRecord): Row {
   };
 }
 
-export function fromLive(f: LiveFlow, d: Pick<LiveDevice, "email" | "deviceId">): Row {
+/** The reported chain, leaf first, or node and group for clients that send none. */
+export function liveRoute(f: LiveFlow): string[] {
+  if (f.route.length) return f.route;
   const node = f.detail.node || f.outbound;
-  // Live flows carry no route array. `policy` repeats the rule label when there is no group.
+  // `policy` repeats the rule label when there is no group.
   const group = f.detail.group || (f.policy !== f.rule ? f.policy : "");
+  return [node, group === node ? "" : group].filter(Boolean);
+}
+
+export function fromLive(f: LiveFlow, d: Pick<LiveDevice, "email" | "deviceId">): Row {
   return {
     live: true,
     id: f.id,
@@ -76,7 +82,7 @@ export function fromLive(f: LiveFlow, d: Pick<LiveDevice, "email" | "deviceId">)
     startedAt: f.startedAt,
     endedAt: f.endedAt,
     domain: f.domain,
-    route: [node, group === node ? "" : group].filter(Boolean),
+    route: liveRoute(f),
     uploaded: f.uploaded,
     downloaded: f.downloaded,
     rule: f.rule,
@@ -101,8 +107,8 @@ export function displayRouteLabel(label: string): string {
 
 export function groupOf(r: Row): string {
   if (r.detail.group) return r.detail.group;
-  if (r.live) return r.policy !== r.rule ? r.policy : "";
-  return r.route.length > 1 ? r.route[r.route.length - 1] : "";
+  if (r.route.length > 1) return r.route[r.route.length - 1];
+  return r.live && r.policy !== r.rule ? r.policy : "";
 }
 
 export function outboundOf(r: Row): string {

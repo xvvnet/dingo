@@ -389,6 +389,14 @@ pub struct FlowRow {
     pub policy: String,
     #[serde(default)]
     pub outbound: String,
+    /// Full proxy chain, leaf first (node, then each enclosing group), as in diagnostics.
+    /// Older engines omit it.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_lenient_route"
+    )]
+    pub route: Vec<String>,
     #[serde(default)]
     pub uploaded: u64,
     #[serde(default)]
@@ -419,6 +427,7 @@ impl Default for FlowRow {
             rule: String::new(),
             policy: String::new(),
             outbound: String::new(),
+            route: Vec::new(),
             uploaded: 0,
             downloaded: 0,
             count: 1,
@@ -454,6 +463,7 @@ impl FlowRow {
             raw_policy
         };
         let outbound = sanitize_flow_label(&self.outbound);
+        let route = sanitize_flow_route(&self.route);
         let network = self.network.as_deref().and_then(sanitize_flow_network);
         let status = self
             .status
@@ -473,6 +483,7 @@ impl FlowRow {
             rule,
             policy,
             outbound,
+            route,
             uploaded: self.uploaded,
             downloaded: self.downloaded,
             count: self.count.max(1),
@@ -495,6 +506,15 @@ impl FlowRow {
             self.started_at
         }
     }
+}
+
+/// A malformed `route` is ignored rather than costing the whole row.
+fn deserialize_lenient_route<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 fn sanitize_flow_id(raw: &str) -> Option<String> {
@@ -547,6 +567,27 @@ fn sanitize_flow_label(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+/// Same hop rules as diagnostics, with the flow label length. Dropped whole when any hop is
+/// unacceptable: a shortened chain would name another path.
+fn sanitize_flow_route(raw: &[String]) -> Vec<String> {
+    if raw.len() > MAX_DIAGNOSTIC_ROUTE_HOPS {
+        return Vec::new();
+    }
+    raw.iter()
+        .map(|hop| {
+            let label = hop.trim();
+            (!label.is_empty()
+                && label.chars().count() <= MAX_FLOW_LABEL_CHARS
+                && !hop.chars().any(char::is_control)
+                && !label.contains("://")
+                && !label.contains('@')
+                && !is_ip_or_socket_literal(label))
+            .then(|| label.to_owned())
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 fn sanitize_flow_network(raw: &str) -> Option<String> {
