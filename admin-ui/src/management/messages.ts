@@ -16,6 +16,7 @@ export const MESSAGES = {
 
   "nav.users": ["用户", "Users"],
   "nav.live": ["实时", "Live"],
+  "nav.logs": ["日志", "Logs"],
   "nav.service": ["服务", "Service"],
   "ov.traffic": ["流量", "Traffic"],
   "ov.active": ["近 1 分钟活跃设备", "Active devices (last 1 min)"],
