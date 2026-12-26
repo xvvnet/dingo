@@ -3,6 +3,9 @@
 //!
 //! Only allowlisted identifiers, a UUID `connectionId`, a timestamp and a count are kept.
 //! Anything else a client sends is dropped, so raw errors and payloads are never stored.
+//!
+//! Failed or timed-out connections are not uploaded as logs: the store derives them from the
+//! samples received on `/v1/diagnostics`, with codes clients cannot send.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -224,6 +227,10 @@ struct LogDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     resource: Option<String>,
     count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_revision: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -307,6 +314,8 @@ async fn list_logs(
             reason: r.reason,
             resource: r.resource,
             count: r.count,
+            stage: r.stage,
+            config_revision: r.config_revision,
         })
         .collect();
     Ok(json_no_store(StatusCode::OK, &LogsResponse { total, logs }))

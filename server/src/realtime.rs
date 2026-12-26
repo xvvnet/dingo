@@ -693,6 +693,21 @@ impl RealtimeHub {
         }
     }
 
+    /// Config revision this session last reported over the WebSocket; `0` if unknown.
+    pub(crate) fn reported_revision(&self, user_id: i64, device_id: &str, session_id: i64) -> u64 {
+        let key = DeviceKey {
+            user_id,
+            device_id: device_id.to_string(),
+        };
+        self.inner.lock().map_or(0, |inner| {
+            inner
+                .devices
+                .get(&key)
+                .filter(|rt| rt.session_id == session_id)
+                .map_or(0, |rt| rt.revision)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_heartbeat(
         &self,
