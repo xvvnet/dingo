@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
 
+use crate::runtime_log::{LogEntry, LogEvent, RuntimeLog};
 use crate::api::{ApiError, ControlApi};
 use crate::config::{
     OperatorConfig, OperatorConfigState, revalidate_cached_config, sha256, validate_config_response,
@@ -213,6 +214,7 @@ pub struct DingoService {
     state: Mutex<ServiceState>,
     realtime_control: Arc<RealtimeControl>,
     realtime_started: AtomicBool,
+    runtime_log: RuntimeLog,
 }
 
 impl Drop for DingoService {
@@ -446,7 +448,17 @@ impl DingoService {
             last_seen_epoch,
         };
 
+        let runtime_log = RuntimeLog::default();
+        if expired_config_pending_disconnect && initial_session_active {
+            runtime_log.record(
+                initial_generation,
+                clock.now_ms(),
+                LogEvent::TunnelConfigExpired,
+            );
+        }
+
         Self {
+            runtime_log,
             operator,
             api,
             host,
@@ -776,6 +788,7 @@ impl DingoService {
 
     fn begin_auth_transition(&self, st: &mut ServiceState) {
         st.auth_transition = true;
+        self.runtime_log.clear();
         st.session_generation = self.realtime_control.begin_auth_transition();
     }
 
@@ -1167,6 +1180,7 @@ impl DingoService {
                 {
                     if cfg.expires_at <= now_secs {
                         st.expired_config_pending_disconnect = true;
+                        self.log_event(&st, LogEvent::TunnelConfigExpired);
                     }
                     st.cached_config = None;
                     delete_invalid_config = true;
@@ -2556,6 +2570,56 @@ impl DingoService {
         request_id: u64,
         record_error: bool,
     ) -> Result<VerifiedConfig, SyncFailure> {
+        let result = self.sync_config_locked(request_id, record_error);
+        let event = match &result {
+            Ok(_) => Some(LogEvent::ConfigApplied),
+            Err(SyncFailure::Network { failure, .. } | SyncFailure::Rejected { failure, .. }) => {
+                Some(LogEvent::ConfigFailed(*failure))
+            }
+            Err(SyncFailure::Revoked | SyncFailure::StaleSession) => None,
+        };
+        if let Some(event) = event
+            && let Ok(st) = self.state.lock()
+        {
+            self.log_event(&st, event);
+        }
+        result
+    }
+
+    /// Buffer a structured fault for the signed-in session; see [`crate::runtime_log`].
+    fn log_event(&self, st: &ServiceState, event: LogEvent) {
+        if st.token.is_some() {
+            self.runtime_log
+                .record(st.session_generation, self.clock.now_ms(), event);
+        }
+    }
+
+    pub(crate) fn realtime_log(&self, expected_gen: u64, event: LogEvent) {
+        if let Ok(st) = self.state.lock()
+            && st.session_generation == expected_gen
+        {
+            self.log_event(&st, event);
+        }
+    }
+
+    pub(crate) fn realtime_set_log_debug(&self, expected_gen: u64, duration_ms: u64) {
+        self.runtime_log
+            .set_debug(expected_gen, self.clock.now_ms(), duration_ms);
+    }
+
+    pub(crate) fn realtime_take_logs(&self, expected_gen: u64) -> Vec<LogEntry> {
+        self.runtime_log.take_batch(expected_gen)
+    }
+
+    pub(crate) fn realtime_restore_logs(&self, expected_gen: u64, batch: Vec<LogEntry>) {
+        self.runtime_log.restore(expected_gen, batch);
+    }
+
+    fn sync_config_locked(
+        &self,
+        request_id: u64,
+        record_error: bool,
+    ) -> Result<VerifiedConfig, SyncFailure> {
         let op = match self.require_operator() {
             Ok(op) => op,
             Err(msg) => {
@@ -3065,6 +3129,9 @@ impl DingoService {
         }
 
         self.observe_connect_outcome(st, &resp, now_ms);
+        if resp.state != prev_state && !st.auth_transition {
+            self.log_event(st, LogEvent::TunnelState(resp.state));
+        }
 
         // 1. Update local-only on-device flow history (bounded in memory, never written to disk).
         //    Preserved on desktop and iOS App (`allow_local_flows: true`) for foreground local UI
@@ -3280,6 +3347,7 @@ impl DingoService {
             return;
         };
         st.connect_attempt = None;
+        self.log_event(st, LogEvent::TunnelStartFailed(failure));
         st.engine_failure = Some(EngineFailure {
             generation: attempt.generation,
             revision: attempt.revision,
@@ -3541,6 +3609,7 @@ impl DingoService {
             downloaded: st.last_host.downloaded,
             active_tcp,
             device_info,
+            logs: true,
         })
     }
 
