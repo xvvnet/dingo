@@ -124,6 +124,18 @@ fn ios_device_class(identifier: &str) -> Option<&'static str> {
     .find_map(|(prefix, class)| identifier.starts_with(prefix).then_some(class))
 }
 
+/// Accept a simulator runtime version (e.g. `26.3.1`) only when it is one to three dot-separated
+/// decimal numbers, so that a missing or malformed value falls back to the native query.
+#[cfg(any(all(target_os = "ios", target_abi = "sim"), test))]
+fn simulator_runtime_version(raw: Option<&str>) -> Option<String> {
+    let version = raw?.trim();
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    (version.len() <= MAX_DEVICE_FIELD_CHARS
+        && version.split('.').count() <= 3
+        && version.split('.').all(numeric))
+    .then(|| version.to_owned())
+}
+
 /// Build privacy-minimal iOS `DeviceInfo`: `model` is the generic device class only; device name
 /// and modelId are strictly omitted.
 #[cfg(any(target_os = "ios", test))]
@@ -316,6 +328,18 @@ mod ios {
     use super::{apple_sysctl_string, build_ios_device_info, ios_device_class, normalize_arch};
     use crate::types::DeviceInfo;
 
+    /// The simulator's `kern.osproductversion` is the host macOS version; the simulated iOS
+    /// version is in the environment. Devices only use the native query.
+    fn os_version() -> Option<String> {
+        #[cfg(target_abi = "sim")]
+        if let Some(version) = super::simulator_runtime_version(
+            std::env::var("SIMULATOR_RUNTIME_VERSION").ok().as_deref(),
+        ) {
+            return Some(version);
+        }
+        apple_sysctl_string(c"kern.osproductversion")
+    }
+
     pub(super) fn collect() -> Option<DeviceInfo> {
         // The simulator's `hw.machine` is the host architecture; it names the simulated device in
         // the environment instead. Only the generic class leaves this function.
@@ -323,7 +347,7 @@ mod ios {
             .ok()
             .or_else(|| apple_sysctl_string(c"hw.machine"));
         let device_class = identifier.as_deref().and_then(ios_device_class);
-        let os_version = apple_sysctl_string(c"kern.osproductversion");
+        let os_version = os_version();
         let arch = Some(normalize_arch(std::env::consts::ARCH).to_owned());
         let app_version = crate::runtime_bundle_short_version();
         build_ios_device_info(device_class, os_version, arch, app_version)
@@ -736,6 +760,31 @@ mod tests {
         assert_eq!(info.os_version.as_deref(), Some("18.2"));
         assert_eq!(info.arch.as_deref(), Some("arm64"));
         assert_eq!(info.app_version.as_deref(), Some("1.6.1"));
+    }
+
+    #[test]
+    fn simulator_runtime_version_accepts_only_dotted_numbers() {
+        for valid in ["26", "26.3", "26.3.1"] {
+            assert_eq!(
+                simulator_runtime_version(Some(valid)).as_deref(),
+                Some(valid)
+            );
+        }
+        assert_eq!(
+            simulator_runtime_version(Some(" 18.2\n")).as_deref(),
+            Some("18.2")
+        );
+        let oversized = "1".repeat(MAX_DEVICE_FIELD_CHARS + 1);
+        for invalid in [
+            "", "  ", ".", "26.", ".3", "26..1", "26.3.1.2", "iOS 26.3", "26.3b", "-1", &oversized,
+        ] {
+            assert_eq!(
+                simulator_runtime_version(Some(invalid)),
+                None,
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(simulator_runtime_version(None), None);
     }
 
     #[test]
