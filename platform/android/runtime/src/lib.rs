@@ -283,7 +283,6 @@ mod android {
                 .map_err(|e| e.to_string())
         })?;
         dingo_core::storage::set_runtime_bundle_id(&package);
-        dingo_core::device_info::set_android_os_version("Android");
 
         if vpn_process {
             dingo_core::storage::register_android_keychain_backend(Arc::new(JavaKeychain));

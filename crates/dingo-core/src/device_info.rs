@@ -19,15 +19,6 @@ pub const MAX_DEVICE_LABEL_CHARS: usize = 128;
 pub const MAX_DEVICE_FIELD_CHARS: usize = 64;
 
 static DEVICE_INFO: OnceLock<Option<DeviceInfo>> = OnceLock::new();
-static ANDROID_OS_VERSION_OVERRIDE: OnceLock<String> = OnceLock::new();
-
-/// Optional one-time runtime override for Android OS release string (e.g. `"15"` from
-/// `android.os.Build.VERSION.RELEASE`). Only sets `osVersion`.
-pub fn set_android_os_version(raw: &str) {
-    if let Some(clean) = sanitize_field(Some(raw), MAX_DEVICE_FIELD_CHARS) {
-        let _ = ANDROID_OS_VERSION_OVERRIDE.set(clean);
-    }
-}
 
 /// Return the cached runtime `DeviceInfo` for the current host, initializing it at most once.
 ///
@@ -287,14 +278,14 @@ fn apple_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
 mod android {
     use std::ffi::{CStr, c_char};
 
-    use super::{ANDROID_OS_VERSION_OVERRIDE, build_android_device_info, normalize_arch};
+    use super::{build_android_device_info, normalize_arch};
     use crate::types::DeviceInfo;
 
     pub(super) fn collect() -> Option<DeviceInfo> {
         // Public build properties shared by every unit of a product; never the user-assigned name.
         let manufacturer = system_property(c"ro.product.manufacturer");
         let product = system_property(c"ro.product.model");
-        let os_version = ANDROID_OS_VERSION_OVERRIDE.get().cloned();
+        let os_version = system_property(c"ro.build.version.release");
         let arch = Some(normalize_arch(std::env::consts::ARCH).to_owned());
         let app_version = crate::runtime_bundle_short_version();
         build_android_device_info(
@@ -720,6 +711,7 @@ mod tests {
         let unknown = build_android_device_info(Some("unknown"), Some(""), None, None, None)
             .expect("android device info");
         assert_eq!(unknown.model, None);
+        assert_eq!(unknown.os_version, None);
     }
 
     #[test]
