@@ -74,8 +74,8 @@ describe("API payload readers", () => {
       { deviceId: "b", online: "yes", revision: -1, applyStatus: "<script>" },
       { online: true },
     ] })).toEqual([
-      { deviceId: "a", online: true, revision: 3, target: 4, apply: "pending" },
-      { deviceId: "b", online: false, revision: 0, target: 0, apply: "" },
+      { email: "", deviceId: "a", state: "", online: true, revision: 3, target: 4, apply: "pending" },
+      { email: "", deviceId: "b", state: "", online: false, revision: 0, target: 0, apply: "" },
     ]);
     expect(readLive(null)).toEqual([]);
   });

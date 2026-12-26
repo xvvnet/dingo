@@ -1,10 +1,11 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js";
 import { History, Pause, Play, Search, X } from "lucide-solid";
 import type { PageProps } from "../shared";
 import { ApplyBadge, FlowStatusBadge, OnlineBadge, Spinner } from "./components/Badges";
 import { DiagnosticItems, DomainCell } from "./components/FlowInfo";
 import { useVisibleColumns } from "./components/useVisibleColumns";
 import { NO_FILTERS, displayRoute, fromLive } from "./connLogic";
+import { DeviceIdCopy, DeviceIdentity, deviceDirectory, deviceKey } from "../devices";
 import {
   ago,
   dateLong,
@@ -16,7 +17,6 @@ import {
   hms,
   latencyText,
   revText,
-  shortId,
   textOrDash,
   when,
 } from "./format";
@@ -55,6 +55,8 @@ export function Live(props: PageProps) {
   const [queryRaw, setQueryRaw] = createSignal("");
   const [email, setEmail] = createSignal("");
   const [selectedDev, setSelectedDev] = createSignal("");
+  /** Whose `selectedDev` it is: one device ID can be signed in to several accounts. */
+  const [selectedDevEmail, setSelectedDevEmail] = createSignal("");
   const [devStatus, setDevStatus] = createSignal<DeviceFilter>("");
   const [flowStatus, setFlowStatus] = createSignal("");
   const [network, setNetwork] = createSignal("");
@@ -73,6 +75,8 @@ export function Live(props: PageProps) {
   let rootEl: HTMLElement | undefined;
 
   const query = createMemo(() => queryRaw().trim().toLowerCase());
+  const directory = deviceDirectory(props.api);
+  const deviceText = (d: LiveDevice) => directory.label(d.email, d.deviceId, props.lang()).text;
 
   const restoreFocusIfLost = (key: string | null) => {
     if (!key || !rootEl) return;
@@ -100,9 +104,21 @@ export function Live(props: PageProps) {
     const p = props.params();
     if (!p || Object.keys(p).length === 0) return;
     if ("email" in p) setEmail(p.email || "");
-    if ("deviceId" in p) setSelectedDev(p.deviceId || "");
-    else if ("email" in p) setSelectedDev("");
+    if ("deviceId" in p) {
+      setSelectedDev(p.deviceId || "");
+      setSelectedDevEmail(p.email || "");
+      // A leftover search or filter must not hide the device that was asked for.
+      setQueryRaw("");
+      setDevStatus("");
+      setFlowStatus("");
+      setNetwork("");
+      setPolicy("");
+      setOutbound("");
+      setMinLatency("");
+    } else if ("email" in p) setSelectedDev("");
   });
+
+  createEffect(on(props.active, (active) => { if (active) void directory.refresh(); }));
 
   const summary = createMemo(() => {
     const list = devices() ?? [];
@@ -167,6 +183,7 @@ export function Live(props: PageProps) {
       email: email(),
       devStatus: devStatus(),
       query: query(),
+      deviceText,
     };
     return list.filter((d) => matchesLiveDevice(d, criteria)).sort(compareLiveDevices);
   });
@@ -177,6 +194,8 @@ export function Live(props: PageProps) {
     const criteria = {
       email: email(),
       selectedDev: selectedDev(),
+      selectedDevEmail: selectedDevEmail(),
+      deviceText,
       flowStatus: flowStatus(),
       network: network(),
       policy: policy(),
@@ -220,7 +239,8 @@ export function Live(props: PageProps) {
   const selectedDeviceObj = createMemo(() => {
     const id = selectedDev();
     if (!id) return null;
-    return (devices() ?? []).find((d) => d.deviceId === id) ?? null;
+    const email = selectedDevEmail();
+    return (devices() ?? []).find((d) => d.deviceId === id && (!email || d.email === email)) ?? null;
   });
 
   const hasUnknownEmail = createMemo(() => {
@@ -440,8 +460,8 @@ export function Live(props: PageProps) {
                     }
                   >
                     {(d) => {
-                      const picked = () => selectedDev() === d.deviceId;
-                      const key = `d|${d.deviceId}`;
+                      const picked = () => selectedDev() === d.deviceId && (!selectedDevEmail() || selectedDevEmail() === d.email);
+                      const key = `d|${deviceKey(d.email, d.deviceId)}`;
                       const vpnLabel = () => {
                         if (!d.online) return "—";
                         return isDeviceVpnState(d.state)
@@ -453,25 +473,32 @@ export function Live(props: PageProps) {
                         <tr classList={{ "tr-dim": !d.online }}>
                           <td>
                             <div class="tr-who">
+                              <DeviceIdentity
+                                api={props.api}
+                                lang={props.lang}
+                                email={d.email}
+                                deviceId={d.deviceId}
+                                go={props.go}
+                                focusKey={`o|${key}`}
+                              />
                               <button
                                 type="button"
                                 class="tr-cellbtn"
                                 data-k={key}
                                 aria-pressed={picked()}
                                 title={t(props.lang(), picked() ? "lv.unpickDev" : "lv.pickDev")}
-                                onClick={() => setSelectedDev(picked() ? "" : d.deviceId)}
+                                onClick={() => {
+                                  setSelectedDevEmail(d.email);
+                                  setSelectedDev(picked() ? "" : d.deviceId);
+                                }}
                               >
                                 {d.email || "—"}
                               </button>
-                              <span class="tr-mono" title={d.deviceId}>
-                                {shortId(d.deviceId)}
-                                <Show when={d.partial}>
-                                  {" · "}
-                                  <span title={t(props.lang(), "lv.partialT")}>
-                                    {t(props.lang(), "lv.partial")}
-                                  </span>
-                                </Show>
-                              </span>
+                              <Show when={d.partial}>
+                                <span class="tr-mono" title={t(props.lang(), "lv.partialT")}>
+                                  {t(props.lang(), "lv.partial")}
+                                </span>
+                              </Show>
                             </div>
                           </td>
                           <td>
@@ -533,8 +560,9 @@ export function Live(props: PageProps) {
               {(devId) => {
                 const label = () => {
                   const dev = selectedDeviceObj();
-                  const desc = `${dev?.email ? `${dev.email} · ` : ""}${shortId(devId())}`;
-                  return t(props.lang(), "lv.devChip", { d: desc });
+                  const owner = dev?.email || selectedDevEmail();
+                  const name = directory.label(owner, devId(), props.lang()).name;
+                  return owner ? `${owner} · ${name}` : name;
                 };
                 return (
                   <button
@@ -735,7 +763,14 @@ export function Live(props: PageProps) {
                             <td class="tr-hide-sm">
                               <div class="tr-who">
                                 <span title={f.device.email}>{f.device.email || "—"}</span>
-                                <span class="tr-mono">{shortId(f.device.deviceId)}</span>
+                                <DeviceIdentity
+                                  api={props.api}
+                                  lang={props.lang}
+                                  email={f.device.email}
+                                  deviceId={f.device.deviceId}
+                                  go={props.go}
+                                  focusKey={`o|${k}`}
+                                />
                               </div>
                             </td>
                             <td class="tr-hide-sm tr-hide-m2">
@@ -777,7 +812,10 @@ export function Live(props: PageProps) {
                                   <dt>{t(props.lang(), "cx.user")}</dt>
                                   <dd>{f.device.email || "—"}</dd>
                                   <dt>{t(props.lang(), "kv.device")}</dt>
-                                  <dd class="tr-mono">{f.device.deviceId}</dd>
+                                  <dd>
+                                    <DeviceIdentity api={props.api} lang={props.lang} email={f.device.email} deviceId={f.device.deviceId} go={props.go} focusKey={`od|${k}`} />
+                                    <div><DeviceIdCopy deviceId={f.device.deviceId} lang={props.lang} /></div>
+                                  </dd>
                                   <dt>{t(props.lang(), "cx.route")}</dt>
                                   <dd>{displayRoute(row.route).join(" → ") || "—"}</dd>
                                   <DiagnosticItems row={row} lang={props.lang} />

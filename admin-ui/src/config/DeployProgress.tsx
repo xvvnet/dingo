@@ -6,6 +6,7 @@ import type { DeployState } from "./publish";
 import { Chip, Loading } from "./ui";
 import type { Key } from "./i18n";
 import { failureText } from "../failure";
+import { DeviceIdentity } from "../devices";
 
 const TONE: Record<DeviceStatus, "ok" | "bad" | "grey" | undefined> = {
   applied: "ok",
@@ -19,7 +20,7 @@ const STATE_KEYS = new Set(["connected", "disconnected", "connecting", "disconne
 
 /* 发布后的部署进度:每个目标用户的设备相对目标修订的状态 */
 export function DeployProgress(props: { dep: DeployState }): JSX.Element {
-  const { t, lang, pub } = useEnv();
+  const { t, lang, pub, api, go } = useEnv();
   const model = () => (props.dep.devices ? deployModel(props.dep.targets, props.dep.devices) : null);
   const ago = (ms: number): string => t("dep.ago", { s: Math.max(0, Math.floor(((props.dep.at || Date.now()) - ms) / 1000)) });
   const pct = (n: number, total: number): string => (total ? `${((100 * n) / total).toFixed(1)}%` : "0%");
@@ -114,9 +115,7 @@ export function DeployProgress(props: { dep: DeployState }): JSX.Element {
                             <div class="cfg-dd">
                               <span class={`cfg-od${it().device.online === true ? " on" : ""}`} title={it().device.online === null ? "" : dot()} role="img" aria-label={dot()} />
                               <Show when={it().device.deviceId} fallback={<span>{t("dep.deviceNone")}</span>}>
-                                <span class="i" title={it().device.deviceId}>
-                                  {it().device.deviceId}
-                                </span>
+                                <DeviceIdentity api={api} lang={lang} email={row().target.email} deviceId={it().device.deviceId} go={go} />
                               </Show>
                               <Chip tone={TONE[it().status]}>{t(`dep.s.${it().status}`)}</Chip>
                               <Show when={it().status === "failed" && it().device.failure}>
