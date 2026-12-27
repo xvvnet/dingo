@@ -18,7 +18,7 @@
 //!   - Diagnostics export only ended TCP/UDP user connections with valid bare
 //!     ASCII hostnames and allowlisted sanitized fields
 //!     `{id, startedAt, endedAt, domain, uploaded, downloaded, route, rule,
-//!       policy, outbound, network, status, latencyMs}`
+//!       policy, outbound, network, status, latencyMs, detail}`
 //!     (at most 32 records, <= 60 KiB, status never `"active"`).
 //! - Local flow statistics (`dingo_recent_flows`) operate independently of
 //!   reporting and diagnostics opt-in:
@@ -37,15 +37,19 @@
 //!     actual `dial_udp`/relay outcomes (UDP): never invent latency or infer
 //!     success; blocked/failed/timeout/UDP flows emit `latencyMs: null` unless
 //!     a real TCP dial succeeded prior to a relay error/timeout.
-//!   - Never expose raw `notes`, error strings, raw IP/CIDR literals, ports,
-//!     URLs, query strings, process names/paths, rule match patterns (other
+//!   - `detail` (`meow_config::flow_detail`) adds only enums, the destination
+//!     port, a fixed protocol identifier and sanitized group/node names, each
+//!     omitted when it was not observed.
+//!   - Never expose raw `notes`, error strings, raw IP/CIDR literals, URLs, query strings, process names/paths, rule match patterns (other
 //!     than sanitized `RULE-SET` names), YAML, or config secrets.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::{c_char, c_int};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -55,6 +59,10 @@ use meow_common::conn_notes::ConnNotes;
 use meow_common::{
     is_valid_host, metadata_ip_literal, AdapterType, AuthConfig, ConnType, ErrorBackoff, MeowError,
     Metadata, Network, ProxyAdapter,
+};
+use meow_config::flow_detail::{
+    self, is_timeout_text, udp_app_protocol, udp_dial_failure, watch_udp_dial, AppProtocol,
+    Failure, FlowDetail, ObservedStream, Reason, Stage, TcpFlow, UdpDetail, MAX_ROUTE_HOPS,
 };
 use meow_listener::{http_proxy, SnifferRuntime, DEFAULT_HANDSHAKE_TIMEOUT};
 use meow_tunnel::statistics::{ConnectionDetail, ConnectionInfo, RECENTLY_CLOSED_CAPACITY};
@@ -69,7 +77,6 @@ use tracing::{debug, error, info, warn};
 // Diagnostics limits (opt-in server export).
 const MAX_BATCH_SIZE: usize = 32;
 const MAX_PAYLOAD_BYTES: usize = 60 * 1024;
-const MAX_ROUTE_HOPS: usize = 16;
 const MAX_ROUTE_LABEL_CHARS: usize = 64;
 const SEEN_ID_CAPACITY: usize = 2048;
 const EMPTY_PAYLOAD: &str = r#"{"connections":[]}"#;
@@ -158,6 +165,8 @@ struct DiagnosticConnection {
     network: FlowNetwork,
     status: FlowStatus,
     latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<FlowDetail>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,6 +181,9 @@ struct FlowRow {
     started_at: u64,
     ended_at: u64,
     domain: String,
+    /// The whole chain, leaf first like [`DiagnosticConnection::route`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    route: Vec<String>,
     rule: String,
     policy: String,
     outbound: String,
@@ -181,6 +193,8 @@ struct FlowRow {
     network: FlowNetwork,
     status: FlowStatus,
     latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<FlowDetail>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -264,6 +278,7 @@ struct UdpActiveFlow {
     uploaded: AtomicU64,
     downloaded: AtomicU64,
     outcome: AtomicU8,
+    detail: UdpDetail,
 }
 
 impl UdpActiveFlow {
@@ -293,12 +308,20 @@ impl UdpActiveFlow {
         }
     }
 
+    /// Record why the relay broke, for the row's status and its detail.
+    fn fail(&self, err: &MeowError, writing: bool) {
+        self.detail
+            .fail(flow_detail::classify_relay_error(err, writing));
+        self.set_outcome(classify_meow_error(err));
+    }
+
     fn to_active_flow_row(&self) -> FlowRow {
         FlowRow {
             id: self.id_str.clone(),
             started_at: self.started_at,
             ended_at: 0,
             domain: self.domain.clone(),
+            route: self.route.clone(),
             rule: self.rule.clone(),
             policy: self.policy.clone(),
             outbound: self.outbound.clone(),
@@ -308,6 +331,7 @@ impl UdpActiveFlow {
             network: FlowNetwork::Udp,
             status: FlowStatus::Active,
             latency_ms: None,
+            detail: self.detail.active(),
         }
     }
 }
@@ -327,6 +351,7 @@ struct UdpClosedFlow {
     downloaded: u64,
     status: FlowStatus,
     latency_ms: Option<u64>,
+    detail: Option<FlowDetail>,
 }
 
 impl UdpClosedFlow {
@@ -336,6 +361,7 @@ impl UdpClosedFlow {
             started_at: self.started_at,
             ended_at: self.ended_at.max(self.started_at).max(1),
             domain: self.domain.clone(),
+            route: self.route.clone(),
             rule: self.rule.clone(),
             policy: self.policy.clone(),
             outbound: self.outbound.clone(),
@@ -345,6 +371,7 @@ impl UdpClosedFlow {
             network: FlowNetwork::Udp,
             status: self.status,
             latency_ms: self.latency_ms,
+            detail: self.detail.clone(),
         }
     }
 }
@@ -399,6 +426,8 @@ impl UdpFlowTracker {
         };
         let status = FlowStatus::from_udp_outcome_code(flow.outcome.load(Ordering::Acquire));
         let final_ended_at = ended_at.max(flow.started_at).max(1);
+        let uploaded = flow.uploaded.load(Ordering::Relaxed);
+        let downloaded = flow.downloaded.load(Ordering::Relaxed);
         self.push_closed(UdpClosedFlow {
             id_u128: flow.id_u128,
             id_str: flow.id_str.clone(),
@@ -409,10 +438,11 @@ impl UdpFlowTracker {
             rule: flow.rule.clone(),
             policy: flow.policy.clone(),
             outbound: flow.outbound.clone(),
-            uploaded: flow.uploaded.load(Ordering::Relaxed),
-            downloaded: flow.downloaded.load(Ordering::Relaxed),
+            uploaded,
+            downloaded,
             status,
             latency_ms: None,
+            detail: flow.detail.ended(uploaded, downloaded),
         });
     }
 
@@ -477,10 +507,6 @@ impl UdpFlowGuard {
 
     fn add_upload(&self, bytes: u64) {
         self.flow.add_upload(bytes);
-    }
-
-    fn set_outcome(&self, status: FlowStatus) {
-        self.flow.set_outcome(status);
     }
 }
 
@@ -643,7 +669,7 @@ impl DiagnosticsCollector {
             let uploaded = u64::try_from(detail.info.counters.upload_bytes().max(0)).unwrap_or(0);
             let downloaded =
                 u64::try_from(detail.info.counters.download_bytes().max(0)).unwrap_or(0);
-            let route = sanitize_route(detail.info.chains.iter().map(AsRef::as_ref));
+            let route = flow_detail::route(detail.info.chains.iter().map(AsRef::as_ref));
             let rule = format_rule_label(&detail.info.rule, &detail.info.rule_payload);
             let (policy, outbound) = format_policy_and_outbound(&detail.info.chains, &rule);
             let network = FlowNetwork::from(detail.info.metadata.network);
@@ -651,6 +677,17 @@ impl DiagnosticsCollector {
             let (status, latency_ms) =
                 classify_connection_outcome(network, &detail.info.chains, notes, true);
             debug_assert_ne!(status, FlowStatus::Active);
+            let flow_detail = flow_detail::tcp_detail(
+                &TcpFlow {
+                    metadata: &detail.info.metadata,
+                    chains: &detail.info.chains,
+                    notes,
+                    closed: true,
+                    blocked: status == FlowStatus::Blocked,
+                    uploaded,
+                    downloaded,
+                },
+            );
 
             candidates.push(DiagnosticConnection {
                 id,
@@ -666,6 +703,7 @@ impl DiagnosticsCollector {
                 network,
                 status,
                 latency_ms,
+                detail: flow_detail,
             });
         }
 
@@ -712,6 +750,7 @@ impl DiagnosticsCollector {
                 network: FlowNetwork::Udp,
                 status: closed.status,
                 latency_ms: closed.latency_ms,
+                detail: closed.detail.clone(),
             });
         }
 
@@ -1003,6 +1042,11 @@ impl FlowCollector {
         let mut active_tcp: u64 = 0;
 
         for info in active_infos {
+            // meow lists UDP dials here too, under ids of its own. The tracker's rows
+            // are the ones that carry the rule and turn into history.
+            if info.metadata.network == Network::Udp {
+                continue;
+            }
             if info.metadata.is_internal() {
                 continue;
             }
@@ -1346,7 +1390,7 @@ async fn handle_mixed_connection(
 }
 
 enum Socks5PostHandshake {
-    Done,
+    Connect(Metadata),
     UdpAssociate {
         requested_ip: Option<IpAddr>,
         requested_port: u16,
@@ -1364,7 +1408,6 @@ async fn handle_socks5_tracked(
     in_port: u16,
 ) {
     match handle_socks5_inner(
-        tunnel,
         &mut stream,
         src_addr,
         sniffer,
@@ -1374,7 +1417,9 @@ async fn handle_socks5_tracked(
     )
     .await
     {
-        Ok(Socks5PostHandshake::Done) => {}
+        Ok(Socks5PostHandshake::Connect(metadata)) => {
+            route_observed_tcp(tunnel, stream, metadata).await;
+        }
         Ok(Socks5PostHandshake::UdpAssociate {
             requested_ip,
             requested_port,
@@ -1403,7 +1448,6 @@ async fn handle_socks5_tracked(
 }
 
 async fn handle_socks5_inner(
-    tunnel: &Tunnel,
     stream: &mut TcpStream,
     src_addr: SocketAddr,
     sniffer: Option<&SnifferRuntime>,
@@ -1546,8 +1590,32 @@ async fn handle_socks5_inner(
         rt.sniff(stream, &mut metadata).await;
     }
 
-    route_inbound_tcp(tunnel.inner(), stream, metadata, &[]).await;
-    Ok(Socks5PostHandshake::Done)
+    Ok(Socks5PostHandshake::Connect(metadata))
+}
+
+/// Relay a SOCKS5 CONNECT stream, noting what the client speaks as its bytes pass.
+async fn route_observed_tcp(tunnel: &Tunnel, stream: TcpStream, metadata: Metadata) {
+    // The tunnel keeps appending to notes its inbound opened.
+    ConnNotes::scope(tunnel.inner().connection_notes(), async {
+        let mut stream = ObservedStream::new(stream, &[]);
+        // Boxed: proving the nested relay future `Send` exceeds the recursion limit.
+        let relay: Pin<Box<dyn Future<Output = ()> + Send + '_>> = Box::pin(route_inbound_tcp(
+            tunnel.inner(),
+            &mut stream,
+            metadata,
+            &[],
+        ));
+        relay.await;
+        if !stream.settled() {
+            // A failed dial leaves the client's first bytes unread in the socket.
+            let mut first = [0u8; 2048];
+            let peek = stream.get_ref().peek(&mut first);
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::ZERO, peek).await {
+                stream.observe(&first[..n]);
+            }
+        }
+    })
+    .await;
 }
 
 async fn parse_socks5_address(
@@ -1856,6 +1924,7 @@ fn start_udp_session(
         }
     }
 
+    let app_protocol = udp_app_protocol(&first);
     let (tx, rx) = mpsc::channel(SOCKS5_UDP_SESSION_QUEUE);
     tx.try_send(first)
         .map_err(|_| "fresh session queue rejected payload".to_string())?;
@@ -1873,6 +1942,7 @@ fn start_udp_session(
         rx,
         Arc::clone(&last_activity_ms),
         Arc::clone(&dead),
+        app_protocol,
     ))
     .abort_handle();
 
@@ -1898,6 +1968,7 @@ async fn run_tracked_udp_session(
     mut rx: mpsc::Receiver<Vec<u8>>,
     last_activity_ms: Arc<AtomicU>,
     dead: Arc<AtomicBool>,
+    app_protocol: Option<AppProtocol>,
 ) {
     struct DeadOnExit(Arc<AtomicBool>);
     impl Drop for DeadOnExit {
@@ -1931,7 +2002,7 @@ async fn run_tracked_udp_session(
     };
 
     let (chains, leaf_type) = connection_chain_and_leaf_type(proxy.as_ref(), &metadata);
-    let route = sanitize_route(chains.iter().map(String::as_str));
+    let route = flow_detail::route(chains.iter().map(String::as_str));
     let rule = format_rule_label(&rule_name, &rule_payload);
     let (policy, outbound) = format_policy_and_outbound_strs(&chains, &rule);
     let domain = sanitize_domain(&metadata.host)
@@ -1943,6 +2014,14 @@ async fn run_tracked_udp_session(
             .first()
             .is_some_and(|leaf| is_blocked_outbound_name(leaf));
     let (id_u128, id_str) = new_uuid_v4();
+    let detail = |notes: Option<&ConnNotes>| {
+        flow_detail::udp_detail(
+            proxy.as_ref(),
+            &metadata,
+            app_protocol,
+            notes,
+        )
+    };
 
     if is_blocked {
         if !is_internal {
@@ -1963,6 +2042,7 @@ async fn run_tracked_udp_session(
                     downloaded: 0,
                     status: FlowStatus::Blocked,
                     latency_ms: None,
+                    detail: detail(None).blocked().into_option(),
                 },
             );
         }
@@ -1988,6 +2068,9 @@ async fn run_tracked_udp_session(
                     downloaded: 0,
                     status: FlowStatus::Failed,
                     latency_ms: None,
+                    detail: detail(None)
+                        .failed(Failure::new(Stage::Dns, Reason::DnsFailed))
+                        .into_option(),
                 },
             );
         }
@@ -2003,8 +2086,10 @@ async fn run_tracked_udp_session(
         UsingProxy::new(proxy.as_ref(), &metadata)
     );
 
+    let (dialed, notes) = watch_udp_dial(inner.dial_udp(proxy.as_ref(), &metadata)).await;
+    let detail = detail(Some(&notes));
     let conn: Arc<dyn meow_common::ProxyPacketConn> =
-        match inner.dial_udp(proxy.as_ref(), &metadata).await {
+        match dialed {
             Ok(c) => Arc::from(c),
             Err(e) => {
                 debug!(
@@ -2030,6 +2115,7 @@ async fn run_tracked_udp_session(
                             downloaded: 0,
                             status: classify_meow_error(&e),
                             latency_ms: None,
+                            detail: detail.failed(udp_dial_failure(&e, &notes)).into_option(),
                         },
                     );
                 }
@@ -2057,6 +2143,8 @@ async fn run_tracked_udp_session(
                     downloaded: 0,
                     status: FlowStatus::Closed,
                     latency_ms: None,
+                    // Nothing was sent: only the route is known.
+                    detail: detail.into_option(),
                 },
             );
         }
@@ -2077,6 +2165,7 @@ async fn run_tracked_udp_session(
             uploaded: AtomicU64::new(0),
             downloaded: AtomicU64::new(0),
             outcome: AtomicU8::new(UDP_OUTCOME_CLOSED),
+            detail: UdpDetail::new(detail),
         })))
     } else {
         None
@@ -2114,7 +2203,7 @@ async fn run_tracked_udp_session(
                     }
                     Err(e) => {
                         if let Some(flow) = &reply_flow {
-                            flow.set_outcome(classify_meow_error(&e));
+                            flow.fail(&e, false);
                         }
                         break;
                     }
@@ -2141,7 +2230,7 @@ async fn run_tracked_udp_session(
                         Err(e) => {
                             debug!("SOCKS5 UDP session to {dst_addr}: upstream write: {e}");
                             if let Some(guard) = &flow_guard {
-                                guard.set_outcome(classify_meow_error(&e));
+                                guard.flow.fail(&e, true);
                             }
                             return;
                         }
@@ -2159,6 +2248,9 @@ async fn run_tracked_udp_session(
             }
             () = flush.flushed() => {
                 debug!("SOCKS5 UDP session to {dst_addr}: outbound sessions flushed; next datagram re-dials");
+                if let Some(guard) = &flow_guard {
+                    guard.flow.detail.interrupt();
+                }
                 let _ = conn.close();
                 return;
             }
@@ -2336,26 +2428,13 @@ fn note_texts_indicate_blocked(texts: &[String]) -> bool {
     })
 }
 
-fn is_timeout_error_text(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    (lower.contains("exceeded the ") && lower.contains("deadline"))
-        || lower.contains("timed out")
-        || lower.contains("idle timeout")
-        || lower.contains("connect timeout")
-        || lower.contains("handshake timeout")
-        || lower.contains("deadline has elapsed")
-        || lower == "timeout"
-        || lower.ends_with(": timeout")
-        || lower.ends_with(" timeout")
-}
-
 fn classify_meow_error(err: &MeowError) -> FlowStatus {
     if let MeowError::Io(io_err) = err {
         if io_err.kind() == io::ErrorKind::TimedOut {
             return FlowStatus::Timeout;
         }
     }
-    if is_timeout_error_text(&err.to_string()) {
+    if is_timeout_text(&err.to_string()) {
         FlowStatus::Timeout
     } else {
         FlowStatus::Failed
@@ -2400,19 +2479,19 @@ fn classify_connection_outcome(
                 .split_once(": ")
                 .map(|(_, err)| err)
                 .unwrap_or(rest);
-            outcome = Some(if is_timeout_error_text(err_part) {
+            outcome = Some(if is_timeout_text(err_part) {
                 FlowStatus::Timeout
             } else {
                 FlowStatus::Failed
             });
         } else if let Some(err_part) = text.strip_prefix("Writing the buffered request failed: ") {
-            outcome = Some(if is_timeout_error_text(err_part) {
+            outcome = Some(if is_timeout_text(err_part) {
                 FlowStatus::Timeout
             } else {
                 FlowStatus::Failed
             });
         } else if let Some(err_part) = text.strip_prefix("Ended with an error: ") {
-            outcome = Some(if is_timeout_error_text(err_part) {
+            outcome = Some(if is_timeout_text(err_part) {
                 FlowStatus::Timeout
             } else {
                 FlowStatus::Failed
@@ -2538,22 +2617,6 @@ fn sanitize_label(raw: &str) -> Option<String> {
     }
 }
 
-/// Sanitize proxy/group route labels from `connection.chains`.
-/// Strips control characters, drops URL/credential/IP-like entries, and bounds
-/// label length and hop count.
-fn sanitize_route<'a>(hops: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut out = Vec::new();
-    for hop in hops {
-        if out.len() >= MAX_ROUTE_HOPS {
-            break;
-        }
-        if let Some(final_label) = sanitize_label(hop) {
-            out.push(final_label);
-        }
-    }
-    out
-}
-
 fn format_outbound_label(raw: &str) -> Option<String> {
     let label = sanitize_label(raw)?;
     match label.to_ascii_uppercase().as_str() {
@@ -2601,6 +2664,8 @@ fn format_rule_label(rule_type: &str, rule_payload: &str) -> String {
 fn format_policy_and_outbound(chains: &[Arc<str>], rule: &str) -> (String, String) {
     let outbound = chains
         .first()
+        // A longer chain was cut before its leaf.
+        .filter(|_| chains.len() <= MAX_ROUTE_HOPS)
         .and_then(|hop| format_outbound_label(hop))
         .unwrap_or_else(|| "未知出口".to_string());
     let policy = if chains.len() >= 2 {
@@ -2617,6 +2682,8 @@ fn format_policy_and_outbound(chains: &[Arc<str>], rule: &str) -> (String, Strin
 fn format_policy_and_outbound_strs(chains: &[String], rule: &str) -> (String, String) {
     let outbound = chains
         .first()
+        // A longer chain was cut before its leaf.
+        .filter(|_| chains.len() <= MAX_ROUTE_HOPS)
         .and_then(|hop| format_outbound_label(hop))
         .unwrap_or_else(|| "未知出口".to_string());
     let policy = if chains.len() >= 2 {
@@ -2656,12 +2723,24 @@ fn flow_row_from_info(
     let network = FlowNetwork::from(info.metadata.network);
     let (status, latency_ms) =
         classify_connection_outcome(network, &info.chains, notes, closed);
+    let detail = flow_detail::tcp_detail(
+        &TcpFlow {
+            metadata: &info.metadata,
+            chains: &info.chains,
+            notes,
+            closed,
+            blocked: status == FlowStatus::Blocked,
+            uploaded,
+            downloaded,
+        },
+    );
 
     Some(FlowRow {
         id: info.id.to_string(),
         started_at,
         ended_at: final_ended_at,
         domain,
+        route: flow_detail::route(info.chains.iter().map(AsRef::as_ref)),
         rule,
         policy,
         outbound,
@@ -2671,6 +2750,7 @@ fn flow_row_from_info(
         network,
         status,
         latency_ms,
+        detail,
     })
 }
 
@@ -3084,9 +3164,16 @@ mod tests {
     }
 
     #[test]
-    fn route_sanitizer_strips_controls_drops_ips_and_urls_and_caps() {
-        let hops = vec![
-            "  HK-01  ",
+    fn a_route_is_whole_or_absent() {
+        let long = "长".repeat(128);
+        assert_eq!(
+            flow_detail::route(["  HK-01  ", long.as_str(), "香港-01"]),
+            ["HK-01", long.as_str(), "香港-01"]
+        );
+        assert_eq!(flow_detail::route(["a"; MAX_ROUTE_HOPS]).len(), MAX_ROUTE_HOPS);
+        assert!(flow_detail::route(["a"; MAX_ROUTE_HOPS + 1]).is_empty());
+        let overlong = "长".repeat(129);
+        for bad in [
             "PROXY\r\n",
             "203.0.113.5",
             "203.0.113.5:443",
@@ -3094,23 +3181,11 @@ mod tests {
             "10.0.0.0/8",
             "https://secret.example",
             "user:pass@node",
-            "香港-01",
             "",
-        ];
-        assert_eq!(
-            sanitize_route(hops),
-            vec![
-                "HK-01".to_string(),
-                "PROXY".to_string(),
-                "香港-01".to_string()
-            ]
-        );
-
-        let long_label = "a".repeat(100);
-        let many: Vec<&str> = (0..25).map(|_| long_label.as_str()).collect();
-        let out = sanitize_route(many);
-        assert_eq!(out.len(), MAX_ROUTE_HOPS);
-        assert_eq!(out[0].len(), MAX_ROUTE_LABEL_CHARS);
+            overlong.as_str(),
+        ] {
+            assert!(flow_detail::route(["leaf", bad, "Outer"]).is_empty(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -3361,7 +3436,8 @@ mod tests {
         assert_eq!(batch[1].domain, "sniffed.example.net");
         assert_eq!(batch[1].uploaded, 100);
         assert_eq!(batch[1].downloaded, 200);
-        assert_eq!(batch[1].route, vec!["HK-01", "PROXY"]);
+        // One unshowable hop drops the path, not the connection.
+        assert!(batch[1].route.is_empty());
         assert_eq!(batch[1].rule, "域名后缀");
         assert_eq!(batch[1].policy, "PROXY");
         assert_eq!(batch[1].outbound, "HK-01");
@@ -3671,10 +3747,12 @@ mod tests {
             ],
             &[],
         );
-        // activeTcp strictly counts TCP only; UDP still appears in `flows` with network="udp".
+        // meow's own UDP entry is left to `UdpFlowTracker`, which lists the flow under
+        // the id its history row will have.
         assert_eq!(snap1.active_tcp, 2);
         assert!(!snap1.partial);
-        assert_eq!(snap1.flows.len(), 3);
+        assert_eq!(snap1.flows.len(), 2);
+        assert!(snap1.flows.iter().all(|r| r.id != active_udp.id.to_string()));
 
         let raw_ip_row = snap1
             .flows
@@ -3689,16 +3767,6 @@ mod tests {
         assert_eq!(raw_ip_row.network, FlowNetwork::Tcp);
         assert_eq!(raw_ip_row.status, FlowStatus::Active);
 
-        let udp_row = snap1
-            .flows
-            .iter()
-            .find(|r| r.id == active_udp.id.to_string())
-            .expect("udp row");
-        assert_eq!(udp_row.domain, "udp.example.com");
-        assert_eq!(udp_row.network, FlowNetwork::Udp);
-        assert_eq!(udp_row.status, FlowStatus::Active);
-        assert_eq!(udp_row.latency_ms, None);
-
         let domain_row = snap1
             .flows
             .iter()
@@ -3709,6 +3777,7 @@ mod tests {
         assert_eq!(domain_row.rule, "AI 服务");
         assert_eq!(domain_row.policy, "AI 策略");
         assert_eq!(domain_row.outbound, "us-01");
+        assert_eq!(domain_row.route, ["us-01", "AI 策略"]);
         assert_eq!(domain_row.network, FlowNetwork::Tcp);
         assert_eq!(domain_row.status, FlowStatus::Active);
 
@@ -3758,6 +3827,86 @@ mod tests {
         assert!(!snap3.partial);
     }
 
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// CONNECT through the mixed listener's handler, say `request`, and hang up once
+    /// `reply` came back. Returns the flow's row.
+    async fn socks_connect(tunnel: &Tunnel, port: u16, request: &[u8], reply: &[u8]) -> FlowRow {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (inbound, from) = listener.accept().await.unwrap();
+        let handler = tokio::spawn(handle_mixed_connection(
+            tunnel.clone(),
+            inbound,
+            from,
+            None,
+            "test".into(),
+            0,
+            None,
+        ));
+        app.write_all(&[5, 1, 0]).await.unwrap();
+        app.read_exact(&mut [0u8; 2]).await.unwrap();
+        let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
+        connect.extend_from_slice(&port.to_be_bytes());
+        connect.extend_from_slice(request);
+        app.write_all(&connect).await.unwrap();
+        app.read_exact(&mut [0u8; 10]).await.unwrap();
+        let mut got = vec![0u8; reply.len()];
+        app.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, reply);
+        if !reply.is_empty() {
+            drop(app);
+        }
+        handler.await.unwrap();
+        let closed = tunnel.statistics().recently_closed();
+        flow_row_from_info(&closed[0].info, closed[0].notes.get(), 1).unwrap()
+    }
+
+    #[test]
+    fn socks_flows_note_protocol_and_outcome_without_touching_the_stream() {
+        test_runtime().block_on(async {
+            let tunnel = make_tunnel();
+            tunnel.set_connection_notes(true);
+            tunnel.set_mode(meow_common::TunnelMode::Direct);
+            let request: &[u8] = b"GET /secret HTTP/1.1\r\nHost: a.example.test\r\n\r\n";
+
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let echo = tokio::spawn(async move {
+                let (mut peer, _) = server.accept().await.unwrap();
+                let mut got = vec![0u8; request.len()];
+                peer.read_exact(&mut got).await.unwrap();
+                peer.write_all(&got).await.unwrap();
+                let _ = peer.read(&mut [0u8; 1]).await;
+            });
+            let row = socks_connect(&tunnel, port, request, request).await;
+            echo.await.unwrap();
+            assert_eq!(row.status, FlowStatus::Closed);
+            assert_eq!(
+                serde_json::to_value(&row.detail).unwrap(),
+                serde_json::json!({
+                    "success": true, "stage": "relay", "port": port, "appProtocol": "http",
+                    "proxyProtocol": "direct", "routeState": "confirmed", "node": "DIRECT",
+                })
+            );
+            assert!(!serde_json::to_string(&row).unwrap().contains("secret"));
+
+            // Nothing listens there any more, and the request was never relayed.
+            let row = socks_connect(&tunnel, port, request, b"").await;
+            let detail = row.detail.unwrap();
+            assert_eq!(row.status, FlowStatus::Failed);
+            assert_eq!(detail.success, Some(false));
+            assert_eq!(detail.stage, Some(Stage::Dial));
+            assert_eq!(detail.reason, Some(Reason::ConnectionRefused));
+            assert_eq!(detail.app_protocol, Some(AppProtocol::Http));
+        });
+    }
+
     #[test]
     fn udp_tracker_lifecycle_respects_bounds_and_diagnostics_opt_in_boundary() {
         let tunnel = make_tunnel();
@@ -3785,6 +3934,7 @@ mod tests {
                 downloaded: 0,
                 status: FlowStatus::Blocked,
                 latency_ms: None,
+                detail: None,
             },
         );
 
@@ -3817,6 +3967,7 @@ mod tests {
             uploaded: AtomicU64::new(0),
             downloaded: AtomicU64::new(0),
             outcome: AtomicU8::new(UDP_OUTCOME_CLOSED),
+            detail: UdpDetail::default(),
         }));
         guard.add_upload(1200);
         guard.handle().add_download(3400);
@@ -3872,6 +4023,7 @@ mod tests {
                 downloaded: 0,
                 status: FlowStatus::Failed,
                 latency_ms: None,
+                detail: None,
             },
         );
         let snap_raw = fc.collect_snapshot(Some(&tunnel));
@@ -3879,6 +4031,55 @@ mod tests {
         assert_eq!(snap_raw.flows[0].domain, "");
         assert_eq!(snap_raw.flows[0].status, FlowStatus::Failed);
         assert!(dc.collect_recent(Some(&tunnel)).is_empty());
+
+        // 3. A real session: silence is no success, however the flow is recycled.
+        test_runtime().block_on(async {
+            tunnel.set_mode(meow_common::TunnelMode::Direct);
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let client = relay.local_addr().unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(b"ping".to_vec()).await.unwrap();
+            let metadata = Metadata {
+                network: Network::Udp,
+                conn_type: ConnType::Socks5,
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                dst_port: port,
+                host: "silent.example.test".into(),
+                ..Metadata::default()
+            };
+            let session = tokio::spawn(run_tracked_udp_session(
+                tid,
+                Arc::clone(tunnel.inner()),
+                relay,
+                metadata,
+                client,
+                rx,
+                Arc::new(AtomicU::new(0)),
+                Arc::new(AtomicBool::new(false)),
+                Some(AppProtocol::Quic),
+            ));
+            server.recv_from(&mut [0u8; 8]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let live = fc.collect_snapshot(Some(&tunnel));
+            assert_eq!(live.flows.len(), 1, "meow's own entry must not list it twice");
+            assert_eq!(live.flows[0].route, ["DIRECT"]);
+            drop(tx);
+            session.await.unwrap();
+            let ended = fc.collect_snapshot(Some(&tunnel));
+            assert_eq!(ended.flows.len(), 1);
+            assert_eq!(ended.flows[0].id, live.flows[0].id);
+            assert_eq!(ended.flows[0].status, FlowStatus::Closed);
+            assert_eq!(
+                serde_json::to_value(&ended.flows[0].detail).unwrap(),
+                serde_json::json!({
+                    "stage": "relay", "reason": "noResponse", "port": port,
+                    "appProtocol": "quic", "proxyProtocol": "direct",
+                    "routeState": "confirmed", "node": "DIRECT",
+                })
+            );
+        });
 
         // Engine stop clears UDP tracker completely
         on_engine_stop();

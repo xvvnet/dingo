@@ -183,29 +183,29 @@ impl ProxyAdapter for WrappedProxy {
         // (issue #974; `dialer_opts_scope` REPLACES on nesting, so a
         // chained front hop installs its own opts for the socket it
         // opens rather than inheriting this node's).
-        meow_common::dialer_opts_scope(
+        let dial = std::pin::pin!(meow_common::dialer_opts_scope(
             self.effective_dialer_opts(),
             self.adapter.dial_tcp(metadata),
-        )
-        .await
+        ));
+        crate::flow_detail::note_node(self, metadata, false, dial).await
     }
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        meow_common::dialer_opts_scope(
+        let dial = std::pin::pin!(meow_common::dialer_opts_scope(
             self.effective_dialer_opts(),
             self.adapter.dial_udp(metadata),
-        )
-        .await
+        ));
+        crate::flow_detail::note_node(self, metadata, false, dial).await
     }
     async fn connect_over(
         &self,
         stream: Box<dyn ProxyConn>,
         metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
-        meow_common::dialer_opts_scope(
+        let dial = std::pin::pin!(meow_common::dialer_opts_scope(
             self.effective_dialer_opts(),
             self.adapter.connect_over(stream, metadata),
-        )
-        .await
+        ));
+        crate::flow_detail::note_node(self, metadata, true, dial).await
     }
 
     /// Forward the peek/commit walk — a wrapped group-typed adapter would
