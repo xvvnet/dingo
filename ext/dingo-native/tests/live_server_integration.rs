@@ -550,6 +550,64 @@ fn automated_local_dingo_server_realtime_ws_e2e() {
             .any(|a| a.action == HostAction::Reload && a.revision == Some(2) && a.yaml.as_deref() == Some(yaml_v2))
     );
 
+    // 2b. Synthetic completed samples with long route hops travel host bridge -> core ->
+    //     `/v1/diagnostics` -> Admin API: 65 and 128 characters arrive whole, 129 is dropped by
+    //     the client without costing the rest of the batch.
+    assert!(
+        service
+            .handle_request(ClientRequest::Diagnostics { enabled: true })
+            .diagnostics
+    );
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    host.enqueue_diagnostics(
+        [65, 128, 129]
+            .into_iter()
+            .map(|chars| DiagnosticConnection {
+                id: uuid::Uuid::new_v4().to_string(),
+                started_at: now_ms - 2_000,
+                ended_at: now_ms,
+                domain: format!("hop{chars}.example.test"),
+                route: vec!["组".repeat(chars), "PROXY".to_owned()],
+                ..DiagnosticConnection::default()
+            })
+            .collect(),
+    );
+    assert!(
+        service
+            .handle_request(ClientRequest::Status)
+            .error
+            .is_none()
+    );
+    let connections_url = format!("{api_url}/admin/api/connections?domain=example.test");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let mut resp = ureq::get(&connections_url)
+            .header("Authorization", &auth_header)
+            .call()
+            .expect("GET /admin/api/connections");
+        let body: serde_json::Value =
+            serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+        if body["total"] == 2 {
+            let mut hops: Vec<usize> = body["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["route"][0].as_str().unwrap().chars().count())
+                .collect();
+            hops.sort_unstable();
+            assert_eq!(hops, [65, 128], "{body}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for long-hop samples: {body}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
     // 3. Revoke device via CLI -> server pushes `session.revoked`, client disconnects & wipes token autonomously.
     run_server_cli(
         &server_bin,

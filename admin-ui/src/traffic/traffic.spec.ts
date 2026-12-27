@@ -444,6 +444,20 @@ describe("connection rows", () => {
     expect(parsePort("4a")).toBeUndefined();
   });
 
+  it("finds old clients' unended rows under the Active filter", () => {
+    const active = { ...NO_FILTERS, status: "active" };
+    expect(matchesFilters(fromLive(flow({ status: "" }), device), active)).toBe(true);
+    expect(matchesFilters(fromLive(flow({ status: "", endedAt: 400 }), device), active)).toBe(false);
+  });
+
+  it("ignores protocol case and accepts every route join the server does", () => {
+    const row = fromLive(flow({ route: ["HK-01", "Proxy"], detail: { proxyProtocol: "ss" } }), device);
+    expect(matchesFilters(row, { ...NO_FILTERS, proxyProtocol: "SS" })).toBe(true);
+    for (const route of ["hk-01 → proxy", "HK-01>Proxy", "HK-01 Proxy"]) {
+      expect(matchesFilters(row, { ...NO_FILTERS, route })).toBe(true);
+    }
+  });
+
   it("only places active connections in ranges that reach the present", () => {
     expect(rangeIncludesNow({ preset: "1h" }, 1000)).toBe(true);
     expect(rangeIncludesNow({ from: 0, to: 2000 }, 1000)).toBe(true);

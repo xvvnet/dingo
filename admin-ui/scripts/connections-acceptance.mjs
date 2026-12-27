@@ -1,0 +1,307 @@
+// Real-browser acceptance for Connections: pnpm --dir admin-ui build, rebuild dingo-server, then
+// pnpm --dir admin-ui exec node scripts/connections-acceptance.mjs <path-to-dingo-server>
+// Starts its own server on loopback with a temporary database. All samples are synthetic: they are
+// sent over the real login, /v1/diagnostics and /v1/events interfaces, not produced by a device.
+import { execFileSync, spawn } from "node:child_process";
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { chromium } from "playwright";
+
+const bin = process.argv[2] && resolve(process.argv[2]);
+if (!bin) throw new Error("usage: connections-acceptance.mjs <path-to-dingo-server>");
+const token = randomBytes(32).toString("hex");
+const password = randomBytes(16).toString("hex");
+// Deployment settings (DINGO_*) must never leak into the throwaway server or browser.
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("DINGO_")));
+const ALICE = "alice@example.test";
+const BOB = "bob@example.test";
+
+let dir, server, browser, pump;
+const sockets = [];
+async function cleanup() {
+  clearInterval(pump);
+  for (const ws of sockets) ws.close();
+  await browser?.close().catch(() => {});
+  if (server?.pid && server.exitCode === null && !server.signalCode) {
+    const force = setTimeout(() => server.kill("SIGKILL"), 5000);
+    server.kill("SIGTERM");
+    await once(server, "exit");
+    clearTimeout(force);
+  }
+  if (dir) await rm(dir, { recursive: true, force: true });
+}
+
+const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const LONG_HOP = "长".repeat(128);
+const CHAIN = ["HK-01", "HK-Auto", "Proxy"]; // Leaf first, as clients report it.
+const now = Date.now();
+
+/** A completed sample. `route: []` and no `detail` is what older clients send. */
+function sample(n, domain, extra = {}) {
+  return {
+    id: uuid(n),
+    startedAt: now - 60_000 + n,
+    endedAt: now - 30_000 + n,
+    domain,
+    uploaded: 100 + n,
+    downloaded: 200 + n,
+    route: CHAIN,
+    network: "tcp",
+    ...extra,
+  };
+}
+
+const tlsFailed = { stage: "handshake", reason: "tlsFailed", appProtocol: "tls", port: 443, proxyProtocol: "trojan", routeState: "planned" };
+const HISTORY = [
+  sample(1, "success.example.com", {
+    status: "closed",
+    latencyMs: 42,
+    detail: { success: true, appProtocol: "https", port: 443, proxyProtocol: "ss", routeState: "confirmed" },
+  }),
+  sample(2, "legacy.example.com", { route: [], status: "closed", network: undefined }),
+  sample(3, "failed.example.com", { status: "failed", latencyMs: 0, detail: tlsFailed }),
+  sample(4, "failed-again.example.com", { status: "failed", detail: tlsFailed }),
+  sample(5, "timeout.example.com", { status: "timeout", network: "udp", detail: { stage: "relay", reason: "noResponse", appProtocol: "quic", port: 443 } }),
+  sample(6, "blocked.example.com", { status: "blocked", route: ["拦截"] }),
+  sample(7, "nonode.example.com", { status: "failed", route: [], detail: { stage: "routing", reason: "noAvailableNodes", routeState: "unresolved", group: "Proxy" } }),
+  sample(8, "dns.example.com", { status: "closed", network: "udp", route: ["直连"], detail: { appProtocol: "dns", port: 53 } }),
+  sample(9, "longhop.example.com", { status: "closed", route: [LONG_HOP, "Proxy"] }),
+];
+
+/** Active flows of the current client, and of one that predates `status`, `route` and `detail`. */
+const LIVE = [
+  { id: uuid(101), startedAt: now - 5000, domain: "live.example.com", uploaded: 1, downloaded: 2, rule: "MATCH", policy: "Proxy", outbound: "HK-01", route: CHAIN, network: "tcp", status: "active", latencyMs: 0, detail: { appProtocol: "tls", port: 443, proxyProtocol: "ss", routeState: "confirmed" } },
+  { id: uuid(102), startedAt: now - 6000, domain: "live-legacy.example.com", uploaded: 3, downloaded: 4, rule: "MATCH", policy: "Proxy", outbound: "JP-02" },
+  // Already in history: the stale live entry must not be listed twice.
+  { id: uuid(1), startedAt: now - 60_000, domain: "success.example.com", uploaded: 1, downloaded: 1, rule: "MATCH", policy: "Proxy", outbound: "HK-01", route: CHAIN, network: "tcp", status: "active" },
+  { id: uuid(103), startedAt: now - 7000, domain: "live-udp.example.com", uploaded: 5, downloaded: 6, rule: "MATCH", policy: "Proxy", outbound: "HK-01", route: ["HK-01", "Proxy"], network: "udp", status: "active", detail: { appProtocol: "quic", port: 443 } },
+];
+
+async function run() {
+  dir = await mkdtemp(join(tmpdir(), "dingo-connections-"));
+  for (const email of [ALICE, BOB]) {
+    execFileSync(bin, ["--data-dir", dir, "user", "create", "--email", email, "--password-stdin"], {
+      env,
+      input: password + "\n",
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+  }
+  server = spawn(bin, ["--data-dir", dir, "serve", "--bind", "127.0.0.1:0"], {
+    env: { ...env, DINGO_ADMIN_TOKEN: token },
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  await once(server, "spawn");
+  // The banner also prints secrets (config key), so it is parsed for the port and never echoed.
+  let banner = "";
+  server.stdout.on("data", (chunk) => (banner = (banner + chunk).slice(-4096)));
+  for (let i = 0; i < 500 && !/http:\/\/127\.0\.0\.1:\d+/.test(banner); i++) await delay(20);
+  const port = banner.match(/http:\/\/127\.0\.0\.1:(\d+)/)?.[1];
+  assert.ok(port, "dingo-server did not announce a listener");
+  const base = `http://127.0.0.1:${port}`;
+
+  const call = async (path, bearer, body) => {
+    const res = await fetch(base + path, {
+      method: body ? "POST" : "GET",
+      headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+    assert.equal(res.status, 200, `${path}: HTTP ${res.status}`);
+    return res.json();
+  };
+  const login = async (email, deviceId) => {
+    const res = await fetch(`${base}/v1/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password, deviceId }),
+    });
+    assert.equal(res.status, 200, "login");
+    return (await res.json()).token;
+  };
+
+  // One account with two devices, and a second account that reuses a device id and connection id.
+  const alice = await login(ALICE, "dev-1");
+  const aliceTwo = await login(ALICE, "dev-2");
+  const bob = await login(BOB, "dev-1");
+  await call("/v1/diagnostics", alice, { connections: HISTORY });
+  await call("/v1/diagnostics", aliceTwo, { connections: [sample(20, "second-device.example.com", { status: "closed" })] });
+  await call("/v1/diagnostics", bob, { connections: [sample(3, "bob.example.com", { status: "failed", detail: tlsFailed })] });
+
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/events`, { headers: { Authorization: `Bearer ${alice}` } });
+  sockets.push(ws);
+  await once(ws, "open");
+  const send = () => {
+    ws.send(JSON.stringify({ type: "heartbeat", revision: 0, state: "connected", uploaded: 0, downloaded: 0, activeTcp: 2 }));
+    ws.send(JSON.stringify({ type: "connections", flows: LIVE, partial: false }));
+  };
+  send();
+  pump = setInterval(send, 1000);
+
+  // Server contract first, so a UI failure below cannot be mistaken for an API one.
+  const api = async (query) => (await call(`/admin/api/connections?${query}`, token)).connections;
+  const names = async (query) => (await api(query)).map((c) => c.domain.split(".")[0]).sort();
+  const mine = `email=${ALICE}&deviceId=dev-1`;
+  assert.deepEqual(await names(`${mine}&status=success`), ["success"]);
+  assert.deepEqual(await names(`${mine}&status=closed`), ["dns", "legacy", "longhop"]);
+  assert.deepEqual(await names(`${mine}&status=failed`), ["failed", "failed-again", "nonode"]);
+  assert.deepEqual(await names(`${mine}&status=timeout`), ["timeout"]);
+  assert.deepEqual(await names(`${mine}&status=blocked`), ["blocked"]);
+  assert.deepEqual(await names(`${mine}&status=active`), []);
+  assert.deepEqual(await names(`${mine}&network=udp`), ["dns", "timeout"]);
+  assert.deepEqual(await names(`${mine}&appProtocol=quic`), ["timeout"]);
+  assert.deepEqual(await names(`${mine}&reason=noAvailableNodes&stage=routing`), ["nonode"]);
+  assert.deepEqual(await names(`${mine}&route=HK-Auto%20%E2%86%92%20Proxy`), ["failed", "failed-again", "success", "timeout"]);
+  assert.deepEqual((await api(`${mine}&domain=longhop`))[0].route, [LONG_HOP, "Proxy"]);
+  assert.equal((await api(`${mine}&domain=failed.example`))[0].latencyMs, 0);
+  const logs = (await call(`/admin/api/logs?email=${ALICE}&deviceId=dev-1&module=connection`, token)).logs;
+  const merged = logs.find((l) => l.reason === "tlsFailed");
+  assert.equal(merged.count, 2, "two equal failures merge");
+  assert.equal(merged.connectionId, uuid(3), "the merged log keeps its first connection");
+
+  browser = await chromium.launch({
+    env,
+    executablePath: process.env.DINGO_SMOKE_CHROMIUM || undefined,
+    args: process.getuid?.() === 0 ? ["--no-sandbox"] : [],
+  });
+  const page = await (await browser.newContext({ locale: "en-US", viewport: { width: 1400, height: 1000 } })).newPage();
+  page.setDefaultTimeout(10000);
+  const problems = [];
+  page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+  page.on("console", (m) => m.type() === "error" && problems.push(`console: ${m.text()}`));
+  page.on("response", (r) => r.status() >= 400 && problems.push(`HTTP ${r.status()} ${new URL(r.url()).pathname}`));
+
+  await page.goto(`${base}/admin/`);
+  await page.fill("input[name=token]", token);
+  await page.click("button[type=submit]");
+  await page.locator("nav.side").waitFor();
+  await page.locator('nav a[href="#/connections"]').click();
+
+  const view = page.locator("[data-page=connections]:not([hidden])");
+  const rows = view.locator("tbody tr.tr-row");
+  const shown = async () =>
+    (await rows.locator("td .tr-domain").allTextContents()).map((d) => d.split(".")[0]).sort();
+  const expectRows = async (want, what) => {
+    const sorted = [...want].sort();
+    let got;
+    for (let i = 0; i < 300; i++) {
+      got = await shown();
+      if (JSON.stringify(got) === JSON.stringify(sorted)) break;
+      await delay(20);
+    }
+    assert.deepEqual(got, sorted, what);
+  };
+  const rowOf = (name) => rows.filter({ has: page.locator(".tr-domain", { hasText: new RegExp(`^${name}\\.example`) }) });
+  const userSelect = view.locator(".tr-filters select").first();
+  const deviceSelect = view.locator(".tr-filters select").nth(1);
+
+  const ALL = ["success", "legacy", "failed", "failed-again", "timeout", "blocked", "nonode", "dns", "longhop"];
+  const ACTIVE = ["live", "live-legacy", "live-udp"];
+
+  // Account and device search never cross: same device id and connection id under another account.
+  await userSelect.selectOption(ALICE);
+  await expectRows([...ALL, "second-device", ...ACTIVE], "one account, every device, live and history merged once");
+  await deviceSelect.selectOption("dev-2");
+  await expectRows(["second-device"], "second device only");
+  await userSelect.selectOption(BOB);
+  await deviceSelect.selectOption("dev-1");
+  await expectRows(["bob"], "same device id under another account");
+  await userSelect.selectOption(ALICE);
+  await deviceSelect.selectOption("dev-1");
+  await expectRows([...ALL, ...ACTIVE], "first device");
+
+  await view.getByRole("button", { name: "More filters" }).click();
+  const pick = (option) => view.locator(`select:has(option[value="${option}"])`);
+  const status = pick("blocked");
+  for (const [value, want] of [
+    ["active", ACTIVE],
+    ["success", ["success"]],
+    ["failed", ["failed", "failed-again", "nonode"]],
+    ["timeout", ["timeout"]],
+    ["blocked", ["blocked"]],
+    ["closed", ["legacy", "dns", "longhop"]],
+  ]) {
+    await status.selectOption(value);
+    await expectRows(want, `status ${value}`);
+  }
+  await status.selectOption("");
+
+  await pick("udp").selectOption("udp");
+  await expectRows(["timeout", "dns", "live-udp"], "UDP");
+  await pick("udp").selectOption("tcp");
+  await expectRows(["success", "failed", "failed-again", "blocked", "nonode", "longhop", "live"], "TCP");
+  await pick("udp").selectOption("");
+  await pick("quic").selectOption("quic");
+  await expectRows(["timeout", "live-udp"], "application protocol");
+  await pick("quic").selectOption("");
+  await pick("tlsFailed").selectOption("tlsFailed");
+  await expectRows(["failed", "failed-again"], "reason");
+  await pick("tlsFailed").selectOption("");
+  const proxy = view.getByPlaceholder(/proxy protocol/i);
+  await proxy.fill("SS");
+  await expectRows(["success", "live"], "proxy protocol, any case");
+  await proxy.fill("");
+  const route = view.getByRole("searchbox", { name: "Search by route" });
+  await route.fill("HK-Auto>Proxy");
+  await expectRows(["success", "failed", "failed-again", "timeout", "live"], "route joined with >");
+  await route.fill("");
+  await expectRows([...ALL, ...ACTIVE], "filters cleared");
+
+  // Details: multi-level route, no available node, unmeasured latency, legacy record.
+  const detailOf = async (name) => {
+    await rowOf(name).locator("td").first().click();
+    const text = await view.locator("tr.tr-det").innerText();
+    await rowOf(name).locator("td").first().click();
+    return text;
+  };
+  const failed = await detailOf("failed");
+  for (const want of ["Proxy → HK-Auto → HK-01", "trojan", "443", "TLS"]) assert.ok(failed.includes(want), `failed detail lacks ${want}:\n${failed}`);
+  assert.ok(!/\b0 ms\b/.test(failed), "0 ms must not be shown as a measurement");
+  assert.match(await detailOf("success"), /42 ms/);
+  const nonode = await detailOf("nonode");
+  assert.match(nonode, /No available nodes/i);
+  assert.match(nonode, /Unresolved/);
+  assert.ok((await detailOf("legacy")).includes("Closed"));
+  assert.ok((await detailOf("longhop")).includes(`Proxy → ${LONG_HOP}`));
+
+  // Connection → logs within five minutes of it, for the same account and device.
+  const logRequest = page.waitForRequest((r) => new URL(r.url()).pathname === "/admin/api/logs");
+  await rowOf("failed").locator("td").first().click();
+  await view.locator("[data-action=logs]").click();
+  const query = new URL((await logRequest).url()).searchParams;
+  assert.deepEqual(
+    [query.get("email"), query.get("deviceId"), Number(query.get("from")), Number(query.get("to"))],
+    [ALICE, "dev-1", HISTORY[2].endedAt - 300_000, HISTORY[2].endedAt + 300_000],
+  );
+  const logsView = page.locator("[data-page=logs]:not([hidden])");
+  const logRow = logsView.locator("tbody tr.tr-row").filter({ hasText: "flow_failed" });
+  await logRow.first().waitFor();
+
+  // Merged log → its representative connection.
+  const around = logsView.locator("[data-action=around]");
+  for (let i = 0; i < (await logRow.count()); i++) {
+    await logRow.nth(i).click();
+    if ((await logsView.locator("tr.tr-det").innerText()).includes(uuid(3))) break;
+  }
+  await around.click();
+  await view.locator("[data-chip=connection]").waitFor();
+  await delay(300);
+  await expectRows(["failed"], "representative connection only");
+  assert.equal(await userSelect.inputValue(), ALICE);
+  assert.equal(await deviceSelect.inputValue(), "dev-1");
+
+  assert.deepEqual(problems, [], `browser reported problems:\n${problems.join("\n")}`);
+  console.log("connections acceptance ok (synthetic data, real server and browser)");
+}
+
+try {
+  await run();
+} catch (error) {
+  console.error(`acceptance failed: ${String(error?.stack ?? error).split(token).join("[redacted]")}`);
+  process.exitCode = 1;
+} finally {
+  await cleanup().catch((e) => console.error(`cleanup failed: ${e.message}`));
+}
