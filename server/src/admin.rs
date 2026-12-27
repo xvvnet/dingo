@@ -29,6 +29,8 @@ use crate::store::{
     Store, StoreError,
 };
 
+mod diagnostics;
+
 const MAX_ADMIN_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PASSWORD_BYTES: usize = 1024;
 const DEFAULT_STATS_BUCKET_MS: i64 = 3_600_000;
@@ -162,6 +164,7 @@ pub fn build_admin_router() -> Router<AppState> {
     let api_routes = Router::new()
         .route("/service", get(get_service))
         .route("/live", get(get_live))
+        .route("/diagnostics", post(diagnostics::post_diagnostics))
         .route("/users", get(list_users).post(create_user))
         .route("/users/update", post(update_user))
         .route("/devices", get(list_devices))
