@@ -1,6 +1,7 @@
 import { createSignal, type Accessor } from "solid-js";
 import { ApiError, type AdminApi } from "../api/client";
 import { deviceKey } from "../devices/identity";
+import { qs } from "../format";
 import { readResults, type DiagnosticResult, type Kind } from "./data";
 
 export const DEBUG_MS = 10 * 60_000;
@@ -22,14 +23,34 @@ export interface RunState {
   /** Node names learnt from earlier results, offered for single-node tests. */
   nodes: string[];
   debugBusy: boolean;
+  /** Whether the server has told this panel the current DEBUG setting. */
+  debugKnown: boolean;
+  /** Local deadline; stays set after it passes so the panel can say it expired. 0: off. */
   debugUntil: number;
+  /** The current setting reached a connected, debug-capable client. */
+  debugDelivered: boolean;
+  /** Turned off here while the device could not be told. */
+  debugOffPending: boolean;
   debugError: string;
+  debugQueryError: string;
 }
 
 export interface DeviceRuns {
   state: Accessor<RunState>;
   run(kind: Kind, node?: string): Promise<void>;
   setDebug(enabled: boolean): Promise<void>;
+  /** Read the server's setting; restores it after a reload and follows the device reconnecting. */
+  refreshDebug(): Promise<void>;
+}
+
+/** `since` is when the request left, so the shown time never outlasts the device's. */
+function readDebug(body: unknown, since: number): { until: number; delivered: boolean } | null {
+  const r = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  if (typeof r.enabled !== "boolean") return null;
+  const delivered = r.delivered === true;
+  if (!r.enabled) return { until: 0, delivered };
+  const left = typeof r.remainingMs === "number" ? r.remainingMs : typeof r.expiresAt === "number" ? r.expiresAt - since : DEBUG_MS;
+  return { until: since + Math.min(DEBUG_MS, Math.max(0, left)), delivered };
 }
 
 // One entry per signed-in API and device. Every panel showing a device shares it, so a test cannot
@@ -46,12 +67,44 @@ export function deviceRuns(api: AdminApi, email: string, deviceId: string): Devi
 }
 
 function create(api: AdminApi, email: string, deviceId: string): DeviceRuns {
-  const [state, setState] = createSignal<RunState>({ running: "", outcome: null, nodes: [], debugBusy: false, debugUntil: 0, debugError: "" });
+  const [state, setState] = createSignal<RunState>({ running: "", outcome: null, nodes: [], debugBusy: false, debugKnown: false, debugUntil: 0, debugDelivered: false, debugOffPending: false, debugError: "", debugQueryError: "" });
   const patch = (next: Partial<RunState>) => setState((s) => ({ ...s, ...next }));
   const message = (e: unknown) => (e instanceof Error ? e.message : "");
+  // A reply is applied only while nothing newer has been sent.
+  let sequence = 0;
+  let querying = 0; // Sequence number of the status query in flight.
+
+  const refreshDebug = async () => {
+    if (state().debugBusy || (querying && querying === sequence)) return;
+    const mine = (querying = ++sequence);
+    const since = Date.now();
+    try {
+      const reply = readDebug(await api.request("GET", "/logs/debug" + qs({ email, deviceId }), undefined, AbortSignal.timeout(15_000)), since);
+      if (mine !== sequence) return;
+      if (!reply) return void patch({ debugQueryError: "invalid" });
+      const { until, delivered } = reply;
+      const previous = state().debugUntil;
+      patch({
+        debugKnown: true,
+        // A window that ran out stays on show as expired rather than merely off.
+        debugUntil: until || (previous && previous <= Date.now() ? previous : 0),
+        debugDelivered: delivered,
+        debugOffPending: !until && !delivered && state().debugOffPending,
+        debugQueryError: "",
+      });
+    } catch (e) {
+      if (mine !== sequence) return;
+      // 404: the device is no longer signed in, so no window applies to it.
+      const gone = e instanceof ApiError && e.status === 404;
+      patch({ debugQueryError: message(e) || "failed", ...(gone ? { debugKnown: false, debugUntil: 0, debugOffPending: false } : {}) });
+    } finally {
+      if (querying === mine) querying = 0;
+    }
+  };
 
   return {
     state,
+    refreshDebug,
     async run(kind, node = "") {
       if (state().running || (kind === "node" && !node)) return;
       patch({ running: kind });
@@ -72,13 +125,23 @@ function create(api: AdminApi, email: string, deviceId: string): DeviceRuns {
     async setDebug(enabled) {
       if (state().debugBusy) return;
       patch({ debugBusy: true, debugError: "" });
-      // Counted from the request, so the shown time never outlasts the device's.
-      const started = Date.now();
+      sequence++; // Overtakes any status query in flight; none starts while this one is busy.
+      const since = Date.now();
       try {
-        await api.request("POST", "/logs/debug", { email, deviceId, enabled }, AbortSignal.timeout(30_000));
-        patch({ debugBusy: false, debugUntil: enabled ? started + DEBUG_MS : 0 });
+        const reply = readDebug(await api.request("POST", "/logs/debug", { email, deviceId, enabled }, AbortSignal.timeout(30_000)), since);
+        if (!reply) throw new Error("invalid response");
+        patch({
+          debugBusy: false,
+          debugKnown: true,
+          debugUntil: reply.until,
+          debugDelivered: reply.delivered,
+          debugOffPending: !enabled && !reply.delivered,
+          debugQueryError: "",
+        });
       } catch (e) {
         patch({ debugBusy: false, debugError: message(e) });
+        // The server may have applied it before the reply was lost.
+        await refreshDebug();
       }
     },
   };

@@ -14,7 +14,7 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -153,41 +153,45 @@ impl UploadBudget {
     }
 }
 
-/// Debug deadlines by `(user_id, device_id)`. Held in memory: a server restart ends debug.
+/// Debug deadlines by `(user_id, device_id)`, each bound to the login session it was opened
+/// for: revocation, sign-out, password reset or a new login all end it. Held in memory, so a
+/// server restart ends debug too.
 #[derive(Debug, Default)]
-pub(crate) struct DebugWindows(Mutex<HashMap<(i64, String), Instant>>);
+pub(crate) struct DebugWindows(Mutex<HashMap<(i64, String), (i64, Instant)>>);
 
 impl DebugWindows {
-    pub(crate) fn set(&self, user_id: i64, device_id: &str, enabled: bool) {
+    pub(crate) fn set(&self, user_id: i64, device_id: &str, session_id: i64, enabled: bool) {
         let Ok(mut windows) = self.0.lock() else {
             return;
         };
         let now = Instant::now();
-        windows.retain(|_, until| now < *until + DEBUG_UPLOAD_GRACE);
+        windows.retain(|_, (_, until)| now < *until + DEBUG_UPLOAD_GRACE);
         let key = (user_id, device_id.to_owned());
         if enabled {
-            windows.insert(key, now + DEBUG_WINDOW);
+            windows.insert(key, (session_id, now + DEBUG_WINDOW));
         } else {
             windows.remove(&key);
         }
     }
 
-    fn until(&self, user_id: i64, device_id: &str) -> Option<Instant> {
+    fn until(&self, user_id: i64, device_id: &str, session_id: i64) -> Option<Instant> {
         self.0
             .lock()
             .ok()?
             .get(&(user_id, device_id.to_owned()))
-            .copied()
+            .filter(|(owner, _)| *owner == session_id)
+            .map(|(_, until)| *until)
     }
 
-    pub(crate) fn remaining_ms(&self, user_id: i64, device_id: &str) -> u64 {
-        self.until(user_id, device_id).map_or(0, |until| {
-            until.saturating_duration_since(Instant::now()).as_millis() as u64
-        })
+    pub(crate) fn remaining_ms(&self, user_id: i64, device_id: &str, session_id: i64) -> u64 {
+        self.until(user_id, device_id, session_id)
+            .map_or(0, |until| {
+                until.saturating_duration_since(Instant::now()).as_millis() as u64
+            })
     }
 
-    pub(crate) fn accepts_debug(&self, user_id: i64, device_id: &str) -> bool {
-        self.until(user_id, device_id)
+    pub(crate) fn accepts_debug(&self, user_id: i64, device_id: &str, session_id: i64) -> bool {
+        self.until(user_id, device_id, session_id)
             .is_some_and(|until| Instant::now() < until + DEBUG_UPLOAD_GRACE)
     }
 }
@@ -195,7 +199,7 @@ impl DebugWindows {
 pub(crate) fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/logs", get(list_logs))
-        .route("/logs/debug", post(set_debug))
+        .route("/logs/debug", get(get_debug).post(set_debug))
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,6 +333,13 @@ struct DebugRequest {
     enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DebugQuery {
+    email: String,
+    device_id: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DebugResponse {
@@ -337,8 +348,71 @@ struct DebugResponse {
     enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<i64>,
-    /// The device is connected now and understands debug; otherwise it applies on connect.
+    /// Time left by the server's clock, so a skewed admin browser still counts down correctly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_ms: Option<u64>,
+    /// The current setting was sent to a connected, debug-capable client (not acknowledged by
+    /// it). `false`: the device is offline or too old, and learns it when it next connects.
     delivered: bool,
+}
+
+impl DebugResponse {
+    fn new(email: String, device_id: String, remaining_ms: u64, delivered: bool) -> Self {
+        let enabled = remaining_ms > 0;
+        Self {
+            email,
+            device_id,
+            enabled,
+            expires_at: enabled.then(|| now_ms().saturating_add(remaining_ms as i64)),
+            remaining_ms: enabled.then_some(remaining_ms),
+            delivered,
+        }
+    }
+}
+
+/// The user and current login session of a signed-in device.
+async fn device_session(
+    state: &AppState,
+    email: &str,
+    device_id: &str,
+) -> Result<(i64, i64), ApiError> {
+    validate_device_id(device_id).map_err(ApiError::bad_request_store_err)?;
+    let store = state.store.clone();
+    let email = email.to_owned();
+    let device_id = device_id.to_owned();
+    task::spawn_blocking(move || -> Result<Option<(i64, i64)>, StoreError> {
+        let Some(user) = store.get_user_by_email(&email)? else {
+            return Ok(None);
+        };
+        let session = store
+            .list_devices(Some(&email), false)?
+            .into_iter()
+            .filter(|d| d.device_id == device_id)
+            .map(|d| d.session_id)
+            .max();
+        Ok(session.map(|session_id| (user.id, session_id)))
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map_err(|_| ApiError::internal())?
+    .ok_or_else(|| ApiError::not_found(ApiMessage::DeviceNotFound))
+}
+
+async fn get_debug(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+    AdminQuery(query): AdminQuery<DebugQuery>,
+) -> Result<Response, ApiError> {
+    let email = normalize_email(&query.email).map_err(ApiError::bad_request_store_err)?;
+    let (user_id, session_id) = device_session(&state, &email, &query.device_id).await?;
+    let (remaining_ms, delivered) =
+        state
+            .realtime
+            .log_debug_status(user_id, &query.device_id, session_id);
+    Ok(json_no_store(
+        StatusCode::OK,
+        &DebugResponse::new(email, query.device_id, remaining_ms, delivered),
+    ))
 }
 
 async fn set_debug(
@@ -347,41 +421,19 @@ async fn set_debug(
     AdminJson(req): AdminJson<DebugRequest>,
 ) -> Result<Response, ApiError> {
     let email = normalize_email(&req.email).map_err(ApiError::bad_request_store_err)?;
-    validate_device_id(&req.device_id).map_err(ApiError::bad_request_store_err)?;
-
-    let store = state.store.clone();
-    let lookup_email = email.clone();
-    let device_id = req.device_id.clone();
-    let user_id = task::spawn_blocking(move || -> Result<Option<i64>, StoreError> {
-        let Some(user) = store.get_user_by_email(&lookup_email)? else {
-            return Ok(None);
-        };
-        let known = store
-            .list_devices(Some(&lookup_email), false)?
-            .iter()
-            .any(|d| d.device_id == device_id);
-        Ok(known.then_some(user.id))
-    })
-    .await
-    .map_err(|_| ApiError::internal())?
-    .map_err(|_| ApiError::internal())?
-    .ok_or_else(|| ApiError::not_found(ApiMessage::DeviceNotFound))?;
-
-    let delivered = state
-        .realtime
-        .set_log_debug(user_id, &req.device_id, req.enabled);
-    let expires_at = req
-        .enabled
-        .then(|| now_ms().saturating_add(DEBUG_WINDOW.as_millis() as i64));
+    let (user_id, session_id) = device_session(&state, &email, &req.device_id).await?;
+    let delivered =
+        state
+            .realtime
+            .set_log_debug(user_id, &req.device_id, session_id, req.enabled);
+    let remaining_ms = if req.enabled {
+        DEBUG_WINDOW.as_millis() as u64
+    } else {
+        0
+    };
     Ok(json_no_store(
         StatusCode::OK,
-        &DebugResponse {
-            email,
-            device_id: req.device_id,
-            enabled: req.enabled,
-            expires_at,
-            delivered,
-        },
+        &DebugResponse::new(email, req.device_id, remaining_ms, delivered),
     ))
 }
 
@@ -428,14 +480,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn debug_window_ends_itself_and_budget_is_bounded() {
         let windows = DebugWindows::default();
-        windows.set(1, "d", true);
-        assert_eq!(windows.remaining_ms(1, "d"), 600_000);
-        assert_eq!(windows.remaining_ms(2, "d"), 0);
+        windows.set(1, "d", 7, true);
+        assert_eq!(windows.remaining_ms(1, "d", 7), 600_000);
+        // Neither another account nor a later login of this one inherits the window.
+        assert_eq!(windows.remaining_ms(2, "d", 7), 0);
+        assert_eq!(windows.remaining_ms(1, "d", 8), 0);
+        assert!(!windows.accepts_debug(1, "d", 8));
         tokio::time::advance(DEBUG_WINDOW).await;
-        assert_eq!(windows.remaining_ms(1, "d"), 0);
-        assert!(windows.accepts_debug(1, "d"));
+        assert_eq!(windows.remaining_ms(1, "d", 7), 0);
+        assert!(windows.accepts_debug(1, "d", 7));
         tokio::time::advance(DEBUG_UPLOAD_GRACE).await;
-        assert!(!windows.accepts_debug(1, "d"));
+        assert!(!windows.accepts_debug(1, "d", 7));
 
         let entry =
             json!({"at": now_ms(), "level": "error", "module": "config", "code": "apply_failed"});
