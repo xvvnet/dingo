@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
-use dingo_core::probe::{ProbeRequest, ProbeRow};
+use dingo_core::probe::{ProbeKind, ProbeRequest, ProbeRow};
 use dingo_core::api::{ApiError, ControlApi};
 use dingo_core::config::{OperatorConfig, OperatorConfigState, build_signing_message};
 use dingo_core::coordination::{SharedCoordinationStore, WS_LEASE_TTL_MS};
@@ -236,6 +236,13 @@ impl TunnelProviderAdapter for FakeProvider {
 
     fn probe(&self, epoch: u64, request: &ProbeRequest) -> Result<Vec<ProbeRow>, &'static str> {
         assert!(epoch > 0);
+        if request.kind == ProbeKind::Health {
+            return Ok(vec![ProbeRow {
+                node: Some("HK 1".to_owned()),
+                reason: Some("marked_down".to_owned()),
+                ..ProbeRow::default()
+            }]);
+        }
         Ok(vec![ProbeRow {
             node: request.node.clone(),
             ok: true,
@@ -1081,6 +1088,16 @@ fn logs_and_probe_negotiate_independently_with_and_without_a_probe_callback() {
                 .any(|e| e["module"] == "config" && e["code"] == "apply_failed")
         );
         probe("after-logs");
+        if !no_probe {
+            wait_for(&|m| {
+                m["type"] == "logs"
+                    && m["entries"].as_array().is_some_and(|entries| {
+                        entries
+                            .iter()
+                            .any(|e| e["code"] == "node_unhealthy" && e["node"] == "HK 1")
+                    })
+            });
+        }
 
         // The live watch keeps flowing on the same socket.
         *provider.sample.lock().unwrap() = Some(diagnostic_page());

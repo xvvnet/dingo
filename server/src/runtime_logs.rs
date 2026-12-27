@@ -27,8 +27,8 @@ use crate::api::{ApiError, AppState};
 use crate::i18n::ApiMessage;
 use crate::realtime::{FAILURE_REASONS, FAILURE_RESOURCES};
 use crate::store::{
-    normalize_email, now_ms, validate_device_id, RuntimeLogInput, RuntimeLogQuery, StoreError,
-    RUNTIME_LOG_RETENTION_MS,
+    normalize_email, now_ms, sanitize_diagnostic_label, validate_device_id, RuntimeLogInput,
+    RuntimeLogQuery, StoreError, RUNTIME_LOG_RETENTION_MS,
 };
 
 pub const DEBUG_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -64,7 +64,10 @@ const EVENTS: &[(&str, &[&str])] = &[
             "store_failed",
         ],
     ),
-    ("network", &["request_failed"]),
+    (
+        "network",
+        &["request_failed", "node_unhealthy", "group_unhealthy"],
+    ),
     (
         "tunnel",
         &[
@@ -78,6 +81,9 @@ const EVENTS: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+/// Why a client's own health checks report a node or group down.
+const HEALTH_REASONS: &[&str] = &["check_failed", "marked_down"];
 
 fn pick(value: Option<&Value>, allowed: &[&'static str]) -> Option<&'static str> {
     let text = value?.as_str()?;
@@ -107,6 +113,17 @@ fn sanitize_entry(raw: &Value, now: i64, allow_debug: bool) -> Option<RuntimeLog
         .and_then(Value::as_u64)
         .unwrap_or(1)
         .clamp(1, MAX_ENTRY_COUNT);
+    let health = matches!(code, "node_unhealthy" | "group_unhealthy");
+    if health && level != "warn" {
+        return None;
+    }
+    // Names are kept for health warnings only, under the rules of connection samples.
+    let name = |field: &str| {
+        raw.get(field)
+            .filter(|_| health)
+            .and_then(Value::as_str)
+            .and_then(|value| sanitize_diagnostic_label(field, value).ok())
+    };
     Some(RuntimeLogInput {
         at_ms: if at > now.saturating_add(MAX_CLOCK_SKEW_AHEAD_MS) {
             now
@@ -117,8 +134,17 @@ fn sanitize_entry(raw: &Value, now: i64, allow_debug: bool) -> Option<RuntimeLog
         module,
         code,
         connection_id,
-        reason: pick(raw.get("reason"), FAILURE_REASONS),
+        reason: pick(
+            raw.get("reason"),
+            if health {
+                HEALTH_REASONS
+            } else {
+                FAILURE_REASONS
+            },
+        ),
         resource: pick(raw.get("resource"), FAILURE_RESOURCES),
+        node: name("node"),
+        group: name("group"),
         count: count as u32,
     })
 }
@@ -230,6 +256,10 @@ struct LogDto {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resource: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
     count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     stage: Option<String>,
@@ -317,6 +347,8 @@ async fn list_logs(
             connection_id: r.connection_id,
             reason: r.reason,
             resource: r.resource,
+            node: r.node,
+            group: r.group,
             count: r.count,
             stage: r.stage,
             config_revision: r.config_revision,
@@ -475,6 +507,35 @@ mod tests {
             raw[key] = bad;
             assert_eq!(sanitize_entry(&raw, now, false), None, "{raw}");
         }
+    }
+
+    #[test]
+    fn health_warnings_keep_only_clean_names_and_their_own_reasons() {
+        let now = 10_000_000_000;
+        let mut raw = json!({
+            "at": now, "level": "warn", "module": "network", "code": "group_unhealthy",
+            "reason": "marked_down", "group": "Auto", "node": "HK 1",
+        });
+        let entry = sanitize_entry(&raw, now, false).unwrap();
+        assert_eq!(entry.reason, Some("marked_down"));
+        assert_eq!(entry.group.as_deref(), Some("Auto"));
+        assert_eq!(entry.node.as_deref(), Some("HK 1"));
+
+        for bad in ["ss://secret@host", "user@example.com", "10.0.0.1", "a\nb"] {
+            raw["node"] = json!(bad);
+            assert_eq!(sanitize_entry(&raw, now, false).unwrap().node, None, "{bad}");
+        }
+        raw["reason"] = json!("timeout");
+        assert_eq!(sanitize_entry(&raw, now, false).unwrap().reason, None);
+        raw["level"] = json!("error");
+        assert_eq!(sanitize_entry(&raw, now, false), None);
+
+        let other = json!({
+            "at": now, "level": "warn", "module": "network", "code": "request_failed",
+            "node": "HK 1", "group": "Auto",
+        });
+        let entry = sanitize_entry(&other, now, false).unwrap();
+        assert_eq!((entry.node, entry.group), (None, None));
     }
 
     #[tokio::test(start_paused = true)]

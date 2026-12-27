@@ -281,6 +281,8 @@ async fn a_failure_flood_is_capped_and_leaves_client_logs_alone() {
     let user = server.store.get_user_by_email(ALICE).unwrap().unwrap().id;
     let now = now_ms();
     let client_log = RuntimeLogInput {
+        node: None,
+        group: None,
         at_ms: now - 3_600_000,
         level: "error",
         module: "tunnel",
@@ -327,6 +329,60 @@ async fn a_failure_flood_is_capped_and_leaves_client_logs_alone() {
 }
 
 #[tokio::test]
+async fn health_warnings_merge_by_name_and_show_it_to_administrators() {
+    let server = Server::start().await;
+    server.login(ALICE).await;
+    let user = server.store.get_user_by_email(ALICE).unwrap().unwrap().id;
+    let now = now_ms();
+    let warning = |group: Option<&str>, node: &str| RuntimeLogInput {
+        at_ms: now,
+        level: "warn",
+        module: "network",
+        code: if group.is_some() {
+            "group_unhealthy"
+        } else {
+            "node_unhealthy"
+        },
+        connection_id: None,
+        reason: Some("check_failed"),
+        resource: None,
+        node: Some(node.to_owned()),
+        group: group.map(str::to_owned),
+        count: 1,
+    };
+    let batch = [
+        warning(None, "HK 1"),
+        warning(None, "HK 2"),
+        warning(Some("Auto"), "HK 1"),
+        warning(None, "HK 1"),
+    ];
+    server
+        .store
+        .record_runtime_logs(user, "dev-1", &batch, now)
+        .unwrap();
+
+    let logs = server.logs("&module=network").await;
+    let summary: Vec<_> = logs
+        .iter()
+        .map(|log| {
+            (
+                log["group"].as_str(),
+                log["node"].as_str().unwrap(),
+                log["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Some("Auto"), "HK 1", 1),
+            (None, "HK 2", 1),
+            (None, "HK 1", 2)
+        ]
+    );
+}
+
+#[tokio::test]
 async fn database_with_the_earlier_log_table_migrates_and_keeps_its_rows() {
     let server = Server::start().await;
     let token = server.login(ALICE).await;
@@ -339,7 +395,9 @@ async fn database_with_the_earlier_log_table_migrates_and_keeps_its_rows() {
         .execute_batch(
             "ALTER TABLE runtime_logs DROP COLUMN stage;
              ALTER TABLE runtime_logs DROP COLUMN session_id;
-             ALTER TABLE runtime_logs DROP COLUMN config_revision;",
+             ALTER TABLE runtime_logs DROP COLUMN config_revision;
+             ALTER TABLE runtime_logs DROP COLUMN node;
+             ALTER TABLE runtime_logs DROP COLUMN proxy_group;",
         )
         .unwrap();
 

@@ -14,6 +14,7 @@ use dingo_core::api::{ApiError, ControlApi};
 use dingo_core::config::{OperatorConfig, OperatorConfigState, build_signing_message};
 use dingo_core::coordination::SharedCoordinationStore;
 use dingo_core::host::HostBridge;
+use dingo_core::probe::{ProbeKind, ProbeResult, ProbeRow};
 use dingo_core::service::realtime::RealtimeConfig;
 use dingo_core::service::{Clock, DingoService, ServicePlatformPolicy};
 use dingo_core::storage::{
@@ -88,6 +89,7 @@ struct FakeHostBridge {
     state: Mutex<HostResponse>,
     seen_requests: Mutex<Vec<HostRequest>>,
     status_calls: AtomicUsize,
+    probe_rows: Mutex<Vec<ProbeRow>>,
 }
 
 impl FakeHostBridge {
@@ -96,6 +98,7 @@ impl FakeHostBridge {
             state: Mutex::new(HostResponse::default()),
             seen_requests: Mutex::new(Vec::new()),
             status_calls: AtomicUsize::new(0),
+            probe_rows: Mutex::new(Vec::new()),
         }
     }
 
@@ -155,7 +158,15 @@ impl HostBridge for FakeHostBridge {
                 st.partial = false;
             }
             HostAction::Traffic => return HostResponse::default(),
-            HostAction::Probe => return HostResponse::default(),
+            HostAction::Probe => {
+                return HostResponse {
+                    probe_result: req.probe.as_ref().map(|probe| ProbeResult {
+                        id: probe.id.clone(),
+                        results: self.probe_rows.lock().unwrap().clone(),
+                    }),
+                    ..HostResponse::default()
+                };
+            }
             HostAction::Status => {
                 self.status_calls.fetch_add(1, Ordering::SeqCst);
                 let mut out = st.clone();
@@ -750,6 +761,45 @@ fn verify_managed_service(policy: ServicePlatformPolicy) {
     host.enqueue_diagnostics(vec![sample_diag()]);
     svc.reconcile_host_state();
     assert_eq!(api.received_diagnostics().len(), 1);
+}
+
+#[test]
+fn recorded_node_health_is_read_locally_and_warned_once() {
+    let ws = TestWsServer::start();
+    let (svc, host, _api) = build_service(&ws.http_url(), ServicePlatformPolicy::desktop());
+    let login = svc.handle_request(ClientRequest::Login {
+        email: "desk@example.com".to_owned(),
+        password: "pw".to_owned(),
+    });
+    assert!(login.error.is_none());
+    *host.probe_rows.lock().unwrap() = vec![ProbeRow {
+        node: Some("HK 1".to_owned()),
+        reason: Some("check_failed".to_owned()),
+        ..ProbeRow::default()
+    }];
+    svc.handle_request(ClientRequest::Connect);
+    let probes = || {
+        host.seen_requests()
+            .into_iter()
+            .filter(|r| r.action == HostAction::Probe)
+            .collect::<Vec<_>>()
+    };
+
+    svc.start_realtime_with_config(fast_realtime_config());
+    let conn = ws.wait_for_conn(0, Duration::from_secs(3));
+    let _ = conn.wait_for_text(Duration::from_secs(2), |v| v["type"] == "heartbeat");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(probes().is_empty(), "a server without logs is not served");
+
+    conn.send_json(&json!({ "type": "logs.config", "debugMs": 0 }));
+    let logs = conn.wait_for_text(Duration::from_secs(2), |v| v["type"] == "logs");
+    assert_eq!(logs["entries"][0]["code"], "node_unhealthy");
+    assert_eq!(logs["entries"][0]["node"], "HK 1");
+    assert_eq!(logs["entries"].as_array().unwrap().len(), 1);
+    std::thread::sleep(Duration::from_millis(250));
+    let seen = probes();
+    assert_eq!(seen.len(), 1, "read once a minute, not on every heartbeat");
+    assert_eq!(seen[0].probe.as_ref().unwrap().kind, ProbeKind::Health);
 }
 
 #[test]

@@ -37,7 +37,9 @@ pub(super) const SCHEMA_SQL: &str = "
         count INTEGER NOT NULL,
         stage TEXT NOT NULL DEFAULT '',
         session_id INTEGER NOT NULL DEFAULT 0,
-        config_revision INTEGER NOT NULL DEFAULT 0
+        config_revision INTEGER NOT NULL DEFAULT 0,
+        node TEXT NOT NULL DEFAULT '',
+        proxy_group TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_runtime_logs_device
         ON runtime_logs(user_id, device_id, at_ms DESC);
@@ -54,6 +56,8 @@ pub(super) fn migrate(conn: &Connection) -> anyhow::Result<()> {
         ("stage", "TEXT NOT NULL DEFAULT ''"),
         ("session_id", "INTEGER NOT NULL DEFAULT 0"),
         ("config_revision", "INTEGER NOT NULL DEFAULT 0"),
+        ("node", "TEXT NOT NULL DEFAULT ''"),
+        ("proxy_group", "TEXT NOT NULL DEFAULT ''"),
     ] {
         if !existing.iter().any(|name| name == column) {
             conn.execute_batch(&format!(
@@ -206,6 +210,8 @@ pub struct RuntimeLogInput {
     pub connection_id: Option<String>,
     pub reason: Option<&'static str>,
     pub resource: Option<&'static str>,
+    pub node: Option<String>,
+    pub group: Option<String>,
     pub count: u32,
 }
 
@@ -232,6 +238,8 @@ pub struct RuntimeLogRow {
     pub connection_id: Option<String>,
     pub reason: Option<String>,
     pub resource: Option<String>,
+    pub node: Option<String>,
+    pub group: Option<String>,
     pub count: i64,
     pub stage: Option<String>,
     pub config_revision: Option<i64>,
@@ -283,6 +291,8 @@ impl Store {
                 e.at_ms,
                 e.count,
                 RUNTIME_LOG_DEDUP_WINDOW_MS,
+                e.node.as_deref().unwrap_or(""),
+                e.group.as_deref().unwrap_or(""),
             ];
             let merged = db(
                 tx.execute(
@@ -290,7 +300,8 @@ impl Store {
                          SELECT id FROM runtime_logs
                          WHERE user_id = ?1 AND device_id = ?2 AND level = ?3 AND module = ?4
                            AND code = ?5 AND connection_id = ?6 AND reason = ?7
-                           AND resource = ?8 AND at_ms BETWEEN ?9 - ?11 AND ?9 + ?11
+                           AND resource = ?8 AND node = ?12 AND proxy_group = ?13
+                           AND at_ms BETWEEN ?9 - ?11 AND ?9 + ?11
                          ORDER BY at_ms DESC LIMIT 1)",
                     key,
                 ),
@@ -300,9 +311,10 @@ impl Store {
                 db(
                     tx.execute(
                         "INSERT INTO runtime_logs (user_id, device_id, level, module, code,
-                             connection_id, reason, resource, at_ms, count)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                        &key[..10],
+                             connection_id, reason, resource, at_ms, count, node, proxy_group)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12, ?13)",
+                        // The merge window, ?11, is not stored.
+                        key,
                     ),
                     "failed to insert runtime log",
                 )?;
@@ -356,7 +368,7 @@ impl Store {
             conn.prepare(&format!(
                 "SELECT u.email, l.device_id, l.at_ms, l.level, l.module, l.code,
                         l.connection_id, l.reason, l.resource, l.count, l.stage,
-                        l.config_revision{filter}
+                        l.config_revision, l.node, l.proxy_group{filter}
                  ORDER BY l.at_ms DESC, l.id DESC LIMIT ? OFFSET ?"
             )),
             "failed to prepare runtime log query",
@@ -377,6 +389,8 @@ impl Store {
                     count: row.get(9)?,
                     stage: optional(row.get(10)?),
                     config_revision: Some(row.get::<_, i64>(11)?).filter(|&r| r > 0),
+                    node: optional(row.get(12)?),
+                    group: optional(row.get(13)?),
                 })
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>),

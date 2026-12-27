@@ -14,7 +14,7 @@ use crate::config::{
 use crate::coordination::{SessionEpoch, SharedCoordinationStore, WS_LEASE_TTL_MS};
 use crate::host::HostBridge;
 use crate::i18n::Locale;
-use crate::probe::{ProbeRequest, ProbeRow, probe_error};
+use crate::probe::{ProbeKind, ProbeRequest, ProbeRow, probe_error};
 use crate::service::realtime::{
     ClientEvent, ConfigSyncOutcome, PROBE_CAPABILITIES, RealtimeConfig, RealtimeControl,
     RealtimeCredentials,
@@ -2611,6 +2611,44 @@ impl DingoService {
             && st.session_generation == expected_gen
         {
             self.log_event(&st, event);
+        }
+    }
+
+    /// Read the health the engine already recorded, at most once a minute, and warn about
+    /// nodes and groups that are down. A local host read: it sends no traffic, and stays off
+    /// the probe slot so it never makes an administrator's probe `busy`.
+    pub(crate) fn realtime_log_node_health(&self, expected_gen: u64) {
+        if !self.policy.allow_remote_diagnostics || self.probe_running.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(revision) = self.state.lock().ok().map(|st| Self::effective_revision(&st)) else {
+            return;
+        };
+        if self.check_probe_target(expected_gen, revision).is_err()
+            || !self
+                .runtime_log
+                .health_due(expected_gen, self.clock.now_ms())
+        {
+            return;
+        }
+        let request = ProbeRequest {
+            id: "health-log".to_owned(),
+            revision,
+            kind: ProbeKind::Health,
+            node: None,
+        };
+        let Some(result) = self
+            .request_host(0, HostRequest::probe(request))
+            .and_then(|reply| reply.probe_result)
+        else {
+            return;
+        };
+        if self.check_probe_target(expected_gen, revision).is_ok()
+            && let Ok(st) = self.state.lock()
+            && st.session_generation == expected_gen
+        {
+            self.runtime_log
+                .record_health(expected_gen, self.clock.now_ms(), result.results);
         }
     }
 
