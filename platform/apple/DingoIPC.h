@@ -37,6 +37,12 @@ static NSString *const DingoTunnelOptionResourceSourceKey = @"resourceSource";
 static NSString *const DingoIPCCommandKey = @"cmd";
 static NSString *const DingoIPCCommandStatus = @"status";
 static NSString *const DingoIPCCommandTraffic = @"traffic";
+static NSString *const DingoIPCCommandProbe = @"probe";
+/// The request inside a `probe` message: {id, revision, kind, node?}.
+static NSString *const DingoIPCFieldProbe = @"probe";
+static NSString *const DingoIPCFieldProbeResult = @"probeResult";
+/// Longer than the engine's own limit for the slowest probe.
+static const NSTimeInterval DingoProbeTimeoutSec = 50.0;
 static NSString *const DingoIPCFieldSampledAt = @"sampledAt";
 static NSString *const DingoIPCCommandReload = @"reload";
 static NSString *const DingoIPCCommandValidate = @"validate";
@@ -101,6 +107,46 @@ static inline NSString *DingoTrafficReplyJSON(NSDictionary *_Nullable reply) {
         if (json) return json;
     }
     return @"{\"state\":\"disconnected\"}";
+}
+
+/// The provider's reply for the engine's answer, {"id","results"} or {"error"}.
+static inline NSDictionary<NSString *, id> *DingoProbeProviderReply(NSData *_Nullable answer) {
+    id parsed = answer ? [NSJSONSerialization JSONObjectWithData:answer options:0 error:NULL] : nil;
+    if ([parsed isKindOfClass:[NSDictionary class]] && parsed[@"results"]) {
+        return @{
+            DingoIPCFieldOK: @YES,
+            DingoIPCFieldState: DingoStateConnected,
+            DingoIPCFieldProbeResult: parsed,
+        };
+    }
+    id error = [parsed isKindOfClass:[NSDictionary class]] ? parsed[DingoIPCFieldError] : nil;
+    return @{
+        DingoIPCFieldOK: @NO,
+        DingoIPCFieldState: DingoStateError,
+        DingoIPCFieldError: [error isKindOfClass:[NSString class]] ? error : @"failed",
+    };
+}
+
+/// The host's answer for a provider reply. `reply` is nil when none came: `error` says why.
+/// An extension that predates probes rejects the command without a probe result.
+static inline NSString *DingoProbeReplyJSON(NSDictionary *_Nullable reply, NSString *error) {
+    NSMutableDictionary *out = [@{DingoIPCFieldState: DingoStateError} mutableCopy];
+    id result = reply[DingoIPCFieldProbeResult];
+    if ([reply[DingoIPCFieldOK] isEqual:@YES] && [result isKindOfClass:[NSDictionary class]]) {
+        out[DingoIPCFieldState] = DingoStateConnected;
+        out[DingoIPCFieldProbeResult] = result;
+    } else {
+        id reason = reply[DingoIPCFieldError];
+        if (![reason isKindOfClass:[NSString class]]) {
+            reason = error;
+        } else if ([reason hasPrefix:@"Unknown IPC command"]) {
+            reason = @"unsupported";
+        }
+        out[DingoIPCFieldError] = reason;
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:out options:0 error:NULL];
+    NSString *json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    return json ?: @"{\"state\":\"error\",\"error\":\"failed\"}";
 }
 
 /// Builds the shared `status` provider IPC request payload.

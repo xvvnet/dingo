@@ -312,6 +312,28 @@ static BOOL DingoExtractOptionalJSONBool(id _Nullable obj, BOOL defaultVal) {
         return;
     }
 
+    if ([cmd isEqualToString:DingoIPCCommandProbe]) {
+        DingoTunnelEngine *engine;
+        @synchronized (self) {
+            engine = _engine;
+        }
+        id probe = msg[DingoIPCFieldProbe];
+        if (!engine || ![probe isKindOfClass:[NSDictionary class]]) {
+            completionHandler(DingoEncodeJSONResponse(@{
+                DingoIPCFieldOK: @NO, DingoIPCFieldState: DingoStateError,
+                DingoIPCFieldError: engine ? @"failed" : @"inactive",
+            }));
+            return;
+        }
+        NSData *request = [NSJSONSerialization dataWithJSONObject:probe options:0 error:NULL];
+        // Blocks until the probe ends, so never on the control queue.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            completionHandler(DingoEncodeJSONResponse(
+                DingoProbeProviderReply([engine probeWithRequest:request])));
+        });
+        return;
+    }
+
     if ([cmd isEqualToString:DingoIPCCommandStatus]) {
         BOOL diagnostics = DingoExtractOptionalJSONBool(msg[DingoIPCFieldDiagnostics], NO);
         BOOL collect = DingoExtractOptionalJSONBool(msg[DingoIPCFieldCollect], YES);

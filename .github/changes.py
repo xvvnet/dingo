@@ -111,6 +111,8 @@ def affected(path):
         "engine/pin.env", "scripts/check-engine-pins.py",
     ):
         return {"engine", "win_service", "ios", "android"}
+    if path == "engine/probe.rs":
+        return {"engine", "win_service", "ios", "android"}
     if path.startswith("engine/smoke/") or path == "scripts/build-engine.sh":
         return {"engine"}
     if path.startswith("engine/"):

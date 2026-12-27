@@ -107,6 +107,7 @@ static void CheckSnapshot(NSString *name, NSDictionary *actual, NSDictionary *ex
 static void TestFixtureRequests(void) {
     NSDictionary *byWire = @{@"status": @(DingoHostActionStatus),
                              @"traffic": @(DingoHostActionTraffic),
+                             @"probe": @(DingoHostActionProbe),
                              @"connect": @(DingoHostActionConnect),
                              @"reload": @(DingoHostActionReload),
                              @"disconnect": @(DingoHostActionDisconnect)};
@@ -132,6 +133,7 @@ static void TestFixtureRequests(void) {
         CHECK_CASE(req.sessionEpoch == [want[@"sessionEpoch"] unsignedLongLongValue], name);
         CHECK_CASE(req.revision == [want[@"revision"] longLongValue], name);
         CHECK_CASE(req.expiresAt == [want[@"expiresAt"] longLongValue], name);
+        CHECK_CASE(req.probe == want[@"probe"] || [req.probe isEqual:want[@"probe"]], name);
         CHECK_CASE((req.yaml == nil && want[@"yaml"] == nil) || [req.yaml isEqualToString:want[@"yaml"]], name);
     }
     CHECK([covered isEqualToSet:[NSSet setWithArray:gFixture[@"actions"]]]);

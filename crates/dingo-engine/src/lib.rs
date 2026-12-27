@@ -8,6 +8,7 @@
 //!   hot reload that preserves the live Fake-IP pool, truthful telemetry,
 //! - [`netstack`]: the lwIP TCP/UDP relay and in-TUN DNS hijack over any
 //!   [`netstack::PacketDevice`],
+//! - [`probe`]: fixed connectivity diagnostics, shared with the Apple engine,
 //! - [`android`] (unix only): the Android TUN fd data channel.
 //!
 //! Security invariants (hold for every host):
@@ -21,6 +22,8 @@
 pub mod config;
 pub mod dns_hijack;
 pub mod netstack;
+#[path = "../../../engine/probe.rs"]
+pub mod probe;
 pub mod resource;
 pub mod routing;
 pub mod stats;
@@ -28,6 +31,8 @@ pub mod stats;
 #[cfg(unix)]
 pub mod android;
 
+#[cfg(test)]
+mod probe_tests;
 #[cfg(test)]
 pub(crate) mod test_util;
 
@@ -266,10 +271,16 @@ impl EngineCore {
         Ok(())
     }
 
-    /// Cancel health checks, rule-provider refreshes, tracked flows and UDP
+    /// What [`probe`] needs, so a host can release its engine lock before it runs one.
+    pub fn probe_handle(&self) -> Option<probe::ProbeHandle> {
+        probe::ProbeHandle::new(self.runtime.clone(), || Some(self.tunnel.clone()))
+    }
+
+    /// Cancel probes, health checks, rule-provider refreshes, tracked flows and UDP
     /// sessions. Safe to call from any thread, inside or outside the runtime.
     pub fn begin_shutdown(&self) {
         let _enter = self.runtime.enter();
+        probe::cancel();
         self.tunnel.reconcile_health_checks(&[]);
         self.rule_provider_refresh
             .commit_registry(&self.rule_providers, HashMap::new());

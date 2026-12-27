@@ -136,6 +136,17 @@ int dingo_set_resource_source(const char *source, const char *server_url, const 
 }
 void dingo_clear_resource_source(void) { gResourceSource[0] = '\0'; }
 
+// Echoes the revision the engine was asked to probe under.
+static _Atomic int gProbeCalls = 0;
+char *dingo_probe(const char *request, int64_t revision) {
+    gProbeCalls++;
+    char out[256];
+    snprintf(out, sizeof(out), strstr(request, "\"busy\"") ? "{\"error\":\"busy\"}"
+             : "{\"id\":\"p1\",\"results\":[{\"ok\":true,\"latencyMs\":%lld,\"checkedAt\":1}]}",
+             (long long)revision);
+    return strdup(out);
+}
+
 void dingo_enable_diagnostics(int enabled) {
     gDiagEnableCalls++;
     if (enabled) {
@@ -948,6 +959,26 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
           "oversized page dropped");
 
     // IPC sync forwards to Rust control and frees returned string.
+    // Probe: through app IPC, and from the control worker under the running epoch only.
+    NSDictionary *probe = SendAppMessageSync(provider, @{
+        DingoIPCCommandKey: DingoIPCCommandProbe,
+        DingoIPCFieldProbe: @{@"id": @"p1", @"kind": @"health"},
+    });
+    CHECK([probe[DingoIPCFieldOK] boolValue] && [probe[DingoIPCFieldProbeResult][@"id"] isEqual:@"p1"],
+          "probe IPC returns the engine's rows");
+    const char *probeRequest = "{\"id\":\"p1\",\"revision\":1,\"kind\":\"health\"}";
+    uint8_t probeOut[512];
+    int probesBefore = gProbeCalls;
+    size_t probeLen = callbacks.control_probe(callbacks.ctx, stats.session_epoch,
+        (const uint8_t *)probeRequest, strlen(probeRequest), probeOut, sizeof(probeOut));
+    CHECK(probeLen > 0 && memcmp(probeOut, "{\"id\":\"p1\"", 10) == 0 && gProbeCalls == probesBefore + 1,
+          "control probe reaches the engine");
+    CHECK(callbacks.control_probe(callbacks.ctx, stats.session_epoch + 1, (const uint8_t *)probeRequest,
+                                  strlen(probeRequest), probeOut, sizeof(probeOut)) == 0 &&
+          gProbeCalls == probesBefore + 1, "control probe rejects a stale epoch");
+    CHECK(callbacks.control_probe(callbacks.ctx, stats.session_epoch, (const uint8_t *)probeRequest,
+                                  strlen(probeRequest), probeOut, 4) == 0, "control probe never truncates");
+
     NSDictionary *syncResp = SendAppMessageSync(provider, @{DingoIPCCommandKey: DingoIPCCommandSync});
     CHECK([syncResp[DingoIPCFieldOK] boolValue] && [syncResp[DingoIPCFieldRevision] longLongValue] == 5 &&
           gCtrlSyncCalls == 1 && gCtrlStringFrees == 3,

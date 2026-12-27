@@ -145,6 +145,7 @@
     { "cCode": 11, "wire": "internal", "sampleMessage": "Unexpected host bridge failure" }
   ],
   "requests": {
+    "probeCorrelated": { "requestId": 105, "sessionEpoch": 7, "action": "probe", "probe": { "id": "p1", "revision": 7, "kind": "node", "node": "HK 1" } },
     "trafficLegacy": { "action": "traffic" },
     "statusLegacy": {
       "action": "status",

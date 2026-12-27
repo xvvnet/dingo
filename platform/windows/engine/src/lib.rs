@@ -25,7 +25,7 @@
 //!   (OS DNS configuration is coordinated with `dingo-recovery`).
 //! - Never logs YAML contents, passwords, tokens, or secrets.
 
-pub use dingo_engine_shared::{config, dns_hijack, resource, routing, stats};
+pub use dingo_engine_shared::{config, dns_hijack, probe, resource, routing, stats};
 
 #[cfg(target_os = "windows")]
 pub mod tun;
@@ -233,6 +233,14 @@ impl Engine {
     pub fn traffic(&self) -> Option<stats::Traffic> {
         #[cfg(target_os = "windows")]
         return Some(stats::Traffic::read(&self.running.as_ref()?.core.tunnel));
+        #[cfg(not(target_os = "windows"))]
+        None
+    }
+
+    /// What a diagnostic probe needs. Release the engine lock before running it.
+    pub fn probe_handle(&self) -> Option<probe::ProbeHandle> {
+        #[cfg(target_os = "windows")]
+        return self.running.as_ref()?.core.probe_handle();
         #[cfg(not(target_os = "windows"))]
         None
     }

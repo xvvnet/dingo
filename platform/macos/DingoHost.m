@@ -582,6 +582,21 @@ typedef NS_ENUM(NSInteger, DingoSysExtOutcome) {
         return DingoTrafficReplyJSON(reply);
     }
 
+    // Not on the mutation queue: a probe may take DingoProbeTimeoutSec.
+    if ([action isEqualToString:DingoIPCCommandProbe]) {
+        NSDictionary *probe = req[DingoIPCFieldProbe];
+        if (![probe isKindOfClass:[NSDictionary class]]) return DingoProbeReplyJSON(nil, @"failed");
+        NETunnelProviderSession *session;
+        @synchronized (self) {
+            session = (NETunnelProviderSession *)_trafficManager.connection;
+        }
+        if (session.status != NEVPNStatusConnected) return DingoProbeReplyJSON(nil, @"inactive");
+        NSDictionary *reply = [self sendProviderJSON:@{DingoIPCCommandKey: DingoIPCCommandProbe,
+                                                       DingoIPCFieldProbe: probe}
+                                          toSession:session timeout:DingoProbeTimeoutSec error:NULL];
+        return DingoProbeReplyJSON(reply, @"timeout");
+    }
+
     if ([action isEqualToString:@"status"]) {
         BOOL diagnostics = NO;
         if (!DingoExtractOptionalBool(req[DingoIPCFieldDiagnostics], NO, &diagnostics)) {

@@ -1629,6 +1629,27 @@ static int64_t DingoEngineExtractNonNegativeInt64(id _Nullable obj) {
     };
 }
 
+- (NSData *)probeWithRequest:(NSData *)request {
+    int64_t revision = 0;
+    BOOL ready = NO;
+    @synchronized (_diagnosticsLock) {
+        BOOL restarting = _restarting;
+        @synchronized (self) {
+            ready = _started && !restarting;
+            revision = _revision;
+        }
+    }
+    NSString *json = [[NSString alloc] initWithData:request encoding:NSUTF8StringEncoding];
+    char *raw = ready && json ? dingo_probe(json.UTF8String, revision) : NULL;
+    if (!raw) {
+        return [ready ? @"{\"error\":\"failed\"}" : @"{\"error\":\"inactive\"}"
+            dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    NSData *answer = [NSData dataWithBytes:raw length:strlen(raw)];
+    meow_string_free(raw);
+    return answer;
+}
+
 - (int)runHealthProbeWithTimeoutMs:(int)timeoutMs {
     if (!self.isStarted) {
         return -1;

@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dingo_engine::probe::{ProbeHandle, ProbeRequest};
 use zeroize::Zeroizing;
 
 use crate::logging;
@@ -113,6 +114,7 @@ impl Clock for SystemClock {
 /// Synchronous tunnel engine instance contract matching `dingo_engine::Engine`.
 pub trait EngineHandle: Send {
     fn traffic(&self) -> Option<dingo_engine::stats::Traffic>;
+    fn probe_handle(&self) -> Option<ProbeHandle>;
     fn reload(&mut self, yaml: &str, diagnostics: bool) -> Result<(), String>;
     fn status(&mut self, diagnostics: bool) -> Result<serde_json::Value, String>;
     fn stop(&mut self) -> Result<(), String>;
@@ -152,6 +154,10 @@ pub struct RealEngine(dingo_engine::Engine);
 impl EngineHandle for RealEngine {
     fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
         self.0.traffic()
+    }
+
+    fn probe_handle(&self) -> Option<ProbeHandle> {
+        self.0.probe_handle()
     }
 
     fn reload(&mut self, yaml: &str, diagnostics: bool) -> Result<(), String> {
@@ -763,6 +769,7 @@ where
 
         match req {
             ValidatedRequest::Traffic => self.read_traffic(caller).unwrap_or_default(),
+            ValidatedRequest::Probe(probe) => self.handle_probe(caller, probe),
             ValidatedRequest::Status {
                 diagnostics,
                 revision,
@@ -860,6 +867,41 @@ where
             connected_at: meta.connected_at_ms,
             ..HostResponse::default()
         })
+    }
+
+    /// Runs for up to `MAX_PROBE_TIME` on the caller's pipe thread, holding no lock meanwhile:
+    /// connect, reload and disconnect go ahead, and stopping the engine ends the probe.
+    fn handle_probe(&self, caller: &CallerIdentity, request: ProbeRequest) -> HostResponse {
+        let outcome = self
+            .probe_target(caller)
+            .and_then(|(handle, revision)| handle.run(request, revision));
+        match outcome {
+            Ok(result) => HostResponse {
+                state: TunnelState::Connected,
+                probe_result: Some(result),
+                partial: true,
+                ..HostResponse::default()
+            },
+            Err(error) => HostResponse::error(error),
+        }
+    }
+
+    /// The running engine and its revision.
+    fn probe_target(&self, caller: &CallerIdentity) -> Result<(ProbeHandle, u64), &'static str> {
+        let meta = self.meta.lock().map_err(|_| "failed")?;
+        meta.check_owner(caller).map_err(|_| "failed")?;
+        let expired = meta
+            .expires_at_secs
+            .is_some_and(|expires| self.clock.now_secs() >= expires);
+        if meta.state != TunnelState::Connected || expired {
+            return Err("inactive");
+        }
+        if meta.reloading {
+            return Err("busy");
+        }
+        let engine = self.engine.try_lock().map_err(|_| "busy")?;
+        let handle = engine.as_ref().and_then(EngineHandle::probe_handle);
+        Ok((handle.ok_or("inactive")?, meta.revision))
     }
 
     fn handle_status(
@@ -985,6 +1027,7 @@ where
                         flows: Vec::new(),
                         sampled_at: None,
                         partial: true,
+                        probe_result: None,
                     }
                 }
                 TunnelState::Error => HostResponse::error(
@@ -1031,6 +1074,7 @@ where
                 flows: Vec::new(),
                 sampled_at: None,
                 partial: true,
+                probe_result: None,
             };
         }
 
@@ -1049,6 +1093,7 @@ where
                     flows: Vec::new(),
                     sampled_at: None,
                     partial: true,
+                    probe_result: None,
                 };
             };
             slot.as_mut().map(|engine| engine.status(diagnostics))
@@ -1113,6 +1158,7 @@ where
                     flows: telemetry.flows,
                     sampled_at: None,
                     partial: telemetry.partial,
+                    probe_result: None,
                 }
             }
             Some(Err(err)) => {
@@ -1130,6 +1176,7 @@ where
                     flows: Vec::new(),
                     sampled_at: None,
                     partial: true,
+                    probe_result: None,
                 }
             }
         }
@@ -1380,6 +1427,7 @@ where
             flows: Vec::new(),
             sampled_at: None,
             partial: false,
+            probe_result: None,
         }
     }
 
@@ -1610,6 +1658,7 @@ where
                     flows: Vec::new(),
                     sampled_at: None,
                     partial: false,
+                    probe_result: None,
                 }
             }
             Err(reload_err) => {
@@ -1659,6 +1708,7 @@ where
                         flows: Vec::new(),
                         sampled_at: None,
                         partial: false,
+                        probe_result: None,
                     };
                 }
 
@@ -1729,6 +1779,7 @@ where
                 flows: Vec::new(),
                 sampled_at: None,
                 partial: false,
+                probe_result: None,
             };
         }
 
@@ -1787,6 +1838,7 @@ where
                             flows: Vec::new(),
                             sampled_at: None,
                             partial: false,
+                            probe_result: None,
                         };
                     }
                     Err(rec_err) => {
@@ -1847,6 +1899,7 @@ where
             flows: Vec::new(),
             sampled_at: None,
             partial: false,
+            probe_result: None,
         }
     }
 
@@ -2085,6 +2138,10 @@ mod tests {
                     self.log.engine_down.load(Ordering::SeqCst),
                 )
             })
+        }
+
+        fn probe_handle(&self) -> Option<ProbeHandle> {
+            None
         }
 
         fn reload(&mut self, yaml: &str, diagnostics: bool) -> Result<(), String> {
@@ -2399,6 +2456,14 @@ mod tests {
         assert!(sample.sampled_at.is_some());
         assert!(sample.connections.is_empty() && sample.flows.is_empty());
         assert!(log.diagnostics_enabled.load(Ordering::SeqCst));
+        let probe = br#"{"action":"probe","probe":{"id":"a","revision":1,"kind":"health"}}"#;
+        // The mock has no real engine to probe; another user's caller learns nothing more.
+        let inactive = mgr.handle_raw_request(&alice(), probe);
+        assert_eq!(inactive.error.as_deref(), Some("inactive"));
+        let refused = mgr.handle_raw_request(&bob(), probe);
+        assert_eq!(refused.error.as_deref(), Some("failed"));
+        assert_eq!(refused.probe_result, None);
+
         let denied = mgr.handle_raw_request(&bob(), br#"{"action":"traffic"}"#);
         assert!(denied.sampled_at.is_none());
 
