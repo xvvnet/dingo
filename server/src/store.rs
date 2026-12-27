@@ -2044,6 +2044,37 @@ impl Store {
         })
     }
 
+    /// Which of `keys`, each `(email, device_id, connection_id)`, already have a stored sample,
+    /// by position. One statement, probing the primary key once per key.
+    pub fn recorded_connections(
+        &self,
+        keys: &[(&str, &str, String)],
+    ) -> Result<HashSet<usize>, StoreError> {
+        if keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let keys = serde_json::to_string(keys)
+            .map_err(|e| StoreError::Database(anyhow!("failed to encode keys: {e}")))?;
+        let conn = self.lock_conn()?;
+        // CROSS JOIN fixes the loop order: the keys drive index lookups, never a history scan.
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT k.key
+                 FROM json_each(?1) k
+                 CROSS JOIN users u ON u.email = json_extract(k.value, '$[0]')
+                 CROSS JOIN diagnostic_connections d
+                   ON d.user_id = u.id
+                  AND d.device_id = json_extract(k.value, '$[1]')
+                  AND d.sample_id = json_extract(k.value, '$[2]')",
+            )
+            .map_err(|e| StoreError::Database(e.into()))?;
+        let positions = stmt
+            .query_map(params![keys], |row| row.get::<_, i64>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| StoreError::Database(e.into()))?;
+        Ok(positions.into_iter().map(|p| p as usize).collect())
+    }
+
     /// Paginated diagnostic connections query with optional `[from_ms, to_ms)`, `email`,
     /// `deviceId`, and partial case-insensitive `domain` and `route` search; newest first.
     pub fn list_admin_connections(
