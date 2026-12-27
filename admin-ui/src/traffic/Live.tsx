@@ -2,9 +2,9 @@ import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js"
 import { History, Pause, Play, Search, X } from "lucide-solid";
 import type { PageProps } from "../shared";
 import { ApplyBadge, FlowStatusBadge, OnlineBadge, Spinner } from "./components/Badges";
-import { DiagnosticItems, DomainCell } from "./components/FlowInfo";
+import { DiagnosticItems, DomainCell, RouteNote } from "./components/FlowInfo";
 import { useVisibleColumns } from "./components/useVisibleColumns";
-import { NO_FILTERS, displayRoute, fromLive } from "./connLogic";
+import { NO_FILTERS, displayRoute, effectiveRoute, fromLive } from "./connLogic";
 import { DeviceIdCopy, DeviceIdentity, deviceDirectory, deviceKey } from "../devices";
 import {
   ago,
@@ -168,7 +168,7 @@ export function Live(props: PageProps) {
 
   const outboundOptions = createMemo(
     () => {
-      const vals = distinct(summary().allFlows.map((f) => f.outbound));
+      const vals = distinct(summary().allFlows.map((f) => effectiveRoute(f.route, f.outbound, f.detail).outbound));
       const cur = outbound();
       if (cur && !vals.includes(cur)) vals.push(cur);
       return vals;
@@ -788,11 +788,9 @@ export function Live(props: PageProps) {
                             <td class="tr-hide-xs">
                               <div class="tr-two">
                                 <span title={displayRoute(row.route).join(" → ")}>
-                                  {textOrDash(f.detail.node || f.outbound)}
+                                  {textOrDash(row.outbound)}
                                 </span>
-                                <Show when={f.detail.routeState === "planned"}>
-                                  <span class="tr-sm">{t(props.lang(), "planned")}</span>
-                                </Show>
+                                <RouteNote row={row} lang={props.lang} class="tr-sm" />
                               </div>
                             </td>
                             <td>
@@ -821,7 +819,9 @@ export function Live(props: PageProps) {
                                     <div><DeviceIdCopy deviceId={f.device.deviceId} lang={props.lang} focusKey={`oc|${k}`} /></div>
                                   </dd>
                                   <dt>{t(props.lang(), "cx.route")}</dt>
-                                  <dd>{displayRoute(row.route).join(" → ") || "—"}</dd>
+                                  <dd>
+                                    {displayRoute(row.route).join(" → ") || "—"} <RouteNote row={row} lang={props.lang} class="tr-planned" />
+                                  </dd>
                                   <DiagnosticItems row={row} lang={props.lang} />
                                   <dt>{t(props.lang(), "kv.status")}</dt>
                                   <dd>

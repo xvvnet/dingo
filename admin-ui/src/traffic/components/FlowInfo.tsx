@@ -1,6 +1,6 @@
 import { Show, type Accessor } from "solid-js";
 import type { Language } from "../../shared";
-import { groupOf, outboundOf, type Row } from "../connLogic";
+import { groupOf, routeNote, type Row } from "../connLogic";
 import { networkText, textOrDash } from "../format";
 import { t } from "../i18n";
 
@@ -45,15 +45,24 @@ export function DomainCell(props: { row: Row; lang: Accessor<Language> }) {
   );
 }
 
+/** Marks a route that is planned, unresolved or missing unobserved hops. */
+export function RouteNote(props: { row: Row; lang: Accessor<Language>; class: string }) {
+  return (
+    <Show when={routeNote(props.row)}>
+      {(note) => <span class={props.class}>{t(props.lang(), note())}</span>}
+    </Show>
+  );
+}
+
 /** Rule, group, outbound, protocol and failure entries of an expanded row's `<dl>`. */
 export function DiagnosticItems(props: { row: Row; lang: Accessor<Language> }) {
   const d = () => props.row.detail;
   const outboundKey = () =>
     d().routeState === "confirmed" ? "kv.outConfirmed" : d().routeState === "planned" ? "kv.outPlanned" : "kv.outbound";
   const outbound = () => {
-    const node = outboundOf(props.row);
-    if (d().routeState !== "unresolved") return textOrDash(node);
-    return t(props.lang(), "kv.unresolved");
+    if (d().routeState === "unresolved") return t(props.lang(), "kv.unresolved");
+    if (d().routeState === "planned" && !props.row.outbound) return t(props.lang(), "kv.unconfirmed");
+    return textOrDash(props.row.outbound);
   };
   return (
     <>

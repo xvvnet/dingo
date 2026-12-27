@@ -94,6 +94,84 @@ impl FlowDetail {
     }
 }
 
+/// The route the Admin may claim for a row. A client's `route` and `outbound` are chosen before the
+/// dial, so a group such as load-balance can then use another node; `detail` says what happened.
+/// The stored row is left as reported. `admin-ui/src/traffic/connLogic.ts` applies the same rules.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EffectiveRoute {
+    /// Leaf first. A group with no known node stands alone; nothing is made up.
+    pub path: Vec<String>,
+    pub outbound: Option<String>,
+    /// No dial confirms which node served the row.
+    pub unconfirmed: bool,
+}
+
+pub fn effective_route(
+    route: Vec<String>,
+    outbound: Option<&str>,
+    detail: Option<&FlowDetail>,
+) -> EffectiveRoute {
+    let node = detail.and_then(|d| d.node.as_deref());
+    let state = detail.and_then(|d| d.route_state.as_deref());
+    // Older clients say nothing about the dial: their row stays as reported.
+    let Some(state) = state.or(node.map(|_| "confirmed")) else {
+        let group = detail.and_then(|d| d.group.clone());
+        return EffectiveRoute {
+            path: if route.is_empty() {
+                group.into_iter().collect()
+            } else {
+                route
+            },
+            outbound: outbound.map(str::to_owned),
+            unconfirmed: false,
+        };
+    };
+    let group = detail
+        .and_then(|d| d.group.clone())
+        .or_else(|| route.last().filter(|_| route.len() > 1).cloned());
+    let unconfirmed = state != "confirmed";
+    match node {
+        Some(node) if state != "unresolved" => EffectiveRoute {
+            path: if route.first().is_some_and(|leaf| leaf == node) {
+                route
+            } else {
+                // The hops between the group and another node were not observed.
+                std::iter::once(node.to_owned())
+                    .chain(group.filter(|g| g != node))
+                    .collect()
+            },
+            outbound: Some(node.to_owned()),
+            unconfirmed,
+        },
+        // A block is decided on the chain itself; nothing is dialed.
+        None if state == "confirmed" && detail.and_then(|d| d.stage.as_deref()) == Some("routing") => {
+            EffectiveRoute {
+                outbound: route.first().cloned(),
+                path: route,
+                unconfirmed,
+            }
+        }
+        _ => EffectiveRoute {
+            path: group.into_iter().collect(),
+            outbound: None,
+            unconfirmed: true,
+        },
+    }
+}
+
+/// Whether an `outbound` filter names this node. Older rows and saved queries use the client's
+/// labels for the built-in targets.
+pub fn outbound_matches(outbound: Option<&str>, wanted: &str) -> bool {
+    outbound.is_some_and(|name| {
+        let label = match name.to_ascii_uppercase().as_str() {
+            "DIRECT" | "COMPATIBLE" => "直连",
+            "REJECT" | "REJECT-DROP" | "PASS-RULE" => "拦截",
+            _ => name,
+        };
+        name == wanted || label == wanted
+    })
+}
+
 /// A short protocol identifier such as `ss`, `trojan` or `hysteria2`; never a host or address.
 pub fn sanitize_proxy_protocol(raw: &str) -> Option<String> {
     let value = raw.to_ascii_lowercase();

@@ -14,7 +14,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::crypto::ensure_private_dir;
-use crate::flow_detail::{sanitize_proxy_protocol, FlowDetail, APP_PROTOCOLS, REASONS, STAGES};
+use crate::flow_detail::{
+    effective_route, outbound_matches, sanitize_proxy_protocol, FlowDetail, APP_PROTOCOLS, REASONS,
+    STAGES,
+};
 
 mod compaction;
 mod runtime_logs;
@@ -302,6 +305,8 @@ pub struct StatsTopUser {
 #[derive(Debug, Clone)]
 pub struct StatsTopRoute {
     pub route: String,
+    /// No dial confirms the node: `route` is at most the group.
+    pub unconfirmed: bool,
     pub uploaded_bytes: u64,
     pub downloaded_bytes: u64,
     pub count: i64,
@@ -1977,7 +1982,7 @@ impl Store {
         }
 
         // 6. Top 10 routes from diagnostic_connections
-        let mut route_agg: std::collections::HashMap<String, (u64, u64, i64)> =
+        let mut route_agg: std::collections::HashMap<(String, bool), (u64, u64, i64)> =
             std::collections::HashMap::new();
         {
             let mut stmt = tx
@@ -1985,13 +1990,20 @@ impl Store {
                     "SELECT d.route_json,
                             COALESCE(SUM(d.uploaded_bytes), 0) AS up_bytes,
                             COALESCE(SUM(d.downloaded_bytes), 0) AS down_bytes,
-                            COUNT(*) AS conn_count
+                            COUNT(*) AS conn_count,
+                            json_object(
+                                'routeState', json_extract(d.detail_json, '$.routeState'),
+                                'stage', CASE json_extract(d.detail_json, '$.stage')
+                                    WHEN 'routing' THEN 'routing' END,
+                                'group', json_extract(d.detail_json, '$.group'),
+                                'node', json_extract(d.detail_json, '$.node')
+                            ) AS route_detail
                      FROM diagnostic_connections d
                      WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
                        AND (?2 IS NULL OR d.ended_at_ms < ?2)
                        AND (?3 IS NULL OR d.user_id = ?3)
                        AND (?4 IS NULL OR d.device_id = ?4)
-                     GROUP BY d.route_json",
+                     GROUP BY d.route_json, route_detail",
                 )
                 .map_err(|e| StoreError::Database(e.into()))?;
             let rows = stmt
@@ -2000,14 +2012,17 @@ impl Store {
                     let up = row.get::<_, i64>(1)?.max(0) as u64;
                     let down = row.get::<_, i64>(2)?.max(0) as u64;
                     let count: i64 = row.get(3)?;
-                    Ok((route_json, up, down, count))
+                    let detail = parse_detail(row.get(4)?);
+                    Ok((route_json, up, down, count, detail))
                 })
                 .map_err(|e| StoreError::Database(e.into()))?;
             for r in rows {
-                let (route_json, up, down, count) = r.map_err(|e| StoreError::Database(e.into()))?;
+                let (route_json, up, down, count, detail) =
+                    r.map_err(|e| StoreError::Database(e.into()))?;
                 let parsed: Vec<String> = serde_json::from_str(&route_json).unwrap_or_default();
-                let label = format_route_label(&parsed);
-                let entry = route_agg.entry(label).or_insert((0, 0, 0));
+                let effective = effective_route(parsed, None, detail.as_ref());
+                let key = (format_route_label(&effective.path), effective.unconfirmed);
+                let entry = route_agg.entry(key).or_insert((0, 0, 0));
                 entry.0 = entry.0.saturating_add(up);
                 entry.1 = entry.1.saturating_add(down);
                 entry.2 = entry.2.saturating_add(count);
@@ -2016,8 +2031,9 @@ impl Store {
         tx.commit().map_err(|e| StoreError::Database(e.into()))?;
         let mut top_routes: Vec<StatsTopRoute> = route_agg
             .into_iter()
-            .map(|(route, (up, down, count))| StatsTopRoute {
+            .map(|((route, unconfirmed), (up, down, count))| StatsTopRoute {
                 route,
+                unconfirmed,
                 uploaded_bytes: up,
                 downloaded_bytes: down,
                 count,
@@ -2029,6 +2045,7 @@ impl Store {
             tb.cmp(&ta)
                 .then_with(|| b.count.cmp(&a.count))
                 .then_with(|| a.route.cmp(&b.route))
+                .then_with(|| a.unconfirmed.cmp(&b.unconfirmed))
         });
         top_routes.truncate(10);
 
@@ -2234,7 +2251,7 @@ impl Store {
         )
         .map_err(|e| StoreError::Database(e.into()))?;
 
-        if let Some(needle) = route_needle {
+        if route_needle.is_some() || outbound_filter.is_some() {
             let mut stmt = conn
                 .prepare(
                     &format!(
@@ -2251,7 +2268,6 @@ impl Store {
                        AND (?5 IS NULL OR INSTR(d.domain, ?5) > 0)
                        AND (?6 IS NULL OR d.rule = ?6)
                        AND (?7 IS NULL OR d.policy = ?7)
-                       AND (?8 IS NULL OR d.outbound = ?8)
                        AND (?9 IS NULL OR d.network = ?9)
                        {CONNECTION_FILTER_SQL}
                      ORDER BY d.ended_at_ms DESC, d.received_at_ms DESC, d.sample_id DESC"
@@ -2268,7 +2284,7 @@ impl Store {
                     domain_needle,
                     rule_filter,
                     policy_filter,
-                    outbound_filter,
+                    rusqlite::types::Null, // ?8: outbound is matched below
                     network_filter,
                     status_filter,
                     stage_filter,
@@ -2285,15 +2301,24 @@ impl Store {
             while let Some(row) = rows.next().map_err(|e| StoreError::Database(e.into()))? {
                 let route_json: String = row.get(5).map_err(|e| StoreError::Database(e.into()))?;
                 let route: Vec<String> = serde_json::from_str(&route_json).unwrap_or_default();
-                if !route_matches_needle(&route, &needle) {
+                let detail =
+                    parse_detail(row.get(14).map_err(|e| StoreError::Database(e.into()))?);
+                let outbound: Option<String> =
+                    row.get(10).map_err(|e| StoreError::Database(e.into()))?;
+                let effective =
+                    effective_route(route.clone(), outbound.as_deref(), detail.as_ref());
+                if route_needle
+                    .as_deref()
+                    .is_some_and(|needle| !route_matches_needle(&effective.path, needle))
+                    || outbound_filter.as_deref().is_some_and(|wanted| {
+                        !outbound_matches(effective.outbound.as_deref(), wanted)
+                    })
+                {
                     continue;
                 }
                 let idx = total as usize;
                 total += 1;
                 if idx >= offset && connections.len() < limit {
-                    let detail = parse_detail(
-                        row.get(14).map_err(|e| StoreError::Database(e.into()))?,
-                    );
                     connections.push(AdminConnectionRow {
                         sample_id: row.get(15).map_err(|e| StoreError::Database(e.into()))?,
                         email: row.get(0).map_err(|e| StoreError::Database(e.into()))?,
@@ -2312,7 +2337,7 @@ impl Store {
                             .max(0) as u64,
                         rule: row.get(8).map_err(|e| StoreError::Database(e.into()))?,
                         policy: row.get(9).map_err(|e| StoreError::Database(e.into()))?,
-                        outbound: row.get(10).map_err(|e| StoreError::Database(e.into()))?,
+                        outbound,
                         network: row.get(11).map_err(|e| StoreError::Database(e.into()))?,
                         status: FlowDetail::admin_status(
                             row.get(12).map_err(|e| StoreError::Database(e.into()))?,
@@ -2343,7 +2368,6 @@ impl Store {
                    AND (?5 IS NULL OR INSTR(d.domain, ?5) > 0)
                    AND (?6 IS NULL OR d.rule = ?6)
                    AND (?7 IS NULL OR d.policy = ?7)
-                   AND (?8 IS NULL OR d.outbound = ?8)
                    AND (?9 IS NULL OR d.network = ?9)
                    {CONNECTION_FILTER_SQL}"
                 ),
@@ -2355,7 +2379,7 @@ impl Store {
                     domain_needle,
                     rule_filter,
                     policy_filter,
-                    outbound_filter,
+                    rusqlite::types::Null, // ?8 unused
                     network_filter,
                     status_filter,
                     stage_filter,
@@ -2388,7 +2412,6 @@ impl Store {
                    AND (?5 IS NULL OR INSTR(d.domain, ?5) > 0)
                    AND (?6 IS NULL OR d.rule = ?6)
                    AND (?7 IS NULL OR d.policy = ?7)
-                   AND (?8 IS NULL OR d.outbound = ?8)
                    AND (?9 IS NULL OR d.network = ?9)
                    {CONNECTION_FILTER_SQL}
                  ORDER BY d.ended_at_ms DESC, d.received_at_ms DESC, d.sample_id DESC
@@ -2407,7 +2430,7 @@ impl Store {
                     domain_needle,
                     rule_filter,
                     policy_filter,
-                    outbound_filter,
+                    rusqlite::types::Null, // ?8 unused
                     network_filter,
                     status_filter,
                     stage_filter,
@@ -2671,20 +2694,16 @@ pub fn format_route_label(route: &[String]) -> String {
     }
 }
 
+/// Matches a hop, or a run of hops as stored (leaf first) or as shown (group first).
 fn route_matches_needle(route: &[String], needle_lower: &str) -> bool {
     if route.iter().any(|hop| hop.to_lowercase().contains(needle_lower)) {
         return true;
     }
-    let arrow = route.join(" → ").to_lowercase();
-    if arrow.contains(needle_lower) {
-        return true;
-    }
-    let gt = route.join(">").to_lowercase();
-    if gt.contains(needle_lower) {
-        return true;
-    }
-    let spaced = route.join(" ").to_lowercase();
-    spaced.contains(needle_lower)
+    let shown: Vec<&str> = route.iter().rev().map(String::as_str).collect();
+    [" → ", " › ", ">", " "].iter().any(|separator| {
+        route.join(separator).to_lowercase().contains(needle_lower)
+            || shown.join(separator).to_lowercase().contains(needle_lower)
+    })
 }
 
 fn init_schema(conn: &mut Connection) -> Result<()> {
