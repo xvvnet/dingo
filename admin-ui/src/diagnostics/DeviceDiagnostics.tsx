@@ -48,7 +48,9 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
   const state = () => runs().state();
   const [node, setNode] = createSignal("");
   const [now, setNow] = createSignal(Date.now());
-  createEffect(on(runs, () => setNode("")));
+  // Another device, or a new sign-in of this one: what was typed belongs to the old results.
+  const resets = createMemo(() => state().resets);
+  createEffect(on([runs, resets], () => setNode("")));
   const dead = () => props.revoked === true || state().gone;
 
   // A revoked sign-in takes its results and DEBUG window with it.
