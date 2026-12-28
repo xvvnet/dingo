@@ -58,6 +58,8 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 5_000_000;
 pub const MAX_PROBE_TIME: Duration = Duration::from_secs(46);
 /// Most rows in a result, including the one that reports truncation.
 pub const MAX_RESULTS: usize = 512;
+/// Largest [`to_json`] of a result: the iOS host reads it into a buffer of this size.
+const MAX_REPLY_BYTES: usize = 128 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// With [`ROUTE_TIMEOUT`], inside the limit of [`ProbeKind::Current`].
@@ -314,7 +316,10 @@ impl ProbeHandle {
             let _ = reply.send(results);
         });
         match answer.recv_timeout(MAX_PROBE_TIME + Duration::from_secs(1)) {
-            Ok(results) => results.map(|results| ProbeResult { id, results }),
+            Ok(results) => results.map(|rows| ProbeResult {
+                id,
+                results: bounded(rows),
+            }),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("timeout"),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("inactive"),
         }
@@ -442,15 +447,39 @@ fn health(tunnel: &Tunnel) -> Vec<ProbeRow> {
         }
         row
     });
-    bounded(rows.collect())
+    rows.collect()
 }
 
-/// Say so when rows are left out.
+/// Keep whole rows within [`MAX_RESULTS`] and [`MAX_REPLY_BYTES`], and end with one
+/// `truncated` row when any are left out.
 fn bounded(mut rows: Vec<ProbeRow>) -> Vec<ProbeRow> {
-    if rows.len() > MAX_RESULTS {
-        rows.truncate(MAX_RESULTS - 1);
-        rows.push(ProbeRow::failed("truncated"));
+    // `all` has already marked the nodes it did not dial.
+    let marked = rows
+        .last()
+        .is_some_and(|row| row.reason.as_deref() == Some("truncated"));
+    if marked {
+        rows.pop();
     }
+    // A row and the comma after it.
+    let size =
+        |row: &ProbeRow| serde_json::to_vec(row).map_or(MAX_REPLY_BYTES, |json| json.len() + 1);
+    // What the envelope with the longest id leaves, plus the comma the last row lacks.
+    let room = MAX_REPLY_BYTES + 1 - r#"{"id":"","results":[]}"#.len() - MAX_ID_BYTES;
+    if !marked && rows.len() <= MAX_RESULTS && rows.iter().map(size).sum::<usize>() <= room {
+        return rows;
+    }
+    let marker = ProbeRow::failed("truncated");
+    let mut used = size(&marker);
+    let kept = rows
+        .iter()
+        .take(MAX_RESULTS - 1)
+        .take_while(|row| {
+            used += size(row);
+            used <= room
+        })
+        .count();
+    rows.truncate(kept);
+    rows.push(marker);
     rows
 }
 

@@ -3,7 +3,7 @@
 //! The request names one of a closed set of kinds and, for `node`, a node of the applied
 //! configuration. It never carries a URL, address or script; the engine owns every target.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -135,16 +135,45 @@ pub struct ProbeResult {
 }
 
 /// Sanitize rows and keep them within [`MAX_PROBE_ROWS`] and [`MAX_PROBE_RESULT_BYTES`].
+///
+/// A result that is cut short, here or by the engine, ends with one `truncated` row, so it
+/// is never taken for a complete one.
 pub fn sanitize_probe_rows(rows: Vec<ProbeRow>) -> Vec<ProbeRow> {
-    let mut used = 2usize;
-    rows.into_iter()
-        .take(MAX_PROBE_ROWS)
+    let (markers, rows): (Vec<_>, Vec<_>) = rows
+        .into_iter()
         .map(ProbeRow::sanitize)
+        .partition(|row| row.reason.as_deref() == Some("truncated"));
+    // A row and the comma after it. The brackets take two bytes and the last row has no
+    // comma, so the rows have one byte less than the limit.
+    let size =
+        |row: &ProbeRow| serde_json::to_vec(row).map_or(MAX_PROBE_RESULT_BYTES, |v| v.len() + 1);
+    let room = MAX_PROBE_RESULT_BYTES - 1;
+    if markers.is_empty()
+        && rows.len() <= MAX_PROBE_ROWS
+        && rows.iter().map(size).sum::<usize>() <= room
+    {
+        return rows;
+    }
+    let marker = markers.into_iter().next().unwrap_or_else(|| ProbeRow {
+        checked_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(MAX_SAFE_INTEGER)
+            }),
+        reason: Some("truncated".to_owned()),
+        ..ProbeRow::default()
+    });
+    let mut used = size(&marker);
+    let mut rows: Vec<ProbeRow> = rows
+        .into_iter()
+        .take(MAX_PROBE_ROWS - 1)
         .take_while(|row| {
-            used += serde_json::to_vec(row).map_or(MAX_PROBE_RESULT_BYTES, |v| v.len() + 1);
-            used <= MAX_PROBE_RESULT_BYTES
+            used += size(row);
+            used <= room
         })
-        .collect()
+        .collect();
+    rows.push(marker);
+    rows
 }
 
 /// Why a device could not run a probe. These are the only values sent to the server.
@@ -224,5 +253,47 @@ mod tests {
         assert!(serde_json::to_vec(&rows).unwrap().len() <= MAX_PROBE_RESULT_BYTES);
         assert_eq!(rows[0].reason, None);
         assert_eq!(rows[0].latency_ms, Some(MAX_SAFE_INTEGER));
+    }
+
+    #[test]
+    fn a_cut_result_ends_with_one_truncated_row() {
+        let row = ProbeRow {
+            node: Some("节".repeat(MAX_PROBE_NAME_CHARS)),
+            group: Some("组".repeat(MAX_PROBE_NAME_CHARS)),
+            ..ProbeRow::default()
+        };
+        let marker = ProbeRow {
+            checked_at: 7,
+            reason: Some("truncated".into()),
+            ..ProbeRow::default()
+        };
+        let short = ProbeRow::default();
+        let cut = |rows: Vec<ProbeRow>| {
+            let rows = sanitize_probe_rows(rows);
+            assert!(rows.len() <= MAX_PROBE_ROWS);
+            assert!(serde_json::to_vec(&rows).unwrap().len() <= MAX_PROBE_RESULT_BYTES);
+            let (last, kept) = rows.split_last().unwrap();
+            assert_eq!(last.reason.as_deref(), Some("truncated"));
+            assert!(kept.iter().all(|row| row.reason.is_none()));
+            (kept.to_vec(), last.checked_at)
+        };
+
+        // Too many bytes: the engine's row is kept, or one is added.
+        let mut marked = vec![row.clone(); MAX_PROBE_ROWS - 1];
+        marked.push(marker.clone());
+        let (kept, checked_at) = cut(marked);
+        assert!(!kept.is_empty() && kept.iter().all(|kept| *kept == row));
+        assert_eq!(checked_at, 7);
+        let (kept, checked_at) = cut(vec![row.clone(); MAX_PROBE_ROWS]);
+        assert!(!kept.is_empty() && checked_at > 0);
+
+        // Too many rows.
+        let (kept, _) = cut(vec![short.clone(); MAX_PROBE_ROWS + 1]);
+        assert_eq!(kept.len(), MAX_PROBE_ROWS - 1);
+
+        // What fits is left as it is.
+        let full = vec![short; MAX_PROBE_ROWS];
+        assert_eq!(sanitize_probe_rows(full.clone()), full);
+        assert_eq!(sanitize_probe_rows(vec![marker.clone()]), vec![marker]);
     }
 }
