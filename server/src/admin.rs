@@ -553,6 +553,8 @@ struct ConnectionsQueryParams {
     #[serde(default)]
     route: Option<String>,
     #[serde(default)]
+    route_key: Option<String>,
+    #[serde(default)]
     rule: Option<String>,
     #[serde(default)]
     policy: Option<String>,
@@ -1012,6 +1014,7 @@ async fn get_connections(
     }
     let domain = clean_filter_str(params.domain);
     let route = clean_filter_str(params.route);
+    let route_key = clean_filter_str(params.route_key);
     let rule = clean_filter_str(params.rule);
     let policy = clean_filter_str(params.policy);
     let outbound = clean_filter_str(params.outbound);
@@ -1038,6 +1041,7 @@ async fn get_connections(
         device_id,
         domain,
         route,
+        route_key,
         rule,
         policy,
         outbound,

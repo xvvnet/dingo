@@ -457,3 +457,80 @@ async fn routes_filters_and_stats_claim_only_what_was_dialed() {
     .map(|(route, count, unconfirmed)| (route.to_owned(), count, unconfirmed));
     assert_eq!(routes, want);
 }
+
+#[tokio::test]
+async fn a_stats_route_row_opens_exactly_the_connections_it_counted() {
+    let server = Server::start().await;
+    let row = |n: u8, route: Value, detail: Option<Value>| {
+        let mut entry = sample(n, &format!("r{n}.test"), "closed", detail);
+        entry["route"] = route;
+        entry
+    };
+    let planned = json!({"routeState": "planned", "group": "Hong Kong"});
+    let status = server
+        .upload(json!([
+            // The group alone: no node is confirmed.
+            row(1, json!(["HK 01", "Hong Kong"]), Some(planned.clone())),
+            row(2, json!(["HK 02", "Hong Kong"]), Some(planned)),
+            // The same name, reported by a client that says nothing about the dial.
+            row(3, json!(["Hong Kong"]), None),
+            // Names and chains that contain it.
+            row(4, json!(["HK 01", "Hong Kong"]), None),
+            row(5, json!(["Hong Kong", "Proxy"]), None),
+            row(6, json!(["Hong Kong 2"]), None),
+            row(7, json!(["HK 01", "Hong Kong", "Proxy"]), None),
+            // No path at all, confirmed and not.
+            row(8, json!([]), None),
+            row(9, json!([]), Some(json!({"routeState": "unresolved"}))),
+        ]))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let filter = |label: &str, unconfirmed: bool| {
+        let key = json!([label, unconfirmed]).to_string();
+        let url = reqwest::Url::parse_with_params("http://x/", [("routeKey", key)]).unwrap();
+        url.query().unwrap().to_string()
+    };
+    // Newest first.
+    for (label, unconfirmed, want) in [
+        ("Hong Kong", true, &["r2.test", "r1.test"][..]),
+        ("Hong Kong", false, &["r3.test"][..]),
+        ("HK 01 → Hong Kong", false, &["r4.test"][..]),
+        ("Hong Kong → Proxy", false, &["r5.test"][..]),
+        ("", false, &["r8.test"][..]),
+        ("", true, &["r9.test"][..]),
+        // Exact: neither case nor direction is loosened.
+        ("hong kong", false, &[][..]),
+        ("Hong Kong → HK 01", false, &[][..]),
+    ] {
+        assert_eq!(
+            server.domains(&filter(label, unconfirmed)).await,
+            want,
+            "{label} {unconfirmed}"
+        );
+    }
+
+    let (status, stats) = server.admin("/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = stats["topRoutes"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    for r in rows {
+        let query = filter(r["route"].as_str().unwrap(), r["unconfirmed"] == true);
+        assert_eq!(server.domains(&query).await.len(), r["count"], "{r}");
+    }
+
+    // Paging and the other filters still apply; a manual search stays a substring search.
+    let (_, body) = server
+        .admin(&format!(
+            "/connections?limit=1&offset=1&{}",
+            filter("Hong Kong", true)
+        ))
+        .await;
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["connections"][0]["domain"], "r1.test");
+    let combined = format!("domain=r2&{}", filter("Hong Kong", true));
+    assert_eq!(server.domains(&combined).await, ["r2.test"]);
+    assert_eq!(server.domains("route=Hong%20Kong").await.len(), 7);
+    let (status, _) = server.admin("/connections?routeKey=Hong%20Kong").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

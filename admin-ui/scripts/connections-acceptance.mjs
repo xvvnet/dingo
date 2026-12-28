@@ -21,6 +21,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.st
 const ALICE = "alice@example.test";
 const BOB = "bob@example.test";
 const CAROL = "carol@example.test"; // Routing scenarios only.
+const DAVE = "dave@example.test"; // Overview route rows only.
 
 let dir, server, browser, pump;
 const sockets = [];
@@ -96,6 +97,24 @@ const ROUTING = [
 ];
 const LIVE_ROUTING = balanced(307, "moving.example.com", { routeState: "confirmed", node: "HK 01" }, { endedAt: 0, status: "active" });
 
+// Route rows whose names contain one another. `route` is leaf first; heavier rows rank higher.
+const HK = "Hong Kong";
+const planned = { routeState: "planned", group: HK };
+const drill = (n, domain, route, detail, extra = {}) => sample(n, domain, { status: "closed", route, detail, ...extra });
+const DRILL = [
+  drill(401, "group-a.example.com", ["HK 01", HK], planned),
+  drill(402, "group-b.example.com", ["HK 02", HK], planned),
+  drill(403, "alone.example.com", [HK]),
+  drill(404, "node.example.com", ["HK 01", HK]),
+  drill(405, "outer.example.com", [HK, "Proxy"]),
+  drill(406, "similar.example.com", [`${HK} 2`]),
+  drill(407, "nested.example.com", ["HK 01", HK, "Proxy"]),
+  drill(408, "nopath.example.com", []),
+  drill(409, "nopath-unresolved.example.com", [], { routeState: "unresolved" }),
+  // Outside the default 24 hours, inside 7 days.
+  drill(410, "earlier.example.com", ["HK 03", HK], planned, { startedAt: now - 3 * 86_400_000, endedAt: now - 3 * 86_400_000 + 1000 }),
+];
+
 /** Active flows of the current client, and of one that predates `status`, `route` and `detail`. */
 const LIVE = [
   { id: uuid(101), startedAt: now - 5000, domain: "live.example.com", uploaded: 1, downloaded: 2, rule: "MATCH", policy: "Proxy", outbound: "HK-01", route: CHAIN, network: "tcp", status: "active", latencyMs: 0, detail: { appProtocol: "tls", port: 443, proxyProtocol: "ss", routeState: "confirmed", group: "Proxy", node: "HK-01" } },
@@ -107,7 +126,7 @@ const LIVE = [
 
 async function run() {
   dir = await mkdtemp(join(tmpdir(), "dingo-connections-"));
-  for (const email of [ALICE, BOB, CAROL]) {
+  for (const email of [ALICE, BOB, CAROL, DAVE]) {
     execFileSync(bin, ["--data-dir", dir, "user", "create", "--email", email, "--password-stdin"], {
       env,
       input: password + "\n",
@@ -426,6 +445,78 @@ async function run() {
     await overview.getByText(`负载均衡 · ${statsNote}`).waitFor();
     await other.context().close();
   }
+
+  // Overview route row → exactly the stored connections it counted, in the same account, device and range.
+  const dave = await login(DAVE, "dev-1");
+  await call("/v1/diagnostics", dave, { connections: DRILL });
+  await call("/v1/diagnostics", await login(DAVE, "dev-2"), { connections: [drill(420, "other-device.example.com", ["HK 01", HK], planned)] });
+  const daveSocket = new WebSocket(`ws://127.0.0.1:${port}/v1/events`, { headers: { Authorization: `Bearer ${dave}` } });
+  sockets.push(daveSocket);
+  await once(daveSocket, "open");
+  // A live flow on the very same route: an opened row is history and must not list it.
+  const moving = drill(430, "running.example.com", ["HK 01", HK], planned, { endedAt: 0, status: "active" });
+  const sendDrill = () => daveSocket.send(JSON.stringify({ type: "connections", flows: [moving], partial: false }));
+  sendDrill();
+  sockets.push({ close: clearInterval.bind(null, setInterval(sendDrill, 1000)) });
+
+  await page.locator('nav a[href="#/overview"]').click();
+  const summary = page.locator("[data-page=overview]:not([hidden])");
+  await summary.locator("select").first().selectOption(DAVE);
+  await summary.locator("select").nth(1).selectOption("dev-1");
+  const routeRow = (label) => summary.locator(`button.tr-trow[title="${label}"]`);
+  const chip = view.locator("[data-chip=route]");
+  const pending = `${HK} · Node unconfirmed`;
+  const open = async (label, want) => {
+    await page.locator('nav a[href="#/overview"]').click();
+    await routeRow(label).click();
+    await chip.waitFor();
+    await expectRows(want, `route row ${label}`);
+    assert.equal(await userSelect.inputValue(), DAVE);
+    assert.equal(await deviceSelect.inputValue(), "dev-1");
+    assert.equal(await route.inputValue(), "", "an exact row is not a text search");
+  };
+  await open(pending, ["group-a", "group-b"]);
+  await delay(2500);
+  await expectRows(["group-a", "group-b"], "no live row joins an opened route");
+  await open(HK, ["alone"]);
+  await open(`${HK} → HK 01`, ["node"]);
+  await open(`Proxy → ${HK}`, ["outer"]);
+  await open(`${HK} 2`, ["similar"]);
+  await open("—", ["nopath"]);
+  await open("— · Node unconfirmed", ["nopath-unresolved"]);
+
+  // The picked range travels with the row.
+  await page.locator('nav a[href="#/overview"]').click();
+  await summary.getByRole("radio", { name: "7d" }).click();
+  await open(pending, ["group-a", "group-b", "earlier"]);
+  assert.equal(await view.getByRole("radio", { name: "7d" }).getAttribute("aria-checked"), "true");
+  await view.getByRole("radio", { name: "24h" }).click();
+  await expectRows(["group-a", "group-b"], "the exact route stays while the range changes");
+  await page.locator('nav a[href="#/overview"]').click();
+  await summary.getByRole("radio", { name: "24h" }).click();
+  await open(pending, ["group-a", "group-b"]);
+
+  // Clearing it brings back live rows and everything else; typing searches substrings as before.
+  const everything = ["group-a", "group-b", "alone", "node", "outer", "similar", "nested", "nopath", "nopath-unresolved", "running"];
+  await chip.click();
+  await chip.waitFor({ state: "detached" });
+  await expectRows(everything, "exact route cleared");
+  await open(pending, ["group-a", "group-b"]);
+  await route.fill(HK);
+  await chip.waitFor({ state: "detached" });
+  await expectRows(everything.filter((d) => !d.startsWith("nopath")), "manual search is a substring search");
+  await route.fill(`HK 01 → ${HK}`);
+  // The live flow is only planned, so it claims its group and no node.
+  await expectRows(["node", "nested"], "manual search matches either direction");
+
+  // Another page's link into Connections drops the exact route.
+  await open(pending, ["group-a", "group-b"]);
+  await page.locator('nav a[href="#/users"]').click();
+  const users = page.locator("[data-page=users]:not([hidden])");
+  await users.getByRole("button", { name: new RegExp(DAVE) }).first().click();
+  await users.locator("button[aria-controls][aria-expanded=false]").first().click();
+  await users.getByRole("button", { name: "Connection history" }).click();
+  await chip.waitFor({ state: "detached" });
 
   assert.deepEqual(problems, [], `browser reported problems:\n${problems.join("\n")}`);
   console.log("connections acceptance ok (synthetic data, real server and browser)");

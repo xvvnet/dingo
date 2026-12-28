@@ -163,6 +163,8 @@ export interface ConnectionFilters {
   connectionId: string;
   domain: string;
   route: string;
+  /** One Overview route row, exactly (`routeKeyOf`). History only: live rows are not requested. */
+  routeKey: string;
   rule: string;
   policy: string;
   outbound: string;
@@ -182,6 +184,7 @@ export const NO_FILTERS: Readonly<ConnectionFilters> = {
   connectionId: "",
   domain: "",
   route: "",
+  routeKey: "",
   rule: "",
   policy: "",
   outbound: "",
@@ -193,6 +196,20 @@ export const NO_FILTERS: Readonly<ConnectionFilters> = {
   appProtocol: "",
   proxyProtocol: "",
 };
+
+/** What `/stats` aggregates a route row under; `label` is leaf first and may be empty. */
+export function routeKeyOf(label: string, unconfirmed: boolean): string {
+  return JSON.stringify([label, unconfirmed]);
+}
+
+export function parseRouteKey(key: string): [label: string, unconfirmed: boolean] | null {
+  try {
+    const [label, unconfirmed] = JSON.parse(key) as unknown[];
+    return typeof label === "string" && typeof unconfirmed === "boolean" ? [label, unconfirmed] : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Every text a route search may match: each hop, and the chain as stored and as shown. */
 export function routeTexts(route: readonly string[]): string[] {
