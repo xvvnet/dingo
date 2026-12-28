@@ -948,3 +948,111 @@ fn admin_stats_and_prune_piggyback_preserve_totals_across_all_tiers() {
     assert_eq!(count_rollups(&store, 3), 1); // only bob's
     assert_eq!(count_dedup(&store), 0);
 }
+
+#[test]
+fn stats_rankings_apply_bounds_and_owners_and_merge_equal_routes() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open_in_dir(dir.path()).unwrap();
+    let alice = store.create_user("alice@example.com", "$argon2id$stub").unwrap();
+    let bob = store.create_user("bob@example.com", "$argon2id$stub").unwrap();
+    let now = BASE_DAY;
+
+    type Row<'a> = (i64, &'a str, &'a str, i64, &'a [&'a str], &'a serde_json::Value);
+    let planned = serde_json::json!({"routeState": "planned", "group": "G", "node": "N"});
+    let confirmed = serde_json::json!({"routeState": "confirmed", "group": "G", "node": "N"});
+    // Differs only in fields that do not decide the route.
+    let confirmed_443 = serde_json::json!(
+        {"routeState": "confirmed", "group": "G", "node": "N", "stage": "dial", "port": 443}
+    );
+    let legacy = serde_json::Value::Null;
+    let rows: [Row<'_>; 7] = [
+        (alice.id, "a1", "b.test", now - 1000, &["N", "G"], &confirmed),
+        (alice.id, "a1", "a.test", now - 900, &["N", "G"], &confirmed_443),
+        (alice.id, "a1", "a.test", now - 800, &["N", "G"], &legacy),
+        (alice.id, "a2", "c.test", now - 700, &["N", "G"], &planned),
+        (alice.id, "a2", "c.test", now - 600, &[], &legacy),
+        (bob.id, "a1", "d.test", now - 500, &["N", "G"], &confirmed),
+        (alice.id, "a1", "old.test", now - 50_000, &["N", "G"], &confirmed),
+    ];
+    for (user, device, domain, ended, route, detail) in rows {
+        let mut sample = make_diag(domain, ended - 10, ended);
+        sample.route = route.iter().map(|hop| hop.to_string()).collect();
+        sample.detail = detail.clone();
+        sample.uploaded_bytes = 1;
+        sample.downloaded_bytes = 2;
+        store
+            .record_diagnostics_at(user, device, &[sample], now)
+            .unwrap();
+    }
+
+    type Ranking = (Vec<(String, i64)>, Vec<(String, bool, i64)>);
+    let rank = |from: Option<i64>, to: Option<i64>, email: Option<&str>, device: Option<&str>| {
+        let query = StatsQuery {
+            from_ms: from,
+            to_ms: to,
+            bucket_ms: REPORT_DAY_BUCKET_MS,
+            email: email.map(str::to_owned),
+            device_id: device.map(str::to_owned),
+        };
+        let stats = store.admin_stats(&query, now).unwrap();
+        let ranking: Ranking = (
+            stats
+                .top_domains
+                .into_iter()
+                .map(|d| (d.domain, d.count))
+                .collect(),
+            stats
+                .top_routes
+                .into_iter()
+                .map(|r| (r.route, r.unconfirmed, r.count))
+                .collect(),
+        );
+        ranking
+    };
+    let domains = |list: &[(&str, i64)]| -> Vec<(String, i64)> {
+        list.iter().map(|&(d, n)| (d.to_owned(), n)).collect()
+    };
+    let routes = |list: &[(&str, bool, i64)]| -> Vec<(String, bool, i64)> {
+        list.iter()
+            .map(|&(r, u, n)| (r.to_owned(), u, n))
+            .collect()
+    };
+
+    // `from` is inclusive and `to` exclusive; equal traffic ranks by name.
+    let (got_domains, got_routes) = rank(Some(now - 1000), Some(now - 500), None, None);
+    assert_eq!(
+        got_domains,
+        domains(&[("a.test", 2), ("c.test", 2), ("b.test", 1)])
+    );
+    assert_eq!(
+        got_routes,
+        routes(&[("N → G", false, 3), ("", false, 1), ("N → G", true, 1)])
+    );
+
+    let alice_email = Some("alice@example.com");
+    assert_eq!(
+        rank(None, None, alice_email, Some("a1")).0,
+        domains(&[("a.test", 2), ("b.test", 1), ("old.test", 1)])
+    );
+    assert_eq!(
+        rank(Some(now - 1000), None, alice_email, Some("a1")).0,
+        domains(&[("a.test", 2), ("b.test", 1)])
+    );
+    assert_eq!(
+        rank(None, Some(now - 900), alice_email, None).0,
+        domains(&[("b.test", 1), ("old.test", 1)])
+    );
+    // A device id alone spans accounts.
+    assert_eq!(
+        rank(Some(now - 1000), None, None, Some("a1")).0,
+        domains(&[("a.test", 2), ("b.test", 1), ("d.test", 1)])
+    );
+    assert_eq!(
+        rank(None, None, Some("bob@example.com"), None).1,
+        routes(&[("N → G", false, 1)])
+    );
+    assert_eq!(
+        rank(Some(now), None, None, None),
+        (Vec::new(), Vec::new())
+    );
+}
