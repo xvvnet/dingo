@@ -13,6 +13,7 @@ import { parseRangeParams, plainWindow } from "../traffic/timeRange";
 import type { TimeRange } from "../traffic/types";
 import "../traffic/traffic.css";
 import { DeviceDiagnostics } from "./DeviceDiagnostics";
+import { deviceRuns } from "./runs";
 import { LEVELS, readLogs, type LogEntry } from "./data";
 import { t, type MessageKey } from "./i18n";
 import { MODULES, codeLabel, moduleLabel, reasonLabel, stageLabel } from "./names";
@@ -140,7 +141,11 @@ export function Logs(props: PageProps) {
             class="tr-btn tr-btn-icon tr-btn-ghost"
             aria-label={tt(props.lang(), "refresh")}
             title={tt(props.lang(), "refresh")}
-            onClick={() => { void directory.refresh(); load(); }}
+            onClick={() => {
+              void directory.refresh();
+              if (email() && deviceId()) void deviceRuns(props.api, email(), deviceId()).refreshDebug();
+              load();
+            }}
           >
             <RefreshCw size={15} aria-hidden="true" />
           </button>
@@ -193,7 +198,7 @@ export function Logs(props: PageProps) {
 
       <section class="panel tr-panel-flush" aria-label={tr("lg.list")}>
         <div class="table-wrap tr-tbl-w" ref={tableCols.setRef}>
-          <table class="tr-tbl tr-history" aria-busy={busy()}>
+          <table class="tr-tbl tr-history lg-tbl" aria-busy={busy()}>
             <caption class="tr-vh">{tr("lg.list")}</caption>
             <colgroup>
               <col class="tr-col-time" />
@@ -236,7 +241,7 @@ export function Logs(props: PageProps) {
                               </div>
                             </td>
                             <td class="tr-hide-sm">{moduleLabel(row.module, props.lang()) || "—"}</td>
-                            <td title={row.code}>
+                            <td class="lg-code" title={row.code}>
                               {codeLabel(row.module, row.code, props.lang()) || "—"}
                               <Show when={reason(row)}><span class="muted"> · {reasonLabel(reason(row), props.lang())}</span></Show>
                               <div class="tr-who tr-alt-sm">

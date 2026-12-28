@@ -17,9 +17,9 @@
   .dg thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   .dg table, .dg tbody, .dg tr, .dg td { display: block; }
   .dg tr { padding: 6px 0; border-bottom: .5px solid var(--line); }
-  .dg td { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; border: 0; text-align: right; }
+  /* Two classes: a hosting table's own cell rules must not restyle the blocks. */
+  .dg .dg-table td { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; border: 0; text-align: right; white-space: normal; overflow-wrap: anywhere; }
   .dg td::before { content: attr(data-label); color: var(--muted); white-space: nowrap; }
-  .dg td { white-space: normal; overflow-wrap: anywhere; }
   .dg-long { min-width: 0; }
   .dg-node { flex: 1 1 100%; }
   .dg-node input { flex: 1; min-width: 0; }
@@ -29,3 +29,10 @@
 .dg-host { margin-bottom: 12px; }
 .dg-pick { margin-bottom: 12px; font-size: 12px; }
 .badge.warn { background: var(--soft); color: var(--accent-ink); }
+/* The code cell holds the reason and, on narrow screens, the device: it wraps instead of clipping. */
+.tr-tbl td.lg-code { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .tr-tbl.lg-tbl .tr-col-time { width: 84px; }
+  .tr-tbl.lg-tbl .tr-col-state { width: 72px; }
+  .tr-tbl.lg-tbl .tr-row td:first-child { white-space: normal; }
+}

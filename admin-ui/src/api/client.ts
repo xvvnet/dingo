@@ -3,7 +3,7 @@ import type { Language } from "../shared";
 export const TOKEN_KEY = "dingo.admin.token";
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status?: number, readonly data?: unknown) {
+  constructor(message: string, readonly status?: number, readonly data?: unknown, readonly retryAfter?: number) {
     super(message);
     this.name = "ApiError";
   }
@@ -75,7 +75,8 @@ export class AdminApi {
       const fallback = status === 404
         ? (zh ? "管理接口未启用" : "Admin API is not enabled")
         : (zh ? `请求失败（${status}）` : `Request failed (${status})`);
-      throw new ApiError(message || fallback, status, data);
+      const wait = Number(response.headers.get("Retry-After"));
+      throw new ApiError(message || fallback, status, data, wait > 0 ? Math.ceil(wait) : undefined);
     }
     if (!data || typeof data !== "object") {
       throw new ApiError(zh ? "服务器响应格式错误" : "Invalid server response", status);
