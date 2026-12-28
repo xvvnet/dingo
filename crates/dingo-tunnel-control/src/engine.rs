@@ -1261,6 +1261,10 @@ impl TunnelControlEngine {
         if !self.provider.supports_probe() || self.probe_running.load(Ordering::Acquire) {
             return;
         }
+        // First, so a heartbeat with no read due costs no engine call.
+        let Some(read) = self.runtime_log.health_due(0, self.clock.now_ms()) else {
+            return;
+        };
         let Some(revision) = self.provider.get_stats().map(|stats| {
             if stats.revision > 0 {
                 stats.revision
@@ -1275,9 +1279,6 @@ impl TunnelControlEngine {
         let Ok(epoch) = self.probe_target(session_id, revision) else {
             return;
         };
-        if !self.runtime_log.health_due(0, self.clock.now_ms()) {
-            return;
-        }
         let request = ProbeRequest {
             id: "health-log".to_owned(),
             revision,
@@ -1287,9 +1288,10 @@ impl TunnelControlEngine {
         let Ok(rows) = self.provider.probe(epoch, &request) else {
             return;
         };
+        // A restart from here on clears the log, which voids `read`.
         if self.probe_target(session_id, revision) == Ok(epoch) {
             self.runtime_log
-                .record_health(0, self.clock.now_ms(), rows);
+                .record_health(read, revision, self.clock.now_ms(), rows);
         }
     }
 

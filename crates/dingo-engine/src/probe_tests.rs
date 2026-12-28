@@ -277,10 +277,7 @@ async fn one_probe_runs_at_a_time_and_stopping_the_engine_ends_it() {
     while engine.accepted.load(Ordering::SeqCst) == 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let second = engine
-        .start(request(ProbeKind::Health, None))
-        .await
-        .unwrap();
+    let second = engine.start(request(ProbeKind::Dns, None)).await.unwrap();
     assert_eq!(second, Err("busy"));
 
     let stopping = Instant::now();
@@ -375,4 +372,61 @@ async fn live_targets_answer_within_the_limits() {
     }
     core.begin_shutdown();
     meow_common::clear_host_resolver();
+}
+
+/// The passive health log reads on a thread of its own, at any moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reading_health_neither_takes_nor_waits_for_the_probe_slot() {
+    let _lock = ENGINE_TEST_LOCK.lock().await;
+    let fixture = Fixture::new("MATCH,pick").await;
+
+    let slow = fixture.start(request(ProbeKind::Node, Some("silent")));
+    while fixture.accepted.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let health = fixture.start(request(ProbeKind::Health, None));
+    assert!(!health.await.unwrap().unwrap().results.is_empty());
+    let second = fixture.start(request(ProbeKind::Node, Some("refused")));
+    assert_eq!(
+        second.await.unwrap(),
+        Err("busy"),
+        "active probes stay one at a time"
+    );
+    assert!(!slow.is_finished(), "both ran while the slot was held");
+    probe::cancel();
+    assert_eq!(slow.await.unwrap(), Err("inactive"));
+
+    // Reads hammering the engine never turn an active probe away. `unknownNode` is answered
+    // from inside the slot, without traffic.
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let done = Arc::clone(&done);
+            let handles: Vec<_> = (0..500)
+                .map(|_| fixture.core.probe_handle().unwrap())
+                .collect();
+            tokio::task::spawn_blocking(move || {
+                let mut read = 0;
+                for handle in handles {
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    handle
+                        .run(request(ProbeKind::Health, None), REVISION)
+                        .unwrap();
+                    read += 1;
+                }
+                read
+            })
+        })
+        .collect();
+    for _ in 0..300 {
+        let active = fixture.start(request(ProbeKind::Node, Some("missing")));
+        assert_eq!(active.await.unwrap(), Err("unknownNode"));
+    }
+    done.store(true, Ordering::SeqCst);
+    for reader in readers {
+        assert!(reader.await.unwrap() > 0);
+    }
+    fixture.stop();
 }
