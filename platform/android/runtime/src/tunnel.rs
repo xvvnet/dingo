@@ -10,9 +10,9 @@
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dingo_core::host::HostBridge;
 use dingo_core::probe::{ProbeRequest, ProbeResult};
@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 
 /// Maximum sleep slice for the expiry watchdog while a tunnel with an expiry deadline is active.
 const WATCHDOG_MAX_SLEEP_SECS: u64 = 30;
+/// How long a probe waits for the engine, inside what `dingo_core::probe` allows over its limits.
+const PROBE_ENGINE_WAIT: Duration = Duration::from_millis(500);
 
 /// Clock abstraction for deterministic tests and wall-clock production use.
 pub trait Clock: Send + Sync {
@@ -556,8 +558,23 @@ where
             .map_err(|_| "failed")
     }
 
-    /// The running engine and its revision.
+    /// The running engine and its revision. A status read holds the engine for a moment, which is
+    /// not the `busy` of a running probe, so wait for it without holding any lock.
     fn probe_target(&self) -> Result<(ProbeHandle, u64), &'static str> {
+        let deadline = Instant::now() + PROBE_ENGINE_WAIT;
+        loop {
+            if let Some(target) = self.try_probe_target()? {
+                return Ok(target);
+            }
+            if Instant::now() >= deadline {
+                return Err("busy");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `None` while something else holds the engine.
+    fn try_probe_target(&self) -> Result<Option<(ProbeHandle, u64)>, &'static str> {
         let meta = self.meta.lock().map_err(|_| "failed")?;
         let expired = meta
             .expires_at_secs
@@ -568,9 +585,13 @@ where
         if meta.reloading {
             return Err("busy");
         }
-        let engine = self.engine.try_lock().map_err(|_| "busy")?;
+        let engine = match self.engine.try_lock() {
+            Ok(engine) => engine,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err("failed"),
+        };
         let handle = engine.as_ref().and_then(TunnelEngine::probe_handle);
-        Ok((handle.ok_or("inactive")?, meta.revision))
+        Ok(Some((handle.ok_or("inactive")?, meta.revision)))
     }
 
     fn query_status(
@@ -1334,6 +1355,10 @@ fn parse_engine_telemetry(value: serde_json::Value, diagnostics: bool) -> Parsed
 }
 
 #[cfg(test)]
+#[path = "engine_e2e.rs"]
+mod engine_e2e;
+
+#[cfg(test)]
 mod tests {
     use std::fs::File;
     use std::sync::atomic::AtomicU64;
@@ -1519,6 +1544,36 @@ mod tests {
 
         mgr.request(&HostRequest::disconnect());
         assert!(!dingo_engine::resource::is_configured());
+    }
+
+    #[test]
+    fn a_probe_waits_for_a_status_read_instead_of_reporting_busy() {
+        let mgr = AndroidTunnelManager::new(
+            FakeFactory::default(),
+            Arc::new(FakeVpnHost::default()),
+            FakeClock::new(1_700_000_000_000),
+            PathBuf::from("/tmp/dingo-test-home"),
+        );
+        mgr.request(&HostRequest::connect("ipv6: false\n".into(), 1, false, 1_700_001_000));
+        let probe = || {
+            let request = ProbeRequest {
+                id: "a".to_owned(),
+                revision: 1,
+                kind: dingo_core::probe::ProbeKind::Health,
+                node: None,
+            };
+            mgr.request(&HostRequest::probe(request)).error
+        };
+        thread::scope(|scope| {
+            let reading = mgr.engine.lock().unwrap();
+            let waiting = scope.spawn(probe);
+            thread::sleep(Duration::from_millis(50));
+            drop(reading);
+            // The fake has no real engine to probe.
+            assert_eq!(waiting.join().unwrap().as_deref(), Some("inactive"));
+        });
+        let _stuck = mgr.engine.lock().unwrap();
+        assert_eq!(probe().as_deref(), Some("busy"));
     }
 
     #[test]

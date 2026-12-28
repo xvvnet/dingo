@@ -320,6 +320,14 @@ pub fn classify_dial_error(err: &MeowError, network: Network, direct: bool) -> F
         MeowError::Io(e) => {
             let lower = e.to_string().to_ascii_lowercase();
             let reason = kind_reason(e.kind()).unwrap_or_else(|| text_reason(&lower));
+            // Only a connection that was accepted can end.
+            let ended = matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+            );
+            if ended && !direct {
+                return handshake(reason);
+            }
             Failure::new(dial_stage(reason, &lower, direct), reason)
         }
         other => classify_dial_text(&other.to_string(), direct),
