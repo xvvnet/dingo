@@ -1283,7 +1283,12 @@ fn real_ws_auth_header_heartbeat_state_changes_watch_snapshots_ping_pong_and_htt
 
     // Disable watch -> connections messages stop.
     conn.send_json(&serde_json::json!({"type": "watch", "enabled": false}));
-    std::thread::sleep(Duration::from_millis(120));
+    // Frames are handled in order, so this reply proves the client has processed the
+    // disable and already written any snapshot it was going to send before it.
+    conn.send_json(&serde_json::json!(
+        {"type": "probe", "id": "p-unwatched", "revision": 1, "kind": "node", "node": "SG-01"}
+    ));
+    conn.wait_for_text(Duration::from_secs(2), |m| m["id"] == "p-unwatched");
     let count_after_unwatch = conn
         .text_messages()
         .iter()
@@ -1319,13 +1324,20 @@ fn real_ws_auth_header_heartbeat_state_changes_watch_snapshots_ping_pong_and_htt
         ..DiagnosticConnection::default()
     }]);
     clock.advance_ms(REPORT_INTERVAL_MS + 1_000);
-    let _ = svc.handle_request(ClientRequest::Status);
-    assert!(api.reports_count() >= 1);
-    assert!(
-        api.received_diagnostics()
-            .iter()
-            .flatten()
-            .any(|c| c.domain == "parallel-http.example.test")
+    // A status read that meets a background host refresh returns the cached snapshot, so
+    // one call does not guarantee that the report and samples have been sent yet.
+    wait_until(
+        Duration::from_secs(2),
+        || {
+            let _ = svc.handle_request(ClientRequest::Status);
+            api.reports_count() >= 1
+                && api
+                    .received_diagnostics()
+                    .iter()
+                    .flatten()
+                    .any(|c| c.domain == "parallel-http.example.test")
+        },
+        "HTTP traffic report and diagnostics must be sent alongside WS",
     );
 }
 
