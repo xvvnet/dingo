@@ -289,7 +289,7 @@ wire_cbindgen_excludes() {
         {
             print
             if (in_export && !inserted && $0 == "prefix = \"\"") {
-                print "exclude = [\"dingo_enable_diagnostics\", \"dingo_recent_diagnostics\", \"dingo_recent_flows\", \"dingo_set_resource_source\", \"dingo_clear_resource_source\", \"dingo_probe\"]"
+                print "exclude = [\"dingo_enable_diagnostics\", \"dingo_recent_diagnostics\", \"dingo_recent_flows\", \"dingo_set_resource_source\", \"dingo_clear_resource_source\", \"dingo_probe\", \"MAX_DOWNLOAD_BYTES\", \"MAX_RESULTS\"]"
                 inserted = 1
             }
         }
@@ -312,7 +312,7 @@ if [[ -d "$PATCH_DIR" ]]; then
     done < <(LC_ALL=C find "$PATCH_DIR" -maxdepth 1 -type f -name '*.patch' | sort)
 fi
 
-OVERLAY_WIRING_SPEC="overlay-v4:mod=dingo_diagnostics:cbindgen-exclude=dingo_enable_diagnostics,dingo_recent_diagnostics,dingo_recent_flows,dingo_set_resource_source,dingo_clear_resource_source,dingo_probe"
+OVERLAY_WIRING_SPEC="overlay-v5:mod=dingo_diagnostics:cbindgen-exclude=dingo_enable_diagnostics,dingo_recent_diagnostics,dingo_recent_flows,dingo_set_resource_source,dingo_clear_resource_source,dingo_probe,MAX_DOWNLOAD_BYTES,MAX_RESULTS"
 
 compute_base_input_hash() {
     {

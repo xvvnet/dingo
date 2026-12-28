@@ -422,7 +422,8 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
           flows2[0][@"latencyMs"] == [NSNull null] &&
           [r[DingoIPCFieldPartial] boolValue] == YES,
           "status returned extended flows/activeTcp/partial alongside connections");
-    CHECK(gStringFrees == 3, "freed all CStrings");
+    // One flows page, two probe answers, then diagnostics and flows.
+    CHECK(gStringFrees == 5, "freed all CStrings");
 
     // 4. Reload enabling IPv6 when setTunnelNetworkSettings FAILS keeps tun ipv6=0 (no black-hole)
     provider.failNextNetworkSettings = YES;
