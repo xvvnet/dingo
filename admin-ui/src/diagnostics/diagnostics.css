@@ -33,6 +33,6 @@
 .tr-tbl td.lg-code { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
   .tr-tbl.lg-tbl .tr-col-time { width: 84px; }
-  .tr-tbl.lg-tbl .tr-col-state { width: 72px; }
+  .tr-tbl.lg-tbl .tr-col-state { width: 80px; }
   .tr-tbl.lg-tbl .tr-row td:first-child { white-space: normal; }
 }

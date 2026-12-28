@@ -360,7 +360,11 @@ async function run() {
   /* English, and narrow screens. */
   const third = await device(ALICE, "dev-third-008", "Galaxy 窄屏测试机-名称特别长用于换行检查");
   await third.connect();
-  third.send({ type: "logs", entries: [{ at: Date.now(), level: "error", module: "connection", code: "control_connect_failed", reason: "timeout" }] });
+  third.send({ type: "logs", entries: [
+    { at: Date.now(), level: "error", module: "connection", code: "control_connect_failed", reason: "timeout" },
+    { at: Date.now() - 1000, level: "warn", module: "network", code: "node_unhealthy", reason: "marked_down", node: LONG },
+    { at: Date.now() - 2000, level: "warn", module: "network", code: "group_unhealthy", reason: "check_failed", group: "自动选择", node: "HK-01" },
+  ] });
   await delay(300);
   await logs.locator(".tr-head button.tr-btn-icon").click();
   await use(third);
@@ -381,16 +385,29 @@ async function run() {
     const alt = logs.locator("tbody .tr-alt-sm").first();
     await alt.waitFor();
     await overflow(`logs ${width}px zh`);
-    const clipped = await logs.locator("tbody td.lg-code").evaluateAll((list) => list.filter((el) => el.scrollWidth > el.clientWidth).length);
+    const clipped = await logs.locator("tbody td.lg-code, tbody tr.tr-row td:nth-child(2)").evaluateAll((list) => list.filter((el) => el.scrollWidth > el.clientWidth).length);
     assert.equal(clipped, 0, `${width}px: a reason or device name is clipped`);
     await shot(`zh-logs-${width}`);
     await shot(`zh-rows-${width}`, logs.locator(".tr-tbl"));
   }
   await page.setViewportSize({ width: 390, height: 844 });
-  const row = await logs.locator("tbody tr.tr-row", { hasText: "Galaxy" }).first().innerText();
+  const row = await logs.locator("tbody tr.tr-row", { hasText: "控制通道连接失败" }).first().innerText();
   console.log(`    ${row.replace(/\s+/g, " ")}`);
   has(row, "控制通道连接失败", "超时", "Galaxy");
   check("窄屏日志行含设备名与原因");
+
+  const groupRow = logs.locator("tbody tr.tr-row", { hasText: "节点组健康异常" });
+  has(await groupRow.innerText(), "节点组 自动选择", "当前成员 HK-01", "健康检查失败");
+  has(await logs.locator("tbody tr.tr-row", { hasText: "节点健康异常" }).first().innerText(), `节点 ${LONG}`, "连续拨号失败");
+  await groupRow.click();
+  const detail = logs.locator("tr.tr-det");
+  text = await detail.innerText();
+  has(text, "节点组", "当前成员", "组内其他成员不一定异常");
+  assert.deepEqual((await detail.locator("dt").allInnerTexts()).filter((k) => k === "node" || k === "group"), []);
+  await overflow("health detail 390px zh");
+  await shot("zh-health-logs-390", logs.locator(".tr-tbl"));
+  await groupRow.click();
+  check("健康告警：列表显示节点与组名，详情本地化");
 
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.locator("[data-language=en]:visible").first().click();
@@ -412,7 +429,13 @@ async function run() {
   await page.setViewportSize({ width: 390, height: 844 });
   await delay(300);
   await overflow("logs 390px en");
+  const enGroup = logs.locator("tbody tr.tr-row", { hasText: "Proxy group unhealthy" });
+  has(await enGroup.innerText(), "Proxy group 自动选择", "Current member HK-01", "Health check failed");
+  await enGroup.click();
+  has(await logs.locator("tr.tr-det").innerText(), "Current member", "other members of the group may be fine");
+  await overflow("health detail 390px en");
   await shot("en-logs-390");
+  await enGroup.click();
   await shot("en-panel-390", panel);
   check("英文与小屏");
 
