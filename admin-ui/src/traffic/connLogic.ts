@@ -89,7 +89,8 @@ export function fromLive(f: LiveFlow, d: Pick<LiveDevice, "email" | "deviceId">)
     policy: f.policy,
     outbound: f.outbound,
     network: f.network,
-    status: f.status,
+    // Older clients send no status; an unended flow is active, and the Active filter must find it.
+    status: f.status || (f.endedAt ? "" : "active"),
     latency: f.latency,
     detail: f.detail,
   };
@@ -179,7 +180,7 @@ export function matchesFilters(r: Row, f: ConnectionFilters): boolean {
     [f.stage, r.detail.stage],
     [f.reason, r.detail.reason],
     [f.appProtocol, r.detail.appProtocol],
-    [f.proxyProtocol, r.detail.proxyProtocol],
+    [f.proxyProtocol.toLowerCase(), r.detail.proxyProtocol],
   ];
   if (exact.some(([want, got]) => want && want !== got)) return false;
   const port = parsePort(f.port);
@@ -187,7 +188,8 @@ export function matchesFilters(r: Row, f: ConnectionFilters): boolean {
   if (f.domain && !r.domain.toLowerCase().includes(f.domain.toLowerCase())) return false;
   if (f.route) {
     const needle = f.route.toLowerCase();
-    const hit = [...r.route, r.route.join(" → ")].some((hop) => hop.toLowerCase().includes(needle));
+    const joined = [" → ", ">", " "].map((separator) => r.route.join(separator));
+    const hit = [...r.route, ...joined].some((text) => text.toLowerCase().includes(needle));
     if (!hit) return false;
   }
   return true;

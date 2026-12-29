@@ -186,7 +186,12 @@ export function Connections(props: PageProps) {
     }
     return mergeRows(active.slice(0, MAX_ACTIVE), rows());
   });
-  const keys = createMemo(() => merged().keys, [] as string[], { equals: sameKeys });
+  // Under the Active filter, history is loaded only to recognise flows that have already ended.
+  const keys = createMemo(
+    () => (status() === "active" ? merged().keys.slice(0, merged().active) : merged().keys),
+    [] as string[],
+    { equals: sameKeys },
+  );
 
   // A silent load is the periodic refresh: it keeps the view as it is and never preempts a user's request.
   const load = (silent = false) => {
@@ -211,11 +216,14 @@ export function Connections(props: PageProps) {
     }
 
     const f = filters();
+    // No stored sample is active, so asking for them would leave nothing to deduplicate against.
+    const activeOnly = f.status === "active";
     props.api
       .get<ConnectionsResponse>(
         `/connections${qs({
           ...w,
           ...f,
+          status: activeOnly ? "" : f.status,
           port: parsePort(f.port),
           limit: limit(),
           offset: offset(),
@@ -228,7 +236,7 @@ export function Connections(props: PageProps) {
           ctrl = null;
           setBusy(false);
           setError(null);
-          const nextTotal = n0(res?.total);
+          const nextTotal = activeOnly ? 0 : n0(res?.total);
           const nextRows = arr<ConnectionRecord>(res?.connections).map(fromRecord);
           setLoaded(true);
           setTotal(nextTotal);
