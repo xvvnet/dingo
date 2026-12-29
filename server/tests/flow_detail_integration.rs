@@ -345,3 +345,26 @@ async fn live_snapshot_passes_sanitised_detail_through() {
     assert_eq!(flows[0]["status"], "active");
     assert!(flows[1].get("detail").is_none());
 }
+
+#[tokio::test]
+async fn route_hops_of_65_and_128_characters_are_stored_and_129_is_refused() {
+    let server = Server::start().await;
+    for (n, chars, expected) in [
+        (1, 65, StatusCode::OK),
+        (2, 128, StatusCode::OK),
+        (3, 129, StatusCode::BAD_REQUEST),
+    ] {
+        let hop = "组".repeat(chars);
+        let mut entry = sample(n, &format!("hop{chars}.example.com"), "closed", None);
+        entry["route"] = json!([hop, "Proxy"]);
+        assert_eq!(server.upload(json!([entry])).await, expected, "{chars}");
+        let (_, body) = server
+            .admin(&format!("/connections?domain=hop{chars}.example.com"))
+            .await;
+        if expected == StatusCode::OK {
+            assert_eq!(body["connections"][0]["route"], json!([hop, "Proxy"]));
+        } else {
+            assert_eq!(body["total"], 0);
+        }
+    }
+}

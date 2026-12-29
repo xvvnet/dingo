@@ -2,7 +2,7 @@
 
 use dingo_core::service::realtime::{MAX_LIVE_CONNECTIONS_BYTES, build_connections_event};
 use dingo_core::telemetry::{FlowTracker, MAX_SNAPSHOT_FLOWS};
-use dingo_core::types::{FlowRow, HostResponse};
+use dingo_core::types::{DiagnosticConnection, FlowRow, HostResponse};
 use serde_json::{Value, json};
 
 const CHAIN: [&str; 3] = ["HK-01", "香港自动", "节点选择"];
@@ -87,4 +87,31 @@ fn closed_flows_on_different_chains_are_never_compacted_together() {
     assert_eq!(grouped.len(), 2);
     assert_ne!(grouped[0].id, grouped[1].id);
     assert_ne!(grouped[0].route, grouped[1].route);
+}
+
+/// History samples and live rows accept the same hop length, so a chain seen live is never lost
+/// from history. Counted in characters, matching the server.
+#[test]
+fn history_and_live_share_the_hop_length_boundary() {
+    for (chars, accepted) in [(64, true), (65, true), (128, true), (129, false)] {
+        for unit in ["x", "组"] {
+            let route = vec![unit.repeat(chars), "Proxy".to_owned()];
+            let sample = DiagnosticConnection {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                started_at: 1,
+                ended_at: 2,
+                domain: "a.example.com".into(),
+                route: route.clone(),
+                ..DiagnosticConnection::default()
+            };
+            assert_eq!(
+                sample.sanitize().map(|s| s.route),
+                accepted.then(|| route.clone()),
+                "history {unit} x {chars}"
+            );
+            let flows = reply(vec![json!({ "id": "a", "route": route })]).flows;
+            let live = sent(flows).0["flows"][0]["route"].clone();
+            assert_eq!(!live.is_null(), accepted, "live {unit} x {chars}");
+        }
+    }
 }

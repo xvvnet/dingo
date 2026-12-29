@@ -765,8 +765,9 @@ pub struct DiagnosticsApiRequest<'a> {
 
 /// Maximum number of route hops permitted per diagnostic sample.
 pub const MAX_DIAGNOSTIC_ROUTE_HOPS: usize = 16;
-/// Maximum character length permitted per diagnostic route hop label.
-pub const MAX_DIAGNOSTIC_ROUTE_LABEL_CHARS: usize = 64;
+/// Maximum character length permitted per diagnostic route hop label. History and live flows share
+/// one bound: a shorter one here would discard the whole sample of a chain that was shown live.
+pub const MAX_DIAGNOSTIC_ROUTE_LABEL_CHARS: usize = MAX_FLOW_LABEL_CHARS;
 
 impl DiagnosticConnection {
     /// Validate and normalize a single ended diagnostic entry to ensure only the allowed fields
