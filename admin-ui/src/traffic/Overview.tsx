@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMou
 import { X } from "lucide-solid";
 import type { PageProps } from "../shared";
 import { ErrorState, Spinner, Tag } from "./components/Badges";
-import { DeviceSelect } from "./components/DeviceSelect";
+import { DeviceSelect } from "../devices";
 import { RangeControl } from "./components/RangeControl";
 import { TrafficChart } from "./components/TrafficChart";
 import {

@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from
 import { ChevronLeft, ChevronRight, ListFilter, RefreshCw, Search, X } from "lucide-solid";
 import type { PageProps } from "../shared";
 import { ErrorState, FlowStatusBadge, RouteView, Spinner, Tag } from "./components/Badges";
-import { DeviceSelect } from "./components/DeviceSelect";
+import { DeviceIdCopy, DeviceIdentity, DeviceSelect, deviceDirectory } from "../devices";
 import { DiagnosticItems, DomainCell } from "./components/FlowInfo";
 import { RangeControl } from "./components/RangeControl";
 import { useVisibleColumns } from "./components/useVisibleColumns";
@@ -15,7 +15,6 @@ import {
   isAbortError,
   latencyText,
   qs,
-  shortId,
   when,
 } from "./format";
 import { t } from "./i18n";
@@ -345,7 +344,10 @@ export function Connections(props: PageProps) {
 
   createEffect(on(props.active, (active) => {
     wasActive = active;
-    if (active) load();
+    if (active) {
+      void deviceDirectory(props.api).refresh();
+      load();
+    }
     else {
       if (debounceTimer !== undefined) applyTextFilters();
       abortInflight();
@@ -837,7 +839,7 @@ export function Connections(props: PageProps) {
                             <td class="tr-hide-sm tr-hide-m2">
                               <div class="tr-who">
                                 <span title={c().email || ""}>{c().email || "—"}</span>
-                                <span class="tr-mono">{shortId(c().deviceId)}</span>
+                                <DeviceIdentity api={props.api} lang={props.lang} email={c().email} deviceId={c().deviceId} go={props.go} />
                               </div>
                             </td>
                             <td>
@@ -871,7 +873,12 @@ export function Connections(props: PageProps) {
                                   <dt>{t(props.lang(), "cx.user")}</dt>
                                   <dd>{c().email || "—"}</dd>
                                   <dt>{t(props.lang(), "kv.device")}</dt>
-                                  <dd class="tr-mono">{c().deviceId || "—"}</dd>
+                                  <dd>
+                                    <DeviceIdentity api={props.api} lang={props.lang} email={c().email} deviceId={c().deviceId} go={props.go} />
+                                    <Show when={c().deviceId}>
+                                      <div><DeviceIdCopy deviceId={c().deviceId} lang={props.lang} /></div>
+                                    </Show>
+                                  </dd>
                                   <dt>{t(props.lang(), "kv.start")}</dt>
                                   <dd>{c().startedAt ? dateLong(c().startedAt, props.lang(), true) : "—"}</dd>
                                   <dt>{t(props.lang(), "kv.end")}</dt>

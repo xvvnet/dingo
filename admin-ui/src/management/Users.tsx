@@ -1,12 +1,13 @@
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, type JSX } from "solid-js";
-import { ChevronDown, KeyRound, LogOut, Plus, Radio, Search, TrendingUp, UserCheck, UserX } from "lucide-solid";
+import { ChevronDown, History, KeyRound, LogOut, Plus, Radio, Search, TrendingUp, UserCheck, UserX } from "lucide-solid";
 import type { PageProps } from "../shared";
 import type { User } from "../api/types";
-import { APPLY_STATUS, errorText, initial, isAbort, qs, readDevices, readLive, readUsage, shortId, type DeviceRow, type LiveDevice, type Usage } from "./data";
+import { APPLY_STATUS, errorText, initial, isAbort, qs, readDevices, readLive, readUsage, type DeviceRow, type LiveDevice, type Usage } from "./data";
 import { bytesParts } from "./i18n";
 import { ConfirmModal, Spinner } from "./Modal";
 import { CreateUserModal, ResetPasswordModal } from "./UserDialogs";
 import { useI18n } from "./useI18n";
+import { DeviceIdCopy, deviceDirectory, deviceKey } from "../devices";
 import "./management.css";
 import { failureText } from "../failure";
 
@@ -27,17 +28,19 @@ type UsageState = Loadable<{ usage: Usage }>;
 
 const DAY = 86_400_000;
 const NARROW = "(max-width: 960px)";
+const MEDIUM = "(max-width: 1360px)";
+const VPN_STATES = ["connected", "connecting", "disconnecting", "disconnected", "error"] as const;
 
-/** Whether the viewport is narrow, kept current for as long as the calling component lives. */
-function createNarrow() {
-  const query = typeof matchMedia === "function" ? matchMedia(NARROW) : null;
-  const [narrow, setNarrow] = createSignal(!!query?.matches);
+/** Whether a media query matches, kept current for as long as the calling component lives. */
+function createMedia(media: string) {
+  const query = typeof matchMedia === "function" ? matchMedia(media) : null;
+  const [matches, setMatches] = createSignal(!!query?.matches);
   if (query) {
-    const update = () => setNarrow(query.matches);
+    const update = () => setMatches(query.matches);
     query.addEventListener("change", update);
     onCleanup(() => query.removeEventListener("change", update));
   }
-  return narrow;
+  return matches;
 }
 
 export function Users(props: PageProps) {
@@ -53,7 +56,12 @@ export function Users(props: PageProps) {
   const [revoking, setRevoking] = createSignal<ReadonlySet<string>>(new Set());
   const [busyUser, setBusyUser] = createSignal("");
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
-  const narrow = createNarrow();
+  /** A device another page asked for, until its row is on screen. */
+  const [wanted, setWanted] = createSignal<{ email: string; deviceId: string } | null>(null);
+  const directory = deviceDirectory(props.api);
+  const deviceText = (email: string, deviceId: string) => directory.label(email, deviceId, props.lang()).text;
+  const narrow = createMedia(NARROW);
+  const medium = createMedia(MEDIUM);
   const headingId = createUniqueId();
   const ids = createUniqueId();
   let detailEl: HTMLElement | undefined;
@@ -76,6 +84,7 @@ export function Users(props: PageProps) {
   const currentEmail = createMemo(() => current()?.email ?? "");
 
   const select = (email: string) => {
+    setWanted(null);
     setSelected(email);
     if (narrow()) {
       const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -83,11 +92,32 @@ export function Users(props: PageProps) {
     }
   };
 
-  // Navigation can hand over `email` (e.g. a link from another page): select that user.
-  createEffect(on([() => props.active(), () => props.params()], ([active, params]) => {
+  // Navigation can hand over `email` and `deviceId`: show that user, and that device's details.
+  // Each hand-over applies once, so coming back later keeps whatever was chosen since.
+  let handled: Record<string, string> | undefined;
+  createEffect(on([() => props.active(), () => props.params(), () => props.users()], ([active, params, users]) => {
     const email = params.email;
-    if (active && email && props.users().some((u) => u.email === email)) setSelected(email);
+    if (!active || params === handled || !email || !users.some((u) => u.email === email)) return;
+    handled = params;
+    setSelected(email);
+    setWanted(params.deviceId ? { email, deviceId: params.deviceId } : null);
+    if (params.deviceId) setQuery("");
   }));
+
+  createEffect(() => {
+    const target = wanted();
+    const state = devices();
+    if (!target || !props.active() || state?.phase !== "ready" || state.email !== target.email) return;
+    if (!state.devices.some((d) => d.deviceId === target.deviceId)) return;
+    const key = deviceKey(target.email, target.deviceId);
+    setWanted(null);
+    setExpanded((s) => new Set(s).add(key));
+    queueMicrotask(() => {
+      const toggle = document.getElementById(toggleId(key));
+      toggle?.scrollIntoView?.({ block: "center" });
+      toggle?.focus({ preventScroll: true });
+    });
+  });
 
   // Other administrators can change the list while this page is hidden.
   createEffect(on(props.active, (active) => {
@@ -113,7 +143,9 @@ export function Users(props: PageProps) {
         props.api.get<unknown>("/live", signal).then(readLive, (e: unknown) => { if (isAbort(e)) throw e; return [] as LiveDevice[]; }),
       ]);
       if (signal.aborted) return;
-      setDevices({ email, phase: "ready", devices: readDevices(res), live: new Map(live.map((d) => [d.deviceId, d])) });
+      directory.put(email, res);
+      const mine = live.filter((d) => !d.email || d.email === email.toLowerCase());
+      setDevices({ email, phase: "ready", devices: readDevices(res), live: new Map(mine.map((d) => [d.deviceId, d])) });
     } catch (e) {
       if (signal.aborted || isAbort(e)) return;
       if (devices()?.email === email && devices()?.phase === "ready") fail(e);
@@ -153,16 +185,18 @@ export function Users(props: PageProps) {
   }
 
   async function revoke(email: string, deviceId: string) {
-    setRevoking((s) => new Set(s).add(deviceId));
+    const key = deviceKey(email, deviceId);
+    const name = deviceText(email, deviceId);
+    setRevoking((s) => new Set(s).add(key));
     try {
       await props.api.request("POST", "/devices/revoke", { email, deviceId });
       if (!alive) return;
-      props.notify(t("us.revokeDone"), "success");
+      props.notify(t("us.revokeDone", { d: name }), "success");
       reload();
     } catch (e) {
       fail(e);
     } finally {
-      setRevoking((s) => { const next = new Set(s); next.delete(deviceId); return next; });
+      setRevoking((s) => { const next = new Set(s); next.delete(key); return next; });
     }
   }
 
@@ -188,8 +222,10 @@ export function Users(props: PageProps) {
 
   const exists = (email: string) => props.users().some((u) => u.email.toLowerCase() === email.toLowerCase());
   const passwordCopied = () => { if (alive) props.notify(t("pw.copied"), "success"); };
-  const toggleExpanded = (deviceId: string) =>
-    setExpanded((s) => { const next = new Set(s); if (!next.delete(deviceId)) next.add(deviceId); return next; });
+  const toggleExpanded = (key: string) =>
+    setExpanded((s) => { const next = new Set(s); if (!next.delete(key)) next.add(key); return next; });
+  const domId = (key: string) => `${ids}-${encodeURIComponent(key).replace(/%/g, "_")}`;
+  const toggleId = (key: string) => `${domId(key)}-toggle`;
 
   /* ── pieces ── */
   const Badge = (p: { tone?: "ok" | "bad" | "info" | ""; children: JSX.Element }) => (
@@ -240,24 +276,47 @@ export function Users(props: PageProps) {
     </Show>
   );
 
-  const InfoRows = (p: { d: DeviceRow }) => {
-    const rows = createMemo((): Array<[string, string, boolean]> => {
+  const DeviceDetail = (p: { email: string; d: DeviceRow; live: LiveDevice | undefined }) => {
+    const rows = createMemo((): Array<[string, JSX.Element]> => {
       const info = p.d.info;
-      if (!info) return [];
-      const known: Array<[Parameters<typeof t>[0], string, boolean]> = [
-        ["us.dName", info.name, false], ["us.dModel", info.model, false], ["us.dModelId", info.modelId, true], ["us.dOs", info.os, false],
-        ["us.dOsVer", info.osVersion, false], ["us.dArch", info.arch, false], ["us.dApp", info.appVersion, false],
+      const live = p.live;
+      const vpn = live?.online && (VPN_STATES as readonly string[]).includes(live.state)
+        ? t(`vpn.${live.state as (typeof VPN_STATES)[number]}`)
+        : "";
+      const known: Array<[Parameters<typeof t>[0], string | undefined]> = [
+        ["us.dName", info?.name], ["us.dModel", info?.model], ["us.dModelId", info?.modelId], ["us.dOs", info?.os],
+        ["us.dOsVer", info?.osVersion], ["us.dArch", info?.arch], ["us.dApp", info?.appVersion],
       ];
-      return [
-        ...known.filter((r) => r[1]).map((r): [string, string, boolean] => [t(r[0]), r[1], r[2]]),
-        ...info.extra.map((r): [string, string, boolean] => [r[0], r[1], false]),
-        [t("us.devId"), p.d.deviceId, true],
+      const out: Array<[string, JSX.Element]> = [
+        [t("us.status"), <StatusCell d={p.d} live={live} />],
+        [t("us.lastSeen"), p.d.lastSeenAt ? `${dateLong(p.d.lastSeenAt, true)} (${ago(p.d.lastSeenAt)})` : ago(p.d.lastSeenAt)],
+        [t("us.signedIn"), p.d.createdAt ? dateLong(p.d.createdAt) : "—"],
       ];
+      if (vpn) out.push([t("us.dVpn"), vpn]);
+      out.push(...known.filter((r) => r[1]).map((r): [string, JSX.Element] => [t(r[0]), r[1]!]));
+      out.push(...(info?.extra ?? []).map((r): [string, JSX.Element] => [r[0], r[1]]));
+      out.push([t("us.devId"), <DeviceIdCopy deviceId={p.d.deviceId} lang={props.lang} />]);
+      return out;
     });
+    const params = () => ({ email: p.email, deviceId: p.d.deviceId });
     return (
-      <dl class="mg-kv">
-        <For each={rows()}>{(r) => <><dt>{r[0]}</dt><dd classList={{ mono: r[2] }}>{r[1]}</dd></>}</For>
-      </dl>
+      <>
+        <dl class="mg-kv">
+          <For each={rows()}>{(r) => <><dt>{r[0]}</dt><dd>{r[1]}</dd></>}</For>
+        </dl>
+        <div class="mg-dev-acts">
+          <button type="button" class="mg-btn" onClick={() => props.go("live", params())}>
+            <Radio size={13} aria-hidden="true" />{t("nav.live")}
+          </button>
+          <button
+            type="button"
+            class="mg-btn"
+            onClick={() => props.go("connections", { ...params(), domain: "", route: "", rule: "", policy: "", outbound: "", status: "", network: "" })}
+          >
+            <History size={13} aria-hidden="true" />{t("us.dHistory")}
+          </button>
+        </div>
+      </>
     );
   };
 
@@ -267,8 +326,8 @@ export function Users(props: PageProps) {
         <caption class="mg-vh">{t("us.devList")}</caption>
         <thead>
           <tr>
-            <th scope="col">{t("us.devId")}</th>
-            <th scope="col" class="mg-hide-sm">{t("us.signedIn")}</th>
+            <th scope="col">{t("us.device")}</th>
+            <th scope="col" class="mg-hide-md">{t("us.signedIn")}</th>
             <th scope="col" class="mg-hide-sm">{t("us.lastSeen")}</th>
             <th scope="col">{t("us.status")}</th>
             <th scope="col"><span class="mg-vh">{t("us.actions")}</span></th>
@@ -277,39 +336,33 @@ export function Users(props: PageProps) {
         <tbody>
           <For each={p.rows}>
             {(d) => {
-              const title = () => d.info?.name || d.info?.model || "";
-              const system = () => {
-                const i = d.info;
-                if (!i) return "";
-                return [i.name ? i.model : "", [i.os, i.osVersion].filter(Boolean).join(" ")].filter(Boolean).join(" · ");
-              };
-              const detailId = `${ids}-${d.deviceId.replace(/[^\w-]/g, "_")}`;
-              const open = () => expanded().has(d.deviceId);
+              const key = deviceKey(p.email, d.deviceId);
+              const label = () => directory.label(p.email, d.deviceId, props.lang());
+              const detailId = domId(key);
+              const open = () => expanded().has(key);
               return (
                 <>
                   <tr>
-                    <td title={[title(), system(), d.deviceId].filter(Boolean).join(" · ")}>
+                    <td>
                       <div class="mg-dev">
-                        <Show when={title()}><span class="mg-dev-name">{title()}</span></Show>
-                        <Show when={system()}><span class="mg-dev-sys">{system()}</span></Show>
-                        <span class="mg-dev-id mono" classList={{ solo: !title() }}>{d.deviceId}</span>
+                        <span class="mg-dev-name">{label().name}</span>
+                        <Show when={label().detail}><span class="mg-dev-sys">{label().detail}</span></Show>
                         <span class="mg-only-sm mg-dev-sys">{t("us.lastSeen")} · {ago(d.lastSeenAt)}</span>
-                        <Show when={d.info}>
-                          <button
-                            type="button"
-                            class="mg-link"
-                            aria-expanded={open()}
-                            aria-controls={detailId}
-                            aria-label={t("us.dMore", { d: shortId(d.deviceId) })}
-                            onClick={() => toggleExpanded(d.deviceId)}
-                          >
-                            {t(open() ? "us.dHide" : "us.dDetails")}
-                            <span class="mg-chev" classList={{ up: open() }}><ChevronDown size={12} aria-hidden="true" /></span>
-                          </button>
-                        </Show>
+                        <button
+                          type="button"
+                          id={toggleId(key)}
+                          class="mg-link"
+                          aria-expanded={open()}
+                          aria-controls={detailId}
+                          aria-label={t("us.dMore", { d: label().text })}
+                          onClick={() => toggleExpanded(key)}
+                        >
+                          {t(open() ? "us.dHide" : "us.dDetails")}
+                          <span class="mg-chev" classList={{ up: open() }}><ChevronDown size={12} aria-hidden="true" /></span>
+                        </button>
                       </div>
                     </td>
-                    <td class="mg-hide-sm" title={dateLong(d.createdAt)}>{day(d.createdAt)}</td>
+                    <td class="mg-hide-md" title={dateLong(d.createdAt)}>{day(d.createdAt)}</td>
                     <td class="mg-hide-sm" title={d.lastSeenAt ? dateLong(d.lastSeenAt, true) : ""}>{ago(d.lastSeenAt)}</td>
                     <td><StatusCell d={d} live={p.live.get(d.deviceId)} /></td>
                     <td class="mg-act">
@@ -317,8 +370,8 @@ export function Users(props: PageProps) {
                         <button
                           type="button"
                           class="mg-btn danger"
-                          disabled={revoking().has(d.deviceId)}
-                          aria-label={t("us.revokeAria", { d: shortId(d.deviceId) })}
+                          disabled={revoking().has(key)}
+                          aria-label={t("us.revokeAria", { d: label().text })}
                           onClick={() => setDialog({ kind: "revoke", email: p.email, deviceId: d.deviceId })}
                         >
                           <LogOut size={13} aria-hidden="true" />{t("us.revoke")}
@@ -326,11 +379,11 @@ export function Users(props: PageProps) {
                       </Show>
                     </td>
                   </tr>
-                  <Show when={d.info}>
-                    <tr class="mg-detail-row" id={detailId} hidden={!open()}>
-                      <td colspan={narrow() ? 3 : 5}><InfoRows d={d} /></td>
-                    </tr>
-                  </Show>
+                  <tr class="mg-detail-row" id={detailId} hidden={!open()}>
+                    <td colspan={narrow() ? 3 : medium() ? 4 : 5}>
+                      <Show when={open()}><DeviceDetail email={p.email} d={d} live={p.live.get(d.deviceId)} /></Show>
+                    </td>
+                  </tr>
                 </>
               );
             }}
@@ -505,7 +558,7 @@ export function Users(props: PageProps) {
             <ConfirmModal
               t={t}
               danger
-              title={t("us.revokeTitle", { d: shortId(deviceId) })}
+              title={t("us.revokeTitle", { d: deviceText(email, deviceId) })}
               message={t("us.revokeMsg")}
               okLabel={t("us.revoke")}
               onClose={() => setDialog(null)}

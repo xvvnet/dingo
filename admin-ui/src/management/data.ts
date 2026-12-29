@@ -96,7 +96,11 @@ export function readDevices(raw: unknown): DeviceRow[] {
 export const APPLY_STATUS = ["applied", "pending", "failed", "offline"] as const;
 export type ApplyStatus = (typeof APPLY_STATUS)[number];
 export interface LiveDevice {
+  /** Lower-cased; "" when the server did not say. */
+  email: string;
   deviceId: string;
+  /** VPN state as the client reported it. */
+  state: string;
   online: boolean;
   revision: number;
   target: number;
@@ -110,7 +114,7 @@ export function readLive(raw: unknown): LiveDevice[] {
   for (const d of list) {
     if (!isRecord(d) || typeof d.deviceId !== "string" || !d.deviceId) continue;
     const apply = (APPLY_STATUS as readonly string[]).includes(d.applyStatus as string) ? (d.applyStatus as ApplyStatus) : "";
-    out.push({ deviceId: str(d.deviceId, 64), online: d.online === true, revision: n0(d.revision), target: n0(d.targetRevision), apply, failure: readFailure(d.failure) });
+    out.push({ email: str(d.email, 254).toLowerCase(), deviceId: str(d.deviceId, 64), state: str(d.state, 24), online: d.online === true, revision: n0(d.revision), target: n0(d.targetRevision), apply, failure: readFailure(d.failure) });
   }
   return out;
 }

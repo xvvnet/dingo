@@ -43,7 +43,7 @@ export function Config(props: PageProps): JSX.Element {
   const ed = createEditor({ props, t, confirm: confirm.ask, say });
   const prev = createPreview({ props, t, ed });
   const pub = createPublish({ props, t, ed, confirm: confirm.ask, say });
-  const env: Env = { t, lang: () => props.lang(), ed, pub, prev, confirm, notify: (m, k) => props.notify(m, k), say };
+  const env: Env = { t, lang: () => props.lang(), ed, pub, prev, confirm, notify: (m, k) => props.notify(m, k), say, api: props.api, go: (route, params) => props.go(route, params) };
 
   const modalOpen = (): boolean => confirm.request() !== null || prev.source() !== null;
   // Portals live outside the hidden route, including when navigating via browser history.
