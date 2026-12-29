@@ -21,6 +21,8 @@ use crate::flow_detail::{
 
 mod compaction;
 mod runtime_logs;
+#[cfg(test)]
+mod tests;
 use runtime_logs::FlowFailure;
 pub use runtime_logs::{
     DiagnosticsOrigin, FLOW_LOG_MERGE_WINDOW_MS, MAX_FLOW_LOGS_PER_DEVICE, MAX_FLOW_LOGS_TOTAL,
@@ -391,9 +393,16 @@ pub struct DraftRecord {
     pub updated_at_ms: i64,
 }
 
+/// Persisted `last_seen_at_ms` may lag by this much, so polls and uploads rarely write it.
+const LAST_SEEN_WRITE_INTERVAL_MS: u64 = 60 * 1000;
+
 #[derive(Clone)]
 pub struct Store {
+    /// All writes, and the short reads that sign-ins, uploads, WebSockets and `/live` wait on.
     conn: Arc<Mutex<Connection>>,
+    /// Admin history reads that may scan. A single connection bounds their number, and WAL keeps
+    /// them from blocking `conn`. Never take one lock while holding the other.
+    reader: Arc<Mutex<Connection>>,
     db_path: PathBuf,
 }
 
@@ -428,8 +437,19 @@ impl Store {
 
         init_schema(&mut conn)?;
 
+        // Opened after the migration, so it only ever sees the current schema.
+        let reader = Connection::open(db_path)
+            .context("failed to open SQLite read connection")?;
+        reader
+            .busy_timeout(Duration::from_secs(5))
+            .context("failed to set SQLite read busy_timeout")?;
+        reader
+            .execute_batch("PRAGMA query_only = ON;")
+            .context("failed to make SQLite read connection read-only")?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reader: Arc::new(Mutex::new(reader)),
             db_path: db_path.to_path_buf(),
         })
     }
@@ -442,6 +462,22 @@ impl Store {
         self.conn
             .lock()
             .map_err(|_| StoreError::Database(anyhow!("database mutex poisoned")))
+    }
+
+    fn lock_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
+        self.reader
+            .lock()
+            .map_err(|_| StoreError::Database(anyhow!("database read mutex poisoned")))
+    }
+
+    /// Delete diagnostics received before `cutoff`, holding the write connection only for that.
+    fn prune_diagnostics(&self, cutoff: i64) -> Result<usize, StoreError> {
+        self.lock_conn()?
+            .execute(
+                "DELETE FROM diagnostic_connections WHERE received_at_ms < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| StoreError::Database(e.into()))
     }
 
     pub fn create_user(&self, raw_email: &str, password_hash: &str) -> Result<UserRecord, StoreError> {
@@ -869,7 +905,7 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Look up an active, non-revoked session for a non-disabled user and update `last_seen_at_ms`.
+    /// Look up an active, non-revoked session for a non-disabled user and note it was seen.
     pub fn authenticate_token_hash(
         &self,
         token_hash: &str,
@@ -878,7 +914,7 @@ impl Store {
         let conn = self.lock_conn()?;
         let session = conn
             .query_row(
-                "SELECT s.id, s.user_id, u.email, s.device_id
+                "SELECT s.id, s.user_id, u.email, s.device_id, s.last_seen_at_ms
                  FROM sessions s
                  JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1
@@ -886,25 +922,55 @@ impl Store {
                    AND u.disabled = 0",
                 params![token_hash],
                 |row| {
-                    Ok(AuthenticatedSession {
-                        session_id: row.get(0)?,
-                        user_id: row.get(1)?,
-                        email: row.get(2)?,
-                        device_id: row.get(3)?,
-                    })
+                    Ok((
+                        AuthenticatedSession {
+                            session_id: row.get(0)?,
+                            user_id: row.get(1)?,
+                            email: row.get(2)?,
+                            device_id: row.get(3)?,
+                        },
+                        row.get(4)?,
+                    ))
                 },
             )
             .optional()
             .map_err(|e| StoreError::Database(e.into()))?;
 
-        if let Some(ref s) = session {
-            let _ = conn.execute(
-                "UPDATE sessions SET last_seen_at_ms = ?1 WHERE id = ?2",
-                params![now, s.session_id],
-            );
-        }
+        Ok(session.map(|(session, last_seen)| {
+            touch_session(&conn, session.session_id, last_seen, now);
+            session
+        }))
+    }
 
-        Ok(session)
+    /// Recheck an open connection: its user's profile revision (0 without a profile), or `None`
+    /// once the session is revoked or the user disabled.
+    pub fn poll_session(
+        &self,
+        session_id: i64,
+        token_hash: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let now = now_ms();
+        let conn = self.lock_conn()?;
+        let row: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT COALESCE(p.revision, 0), s.last_seen_at_ms
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 LEFT JOIN profiles p ON p.user_id = s.user_id
+                 WHERE s.id = ?1
+                   AND s.token_hash = ?2
+                   AND s.revoked_at_ms IS NULL
+                   AND u.disabled = 0",
+                params![session_id, token_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| StoreError::Database(e.into()))?;
+
+        Ok(row.map(|(revision, last_seen)| {
+            touch_session(&conn, session_id, last_seen, now);
+            revision as u64
+        }))
     }
 
     pub fn revoke_session_by_id(&self, session_id: i64) -> Result<usize, StoreError> {
@@ -1402,14 +1468,7 @@ impl Store {
     /// Returns the number of deleted diagnostic connection rows.
     pub fn prune_expired_diagnostics(&self, now: i64) -> Result<usize, StoreError> {
         let cutoff = now.saturating_sub(DIAGNOSTICS_RETENTION_MS);
-        let deleted = {
-            let conn = self.lock_conn()?;
-            conn.execute(
-                "DELETE FROM diagnostic_connections WHERE received_at_ms < ?1",
-                params![cutoff],
-            )
-            .map_err(|e| StoreError::Database(e.into()))?
-        };
+        let deleted = self.prune_diagnostics(cutoff)?;
         let _ = self.compact_reports_at(now)?;
         Ok(deleted)
     }
@@ -1764,13 +1823,8 @@ impl Store {
         let active_from = now.saturating_sub(60_000);
         let active_to = now.saturating_add(60_000);
 
-        let mut conn = self.lock_conn()?;
-
-        conn.execute(
-            "DELETE FROM diagnostic_connections WHERE received_at_ms < ?1",
-            params![diag_cutoff],
-        )
-        .map_err(|e| StoreError::Database(e.into()))?;
+        self.prune_diagnostics(diag_cutoff)?;
+        let mut conn = self.lock_reader()?;
 
         let user_id = match email.as_deref() {
             Some(e) => match resolve_user_id(&conn, e)? {
@@ -2254,12 +2308,12 @@ impl Store {
         let offset = query.offset;
         let cutoff = now.saturating_sub(DIAGNOSTICS_RETENTION_MS);
 
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM diagnostic_connections WHERE received_at_ms < ?1",
-            params![cutoff],
-        )
-        .map_err(|e| StoreError::Database(e.into()))?;
+        self.prune_diagnostics(cutoff)?;
+        let mut reader = self.lock_reader()?;
+        // One snapshot, so the total and the page agree.
+        let conn = reader
+            .transaction()
+            .map_err(|e| StoreError::Database(e.into()))?;
 
         if route_needle.is_some() || route_key.is_some() || outbound_filter.is_some() {
             let mut stmt = conn
@@ -2996,6 +3050,16 @@ fn is_disallowed_device_info_char(c: char) -> bool {
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
         )
+}
+
+/// Best effort: a failed write only leaves `last_seen_at_ms` older.
+fn touch_session(conn: &Connection, session_id: i64, last_seen: i64, now: i64) {
+    if now.abs_diff(last_seen) >= LAST_SEEN_WRITE_INTERVAL_MS {
+        let _ = conn.execute(
+            "UPDATE sessions SET last_seen_at_ms = ?1 WHERE id = ?2",
+            params![now, session_id],
+        );
+    }
 }
 
 fn resolve_user_id(conn: &Connection, email: &str) -> Result<Option<i64>, StoreError> {

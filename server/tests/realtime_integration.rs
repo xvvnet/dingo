@@ -2145,3 +2145,54 @@ async fn logs_and_probe_negotiate_independently_on_one_socket() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_no_json_event(&mut probe_only, Duration::from_millis(100)).await;
 }
+
+/// A stalled database write must not hold up the socket, only the next access check.
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_stays_responsive_while_the_database_is_blocked() {
+    let srv = TestServer::start(
+        Some(TEST_ADMIN_TOKEN),
+        None,
+        RealtimeConfig {
+            db_poll_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        LoginLimiterConfig::default(),
+    )
+    .await;
+    let pw = hash_password("stall-pw-123").unwrap();
+    srv.store.create_user("alice@example.com", &pw).unwrap();
+    let token = srv.login("alice@example.com", "stall-pw-123", "dev-a").await;
+    let mut ws = srv.connect_ws(&token).await;
+
+    // Another process holds SQLite's write lock, so this write waits on it with the store locked.
+    let blocker = rusqlite::Connection::open(srv.store.db_path()).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let store = srv.store.clone();
+    let write = tokio::task::spawn_blocking(move || store.create_user("bob@example.com", "$stub"));
+    sleep(Duration::from_millis(300)).await;
+
+    for i in 0..5u8 {
+        ws.send(WsMessage::Ping(vec![i].into())).await.unwrap();
+        let reply = timeout(Duration::from_secs(1), ws.next())
+            .await
+            .expect("ping waited for the database")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, WsMessage::Pong(vec![i].into()));
+        sleep(Duration::from_millis(60)).await;
+    }
+    assert!(!write.is_finished(), "the database must still be blocked");
+
+    blocker.execute_batch("ROLLBACK").unwrap();
+    write.await.unwrap().unwrap();
+
+    // Checks resume, so a revocation made outside this process still closes the socket.
+    srv.store
+        .revoke_device("dev-a", Some("alice@example.com"))
+        .unwrap();
+    assert_eq!(
+        recv_json_event(&mut ws, Duration::from_secs(2)).await,
+        json!({"type": "session.revoked"})
+    );
+    assert_ws_closes(&mut ws, Duration::from_secs(2)).await;
+}
