@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+use dingo_core::probe::{ProbeRequest, ProbeRow};
 use dingo_core::api::{ApiError, ControlApi};
 use dingo_core::config::{OperatorConfig, OperatorConfigState, build_signing_message};
 use dingo_core::coordination::{SharedCoordinationStore, WS_LEASE_TTL_MS};
@@ -169,6 +170,8 @@ struct FakeProvider {
     renewals: Mutex<Vec<(u64, u64)>>,
     terminations: Mutex<Vec<(u32, String)>>,
     resource_sources: Mutex<Vec<HostResourceSource>>,
+    /// A provider without the `control_probe` callback.
+    no_probe: bool,
 }
 
 impl Default for FakeProvider {
@@ -190,6 +193,7 @@ impl Default for FakeProvider {
             fail_reload_for_rev: Mutex::new(None),
             renewals: Mutex::new(Vec::new()),
             terminations: Mutex::new(Vec::new()),
+            no_probe: false,
         }
     }
 }
@@ -226,6 +230,20 @@ fn diagnostic_page() -> HostResponse {
 }
 
 impl TunnelProviderAdapter for FakeProvider {
+    fn supports_probe(&self) -> bool {
+        !self.no_probe
+    }
+
+    fn probe(&self, epoch: u64, request: &ProbeRequest) -> Result<Vec<ProbeRow>, &'static str> {
+        assert!(epoch > 0);
+        Ok(vec![ProbeRow {
+            node: request.node.clone(),
+            ok: true,
+            latency_ms: Some(42),
+            ..ProbeRow::default()
+        }])
+    }
+
     fn set_resource_source(&self, source: &HostResourceSource) -> Result<(), String> {
         self.resource_sources.lock().unwrap().push(source.clone());
         Ok(())
@@ -984,6 +1002,95 @@ fn ws_config_update_reload_failure_managed_watch_and_revocation_terminate() {
 }
 
 #[test]
+fn logs_and_probe_negotiate_independently_with_and_without_a_probe_callback() {
+    for no_probe in [false, true] {
+        let ws = TestWsServer::start(false);
+        let now_secs = 1_700_000_000u64;
+        let now_ms = now_secs * 1000;
+        let env = seed_shared_ios_session(
+            "logs-probe",
+            &ws.api_url,
+            57,
+            now_ms,
+            Some((1, now_secs + 3600, "port: 7890\n")),
+        );
+        let rev1 = sign_config(&env.signing, &env.device_id, 1, now_secs + 3600, "port: 7890\n");
+        let rev2 = sign_config(&env.signing, &env.device_id, 2, now_secs + 7200, "port: 7892\n");
+        let api = Arc::new(MockApi::new(Ok(rev1)));
+        let provider = Arc::new(FakeProvider {
+            no_probe,
+            ..FakeProvider::default()
+        });
+        *provider.fail_reload_for_rev.lock().unwrap() = Some(2);
+        let eng = TunnelControlEngine::new_with_deps(
+            TunnelControlConfigInput {
+                data_dir: env.data_dir.clone(),
+                app_bundle_id: "net.xvv.dingo.ios".to_owned(),
+                default_server_url: None,
+                default_server_key: None,
+                product_version: Some("1.6.1".to_owned()),
+            },
+            Arc::clone(&provider) as Arc<dyn TunnelProviderAdapter>,
+            Arc::clone(&api) as Arc<dyn ControlApi>,
+            Arc::clone(&api) as Arc<dyn ControlApi>,
+            Arc::new(SharedKeychainFactory {
+                backend: env.keychain.clone(),
+            }),
+            Arc::new(FakeClock::new(now_ms)) as Arc<dyn Clock>,
+            fast_timing(),
+        );
+        eng.start(1, now_secs + 3600).unwrap();
+
+        let find = |pred: &dyn Fn(&Value) -> bool| ws.received().into_iter().find(|m| pred(m));
+        let wait_for = |pred: &dyn Fn(&Value) -> bool| {
+            assert!(wait_until(Duration::from_secs(2), || find(pred).is_some()), "{no_probe}");
+            find(pred).unwrap()
+        };
+        let probe = |id: &str| {
+            ws.push(json!({"type":"probe", "id":id, "revision":1, "kind":"dns"}));
+            let reply = wait_for(&|m| m["id"] == id);
+            if no_probe {
+                assert_eq!(reply["error"], "unsupported");
+            } else {
+                assert_eq!(reply["results"][0]["latencyMs"], 42);
+            }
+        };
+
+        let hb = wait_for(&|m| m["type"] == "heartbeat");
+        assert_eq!(hb["logs"], true);
+        assert_eq!(
+            hb.get("capabilities"),
+            (!no_probe).then(|| json!(["probe"])).as_ref()
+        );
+        probe("before-logs");
+
+        api.set_default_config(Ok(rev2));
+        ws.push(json!({"type":"config.updated", "revision":2}));
+        wait_for(&|m| m["type"] == "config.failed");
+        std::thread::sleep(Duration::from_millis(120));
+        // Probing and failing must not opt the server into `logs`.
+        assert!(find(&|m| m["type"] == "logs").is_none());
+
+        ws.push(json!({"type":"logs.config", "debugMs":0}));
+        let logs = wait_for(&|m| m["type"] == "logs");
+        assert!(
+            logs["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["module"] == "config" && e["code"] == "apply_failed")
+        );
+        probe("after-logs");
+
+        // The live watch keeps flowing on the same socket.
+        *provider.sample.lock().unwrap() = Some(diagnostic_page());
+        ws.push(json!({"type":"watch", "enabled":true}));
+        wait_for(&|m| m["type"] == "connections" && m["flows"][0]["id"] == "live");
+        eng.stop();
+    }
+}
+
+#[test]
 fn ws_401_upgrade_rejection_wipes_keychain_and_terminates_tunnel() {
     let ws = TestWsServer::start(true);
     let now_secs = 1_700_000_000u64;
@@ -1505,6 +1612,16 @@ fn exercise_app_handoff(replace_lease: bool) {
         ws.received().iter().any(|m| m["type"] == "connections" && m["flows"][0]["id"] == "live")
     }));
     ws.push(json!({"type":"watch", "enabled":false}));
+
+    // Probes go straight to the provider, for the running revision only.
+    ws.push(json!({"type":"probe", "id":"p-1", "revision":1, "kind":"node", "node":"HK 1"}));
+    ws.push(json!({"type":"probe", "id":"p-2", "revision":9, "kind":"dns"}));
+    let reply = |id: &str| ws.received().into_iter().find(|m| m["id"] == id);
+    assert!(wait_until(Duration::from_secs(2), || reply("p-1").is_some() && reply("p-2").is_some()));
+    let replies = [reply("p-1").unwrap(), reply("p-2").unwrap()];
+    // The second may arrive while the first still holds the slot.
+    assert_eq!(replies[0]["results"][0]["latencyMs"], 42);
+    assert!(replies[1]["error"] == "revision" || replies[1]["error"] == "busy");
     assert!(provider.sample.lock().unwrap().is_some());
     assert!(api.uploads.lock().unwrap().is_empty());
 
@@ -1652,6 +1769,7 @@ fn c_abi_symbols_handle_nulls_prepare_start_sync_wake_stop_and_destroy_safely() 
             control_snapshot: None,
             on_resource_source: None,
             release_ctx: None,
+            control_probe: None,
         };
 
         let handle = dingo_tunnel_control_create(&cfg, &cbs);

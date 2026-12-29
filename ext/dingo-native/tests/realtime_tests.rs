@@ -197,6 +197,22 @@ impl HostBridge for FakeHostBridge {
                 st.partial = false;
             }
             HostAction::Traffic => return HostResponse::default(),
+            HostAction::Probe => {
+                let probe = req.probe.as_ref().expect("probe request");
+                return HostResponse {
+                    probe_result: Some(dingo_core::probe::ProbeResult {
+                        id: probe.id.clone(),
+                        results: vec![dingo_core::probe::ProbeRow {
+                            node: probe.node.clone(),
+                            ok: true,
+                            latency_ms: Some(42),
+                            checked_at: 1_700_000_000_000,
+                            ..Default::default()
+                        }],
+                    }),
+                    ..st.clone()
+                };
+            }
             HostAction::Status => {
                 let mut out = st.clone();
                 if req.diagnostics == Some(true) {
@@ -1185,6 +1201,22 @@ fn real_ws_auth_header_heartbeat_state_changes_watch_snapshots_ping_pong_and_htt
         m["type"] == "heartbeat" && m["state"] == "connected"
     });
     assert_eq!(hb1["revision"], 1);
+    assert_eq!(hb1["capabilities"], serde_json::json!(["probe"]));
+
+    // A probe for the applied revision reaches the host; another revision never does.
+    conn.send_json(&serde_json::json!(
+        {"type": "probe", "id": "p-1", "revision": 1, "kind": "node", "node": "SG-01"}
+    ));
+    let answered = conn.wait_for_text(Duration::from_secs(2), |m| m["id"] == "p-1");
+    assert_eq!(answered["type"], "probe.result");
+    assert_eq!(answered["results"][0]["node"], "SG-01");
+    assert_eq!(answered["results"][0]["latencyMs"], 42);
+    assert!(answered.get("error").is_none());
+    conn.send_json(&serde_json::json!(
+        {"type": "probe", "id": "p-2", "revision": 9, "kind": "all"}
+    ));
+    let refused = conn.wait_for_text(Duration::from_secs(2), |m| m["id"] == "p-2");
+    assert_eq!(refused["error"], "revision");
 
     // Populate active + closed flows, verify NO `connections` sent while watch is false.
     let mut mixed_flows = vec![FlowRow {
@@ -2240,4 +2272,40 @@ fn real_ws_runtime_logs_are_sent_only_after_logs_config_and_carry_no_error_text(
     assert!(entries.iter().all(|e| e["level"] != "debug"));
     let text = logs.to_string();
     assert!(!text.contains("hunter2") && !text.contains("secret-node"));
+}
+
+#[test]
+fn real_ws_logs_and_probe_negotiate_independently_on_one_socket() {
+    let server = TestWsServer::start_plain();
+    let (svc, api, host, _secrets, _clock) = build_service_for_url(&server.http_url(), 43);
+    svc.start_realtime_with_config(fast_realtime_config());
+    login(&svc, "alice@example.test");
+    let _ = svc.handle_request(ClientRequest::Connect);
+    let conn = server.wait_for_conn(0, Duration::from_secs(3));
+    let hb = conn.wait_for_text(Duration::from_secs(2), |m| {
+        m["type"] == "heartbeat" && m["state"] == "connected"
+    });
+    assert_eq!(hb["logs"], true);
+    assert_eq!(hb["capabilities"], serde_json::json!(["probe"]));
+
+    let probe = |id: &str| {
+        conn.send_json(&serde_json::json!(
+            {"type": "probe", "id": id, "revision": 1, "kind": "node", "node": "SG-01"}
+        ));
+        let reply = conn.wait_for_text(Duration::from_secs(2), |m| m["id"] == id);
+        assert_eq!(reply["results"][0]["latencyMs"], 42, "{reply}");
+    };
+    probe("before-logs");
+
+    api.bump_profile(2, "mode: rule\n");
+    host.set_fail_next_reload("password=hunter2 at secret-node");
+    conn.send_json(&serde_json::json!({"type": "config.updated", "revision": 2}));
+    let _ = conn.wait_for_text(Duration::from_secs(2), |m| m["type"] == "config.failed");
+    settle();
+    assert!(!conn.text_messages().iter().any(|m| m["type"] == "logs"));
+
+    conn.send_json(&serde_json::json!({"type": "logs.config", "debugMs": 0}));
+    let logs = conn.wait_for_text(Duration::from_secs(2), |m| m["type"] == "logs");
+    assert!(!logs.to_string().contains("hunter2"));
+    probe("after-logs");
 }

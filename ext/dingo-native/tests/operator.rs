@@ -280,6 +280,7 @@ impl HostBridge for MockHost {
                 }
             }
             HostAction::Reload => HostResponse::default(),
+            HostAction::Probe => HostResponse::default(),
         }
     }
 }

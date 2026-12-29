@@ -99,6 +99,7 @@ impl HostBridge for RecordingHostBridge {
                 st.error = None;
             }
             HostAction::Traffic => return HostResponse::default(),
+            HostAction::Probe => return HostResponse::default(),
             HostAction::Status => {
                 let mut out = st.clone();
                 if req.diagnostics == Some(true) {

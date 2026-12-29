@@ -12,6 +12,7 @@ mod flow_detail;
 pub mod host;
 pub mod i18n;
 pub mod operator;
+pub mod probe;
 pub mod runtime_log;
 pub mod service;
 pub mod storage;

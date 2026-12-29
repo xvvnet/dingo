@@ -1777,3 +1777,232 @@ async fn runtime_logs_upload_debug_window_filters_and_old_client_compat() {
     let later = at + dingo_server::store::RUNTIME_LOG_RETENTION_MS + 1;
     assert_eq!(srv.store.prune_expired_runtime_logs(later).unwrap(), 4);
 }
+
+/// A logged-in device whose first heartbeat has reached the hub.
+async fn probe_device(srv: &TestServer, device_id: &str, capable: bool, state: &str) -> ClientWs {
+    let token = srv.login("probe@example.com", "probe-pw-123", device_id).await;
+    let mut ws = srv.connect_ws(&token).await;
+    let ev = recv_json_event(&mut ws, Duration::from_secs(2)).await;
+    assert_eq!(ev["type"], "config.updated");
+    let mut heartbeat = json!({"type": "heartbeat", "revision": ev["revision"], "state": state});
+    if capable {
+        heartbeat["capabilities"] = json!(["probe"]);
+    }
+    send_ws_json(&mut ws, heartbeat).await;
+    sleep(Duration::from_millis(80)).await;
+    ws
+}
+
+async fn probe(srv: &TestServer, device_id: &str, kind: &str, node: Option<&str>) -> (StatusCode, Value) {
+    let mut body = json!({"email": "probe@example.com", "deviceId": device_id, "kind": kind});
+    if let Some(node) = node {
+        body["node"] = json!(node);
+    }
+    srv.admin_post("/admin/api/diagnostics", body).await
+}
+
+#[tokio::test]
+async fn admin_probe_targets_one_current_session_and_separates_failures() {
+    let srv = TestServer::start(
+        Some(TEST_ADMIN_TOKEN),
+        None,
+        RealtimeConfig {
+            db_poll_interval: Duration::from_secs(30),
+            probe_timeout: Some(Duration::from_millis(600)),
+            ..Default::default()
+        },
+        LoginLimiterConfig::default(),
+    )
+    .await;
+    let pw = hash_password("probe-pw-123").unwrap();
+    srv.store.create_user("probe@example.com", &pw).unwrap();
+    let yaml = "proxies:\n  - {name: HK 1, type: ss}\nrules:\n  - MATCH,DIRECT\n";
+    srv.store.set_profile("probe@example.com", yaml).unwrap();
+
+    // A probe reaches only the addressed device, and only listed fields come back.
+    let mut ws = probe_device(&srv, "dev-a", true, "connected").await;
+    let mut other = probe_device(&srv, "dev-b", true, "connected").await;
+    let answer = async {
+        let command = recv_json_event(&mut ws, Duration::from_secs(2)).await;
+        assert_eq!(command["type"], "probe");
+        assert_eq!(command["kind"], "node");
+        assert_eq!(command["node"], "HK 1");
+        assert_eq!(command["revision"], 1);
+        // Heartbeats keep flowing while the admin request waits, and it stays exclusive.
+        send_ws_json(&mut ws, json!({"type": "heartbeat", "revision": 1, "state": "connected",
+            "capabilities": ["probe"]})).await;
+        let (status, busy) = probe(&srv, "dev-a", "dns", None).await;
+        assert_eq!((status, &busy["code"]), (StatusCode::CONFLICT, &json!("probe_busy")));
+        send_ws_json(&mut other, json!({"type": "probe.result", "id": command["id"],
+            "results": [{"ok": false}]})).await;
+        send_ws_json(&mut ws, json!({"type": "probe.result", "id": command["id"], "results": [
+            {"node": "HK 1", "ok": true, "latencyMs": 31, "checkedAt": 5, "server": "10.0.0.1",
+             "reason": "Get https://u:p@host failed"}
+        ]})).await;
+        command["id"].clone()
+    };
+    let ((status, body), id) = tokio::join!(probe(&srv, "dev-a", "node", Some("HK 1")), answer);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"id": id, "results": [{"node": "HK 1", "ok": true, "latencyMs": 31, "checkedAt": 5}]})
+    );
+    let (status, limited) = probe(&srv, "dev-a", "dns", None).await;
+    assert_eq!((status, &limited["code"]), (StatusCode::TOO_MANY_REQUESTS, &json!("rate_limited")));
+
+    for (kind, node, code) in [
+        ("node", Some("Unpublished"), "unknown_node"),
+        ("node", None, "invalid_request"),
+        ("dns", Some("HK 1"), "invalid_request"),
+    ] {
+        let (status, body) = probe(&srv, "dev-b", kind, node).await;
+        assert_eq!((status, &body["code"]), (StatusCode::BAD_REQUEST, &json!(code)));
+    }
+    let (status, _) = probe(&srv, "dev-b", "shell", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = probe(&srv, "dev-missing", "dns", None).await;
+    assert_eq!((status, &body["code"]), (StatusCode::NOT_FOUND, &json!("device_not_found")));
+
+    let _offline = srv.login("probe@example.com", "probe-pw-123", "dev-off").await;
+    let _legacy = probe_device(&srv, "dev-old", false, "connected").await;
+    let _idle = probe_device(&srv, "dev-idle", true, "disconnected").await;
+    for (device, status, code) in [
+        ("dev-off", StatusCode::CONFLICT, "device_offline"),
+        ("dev-old", StatusCode::UNPROCESSABLE_ENTITY, "unsupported_client"),
+        ("dev-idle", StatusCode::CONFLICT, "tunnel_inactive"),
+    ] {
+        let (got, body) = probe(&srv, device, "health", None).await;
+        assert_eq!((got, &body["code"]), (status, &json!(code)));
+    }
+
+    // Silence times out; the late answer is dropped without closing the socket.
+    let ((status, body), command) = tokio::join!(
+        probe(&srv, "dev-b", "all", None),
+        recv_json_event(&mut other, Duration::from_secs(2))
+    );
+    assert_eq!((status, &body["code"]), (StatusCode::GATEWAY_TIMEOUT, &json!("probe_timeout")));
+    send_ws_json(&mut other, json!({"type": "probe.result", "id": command["id"], "results": []})).await;
+    assert_no_json_event(&mut other, Duration::from_millis(100)).await;
+
+    let mut failing = probe_device(&srv, "dev-fail", true, "connected").await;
+    let answer = async {
+        let command = recv_json_event(&mut failing, Duration::from_secs(2)).await;
+        send_ws_json(&mut failing, json!({"type": "probe.result", "id": command["id"],
+            "error": "anything else"})).await;
+    };
+    let ((status, body), ()) = tokio::join!(probe(&srv, "dev-fail", "current", None), answer);
+    assert_eq!((status, &body["code"]), (StatusCode::BAD_GATEWAY, &json!("probe_failed")));
+
+    // A replaced connection never answers for the old one.
+    let mut first = probe_device(&srv, "dev-swap", true, "connected").await;
+    let replace = async {
+        recv_json_event(&mut first, Duration::from_secs(2)).await;
+        probe_device(&srv, "dev-swap", true, "connected").await
+    };
+    let ((status, body), _second) = tokio::join!(probe(&srv, "dev-swap", "dns", None), replace);
+    assert_eq!((status, &body["code"]), (StatusCode::CONFLICT, &json!("session_changed")));
+
+    // A configuration published mid-probe, even by another process, discards the result.
+    let mut stale = probe_device(&srv, "dev-rev", true, "connected").await;
+    let publish = async {
+        let command = recv_json_event(&mut stale, Duration::from_secs(2)).await;
+        srv.store.set_profile("probe@example.com", &format!("{yaml}# 2\n")).unwrap();
+        send_ws_json(&mut stale, json!({"type": "probe.result", "id": command["id"], "results": []})).await;
+    };
+    let ((status, body), ()) = tokio::join!(probe(&srv, "dev-rev", "dns", None), publish);
+    assert_eq!((status, &body["code"]), (StatusCode::CONFLICT, &json!("revision_mismatch")));
+}
+
+#[tokio::test]
+async fn logs_and_probe_negotiate_independently_on_one_socket() {
+    let srv = TestServer::start(
+        Some(TEST_ADMIN_TOKEN),
+        None,
+        RealtimeConfig {
+            db_poll_interval: Duration::from_secs(30),
+            ..Default::default()
+        },
+        LoginLimiterConfig::default(),
+    )
+    .await;
+    let pw = hash_password("probe-pw-123").unwrap();
+    srv.store.create_user("probe@example.com", &pw).unwrap();
+    srv.store
+        .set_profile("probe@example.com", "rules:\n  - MATCH,DIRECT\n")
+        .unwrap();
+    let upload = |code: &str| {
+        json!({"type": "logs", "entries": [{"at": dingo_server::store::now_ms(),
+            "level": "error", "module": "tunnel", "code": code, "count": 1}]})
+    };
+    let stored = |device: &'static str, total: u64| {
+        let srv = &srv;
+        async move {
+            let path = format!("/admin/api/logs?email=probe@example.com&deviceId={device}");
+            for _ in 0..100 {
+                if srv.admin_get(&path).await.1["total"] == total {
+                    return;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{device} never stored {total} log entries");
+        }
+    };
+
+    // Both declared: a log upload is accepted while a probe is still pending.
+    let token = srv
+        .login("probe@example.com", "probe-pw-123", "dev-both-01")
+        .await;
+    let mut ws = srv.connect_ws(&token).await;
+    let ev = recv_json_event(&mut ws, Duration::from_secs(2)).await;
+    let heartbeat = json!({"type": "heartbeat", "revision": ev["revision"], "state": "connected",
+        "logs": true, "capabilities": ["probe"]});
+    send_ws_json(&mut ws, heartbeat.clone()).await;
+    let config = recv_json_event(&mut ws, Duration::from_secs(2)).await;
+    assert_eq!(config["type"], "logs.config");
+    let answer = async {
+        let command = recv_json_event(&mut ws, Duration::from_secs(2)).await;
+        assert_eq!(command["type"], "probe");
+        send_ws_json(&mut ws, upload("start_failed")).await;
+        stored("dev-both-01", 1).await;
+        // Repeating the declaration does not resend `logs.config`.
+        send_ws_json(&mut ws, heartbeat.clone()).await;
+        send_ws_json(&mut ws, json!({"type": "probe.result", "id": command["id"],
+            "results": [{"ok": true}]}))
+        .await;
+    };
+    let ((status, body), ()) = tokio::join!(probe(&srv, "dev-both-01", "dns", None), answer);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_no_json_event(&mut ws, Duration::from_millis(100)).await;
+
+    // Logs only: no probe is sent to it, and uploads still work.
+    let token = srv
+        .login("probe@example.com", "probe-pw-123", "dev-logs-01")
+        .await;
+    let mut logs_only = srv.connect_ws(&token).await;
+    let _ = recv_json_event(&mut logs_only, Duration::from_secs(2)).await;
+    let mut declaring = heartbeat.clone();
+    declaring.as_object_mut().unwrap().remove("capabilities");
+    send_ws_json(&mut logs_only, declaring).await;
+    let config = recv_json_event(&mut logs_only, Duration::from_secs(2)).await;
+    assert_eq!(config["type"], "logs.config");
+    let (status, body) = probe(&srv, "dev-logs-01", "dns", None).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("unsupported_client"))
+    );
+    send_ws_json(&mut logs_only, upload("config_expired")).await;
+    stored("dev-logs-01", 1).await;
+
+    // Probe only: answers probes and never sees `logs.config`.
+    let mut probe_only = probe_device(&srv, "dev-probe-01", true, "connected").await;
+    let answer = async {
+        let command = recv_json_event(&mut probe_only, Duration::from_secs(2)).await;
+        assert_eq!(command["type"], "probe");
+        send_ws_json(&mut probe_only, json!({"type": "probe.result", "id": command["id"],
+            "results": []}))
+        .await;
+    };
+    let ((status, body), ()) = tokio::join!(probe(&srv, "dev-probe-01", "dns", None), answer);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_no_json_event(&mut probe_only, Duration::from_millis(100)).await;
+}
