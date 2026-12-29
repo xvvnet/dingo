@@ -12,7 +12,9 @@
 //! - nothing is recorded in a node's health, and no group is dialled. A `dialer-proxy` front
 //!   or a relay is resolved by peeking, then the leaves are dialled as a private chain, because
 //!   a failed dial through a group counts against its members;
-//! - one probe runs at a time, on the engine's runtime, never under a host lock;
+//! - one active probe runs at a time, on the engine's runtime, never under a host lock.
+//!   `health` only reads what the engine recorded, so it neither takes nor waits for that
+//!   slot;
 //! - every step has a deadline, and [`cancel`] ends a running probe when the engine stops.
 //!
 //! A value that was not measured is left out, and `reason` says why.
@@ -287,7 +289,10 @@ impl ProbeHandle {
         if request.revision != revision {
             return Err("revision");
         }
-        let slot = Slot::take().ok_or("busy")?;
+        let slot = match request.kind {
+            ProbeKind::Health => None,
+            _ => Some(Slot::take().ok_or("busy")?),
+        };
         let Self {
             runtime,
             tunnel,

@@ -2624,13 +2624,20 @@ impl DingoService {
         let Some(revision) = self.state.lock().ok().map(|st| Self::effective_revision(&st)) else {
             return;
         };
-        if self.check_probe_target(expected_gen, revision).is_err()
-            || !self
-                .runtime_log
-                .health_due(expected_gen, self.clock.now_ms())
-        {
+        if self.check_probe_target(expected_gen, revision).is_err() {
             return;
         }
+        // Under the state lock: a superseded session must not reset the log of the new one.
+        let Some(read) = self.state.lock().ok().and_then(|st| {
+            (st.session_generation == expected_gen)
+                .then(|| {
+                    self.runtime_log
+                        .health_due(expected_gen, self.clock.now_ms())
+                })
+                .flatten()
+        }) else {
+            return;
+        };
         let request = ProbeRequest {
             id: "health-log".to_owned(),
             revision,
@@ -2643,12 +2650,10 @@ impl DingoService {
         else {
             return;
         };
-        if self.check_probe_target(expected_gen, revision).is_ok()
-            && let Ok(st) = self.state.lock()
-            && st.session_generation == expected_gen
-        {
+        // A logout or account switch from here on clears the log, which voids `read`.
+        if self.check_probe_target(expected_gen, revision).is_ok() {
             self.runtime_log
-                .record_health(expected_gen, self.clock.now_ms(), result.results);
+                .record_health(read, revision, self.clock.now_ms(), result.results);
         }
     }
 
