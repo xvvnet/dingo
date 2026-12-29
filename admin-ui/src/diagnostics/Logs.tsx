@@ -16,7 +16,7 @@ import { DeviceDiagnostics } from "./DeviceDiagnostics";
 import { deviceRuns } from "./runs";
 import { LEVELS, readLogs, type LogEntry } from "./data";
 import { t, type MessageKey } from "./i18n";
-import { MODULES, codeLabel, moduleLabel, reasonLabel, stageLabel } from "./names";
+import { MODULES, codeLabel, moduleLabel, reasonLabel, resourceLabel, stageLabel } from "./names";
 
 const PAGE_SIZES = [50, 100, 200] as const;
 const AROUND = 5 * 60_000;
@@ -125,6 +125,9 @@ export function Logs(props: PageProps) {
 
   const field = (row: LogEntry, name: string) => row.extra.find(([key]) => key === name)?.[1] ?? "";
   const reason = (row: LogEntry) => field(row, "reason");
+  // Fields this page knows by name; any other keeps the name and value it arrived with.
+  const fieldLabel = (key: string) => (key === "count" || key === "resource" || key === "configRevision" ? tr(`f.${key}`) : key);
+  const fieldValue = (key: string, value: string) => (key === "resource" ? resourceLabel(value, props.lang()) : value);
   // A group warning is about the member it was using, not about every member.
   const nodeKey = (row: LogEntry): MessageKey => (row.code === "group_unhealthy" ? "lg.member" : "lg.node");
   const names = (row: LogEntry) =>
@@ -281,10 +284,7 @@ export function Logs(props: PageProps) {
                                   </Show>
                                   <Show when={field(row, "node")}>
                                     <dt>{tr(nodeKey(row))}</dt>
-                                    <dd>
-                                      {field(row, "node")}
-                                      <Show when={row.code === "group_unhealthy"}><div class="muted">{tr("lg.memberNote")}</div></Show>
-                                    </dd>
+                                    <dd>{field(row, "node")}</dd>
                                   </Show>
                                   <Show when={field(row, "stage")}>
                                     <dt>{tr("lg.stage")}</dt><dd>{stageLabel(field(row, "stage"), props.lang())}</dd>
@@ -297,7 +297,7 @@ export function Logs(props: PageProps) {
                                     </dd>
                                   </Show>
                                   <Show when={row.connectionId}><dt>{tr("lg.connectionId")}</dt><dd class="tr-mono">{row.connectionId}</dd></Show>
-                                  <For each={row.extra.filter(([key]) => !["reason", "stage", "node", "group"].includes(key))}>{([key, value]) => <><dt>{key}</dt><dd>{value}</dd></>}</For>
+                                  <For each={row.extra.filter(([key]) => !["reason", "stage", "node", "group"].includes(key))}>{([key, value]) => <><dt>{fieldLabel(key)}</dt><dd>{fieldValue(key, value)}</dd></>}</For>
                                 </dl>
                                 <Show when={row.email && row.deviceId}>
                                   <div class="tr-det-acts">

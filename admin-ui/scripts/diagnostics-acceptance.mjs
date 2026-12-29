@@ -332,6 +332,32 @@ async function run() {
   has(await settled(), "12 毫秒");
   check("诊断中重新登录：旧结果丢弃，新会话可用");
 
+  /* A quick sign-in the panel never saw as a revocation: a refresh tells the sessions apart. */
+  await click("health");
+  await settled();
+  const input = panel.locator(".dg-node input");
+  await input.fill("JP-02");
+  const options2 = () => panel.locator("datalist option").count();
+  assert.ok(await options2());
+  await panel.locator("[data-debug=on]").click();
+  await panel.locator("[data-debug-state]", { hasText: "已下发" }).waitFor();
+  await page.locator('nav a[href="#/users"]').click();
+  await page.locator('nav a[href="#/logs"]').click();
+  await delay(500);
+  has(await panel.locator("[aria-live]").innerText(), "87 毫秒");
+  assert.equal(await input.inputValue(), "JP-02", "the same session keeps the selection");
+  assert.ok(await options2());
+  second.close();
+  second.token = await login(ALICE, second.deviceId);
+  await second.connect();
+  await logs.locator(".tr-head button.tr-btn-icon").click();
+  await panel.getByText("尚未执行诊断").waitFor();
+  await panel.locator("[data-debug-state]", { hasText: "未开启" }).waitFor();
+  lacks(await panel.innerText(), "87 毫秒", "设备已下线");
+  assert.equal(await input.inputValue(), "", "the old selection survived the new session");
+  assert.equal(await options2(), 0, "old node candidates survived the new session");
+  check("未观察到撤销的快速重新登录：刷新后旧结果、候选与选择清空");
+
   /* Revoked elsewhere while the panel is open with results on screen. */
   await click("health");
   await settled();
@@ -397,12 +423,13 @@ async function run() {
   check("窄屏日志行含设备名与原因");
 
   const groupRow = logs.locator("tbody tr.tr-row", { hasText: "节点组健康异常" });
-  has(await groupRow.innerText(), "节点组 自动选择", "当前成员 HK-01", "健康检查失败");
+  has(await groupRow.innerText(), "节点组 自动选择", "告警成员 HK-01", "健康检查失败");
   has(await logs.locator("tbody tr.tr-row", { hasText: "节点健康异常" }).first().innerText(), `节点 ${LONG}`, "连续拨号失败");
   await groupRow.click();
   const detail = logs.locator("tr.tr-det");
   text = await detail.innerText();
-  has(text, "节点组", "当前成员", "组内其他成员不一定异常");
+  has(text, "节点组", "告警成员", "次数");
+  lacks(text, "count");
   assert.deepEqual((await detail.locator("dt").allInnerTexts()).filter((k) => k === "node" || k === "group"), []);
   await overflow("health detail 390px zh");
   await shot("zh-health-logs-390", logs.locator(".tr-tbl"));
@@ -430,9 +457,9 @@ async function run() {
   await delay(300);
   await overflow("logs 390px en");
   const enGroup = logs.locator("tbody tr.tr-row", { hasText: "Proxy group unhealthy" });
-  has(await enGroup.innerText(), "Proxy group 自动选择", "Current member HK-01", "Health check failed");
+  has(await enGroup.innerText(), "Proxy group 自动选择", "Affected member HK-01", "Health check failed");
   await enGroup.click();
-  has(await logs.locator("tr.tr-det").innerText(), "Current member", "other members of the group may be fine");
+  has(await logs.locator("tr.tr-det").innerText(), "Affected member", "Count");
   await overflow("health detail 390px en");
   await shot("en-logs-390");
   await enGroup.click();

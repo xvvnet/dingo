@@ -1855,14 +1855,19 @@ async fn runtime_logs_upload_debug_window_filters_and_old_client_compat() {
     let (_, body) = srv.admin_get(&status_path).await;
     assert_eq!(
         body,
-        json!({"email": email, "deviceId": device, "enabled": false, "delivered": true})
+        json!({"email": email, "deviceId": device, "enabled": false, "delivered": true,
+            "sessionGeneration": body["sessionGeneration"]})
     );
 
     // A window never survives the login it was opened for: not sign-out, not a new login.
     let (_, _) = srv.admin_post("/admin/api/logs/debug", debug.clone()).await;
+    let (_, body) = srv.admin_get(&status_path).await;
+    let generation = body["sessionGeneration"].as_i64().unwrap();
     let _ = ws.close(None).await;
     let token = srv.login(email, "password123", device).await;
     let (_, body) = srv.admin_get(&status_path).await;
+    // A new sign-in is told apart without any revocation having been observed.
+    assert!(body["sessionGeneration"].as_i64().unwrap() > generation);
     assert_eq!(body["enabled"], false);
     assert_eq!(body["delivered"], false);
     let mut ws = srv.connect_ws(&token).await;
@@ -1971,9 +1976,12 @@ async fn admin_probe_targets_one_current_session_and_separates_failures() {
     };
     let ((status, body), id) = tokio::join!(probe(&srv, "dev-a", "node", Some("HK 1")), answer);
     assert_eq!(status, StatusCode::OK, "{body}");
+    let generation = body["sessionGeneration"].clone();
+    assert!(generation.as_i64().is_some_and(|n| n > 0), "{body}");
     assert_eq!(
         body,
-        json!({"id": id, "results": [{"node": "HK 1", "ok": true, "latencyMs": 31, "checkedAt": 5}]})
+        json!({"id": id, "sessionGeneration": generation,
+            "results": [{"node": "HK 1", "ok": true, "latencyMs": 31, "checkedAt": 5}]})
     );
     let (status, limited) = probe(&srv, "dev-a", "dns", None).await;
     assert_eq!((status, &limited["code"]), (StatusCode::TOO_MANY_REQUESTS, &json!("rate_limited")));
@@ -2001,6 +2009,7 @@ async fn admin_probe_targets_one_current_session_and_separates_failures() {
     ] {
         let (got, body) = probe(&srv, device, "health", None).await;
         assert_eq!((got, &body["code"]), (status, &json!(code)));
+        assert!(body["sessionGeneration"].is_i64(), "{body}");
     }
 
     // Silence times out; the late answer is dropped without closing the socket.
@@ -2029,6 +2038,8 @@ async fn admin_probe_targets_one_current_session_and_separates_failures() {
     };
     let ((status, body), _second) = tokio::join!(probe(&srv, "dev-swap", "dns", None), replace);
     assert_eq!((status, &body["code"]), (StatusCode::CONFLICT, &json!("session_changed")));
+    // Which sign-in is current is unclear then, so none is named.
+    assert_eq!(body.get("sessionGeneration"), None);
 
     // A configuration published mid-probe, even by another process, discards the result.
     let mut stale = probe_device(&srv, "dev-rev", true, "connected").await;

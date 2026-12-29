@@ -69,6 +69,15 @@ const PROBE_REASON: Labels = {
   unexpected_status: ["测试目标返回了非预期状态码", "Unexpected status from the test target"],
 };
 
+/** What a config failure was fetching. */
+const RESOURCE: Labels = {
+  config: ["配置", "Config"],
+  ruleProvider: ["规则集", "Rule provider"],
+  proxyProvider: ["代理集", "Proxy provider"],
+  geoData: ["地理数据", "Geo data"],
+};
+
+export const resourceLabel = (resource: string, lang: Language) => pick(RESOURCE, resource, lang, resource);
 export const probeReasonLabel = (reason: string, lang: Language) => pick(PROBE_REASON, reason, lang, reason);
 
 export const moduleLabel = (module: string, lang: Language) => pick(MODULE, module, lang, module);
