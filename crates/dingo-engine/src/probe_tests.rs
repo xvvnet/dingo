@@ -430,3 +430,65 @@ async fn reading_health_neither_takes_nor_waits_for_the_probe_slot() {
     }
     fixture.stop();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_names_keep_the_reply_within_the_hosts_buffer() {
+    /// The `control_probe` buffer of the iOS host, the smallest there is.
+    const BUFFER: usize = 128 * 1024;
+    let _lock = ENGINE_TEST_LOCK.lock().await;
+    crate::test_util::test_home();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let name = |prefix: &str, index: usize| format!("{}{index:04}", prefix.repeat(124));
+    let mut yaml = "mode: rule\nipv6: false\nproxies:\n".to_owned();
+    for index in 0..300 {
+        yaml += &format!(
+            "  - {{name: {}, type: socks5, server: 127.0.0.1, port: {port}}}\n",
+            name("节", index)
+        );
+    }
+    yaml += "proxy-groups:\n";
+    for index in 0..100 {
+        yaml += &format!(
+            "  - {{name: {}, type: select, proxies: [{}]}}\n",
+            name("组", index),
+            name("节", index)
+        );
+    }
+    yaml += "rules:\n  - MATCH,DIRECT\n";
+    let sanitized = sanitize_dingo_yaml(&yaml).unwrap();
+    let core = EngineCore::build_and_start(sanitized, false).await.unwrap();
+
+    for (kind, total) in [(ProbeKind::Health, 400), (ProbeKind::All, 300)] {
+        let mut request = request(kind, None);
+        request.id = "a".repeat(64);
+        let handle = core.probe_handle().unwrap();
+        let outcome = tokio::task::spawn_blocking(move || handle.run(request, REVISION))
+            .await
+            .unwrap();
+        let json = probe::to_json(&outcome);
+        let rows = outcome.unwrap().results;
+        let all = serde_json::to_vec(&rows).unwrap().len();
+        eprintln!(
+            "{kind:?}: {} of {total} rows, rows {all} bytes, reply {} bytes",
+            rows.len(),
+            json.len()
+        );
+        assert!(json.len() <= BUFFER, "{kind:?}: {} bytes", json.len());
+        let (marker, kept) = rows.split_last().unwrap();
+        assert_eq!(marker.reason.as_deref(), Some("truncated"));
+        assert!(marker.node.is_none() && marker.group.is_none());
+        assert!(kept.iter().all(|row| {
+            row.reason.as_deref() != Some("truncated")
+                && row
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.chars().count() == 128)
+        }));
+        // Only as many rows are left out as have to be.
+        assert!(json.len() > BUFFER - 1024, "{kind:?}: {} bytes", json.len());
+    }
+    core.begin_shutdown();
+    meow_common::clear_host_resolver();
+}
