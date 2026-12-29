@@ -249,6 +249,7 @@ describe("live parsing & sorting", () => {
       rule: "",
       policy: "",
       outbound: "",
+      route: [],
       count: 1,
       network: "tcp",
       status: "active",
@@ -343,6 +344,35 @@ describe("connection rows", () => {
     const live = fromLive(flow({ rule: "默认", policy: "Proxy", outbound: "HK-01" }), device);
     expect(live.route).toEqual(["HK-01", "Proxy"]);
     expect(fromLive(flow({ rule: "默认", policy: "默认", outbound: "直连" }), device).route).toEqual(["直连"]);
+  });
+
+  it("shows a reported live chain like history, keeping the middle groups", () => {
+    const chain = ["HK-01", "HK-Auto", "Proxy"];
+    const over = { rule: "r", policy: "Proxy", outbound: "HK-01", route: chain, detail: { group: "Proxy", node: "HK-01" } };
+    const live = fromLive(flow(over), device);
+    expect(live.route).toEqual(chain);
+    expect(displayRoute(live.route)).toEqual(displayRoute(fromRecord(record({ route: chain })).route));
+    expect(displayRoute(live.route)).toEqual(["Proxy", "HK-Auto", "HK-01"]);
+    expect(groupOf(fromLive(flow({ ...over, detail: {} }), device))).toBe("Proxy");
+
+    const match = (route: string) => matchesFilters(live, { ...NO_FILTERS, route });
+    expect(match("hk-auto")).toBe(true);
+    expect(match("HK-01 → HK-Auto → Proxy")).toBe(true);
+    const found = (query: string, f = flow(over)) =>
+      matchesLiveFlow(
+        { ...f, device: { ...device } as LiveDevice },
+        { email: "", selectedDev: "", flowStatus: "", network: "", policy: "", outbound: "", minLatency: 0, query },
+      );
+    expect(found("hk-auto")).toBe(true);
+    expect(found("proxy → hk-auto → hk-01")).toBe(true);
+    expect(found("hk-01 → hk-auto → proxy")).toBe(true);
+    // Clients without a chain are still found by group → node.
+    expect(found("proxy → hk-01", flow({ ...over, route: undefined }))).toBe(true);
+
+    for (const bad of ["HK-01", ["HK-01", 1], ["HK-01", ""], Array(17).fill("g")]) {
+      expect(flow({ route: bad }).route).toEqual([]);
+    }
+    expect(fromLive(flow({ ...over, route: ["HK-01", 1] }), device).route).toEqual(["HK-01", "Proxy"]);
   });
 
   it("puts active rows first and merges by device and id, preferring the ended record", () => {

@@ -279,6 +279,7 @@ fn sample_flow(id: &str, domain: &str, status: &str, network: &str) -> FlowRow {
         rule: "DOMAIN-SUFFIX,example.com".to_owned(),
         policy: "Proxy".to_owned(),
         outbound: "Tokyo".to_owned(),
+        route: Vec::new(),
         uploaded: 1024,
         downloaded: 4096,
         count: 1,

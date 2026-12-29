@@ -179,6 +179,7 @@ struct GroupKey {
     rule: String,
     policy: String,
     outbound: String,
+    route: Vec<String>,
     network: Option<String>,
     status: Option<String>,
     detail: Option<FlowDetail>,
@@ -193,6 +194,7 @@ impl GroupKey {
             rule: row.rule.clone(),
             policy: row.policy.clone(),
             outbound: row.outbound.clone(),
+            route: row.route.clone(),
             network: row.network.clone(),
             status: row.status.clone(),
             detail: row.detail.clone(),
@@ -224,6 +226,12 @@ impl GroupKey {
         // Appended only when present, so ids of groups without detail are unchanged.
         if let Some(json) = self.detail.as_ref().and_then(|d| serde_json::to_vec(d).ok()) {
             buf.push(0);
+            buf.extend_from_slice(&json);
+        }
+        if !self.route.is_empty()
+            && let Ok(json) = serde_json::to_vec(&self.route)
+        {
+            buf.extend_from_slice(b"\0route\0");
             buf.extend_from_slice(&json);
         }
         let digest = sha256(&buf);
@@ -597,6 +605,7 @@ impl FlowTracker {
                                 rule: row.rule,
                                 policy: row.policy,
                                 outbound: row.outbound,
+                                route: row.route,
                                 uploaded: row.uploaded,
                                 downloaded: row.downloaded,
                                 count,
@@ -692,6 +701,9 @@ fn merge_flow_in_place(existing: &mut FlowRow, incoming: &FlowRow, closed: bool)
     }
     if !incoming.outbound.is_empty() {
         existing.outbound = incoming.outbound.clone();
+    }
+    if !incoming.route.is_empty() {
+        existing.route = incoming.route.clone();
     }
     if incoming.network.is_some() {
         existing.network = incoming.network.clone();

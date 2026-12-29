@@ -26,7 +26,7 @@ use crate::flow_detail::FlowDetail;
 use crate::runtime_logs::{DebugWindows, UploadBudget};
 use crate::store::{
     now_ms, sanitize_device_info, sanitize_diagnostic_domain, sanitize_diagnostic_label,
-    sanitize_diagnostic_network, sanitize_diagnostic_status, AuthenticatedSession, DeviceInfo,
+    sanitize_diagnostic_route,     sanitize_diagnostic_network, sanitize_diagnostic_status, AuthenticatedSession, DeviceInfo,
     DeviceInfoWriteOutcome, Store, StoreError, MAX_DIAGNOSTIC_LABEL_CHARS,
 };
 
@@ -104,6 +104,9 @@ struct LiveFlowInput {
     policy: String,
     #[serde(default)]
     outbound: String,
+    /// Untyped so a malformed chain never rejects the snapshot.
+    #[serde(default)]
+    route: serde_json::Value,
     #[serde(default = "default_flow_count")]
     count: u64,
     #[serde(default)]
@@ -225,6 +228,9 @@ pub struct LiveFlowRow {
     pub rule: String,
     pub policy: String,
     pub outbound: String,
+    /// Proxy chain, leaf first; empty (omitted) for clients that do not report one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route: Vec<String>,
     pub count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
@@ -1518,6 +1524,11 @@ fn sanitize_live_flow_row(input: LiveFlowInput) -> Option<LiveFlowRow> {
     let rule = sanitize_live_label("rule", &input.rule);
     let policy = sanitize_live_label("policy", &input.policy);
     let outbound = sanitize_live_label("outbound", &input.outbound);
+    // Same bounds as history routes; rejected whole so a shortened chain never poses as another.
+    let route = serde_json::from_value::<Vec<String>>(input.route)
+        .ok()
+        .and_then(|hops| sanitize_diagnostic_route(&hops).ok())
+        .unwrap_or_default();
     let network = input.network.as_deref().and_then(sanitize_network);
     let status = input.status.as_deref().and_then(sanitize_live_status);
     let detail = FlowDetail::sanitize(&input.detail, status.as_deref());
@@ -1533,6 +1544,7 @@ fn sanitize_live_flow_row(input: LiveFlowInput) -> Option<LiveFlowRow> {
         rule,
         policy,
         outbound,
+        route,
         count: input.count.max(1),
         network,
         status,
@@ -1557,6 +1569,7 @@ mod tests {
             rule: "https://evil.example/rule".into(),
             policy: "Proxy".into(),
             outbound: "192.168.1.1:443".into(),
+            route: serde_json::Value::Null,
             count: 0,
             network: Some("ICMP".into()),
             status: Some("pwned".into()),
@@ -1587,6 +1600,7 @@ mod tests {
             rule: "MATCH".into(),
             policy: "DIRECT".into(),
             outbound: "DIRECT".into(),
+            route: serde_json::Value::Null,
             count: 2,
             network: Some("TCP".into()),
             status: Some("active".into()),
@@ -1605,6 +1619,7 @@ mod tests {
             rule: "DOMAIN-SUFFIX".into(),
             policy: "Proxy".into(),
             outbound: "HK-01".into(),
+            route: serde_json::Value::Null,
             count: 1,
             network: Some("UDP".into()),
             status: Some("ACTIVE".into()),
@@ -1617,6 +1632,28 @@ mod tests {
         assert_eq!(valid.network.as_deref(), Some("udp"));
         assert_eq!(valid.status.as_deref(), Some("active"));
         assert_eq!(valid.latency_ms, None);
+    }
+
+    #[test]
+    fn sanitize_live_flow_keeps_whole_chain_or_none() {
+        let row = |route: serde_json::Value| {
+            let input: LiveFlowInput =
+                serde_json::from_value(serde_json::json!({"id": "f", "route": route}))
+                    .expect("any route value parses");
+            serde_json::to_value(sanitize_live_flow_row(input).expect("row is kept")).unwrap()
+        };
+        let chain = serde_json::json!(["HK-01", "香港自动", "节点选择"]);
+        assert_eq!(row(chain.clone())["route"], chain);
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!("HK-01"),
+            serde_json::json!(["HK-01", 1]),
+            serde_json::json!(["HK-01", "10.0.0.1", "节点选择"]),
+            serde_json::json!(["x".repeat(129)]),
+            serde_json::json!(vec!["g"; 17]),
+        ] {
+            assert!(row(bad.clone()).get("route").is_none(), "{bad}");
+        }
     }
 
     #[tokio::test]
