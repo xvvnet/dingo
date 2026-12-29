@@ -18,7 +18,9 @@ use crate::flow_detail::{sanitize_proxy_protocol, FlowDetail, APP_PROTOCOLS, REA
 
 mod compaction;
 mod runtime_logs;
+use runtime_logs::FlowFailure;
 pub use runtime_logs::{
+    DiagnosticsOrigin, FLOW_LOG_MERGE_WINDOW_MS, MAX_FLOW_LOGS_PER_DEVICE, MAX_FLOW_LOGS_TOTAL,
     RuntimeLogInput, RuntimeLogQuery, RuntimeLogRow, MAX_RUNTIME_LOGS_PER_DEVICE,
     RUNTIME_LOG_RETENTION_MS,
 };
@@ -1187,6 +1189,29 @@ impl Store {
         items: &[DiagnosticConnectionInput],
         now: i64,
     ) -> Result<DiagnosticsInsertOutcome, StoreError> {
+        self.insert_diagnostics(user_id, device_id, None, items, now)
+    }
+
+    /// As [`Self::record_diagnostics`] for an authenticated upload: newly stored failed or
+    /// timed-out samples also become fault logs that point back to them by connection id.
+    pub fn record_session_diagnostics(
+        &self,
+        user_id: i64,
+        device_id: &str,
+        origin: DiagnosticsOrigin,
+        items: &[DiagnosticConnectionInput],
+    ) -> Result<DiagnosticsInsertOutcome, StoreError> {
+        self.insert_diagnostics(user_id, device_id, Some(origin), items, now_ms())
+    }
+
+    fn insert_diagnostics(
+        &self,
+        user_id: i64,
+        device_id: &str,
+        origin: Option<DiagnosticsOrigin>,
+        items: &[DiagnosticConnectionInput],
+        now: i64,
+    ) -> Result<DiagnosticsInsertOutcome, StoreError> {
         validate_device_id(device_id)?;
         if items.len() > MAX_DIAGNOSTIC_BATCH {
             return Err(StoreError::InvalidInput(format!(
@@ -1208,6 +1233,7 @@ impl Store {
             network: Option<String>,
             status: Option<String>,
             latency_i64: Option<i64>,
+            detail: Option<FlowDetail>,
             detail_json: Option<String>,
         }
 
@@ -1258,8 +1284,10 @@ impl Store {
                 None => None,
             };
 
-            let detail_json = FlowDetail::sanitize(&item.detail, status.as_deref())
-                .map(|d| serde_json::to_string(&d))
+            let detail = FlowDetail::sanitize(&item.detail, status.as_deref());
+            let detail_json = detail
+                .as_ref()
+                .map(serde_json::to_string)
                 .transpose()
                 .map_err(|e| StoreError::Database(anyhow!("failed to encode detail JSON: {e}")))?;
 
@@ -1277,6 +1305,7 @@ impl Store {
                 network,
                 status,
                 latency_i64,
+                detail,
                 detail_json,
             });
         }
@@ -1295,6 +1324,8 @@ impl Store {
 
         let mut accepted = 0usize;
         let mut duplicates = 0usize;
+        // Only newly stored samples are logged, so a retried upload cannot inflate counts.
+        let mut failures = Vec::new();
         {
             let mut stmt = tx
                 .prepare(
@@ -1331,10 +1362,23 @@ impl Store {
                     .map_err(|e| StoreError::Database(e.into()))?;
                 if changed == 1 {
                     accepted += 1;
+                    if matches!(entry.status.as_deref(), Some("failed" | "timeout")) {
+                        let detail = entry.detail.as_ref();
+                        failures.push(FlowFailure {
+                            connection_id: &entry.sample_id,
+                            ended_at_ms: entry.ended_at_ms,
+                            timed_out: entry.status.as_deref() == Some("timeout"),
+                            stage: detail.and_then(|d| d.stage.as_deref()),
+                            reason: detail.and_then(|d| d.reason.as_deref()),
+                        });
+                    }
                 } else {
                     duplicates += 1;
                 }
             }
+        }
+        if let Some(origin) = origin {
+            runtime_logs::record_flow_failures(&tx, user_id, device_id, origin, &failures, now)?;
         }
 
         tx.commit().map_err(|e| StoreError::Database(e.into()))?;
@@ -2776,6 +2820,7 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
 
     tx.execute_batch(runtime_logs::SCHEMA_SQL)
         .context("failed to initialize runtime log schema")?;
+    runtime_logs::migrate(&tx)?;
 
     let current_version: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
