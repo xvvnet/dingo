@@ -275,7 +275,10 @@ async fn database_from_before_detail_migrates_and_keeps_its_rows() {
     let path = server.store.db_path().to_path_buf();
     Connection::open(&path)
         .unwrap()
-        .execute_batch("ALTER TABLE diagnostic_connections DROP COLUMN detail_json")
+        .execute_batch(
+            "DROP INDEX idx_diag_conn_route;
+             ALTER TABLE diagnostic_connections DROP COLUMN detail_json",
+        )
         .unwrap();
 
     let migrated = Store::open(&path).unwrap();

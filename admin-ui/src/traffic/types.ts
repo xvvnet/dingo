@@ -119,6 +119,8 @@ export interface ConnectionRecord {
 export interface ConnectionsResponse {
   total: number;
   connections: ConnectionRecord[];
+  /** Where the next page starts; absent on the last one. */
+  nextCursor?: string;
 }
 
 export interface LiveFlow {
