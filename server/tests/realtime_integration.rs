@@ -1417,6 +1417,87 @@ async fn diagnostics_13_extensions_filtering_validation_and_legacy_compat() {
 }
 
 #[tokio::test]
+async fn live_omits_flows_already_ended_in_history() {
+    let srv = TestServer::start(
+        Some(TEST_ADMIN_TOKEN),
+        None,
+        RealtimeConfig::default(),
+        LoginLimiterConfig::default(),
+    )
+    .await;
+    let pw = hash_password("stale-pw-12345").unwrap();
+    srv.store.create_user("alice@example.com", &pw).unwrap();
+    srv.store.create_user("bob@example.com", &pw).unwrap();
+
+    let ended = Uuid::new_v4().to_string();
+    let running = Uuid::new_v4().to_string();
+    // The first is stale once its sample is stored, whatever spelling and fields it reports.
+    let snapshot = json!({
+        "type": "connections",
+        "partial": false,
+        "flows": [
+            { "id": ended.to_uppercase(), "startedAt": 1, "domain": "a.example.com", "status": "active" },
+            { "id": running, "startedAt": 2, "domain": "b.example.com" },
+            { "id": "not-a-uuid", "startedAt": 3, "domain": "c.example.com" }
+        ]
+    });
+    let devices = [
+        ("alice@example.com", "dev-1"),
+        ("alice@example.com", "dev-2"),
+        ("bob@example.com", "dev-1"),
+    ];
+    let mut tokens = Vec::new();
+    let mut sockets = Vec::new();
+    for (email, device) in devices {
+        let token = srv.login(email, "stale-pw-12345", device).await;
+        let mut ws = srv.connect_ws(&token).await;
+        send_ws_json(&mut ws, snapshot.clone()).await;
+        tokens.push(token);
+        sockets.push(ws);
+    }
+    sleep(Duration::from_millis(100)).await;
+
+    let live = || async {
+        let (st, body) = srv.admin_get("/admin/api/live").await;
+        assert_eq!(st, StatusCode::OK);
+        devices.map(|(email, device)| {
+            let found = body["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["email"] == email && d["deviceId"] == device)
+                .expect("device listed");
+            let flows = found["flows"].as_array().unwrap();
+            flows
+                .iter()
+                .map(|f| f["domain"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let all = ["a.example.com", "b.example.com", "c.example.com"]
+        .map(str::to_owned)
+        .to_vec();
+    assert_eq!(live().await, [all.clone(), all.clone(), all.clone()]);
+
+    let now_ts = dingo_server::store::now_ms();
+    let resp = srv
+        .client
+        .post(srv.http_url("/v1/diagnostics"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", tokens[0]))
+        .json(&json!({ "connections": [{
+            "id": ended, "startedAt": now_ts - 2_000, "endedAt": now_ts - 1_000,
+            "domain": "history.example.com", "uploaded": 1, "downloaded": 2, "route": []
+        }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The same snapshot is still held by the hub; only this account's device loses the flow.
+    assert_eq!(live().await, [all[1..].to_vec(), all.clone(), all]);
+}
+
+#[tokio::test]
 async fn login_bounded_concurrency_and_per_account_throttling() {
     let srv = TestServer::start(
         None,

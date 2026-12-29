@@ -13,6 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::task;
+use uuid::Uuid;
 
 use crate::api::{parse_bearer_token, validate_public_url, ApiError, AppState};
 use crate::config_compiler::{
@@ -25,7 +26,7 @@ use crate::realtime::LiveDeviceDto;
 use crate::flow_detail::FlowDetail;
 use crate::store::{
     normalize_email, now_ms, validate_device_id, ConnectionsQuery, DeviceInfo, StatsQuery,
-    StoreError,
+    Store, StoreError,
 };
 
 const MAX_ADMIN_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -691,12 +692,50 @@ async fn get_live(
 
     let store = state.store.clone();
     let realtime = state.realtime.clone();
-    let devices = task::spawn_blocking(move || realtime.build_live_snapshot(&store))
-        .await
-        .map_err(|_| ApiError::internal())?
-        .map_err(|_| ApiError::internal())?;
+    let devices = task::spawn_blocking(move || {
+        let mut devices = realtime.build_live_snapshot(&store)?;
+        drop_recorded_flows(&store, &mut devices)?;
+        Ok::<_, StoreError>(devices)
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map_err(|_| ApiError::internal())?;
 
     Ok(json_no_store(StatusCode::OK, &LiveResponse { devices }))
+}
+
+/// History is final: a live snapshot can lag behind the upload of the same connection's ended
+/// sample, so such a flow is no longer live. Decided here because the admin UI holds one page.
+fn drop_recorded_flows(store: &Store, devices: &mut [LiveDeviceDto]) -> Result<(), StoreError> {
+    // Samples are stored under canonical UUIDs; a flow with any other id cannot have one.
+    let canonical = |id: &str| {
+        Uuid::parse_str(id)
+            .ok()
+            .map(|id| id.hyphenated().to_string())
+    };
+    let mut keys = Vec::new();
+    let mut positions = Vec::new();
+    for (d, device) in devices.iter().enumerate() {
+        for (f, flow) in device.flows.iter().enumerate() {
+            if let Some(id) = canonical(&flow.id) {
+                keys.push((device.email.as_str(), device.device_id.as_str(), id));
+                positions.push((d, f));
+            }
+        }
+    }
+    let recorded: HashSet<(usize, usize)> = store
+        .recorded_connections(&keys)?
+        .into_iter()
+        .map(|k| positions[k])
+        .collect();
+    for (d, device) in devices.iter_mut().enumerate() {
+        let mut f = 0;
+        device.flows.retain(|_| {
+            f += 1;
+            !recorded.contains(&(d, f - 1))
+        });
+    }
+    Ok(())
 }
 
 async fn list_users(

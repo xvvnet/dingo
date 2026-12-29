@@ -293,6 +293,38 @@ async function run() {
   assert.equal(await userSelect.inputValue(), ALICE);
   assert.equal(await deviceSelect.inputValue(), "dev-1");
 
+  // A live snapshot that lags behind history stays hidden when the ended sample is not on the page:
+  // one is pushed to a later page by newer samples, one is excluded by the domain filter.
+  const newer = Array.from({ length: 55 }, (_, i) => sample(200 + i, `filler${i}.example.com`, { status: "closed", endedAt: now - 1000 + i }));
+  for (let i = 0; i < newer.length; i += 20) await call("/v1/diagnostics", alice, { connections: newer.slice(i, i + 20) });
+  LIVE.push({ ...LIVE[0], id: uuid(3), domain: "stale-name.example.com" });
+  // The same connection ids on another device and another account are different connections.
+  for (const [bearer, domain] of [[aliceTwo, "other-device"], [bob, "other-account"]]) {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/events`, { headers: { Authorization: `Bearer ${bearer}` } });
+    sockets.push(socket);
+    await once(socket, "open");
+    socket.send(JSON.stringify({ type: "connections", flows: [{ ...LIVE[2], domain: `${domain}.example.com` }], partial: false }));
+  }
+  await delay(1500);
+  await view.locator("[data-chip=connection]").click();
+  await userSelect.selectOption("");
+  const search = view.locator(".tr-search input").first();
+  await search.fill("");
+  const elsewhere = [...ACTIVE, "other-device", "other-account"];
+  await status.selectOption("active");
+  await expectRows(elsewhere, "Active filter: ended flows outside the history page stay hidden");
+  await status.selectOption("");
+  await search.fill("stale-name");
+  await expectRows([], "a filter that hides the ended sample does not revive its live entry");
+  await search.fill("");
+  const next = view.getByRole("button", { name: "Next page" });
+  await rows.filter({ hasText: "filler54" }).waitFor();
+  assert.ok(!(await shown()).includes("success"), "the ended sample is on a later page");
+  assert.equal((await shown()).filter((d) => !d.startsWith("filler")).sort().join(), [...elsewhere].sort().join());
+  await next.click();
+  await rowOf("success").waitFor();
+  assert.equal(await rowOf("success").count(), 1);
+
   assert.deepEqual(problems, [], `browser reported problems:\n${problems.join("\n")}`);
   console.log("connections acceptance ok (synthetic data, real server and browser)");
 }
