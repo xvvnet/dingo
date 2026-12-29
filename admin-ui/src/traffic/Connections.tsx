@@ -54,6 +54,7 @@ const PAGE_SIZES = [50, 100, 200] as const;
 const HISTORY_REFRESH_MS = 10_000;
 const HISTORY_TIMEOUT_MS = 8000;
 const MAX_ACTIVE = 300;
+const LOGS_AROUND_MS = 5 * 60_000;
 
 const sameKeys = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((k, i) => k === b[i]);
@@ -95,6 +96,7 @@ export function Connections(props: PageProps) {
 
   const [email, setEmail] = createSignal("");
   const [deviceId, setDeviceId] = createSignal("");
+  const [connectionId, setConnectionId] = createSignal("");
   const [status, setStatus] = createSignal("");
   const [network, setNetwork] = createSignal("");
   const [moreOpen, setMoreOpen] = createSignal(false);
@@ -143,6 +145,7 @@ export function Connections(props: PageProps) {
   const filters = createMemo<ConnectionFilters>(() => ({
     email: email(),
     deviceId: deviceId(),
+    connectionId: connectionId(),
     domain: domain(),
     route: pinnedRoute() || route(),
     rule: rule(),
@@ -160,7 +163,8 @@ export function Connections(props: PageProps) {
   const anyFilter = createMemo(() => Object.values(filters()).some(Boolean));
 
   // Active connections are pinned to the first page of a range that reaches the present.
-  const atHead = () => props.active() && offset() === 0 && rangeIncludesNow(range());
+  // One exact connection is looked up at any time, so it can be live whatever the range says.
+  const atHead = () => props.active() && offset() === 0 && (!!connectionId() || rangeIncludesNow(range()));
   const liveWanted = createMemo(() => atHead() && (status() === "" || status() === "active"));
 
   const live = useLivePoll(props, liveWanted, setDevices);
@@ -199,7 +203,8 @@ export function Connections(props: PageProps) {
     ctrl = ac;
     requestedAt = Date.now();
     silentRequest = silent;
-    const w = plainWindow(range());
+    // The id is exact: a time window could only hide a long-running connection.
+    const w = connectionId() ? {} : plainWindow(range());
     if (!silent) {
       setBusy(true);
       setError(null);
@@ -209,8 +214,7 @@ export function Connections(props: PageProps) {
     props.api
       .get<ConnectionsResponse>(
         `/connections${qs({
-          from: w.from,
-          to: w.to,
+          ...w,
           ...f,
           port: parsePort(f.port),
           limit: limit(),
@@ -256,6 +260,7 @@ export function Connections(props: PageProps) {
 
   const applyTextFilters = () => {
     cancelDebounce();
+    setConnectionId("");
     setDomain(domainInput().trim());
     setRoute(routeInput().trim());
     setRule(ruleInput().trim());
@@ -266,9 +271,16 @@ export function Connections(props: PageProps) {
     setOffset(0);
   };
 
+  // Any condition the user changes leaves the exact-connection lookup.
+  const refilter = () => {
+    setConnectionId("");
+    setOffset(0);
+    load();
+  };
+
   const flushTextRefilter = () => {
     applyTextFilters();
-    load();
+    refilter();
   };
 
   const scheduleTextRefilter = () => {
@@ -290,6 +302,7 @@ export function Connections(props: PageProps) {
   const setters: Record<keyof ConnectionFilters, (v: string) => void> = {
     email: setEmail,
     deviceId: setDeviceId,
+    connectionId: setConnectionId,
     domain: (v) => (setDomain(v), setDomainInput(v)),
     route: (v) => {
       const whole = v.includes(" → ");
@@ -329,11 +342,13 @@ export function Connections(props: PageProps) {
       if (k in p) setters[k](p[k] || "");
     }
     if (!("deviceId" in p) && "email" in p) setDeviceId("");
+    // Every navigation starts over: an exact lookup never outlives the context it came from.
+    setConnectionId(p.connectionId ?? "");
 
     const parsedRange = parseRangeParams(p);
     if (parsedRange) setRange(parsedRange);
 
-    const inPanel = filterKeys.filter((k) => !["email", "deviceId", "domain", "route"].includes(k));
+    const inPanel = filterKeys.filter((k) => !["email", "deviceId", "connectionId", "domain", "route"].includes(k));
     if (inPanel.some((k) => p[k])) {
       setMoreOpen(true);
     }
@@ -363,6 +378,17 @@ export function Connections(props: PageProps) {
       if (next.has(k)) next.delete(k);
       else next.add(k);
       return next;
+    });
+  };
+
+  // The same user's device around the end of the connection, or around now while it is still open.
+  const viewLogs = (r: Row) => {
+    const at = r.endedAt || Date.now();
+    props.go("logs", {
+      email: r.email,
+      deviceId: r.deviceId,
+      from: String(Math.max(0, at - LOGS_AROUND_MS)),
+      to: String(at + LOGS_AROUND_MS),
     });
   };
 
@@ -399,8 +425,7 @@ export function Connections(props: PageProps) {
       value={value()}
       onChange={(e) => {
         set(e.currentTarget.value);
-        setOffset(0);
-        load();
+        refilter();
       }}
     >
       <option value="">{t(props.lang(), all)}</option>
@@ -434,8 +459,7 @@ export function Connections(props: PageProps) {
             active={props.active}
             onChange={(next) => {
               setRange(next);
-              setOffset(0);
-              load();
+              refilter();
             }}
           />
           <button
@@ -498,8 +522,7 @@ export function Connections(props: PageProps) {
           onChange={(e) => {
             setEmail(e.currentTarget.value);
             setDeviceId("");
-            setOffset(0);
-            load();
+            refilter();
           }}
         >
           <option value="">{t(props.lang(), "all.users")}</option>
@@ -524,10 +547,19 @@ export function Connections(props: PageProps) {
           value={deviceId}
           onChange={(next) => {
             setDeviceId(next);
-            setOffset(0);
-            load();
+            refilter();
           }}
         />
+
+        <Show when={connectionId()}>
+          <button type="button" class="tr-chip" data-chip="connection" title={connectionId()} onClick={refilter}>
+            <span>{t(props.lang(), "cx.connChip", { id: shortId(connectionId()) })}</span>
+            <i aria-hidden="true">
+              <X size={11} />
+            </i>
+            <span class="tr-vh">{t(props.lang(), "cx.nearby")}</span>
+          </button>
+        </Show>
 
         <Show when={pinnedRoute()}>
           <button
@@ -535,8 +567,7 @@ export function Connections(props: PageProps) {
             class="tr-chip"
             onClick={() => {
               setPinnedRoute("");
-              setOffset(0);
-              load();
+              refilter();
             }}
           >
             <span>{t(props.lang(), "cx.routeChip", { r: displayRouteLabel(pinnedRoute()) })}</span>
@@ -573,8 +604,7 @@ export function Connections(props: PageProps) {
             value={status()}
             onChange={(e) => {
               setStatus(e.currentTarget.value);
-              setOffset(0);
-              load();
+              refilter();
             }}
           >
             <option value="">{t(props.lang(), "cx.allStatus")}</option>
@@ -589,8 +619,7 @@ export function Connections(props: PageProps) {
             value={network()}
             onChange={(e) => {
               setNetwork(e.currentTarget.value);
-              setOffset(0);
-              load();
+              refilter();
             }}
           >
             <option value="">{t(props.lang(), "cx.allNet")}</option>
@@ -776,9 +805,14 @@ export function Connections(props: PageProps) {
                         <td colSpan={tableCols.cols()}>
                           <div class="tr-state">
                             <span>
-                              {t(props.lang(), anyFilter() ? "cx.noMatch" : "cx.empty")}
+                              {t(props.lang(), connectionId() ? "cx.noConn" : anyFilter() ? "cx.noMatch" : "cx.empty")}
                             </span>
-                            <Show when={anyFilter()}>
+                            <Show when={connectionId()}>
+                              <button type="button" class="tr-btn" data-action="nearby" onClick={refilter}>
+                                {t(props.lang(), "cx.nearby")}
+                              </button>
+                            </Show>
+                            <Show when={anyFilter() && !connectionId()}>
                               <button type="button" class="tr-btn" onClick={clearAllFilters}>
                                 {t(props.lang(), "cx.clear")}
                               </button>
@@ -881,6 +915,13 @@ export function Connections(props: PageProps) {
                                     {`↑ ${formatBytes(c().uploaded)}${sep()}↓ ${formatBytes(c().downloaded)}`}
                                   </dd>
                                 </dl>
+                                <Show when={c().email && c().deviceId}>
+                                  <div class="tr-det-acts">
+                                    <button type="button" class="tr-btn" data-action="logs" onClick={() => viewLogs(c())}>
+                                      {t(props.lang(), "cx.logs")}
+                                    </button>
+                                  </div>
+                                </Show>
                               </td>
                             </tr>
                           </Show>

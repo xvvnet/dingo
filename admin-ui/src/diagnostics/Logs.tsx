@@ -6,6 +6,7 @@ import { ErrorState, Spinner } from "../traffic/components/Badges";
 import { RangeControl } from "../traffic/components/RangeControl";
 import { useVisibleColumns } from "../traffic/components/useVisibleColumns";
 import { errMessage, formatNum, isAbortError, when } from "../traffic/format";
+import { NO_FILTERS } from "../traffic/connLogic";
 import { t as tt } from "../traffic/i18n";
 import { parseRangeParams, plainWindow } from "../traffic/timeRange";
 import type { TimeRange } from "../traffic/types";
@@ -148,11 +149,9 @@ export function Logs(props: PageProps) {
   const unknownUser = () => !!email() && !props.users().some((u) => u.email === email());
 
   const viewConnections = (user: string, id: string, from: number, to: number, connectionId = "") =>
-    // Blank values clear filters left over on the Connections page.
-    props.go("connections", {
-      email: user, deviceId: id, from: String(from), to: String(to), ...(connectionId ? { connectionId } : {}),
-      domain: "", route: "", rule: "", policy: "", outbound: "", status: "", network: "",
-    });
+    // NO_FILTERS clears every condition left over on the Connections page. Entries from older
+    // clients have no connection id and are looked up by time alone.
+    props.go("connections", { ...NO_FILTERS, email: user, deviceId: id, connectionId, from: String(from), to: String(to) });
 
   const diagnose = (row: LogEntry, event: MouseEvent) => {
     setEmail(row.email);

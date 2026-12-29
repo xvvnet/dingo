@@ -176,6 +176,10 @@ const MESSAGES = {
   "cx.proxyAria": ["按代理协议精确筛选", "Filter by exact proxy protocol"],
   "cx.routeChip": ["路由 {r}", "Route {r}"],
   "cx.clearRoute": ["清除路由筛选", "Clear route filter"],
+  "cx.connChip": ["连接 {id} · 不限时间", "Connection {id} · any time"],
+  "cx.nearby": ["按时间附近查看", "Show nearby in time"],
+  "cx.noConn": ["没有找到这条连接记录", "This connection was not found"],
+  "cx.logs": ["查看附近日志", "View nearby logs"],
 
   "us.online": ["在线", "Online"],
   "us.offline": ["离线", "Offline"],

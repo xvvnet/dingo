@@ -355,9 +355,36 @@ describe("connection rows", () => {
     ];
     const history = [fromRecord(record({ id: "f1", status: "success" }))];
     const merged = mergeRows(live, history);
-    expect(merged.keys).toEqual(["d1|f2", "d2|f1", "d1|f1"]);
+    const key = (deviceId: string, id: string) => JSON.stringify([device.email, deviceId, id]);
+    expect(merged.keys).toEqual([key("d1", "f2"), key("d2", "f1"), key("d1", "f1")]);
     expect(merged.active).toBe(2);
-    expect(merged.byKey.get("d1|f1")?.status).toBe("success");
+    expect(merged.byKey.get(key("d1", "f1"))?.status).toBe("success");
+  });
+
+  it("never merges two users that share a device id and connection id", () => {
+    const other = { ...device, email: "b@example.com" };
+    const merged = mergeRows(
+      [fromLive(flow({}), device), fromLive(flow({}), other)],
+      [fromRecord(record({ id: "f1", status: "failed" }))],
+    );
+    expect(merged.active).toBe(1);
+    expect(merged.keys.map((k) => [merged.byKey.get(k)?.email, merged.byKey.get(k)?.status])).toEqual([
+      ["b@example.com", "active"],
+      ["a@example.com", "failed"],
+    ]);
+  });
+
+  it("never merges a row without an id, live or ended", () => {
+    const merged = mergeRows([fromLive(flow({ id: "" }), device)], [fromRecord(record({ endedAt: 0 }))]);
+    expect(merged.keys).toHaveLength(2);
+    expect(merged.active).toBe(1);
+  });
+
+  it("narrows live rows to one exact connection", () => {
+    const row = fromLive(flow({}), device);
+    expect(matchesFilters(row, { ...NO_FILTERS, connectionId: "f1" })).toBe(true);
+    expect(matchesFilters(row, { ...NO_FILTERS, connectionId: "f" })).toBe(false);
+    expect(matchesFilters(fromLive(flow({ id: "" }), device), { ...NO_FILTERS, connectionId: "f1" })).toBe(false);
   });
 
   it("keeps every record from before ids existed", () => {
