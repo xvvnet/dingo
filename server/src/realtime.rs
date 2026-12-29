@@ -283,6 +283,8 @@ struct ActiveConnection {
     tx: mpsc::Sender<HubCommand>,
     /// Whether this client declared that it uploads logs.
     logs: bool,
+    /// A debug change could not be queued to it.
+    logs_stale: bool,
 }
 
 struct RegisteredConnection {
@@ -536,25 +538,57 @@ impl RealtimeHub {
         }
     }
 
-    /// Open or close a device's debug log window. Returns whether a connected, log-capable
-    /// client was told now; others learn it from their next connection.
-    pub fn set_log_debug(&self, user_id: i64, device_id: &str, enabled: bool) -> bool {
-        self.log_debug.set(user_id, device_id, enabled);
-        let debug_ms = self.log_debug.remaining_ms(user_id, device_id);
+    /// Open or close the debug log window of a device's login session. Returns whether a
+    /// connected, log-capable client was told now; others learn it from their next connection.
+    pub fn set_log_debug(
+        &self,
+        user_id: i64,
+        device_id: &str,
+        session_id: i64,
+        enabled: bool,
+    ) -> bool {
+        self.log_debug
+            .set(user_id, device_id, session_id, enabled);
+        let debug_ms = self
+            .log_debug
+            .remaining_ms(user_id, device_id, session_id);
         let key = DeviceKey {
             user_id,
             device_id: device_id.to_string(),
         };
-        let Ok(inner) = self.inner.lock() else {
+        let Ok(mut inner) = self.inner.lock() else {
             return false;
         };
-        inner.active.get(&key).is_some_and(|conn| {
-            conn.logs
-                && conn
-                    .tx
-                    .try_send(HubCommand::Send(ServerEvent::LogsConfig { debug_ms }))
-                    .is_ok()
-        })
+        let Some(conn) = inner
+            .active
+            .get_mut(&key)
+            .filter(|conn| conn.session_id == session_id && conn.logs)
+        else {
+            return false;
+        };
+        conn.logs_stale = conn
+            .tx
+            .try_send(HubCommand::Send(ServerEvent::LogsConfig { debug_ms }))
+            .is_err();
+        !conn.logs_stale
+    }
+
+    /// Remaining debug time, and whether the session's connected client has been told of it.
+    pub fn log_debug_status(&self, user_id: i64, device_id: &str, session_id: i64) -> (u64, bool) {
+        let remaining_ms = self
+            .log_debug
+            .remaining_ms(user_id, device_id, session_id);
+        let key = DeviceKey {
+            user_id,
+            device_id: device_id.to_string(),
+        };
+        let delivered = self.inner.lock().is_ok_and(|inner| {
+            inner
+                .active
+                .get(&key)
+                .is_some_and(|c| c.session_id == session_id && c.logs && !c.logs_stale)
+        });
+        (remaining_ms, delivered)
     }
 
     /// Mark this connection log-capable and return the remaining debug window.
@@ -563,14 +597,19 @@ impl RealtimeHub {
             user_id,
             device_id: device_id.to_string(),
         };
+        let mut session_id = None;
         if let Ok(mut inner) = self.inner.lock() {
             if let Some(conn) = inner.active.get_mut(&key) {
                 if conn.conn_id == conn_id {
                     conn.logs = true;
+                    session_id = Some(conn.session_id);
                 }
             }
         }
-        self.log_debug.remaining_ms(user_id, device_id)
+        session_id.map_or(0, |session_id| {
+            self.log_debug
+                .remaining_ms(user_id, device_id, session_id)
+        })
     }
 
     fn register_connection(&self, session: &AuthenticatedSession) -> Option<RegisteredConnection> {
@@ -599,6 +638,7 @@ impl RealtimeHub {
                 user_id: session.user_id,
                 tx,
                 logs: false,
+                logs_stale: false,
             },
         );
 
@@ -1293,7 +1333,11 @@ pub async fn handle_ws_connection(
                                 if logs_enabled {
                                     let allow_debug = hub
                                         .log_debug
-                                        .accepts_debug(session.user_id, &session.device_id);
+                                        .accepts_debug(
+                                            session.user_id,
+                                            &session.device_id,
+                                            session.session_id,
+                                        );
                                     let entries = log_budget.sanitize(&entries, allow_debug);
                                     let store_clone = store.clone();
                                     let user_id = session.user_id;

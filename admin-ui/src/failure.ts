@@ -16,7 +16,7 @@ const STAGE: Labels = {
   store: ["保存", "Save"],
 };
 /* "unknown" 不在表内:没有可说的原因就不显示。 */
-const REASON: Labels = {
+export const REASON: Labels = {
   network: ["网络错误", "Network error"],
   timeout: ["超时", "Timed out"],
   tls: ["TLS 错误", "TLS error"],

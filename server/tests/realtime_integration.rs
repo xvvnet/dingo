@@ -1677,6 +1677,11 @@ async fn runtime_logs_upload_debug_window_filters_and_old_client_compat() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["delivered"], false);
     assert_no_json_event(&mut old, Duration::from_millis(200)).await;
+    let status_path = format!("/admin/api/logs/debug?email={email}&deviceId={device}");
+    let (status, body) = srv.admin_get(&status_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["delivered"], false);
     drop(old);
 
     let mut ws = srv.connect_ws(&token).await;
@@ -1687,6 +1692,11 @@ async fn runtime_logs_upload_debug_window_filters_and_old_client_compat() {
     assert_eq!(config["type"], "logs.config");
     let remaining = config["debugMs"].as_u64().unwrap();
     assert!(remaining > 590_000 && remaining <= 600_000, "{remaining}");
+    let (_, body) = srv.admin_get(&status_path).await;
+    assert_eq!(body["delivered"], true);
+    let left = body["remainingMs"].as_u64().unwrap();
+    assert!(left > 590_000 && left <= remaining, "{left}");
+    assert!(body["expiresAt"].as_i64().unwrap() > dingo_server::store::now_ms());
 
     let at = dingo_server::store::now_ms();
     let entry = |at: i64, level: &str, module: &str, code: &str| {
@@ -1761,6 +1771,43 @@ async fn runtime_logs_upload_debug_window_filters_and_old_client_compat() {
     }
     assert_eq!(body["total"], 4);
     assert!(!body.to_string().contains("\"applied\""));
+    let (_, body) = srv.admin_get(&status_path).await;
+    assert_eq!(
+        body,
+        json!({"email": email, "deviceId": device, "enabled": false, "delivered": true})
+    );
+
+    // A window never survives the login it was opened for: not sign-out, not a new login.
+    let (_, _) = srv.admin_post("/admin/api/logs/debug", debug.clone()).await;
+    let _ = ws.close(None).await;
+    let token = srv.login(email, "password123", device).await;
+    let (_, body) = srv.admin_get(&status_path).await;
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["delivered"], false);
+    let mut ws = srv.connect_ws(&token).await;
+    send_ws_json(
+        &mut ws,
+        json!({"type": "heartbeat", "revision": 0, "state": "disconnected", "logs": true}),
+    )
+    .await;
+    assert_eq!(
+        recv_json_event(&mut ws, Duration::from_secs(2)).await,
+        json!({"type": "logs.config", "debugMs": 0})
+    );
+    let revoke = json!({"email": email, "deviceId": device});
+    let (status, _) = srv.admin_post("/admin/api/devices/revoke", revoke).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = srv.admin_get(&status_path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = srv.admin_post("/admin/api/logs/debug", debug.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let resp = srv
+        .client
+        .get(srv.http_url(&status_path))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     let unknown = json!({"email": email, "deviceId": "device-unknown-9", "enabled": true});
     let (status, _) = srv.admin_post("/admin/api/logs/debug", unknown).await;

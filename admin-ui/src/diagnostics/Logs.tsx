@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createSignal, on, onCleanup } from "solid-js";
-import { ChevronLeft, ChevronRight, RefreshCw, Search } from "lucide-solid";
+import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-solid";
 import { DeviceIdCopy, DeviceIdentity, DeviceSelect, deviceDirectory } from "../devices";
 import { qs } from "../format";
 import type { PageProps } from "../shared";
@@ -15,6 +15,7 @@ import "../traffic/traffic.css";
 import { DeviceDiagnostics } from "./DeviceDiagnostics";
 import { LEVELS, readLogs, type LogEntry } from "./data";
 import { t, type MessageKey } from "./i18n";
+import { MODULES, codeLabel, moduleLabel, reasonLabel, stageLabel } from "./names";
 
 const PAGE_SIZES = [50, 100, 200] as const;
 const AROUND = 5 * 60_000;
@@ -24,7 +25,6 @@ export function Logs(props: PageProps) {
   const [email, setEmail] = createSignal("");
   const [deviceId, setDeviceId] = createSignal("");
   const [level, setLevel] = createSignal("");
-  const [moduleInput, setModuleInput] = createSignal("");
   const [moduleName, setModuleName] = createSignal("");
   const [limit, setLimit] = createSignal<number>(PAGE_SIZES[0]);
   const [offset, setOffset] = createSignal(0);
@@ -41,20 +41,9 @@ export function Logs(props: PageProps) {
   const tr = (key: MessageKey, params?: Record<string, string | number>) => t(props.lang(), key, params);
 
   let ctrl: AbortController | null = null;
-  let debounce: ReturnType<typeof setTimeout> | undefined;
   let wasActive = false;
 
-  const applyModule = () => {
-    clearTimeout(debounce);
-    debounce = undefined;
-    if (moduleInput().trim() === moduleName()) return false;
-    setModuleName(moduleInput().trim());
-    setOffset(0);
-    return true;
-  };
-
   const load = () => {
-    if (debounce !== undefined) applyModule();
     ctrl?.abort();
     const ac = (ctrl = new AbortController());
     const w = plainWindow(range());
@@ -93,13 +82,11 @@ export function Logs(props: PageProps) {
   // Navigation hands over email, deviceId, from and to (registered before the active effect).
   createEffect(on(props.params, (p) => {
     if (!Object.keys(p).length) return;
-    clearTimeout(debounce);
-    debounce = undefined;
     setEmail(p.email ?? "");
     setDeviceId(p.deviceId ?? "");
     setLevel(p.level ?? "");
-    setModuleName(p.module ?? "");
-    setModuleInput(p.module ?? "");
+    // The server rejects other module names, so a stale link shows every module instead.
+    setModuleName(MODULES.find((m) => m === p.module) ?? "");
     const next = parseRangeParams(p);
     if (next) setRange(next);
     setOffset(0);
@@ -112,14 +99,12 @@ export function Logs(props: PageProps) {
       void directory.refresh();
       load();
     } else {
-      if (debounce !== undefined) applyModule();
       ctrl?.abort();
       setBusy(false);
     }
   }));
 
   onCleanup(() => {
-    clearTimeout(debounce);
     ctrl?.abort();
   });
 
@@ -137,6 +122,8 @@ export function Logs(props: PageProps) {
     (event.currentTarget as HTMLElement).closest(".page")?.scrollIntoView?.({ block: "start" });
   };
 
+  const field = (row: LogEntry, name: string) => row.extra.find(([key]) => key === name)?.[1] ?? "";
+  const reason = (row: LogEntry) => field(row, "reason");
   const levelClass = (value: string) => (value === "error" ? "bad" : value === "warn" ? "warn" : "");
 
   return (
@@ -178,25 +165,10 @@ export function Logs(props: PageProps) {
           <option value="">{tr("lg.levels")}</option>
           <For each={LEVELS}>{(value) => <option value={value} selected={value === level()}>{value.toUpperCase()}</option>}</For>
         </select>
-        <label class="tr-search">
-          <Search size={14} aria-hidden="true" />
-          <input
-            class="tr-field"
-            type="search"
-            data-filter="module"
-            placeholder={tr("lg.module")}
-            aria-label={tr("lg.module")}
-            autocomplete="off"
-            spellcheck={false}
-            value={moduleInput()}
-            onInput={(e) => {
-              setModuleInput(e.currentTarget.value);
-              clearTimeout(debounce);
-              debounce = setTimeout(() => { if (applyModule()) load(); }, 280);
-            }}
-            onKeyDown={(e) => { if (e.key === "Enter" && applyModule()) load(); }}
-          />
-        </label>
+        <select class="tr-sel" data-filter="module" aria-label={tr("lg.module")} value={moduleName()} onChange={(e) => { setModuleName(e.currentTarget.value); refilter(); }}>
+          <option value="">{tr("lg.modules")}</option>
+          <For each={MODULES}>{(value) => <option value={value} selected={value === moduleName()}>{moduleLabel(value, props.lang())}</option>}</For>
+        </select>
         <Show when={email() && deviceId()}>
           <button type="button" class="tr-btn" data-action="connections" onClick={() => { const w = plainWindow(range()); viewConnections(email(), deviceId(), w.from, w.to); }}>
             {tr("lg.conns")}
@@ -263,8 +235,11 @@ export function Logs(props: PageProps) {
                                 <DeviceIdentity api={props.api} lang={props.lang} email={row.email} deviceId={row.deviceId} go={props.go} />
                               </div>
                             </td>
-                            <td class="tr-hide-sm">{row.module || "—"}</td>
-                            <td class="tr-mono" title={row.code}>{row.code || "—"}</td>
+                            <td class="tr-hide-sm">{moduleLabel(row.module, props.lang()) || "—"}</td>
+                            <td title={row.code}>
+                              {codeLabel(row.module, row.code, props.lang()) || "—"}
+                              <Show when={reason(row)}><span class="muted"> · {reasonLabel(reason(row), props.lang())}</span></Show>
+                            </td>
                           </tr>
                           <Show when={expanded()}>
                             <tr class="tr-det">
@@ -279,10 +254,24 @@ export function Logs(props: PageProps) {
                                     </Show>
                                   </dd>
                                   <dt>{tr("lg.time")}</dt><dd>{when(row.at, props.lang())}</dd>
-                                  <dt>{tr("lg.module")}</dt><dd>{row.module || "—"}</dd>
-                                  <dt>{tr("lg.code")}</dt><dd class="tr-mono">{row.code || "—"}</dd>
+                                  <dt>{tr("lg.module")}</dt><dd>{moduleLabel(row.module, props.lang()) || "—"}</dd>
+                                  <dt>{tr("lg.code")}</dt>
+                                  <dd>
+                                    {codeLabel(row.module, row.code, props.lang()) || "—"}
+                                    <Show when={codeLabel(row.module, row.code, props.lang()) !== row.code}> <span class="tr-mono muted">{row.code}</span></Show>
+                                  </dd>
+                                  <Show when={field(row, "stage")}>
+                                    <dt>{tr("lg.stage")}</dt><dd>{stageLabel(field(row, "stage"), props.lang())}</dd>
+                                  </Show>
+                                  <Show when={reason(row)}>
+                                    <dt>{tr("lg.reason")}</dt>
+                                    <dd>
+                                      {reasonLabel(reason(row), props.lang())}
+                                      <Show when={reasonLabel(reason(row), props.lang()) !== reason(row)}> <span class="tr-mono muted">{reason(row)}</span></Show>
+                                    </dd>
+                                  </Show>
                                   <Show when={row.connectionId}><dt>{tr("lg.connectionId")}</dt><dd class="tr-mono">{row.connectionId}</dd></Show>
-                                  <For each={row.extra}>{([key, value]) => <><dt>{key}</dt><dd>{value}</dd></>}</For>
+                                  <For each={row.extra.filter(([key]) => key !== "reason" && key !== "stage")}>{([key, value]) => <><dt>{key}</dt><dd>{value}</dd></>}</For>
                                 </dl>
                                 <Show when={row.email && row.deviceId}>
                                   <div class="tr-det-acts">
