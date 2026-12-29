@@ -7,11 +7,15 @@ export interface LiveDeviceFilterCriteria {
   email: string;
   devStatus: DeviceFilter;
   query: string;
+  /** The name shown for a device, so that searching finds it. */
+  deviceText?: (d: LiveDevice) => string;
 }
 
 export interface LiveFlowFilterCriteria {
   email: string;
   selectedDev: string;
+  selectedDevEmail?: string;
+  deviceText?: (d: LiveDevice) => string;
   flowStatus: string;
   network: string;
   policy: string;
@@ -54,19 +58,20 @@ export function matchesLiveDevice(d: LiveDevice, c: LiveDeviceFilterCriteria): b
     return false;
   }
   if (!c.query) return true;
-  return `${d.email}\n${d.deviceId}\n${d.state}`.toLowerCase().includes(c.query);
+  return `${d.email}\n${d.deviceId}\n${d.state}\n${c.deviceText?.(d) ?? ""}`.toLowerCase().includes(c.query);
 }
 
 export function matchesLiveFlow(f: LiveFlowWithDevice, c: LiveFlowFilterCriteria): boolean {
   if (c.email && f.device.email !== c.email) return false;
   if (c.selectedDev && f.device.deviceId !== c.selectedDev) return false;
+  if (c.selectedDev && c.selectedDevEmail && f.device.email !== c.selectedDevEmail) return false;
   if (c.flowStatus && f.status !== c.flowStatus) return false;
   if (c.network && f.network !== c.network) return false;
   if (c.policy && f.policy !== c.policy) return false;
   if (c.outbound && f.outbound !== c.outbound) return false;
   if (c.minLatency && !(f.latency != null && f.latency >= c.minLatency)) return false;
   if (!c.query) return true;
-  return `${f.domain}\n${f.device.email}\n${f.device.deviceId}\n${f.rule}\n${f.policy}\n${f.outbound}`
+  return `${f.domain}\n${f.device.email}\n${f.device.deviceId}\n${f.rule}\n${f.policy}\n${f.outbound}\n${c.deviceText?.(f.device) ?? ""}`
     .toLowerCase()
     .includes(c.query);
 }

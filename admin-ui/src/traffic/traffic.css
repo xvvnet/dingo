@@ -407,6 +407,16 @@
   transition: background 0.15s;
 }
 
+.tr-chip {
+  max-width: 100%;
+}
+
+.tr-chip > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .tr-chip i {
   font-style: normal;
   width: 16px;

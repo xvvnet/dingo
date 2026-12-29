@@ -31,11 +31,8 @@ const MESSAGES = {
   "ch.announce": ["{t}，下载 {d}，上传 {u}", "{t}, download {d}, upload {u}"],
 
   "f.user": ["用户", "User"],
-  "f.device": ["设备", "Device"],
   "all.users": ["全部用户", "All users"],
-  "all.devices": ["全部设备", "All devices"],
   "sfx.disabled": ["（已停用）", " (disabled)"],
-  "sfx.revoked": ["（已下线）", " (signed out)"],
 
   never: ["从未", "Never"],
   "ago.now": ["刚刚", "Just now"],
@@ -186,7 +183,6 @@ const MESSAGES = {
   "lv.shown": ["仅显示前 {n} 条，请缩小筛选范围", "Showing the first {n}. Narrow the filters to see more."],
   "lv.pickDev": ["仅看此设备的连接", "Show connections for this device only"],
   "lv.unpickDev": ["取消按设备筛选", "Clear device filter"],
-  "lv.devChip": ["设备 {d}", "Device {d}"],
   "lv.clearDev": ["清除设备筛选", "Clear device filter"],
   "lv.fPolicy": ["全部策略", "All policies"],
   "lv.fOut": ["全部出站", "All outbounds"],
