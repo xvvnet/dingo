@@ -125,6 +125,12 @@ export function Logs(props: PageProps) {
 
   const field = (row: LogEntry, name: string) => row.extra.find(([key]) => key === name)?.[1] ?? "";
   const reason = (row: LogEntry) => field(row, "reason");
+  // A group warning is about the member it was using, not about every member.
+  const nodeKey = (row: LogEntry): MessageKey => (row.code === "group_unhealthy" ? "lg.member" : "lg.node");
+  const names = (row: LogEntry) =>
+    ([["lg.group", field(row, "group")], [nodeKey(row), field(row, "node")]] as const)
+      .flatMap(([key, name]) => (name ? [`${tr(key)} ${name}`] : []))
+      .join(" · ");
   const levelClass = (value: string) => (value === "error" ? "bad" : value === "warn" ? "warn" : "");
 
   return (
@@ -244,6 +250,7 @@ export function Logs(props: PageProps) {
                             <td class="lg-code" title={row.code}>
                               {codeLabel(row.module, row.code, props.lang()) || "—"}
                               <Show when={reason(row)}><span class="muted"> · {reasonLabel(reason(row), props.lang())}</span></Show>
+                              <Show when={names(row)}><div class="lg-names">{names(row)}</div></Show>
                               <div class="tr-who tr-alt-sm">
                                 <span>{row.email || "—"}</span>
                                 <DeviceIdentity api={props.api} lang={props.lang} email={row.email} deviceId={row.deviceId} />
@@ -269,6 +276,16 @@ export function Logs(props: PageProps) {
                                     {codeLabel(row.module, row.code, props.lang()) || "—"}
                                     <Show when={codeLabel(row.module, row.code, props.lang()) !== row.code}> <span class="tr-mono muted">{row.code}</span></Show>
                                   </dd>
+                                  <Show when={field(row, "group")}>
+                                    <dt>{tr("lg.group")}</dt><dd>{field(row, "group")}</dd>
+                                  </Show>
+                                  <Show when={field(row, "node")}>
+                                    <dt>{tr(nodeKey(row))}</dt>
+                                    <dd>
+                                      {field(row, "node")}
+                                      <Show when={row.code === "group_unhealthy"}><div class="muted">{tr("lg.memberNote")}</div></Show>
+                                    </dd>
+                                  </Show>
                                   <Show when={field(row, "stage")}>
                                     <dt>{tr("lg.stage")}</dt><dd>{stageLabel(field(row, "stage"), props.lang())}</dd>
                                   </Show>
@@ -280,7 +297,7 @@ export function Logs(props: PageProps) {
                                     </dd>
                                   </Show>
                                   <Show when={row.connectionId}><dt>{tr("lg.connectionId")}</dt><dd class="tr-mono">{row.connectionId}</dd></Show>
-                                  <For each={row.extra.filter(([key]) => key !== "reason" && key !== "stage")}>{([key, value]) => <><dt>{key}</dt><dd>{value}</dd></>}</For>
+                                  <For each={row.extra.filter(([key]) => !["reason", "stage", "node", "group"].includes(key))}>{([key, value]) => <><dt>{key}</dt><dd>{value}</dd></>}</For>
                                 </dl>
                                 <Show when={row.email && row.deviceId}>
                                   <div class="tr-det-acts">
