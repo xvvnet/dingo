@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{
-    params, Connection, Error as SqliteError, ErrorCode, OptionalExtension, Transaction,
+    params, Connection, Error as SqliteError, ErrorCode, OptionalExtension, ToSql, Transaction,
     TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
@@ -1949,107 +1949,89 @@ impl Store {
             }
         }
 
-        // 5. Top 10 domains from diagnostic_connections
-        let mut top_domains = Vec::new();
+        // 5/6. Top 10 domains and routes, from one pass over diagnostic_connections. SQLite only
+        // reads and filters: grouping there would sort every row once per ranking.
+        let mut domain_agg: HashMap<String, TrafficSum> = HashMap::new();
+        // Keyed by `route_json`, a NUL, then the `detail` fields that decide the route.
+        let mut hop_agg: HashMap<String, TrafficSum> = HashMap::new();
         {
+            let (filter, values) = diagnostic_stats_filter(
+                &query.from_ms,
+                &query.to_ms,
+                &user_id,
+                &device_id,
+            );
             let mut stmt = tx
-                .prepare(
+                .prepare(&format!(
                     "SELECT d.domain,
-                            COALESCE(SUM(d.uploaded_bytes), 0) AS up_bytes,
-                            COALESCE(SUM(d.downloaded_bytes), 0) AS down_bytes,
-                            COUNT(*) AS conn_count
-                     FROM diagnostic_connections d
-                     WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
-                       AND (?2 IS NULL OR d.ended_at_ms < ?2)
-                       AND (?3 IS NULL OR d.user_id = ?3)
-                       AND (?4 IS NULL OR d.device_id = ?4)
-                     GROUP BY d.domain
-                     ORDER BY (up_bytes + down_bytes) DESC, conn_count DESC, d.domain ASC
-                     LIMIT 10",
-                )
+                            d.route_json,
+                            json_extract(d.detail_json,
+                                '$.routeState', '$.stage', '$.group', '$.node'),
+                            d.uploaded_bytes,
+                            d.downloaded_bytes
+                     FROM diagnostic_connections d{filter}"
+                ))
                 .map_err(|e| StoreError::Database(e.into()))?;
-            let rows = stmt
-                .query_map(params![query.from_ms, query.to_ms, user_id, device_id], |row| {
-                    Ok(StatsTopDomain {
-                        domain: row.get(0)?,
-                        uploaded_bytes: row.get::<_, i64>(1)?.max(0) as u64,
-                        downloaded_bytes: row.get::<_, i64>(2)?.max(0) as u64,
-                        count: row.get(3)?,
-                    })
-                })
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(values))
                 .map_err(|e| StoreError::Database(e.into()))?;
-            for r in rows {
-                top_domains.push(r.map_err(|e| StoreError::Database(e.into()))?);
+            let mut key = String::new();
+            while let Some(row) = rows.next().map_err(|e| StoreError::Database(e.into()))? {
+                let text = |column: usize| {
+                    row.get_ref(column)
+                        .and_then(|value| Ok(value.as_str_or_null()?))
+                        .map_err(|e| StoreError::Database(e.into()))
+                };
+                let bytes = |column: usize| {
+                    row.get::<_, i64>(column)
+                        .map(|n| n.max(0) as u64)
+                        .map_err(|e| StoreError::Database(e.into()))
+                };
+                let row_sum = TrafficSum {
+                    uploaded: bytes(3)?,
+                    downloaded: bytes(4)?,
+                    count: 1,
+                };
+                add_traffic(&mut domain_agg, text(0)?.unwrap_or_default(), row_sum);
+                key.clear();
+                key.push_str(text(1)?.unwrap_or_default());
+                key.push('\0');
+                key.push_str(text(2)?.unwrap_or_default());
+                add_traffic(&mut hop_agg, &key, row_sum);
             }
         }
 
-        // 6. Top 10 routes from diagnostic_connections
-        let mut route_agg: std::collections::HashMap<(String, bool), (u64, u64, i64)> =
-            std::collections::HashMap::new();
-        {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT d.route_json,
-                            COALESCE(SUM(d.uploaded_bytes), 0) AS up_bytes,
-                            COALESCE(SUM(d.downloaded_bytes), 0) AS down_bytes,
-                            COUNT(*) AS conn_count,
-                            json_object(
-                                'routeState', json_extract(d.detail_json, '$.routeState'),
-                                'stage', CASE json_extract(d.detail_json, '$.stage')
-                                    WHEN 'routing' THEN 'routing' END,
-                                'group', json_extract(d.detail_json, '$.group'),
-                                'node', json_extract(d.detail_json, '$.node')
-                            ) AS route_detail
-                     FROM diagnostic_connections d
-                     WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
-                       AND (?2 IS NULL OR d.ended_at_ms < ?2)
-                       AND (?3 IS NULL OR d.user_id = ?3)
-                       AND (?4 IS NULL OR d.device_id = ?4)
-                     GROUP BY d.route_json, route_detail",
-                )
-                .map_err(|e| StoreError::Database(e.into()))?;
-            let rows = stmt
-                .query_map(params![query.from_ms, query.to_ms, user_id, device_id], |row| {
-                    let route_json: String = row.get(0)?;
-                    let up = row.get::<_, i64>(1)?.max(0) as u64;
-                    let down = row.get::<_, i64>(2)?.max(0) as u64;
-                    let count: i64 = row.get(3)?;
-                    let detail = parse_detail(row.get(4)?);
-                    Ok((route_json, up, down, count, detail))
-                })
-                .map_err(|e| StoreError::Database(e.into()))?;
-            for r in rows {
-                let (route_json, up, down, count, detail) =
-                    r.map_err(|e| StoreError::Database(e.into()))?;
-                let parsed: Vec<String> = serde_json::from_str(&route_json).unwrap_or_default();
-                let effective = effective_route(parsed, None, detail.as_ref());
-                let key = (format_route_label(&effective.path), effective.unconfirmed);
-                let entry = route_agg.entry(key).or_insert((0, 0, 0));
-                entry.0 = entry.0.saturating_add(up);
-                entry.1 = entry.1.saturating_add(down);
-                entry.2 = entry.2.saturating_add(count);
-            }
+        // Different stored rows can amount to one route, named as the `routeKey` filter names it.
+        let mut route_agg: HashMap<(String, bool), TrafficSum> = HashMap::new();
+        for (key, sum) in hop_agg {
+            let (route_json, fields) = key.split_once('\0').unwrap_or((key.as_str(), ""));
+            let parsed: Vec<String> = serde_json::from_str(route_json).unwrap_or_default();
+            let effective = effective_route(parsed, None, parse_route_fields(fields).as_ref());
+            route_agg
+                .entry((format_route_label(&effective.path), effective.unconfirmed))
+                .or_default()
+                .add(sum);
         }
         tx.commit().map_err(|e| StoreError::Database(e.into()))?;
-        let mut top_routes: Vec<StatsTopRoute> = route_agg
+        let top_domains = top_ten(domain_agg)
             .into_iter()
-            .map(|((route, unconfirmed), (up, down, count))| StatsTopRoute {
-                route,
-                unconfirmed,
-                uploaded_bytes: up,
-                downloaded_bytes: down,
-                count,
+            .map(|(domain, sum)| StatsTopDomain {
+                domain,
+                uploaded_bytes: sum.uploaded,
+                downloaded_bytes: sum.downloaded,
+                count: sum.count,
             })
             .collect();
-        top_routes.sort_by(|a, b| {
-            let ta = a.uploaded_bytes.saturating_add(a.downloaded_bytes);
-            let tb = b.uploaded_bytes.saturating_add(b.downloaded_bytes);
-            tb.cmp(&ta)
-                .then_with(|| b.count.cmp(&a.count))
-                .then_with(|| a.route.cmp(&b.route))
-                .then_with(|| a.unconfirmed.cmp(&b.unconfirmed))
-        });
-        top_routes.truncate(10);
+        let top_routes = top_ten(route_agg)
+            .into_iter()
+            .map(|((route, unconfirmed), sum)| StatsTopRoute {
+                route,
+                unconfirmed,
+                uploaded_bytes: sum.uploaded,
+                downloaded_bytes: sum.downloaded,
+                count: sum.count,
+            })
+            .collect();
 
         Ok(AdminStats {
             uploaded_bytes,
@@ -2682,6 +2664,98 @@ const CONNECTION_FILTER_SQL: &str = "AND (?10 IS NULL OR ?10 = CASE WHEN d.statu
      AND (?14 IS NULL OR json_extract(d.detail_json, '$.proxyProtocol') = ?14)
      AND (?15 IS NULL OR json_extract(d.detail_json, '$.port') = ?15)
      AND (?16 IS NULL OR d.sample_id = ?16)";
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TrafficSum {
+    uploaded: u64,
+    downloaded: u64,
+    count: i64,
+}
+
+impl TrafficSum {
+    fn add(&mut self, other: Self) {
+        self.uploaded = self.uploaded.saturating_add(other.uploaded);
+        self.downloaded = self.downloaded.saturating_add(other.downloaded);
+        self.count = self.count.saturating_add(other.count);
+    }
+}
+
+/// Allocates `key` only the first time it is seen.
+fn add_traffic(sums: &mut HashMap<String, TrafficSum>, key: &str, sum: TrafficSum) {
+    match sums.get_mut(key) {
+        Some(total) => total.add(sum),
+        None => {
+            sums.insert(key.to_owned(), sum);
+        }
+    }
+}
+
+/// Most bytes first, then most connections, then by key.
+fn top_ten<K: Ord>(sums: HashMap<K, TrafficSum>) -> Vec<(K, TrafficSum)> {
+    let mut ranked: Vec<(K, TrafficSum)> = sums.into_iter().collect();
+    ranked.sort_by(|(key_a, a), (key_b, b)| {
+        b.uploaded
+            .saturating_add(b.downloaded)
+            .cmp(&a.uploaded.saturating_add(a.downloaded))
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| key_a.cmp(key_b))
+    });
+    ranked.truncate(10);
+    ranked
+}
+
+/// The `WHERE` clause over `diagnostic_connections d`, naming only the filters the request has.
+/// `?1 IS NULL OR ..` would stop SQLite seeking any index.
+fn diagnostic_stats_filter<'a>(
+    from_ms: &'a Option<i64>,
+    to_ms: &'a Option<i64>,
+    user_id: &'a Option<i64>,
+    device_id: &'a Option<&str>,
+) -> (String, Vec<&'a dyn ToSql>) {
+    let mut terms: Vec<&str> = Vec::new();
+    let mut values: Vec<&dyn ToSql> = Vec::new();
+    if let Some(from) = from_ms {
+        terms.push("d.ended_at_ms >= ?");
+        values.push(from);
+    }
+    if let Some(to) = to_ms {
+        terms.push("d.ended_at_ms < ?");
+        values.push(to);
+    }
+    if let Some(user) = user_id {
+        terms.push("d.user_id = ?");
+        values.push(user);
+    }
+    if let Some(device) = device_id {
+        // With a user and a time bound, `+` keeps the primary key from winning over
+        // `idx_diag_conn_user_ended`, which would read the device's whole history.
+        terms.push(if user_id.is_some() && (from_ms.is_some() || to_ms.is_some()) {
+            "+d.device_id = ?"
+        } else {
+            "d.device_id = ?"
+        });
+        values.push(device);
+    }
+    let filter = if terms.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", terms.join(" AND "))
+    };
+    (filter, values)
+}
+
+/// Reads the `[routeState, stage, group, node]` array the statistics query extracts.
+fn parse_route_fields(json: &str) -> Option<FlowDetail> {
+    type Fields = (Option<String>, Option<String>, Option<String>, Option<String>);
+    let (route_state, stage, group, node): Fields = serde_json::from_str(json).ok()?;
+    Some(FlowDetail {
+        route_state,
+        stage,
+        group,
+        node,
+        ..FlowDetail::default()
+    })
+}
 
 fn parse_detail(json: Option<String>) -> Option<FlowDetail> {
     serde_json::from_str(&json?).ok()
