@@ -7,6 +7,7 @@ import { bytesParts } from "./i18n";
 import { ConfirmModal, Spinner } from "./Modal";
 import { CreateUserModal, ResetPasswordModal } from "./UserDialogs";
 import { useI18n } from "./useI18n";
+import { searchUsers } from "./search";
 import { DeviceIdCopy, deviceDirectory, deviceKey } from "../devices";
 import { DeviceDiagnostics } from "../diagnostics/DeviceDiagnostics";
 import "./management.css";
@@ -78,10 +79,7 @@ export function Users(props: PageProps) {
 
   /* ── list ── */
   const sorted = createMemo(() => [...props.users()].sort((a, b) => a.email.localeCompare(b.email)));
-  const filtered = createMemo(() => {
-    const q = query().trim().toLowerCase();
-    return q ? sorted().filter((u) => u.email.toLowerCase().includes(q)) : sorted();
-  });
+  const filtered = createMemo(() => searchUsers(sorted(), query(), directory.list, props.lang()));
   const current = createMemo(() => props.users().find((u) => u.email === selected()) ?? null);
   const currentEmail = createMemo(() => current()?.email ?? "");
 
@@ -123,8 +121,11 @@ export function Users(props: PageProps) {
 
   // Other administrators can change the list while this page is hidden.
   createEffect(on(props.active, (active) => {
-    if (active) void props.refreshUsers();
-    else setDialog(null);
+    if (active) {
+      void props.refreshUsers();
+      // Every user's devices, so the search can find a user by one of them.
+      void directory.refresh();
+    } else setDialog(null);
   }));
 
   /* ── detail data: refetched when the selection changes, on every return to this route and after changes ── */

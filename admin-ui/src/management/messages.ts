@@ -29,8 +29,8 @@ export const MESSAGES = {
   "pw.copied": ["已复制密码", "Password copied"],
 
   "us.new": ["新建用户", "New user"],
-  "us.search": ["搜索", "Search"],
-  "us.searchAria": ["搜索用户", "Search users"],
+  "us.search": ["邮箱、设备名、型号或系统", "Email, device, model, OS"],
+  "us.searchAria": ["按邮箱、设备名、型号或系统搜索用户", "Search users by email, device name, model or system"],
   "us.list": ["用户列表", "User list"],
   "us.detail": ["用户详情", "User details"],
   "us.usage": ["近 30 天用量", "Usage, last 30 days"],
