@@ -1,6 +1,6 @@
 import type { Route } from "../shared";
 
-export const ROUTES: readonly Route[] = ["overview", "live", "connections", "users", "config", "service"];
+export const ROUTES: readonly Route[] = ["overview", "live", "connections", "logs", "users", "config", "service"];
 
 export function parseRoute(hash: string): Route {
   const key = hash.replace(/^#\/?/, "").split(/[?/]/)[0];
