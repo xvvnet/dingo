@@ -11,6 +11,7 @@ pub mod device_info;
 pub mod host;
 pub mod i18n;
 pub mod operator;
+pub mod runtime_log;
 pub mod service;
 pub mod storage;
 pub mod telemetry;

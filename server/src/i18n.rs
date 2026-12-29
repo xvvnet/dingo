@@ -142,6 +142,7 @@ pub enum ApiMessage {
     UpdateUserFieldsRequired,
     UserAlreadyExists(String),
     UserNotFound(String),
+    DeviceNotFound,
     EmailsListEmpty,
     ConfigVersionConflict { current_version: u64 },
     StaleConfigVersion { current_version: u64 },
@@ -206,6 +207,7 @@ impl ApiMessage {
                 "must specify at least one of 'disabled' or 'password'".into()
             }
             Self::UserAlreadyExists(email) => format!("user already exists: {email}"),
+            Self::DeviceNotFound => "device not found".into(),
             Self::UserNotFound(email) => format!("user not found: {email}"),
             Self::EmailsListEmpty => "emails list cannot be empty".into(),
             Self::ConfigVersionConflict { current_version } => {
@@ -269,6 +271,7 @@ impl ApiMessage {
             Self::LimitMustBeAtLeastOne => "参数 'limit' 必须 >= 1".into(),
             Self::UpdateUserFieldsRequired => "必须至少指定 'disabled' 或 'password' 之一".into(),
             Self::UserAlreadyExists(email) => format!("用户已存在：{email}"),
+            Self::DeviceNotFound => "未找到设备".into(),
             Self::UserNotFound(email) => format!("未找到用户：{email}"),
             Self::EmailsListEmpty => "邮箱列表不能为空".into(),
             Self::ConfigVersionConflict { current_version } => {

@@ -37,6 +37,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use url::{Host, Url};
 
+use crate::runtime_log::{LogEntry, LogEvent};
 use crate::service::DingoService;
 use crate::types::{ConfigFailure, DeviceInfo, FlowRow, TunnelState};
 
@@ -133,6 +134,9 @@ pub enum ServerEvent {
     ConfigUpdated { revision: u64 },
     SessionRevoked,
     Watch { enabled: bool },
+    /// Sent only to clients whose heartbeat declared `logs`; `debug_ms` is the remaining
+    /// debug window (`0` = warnings and errors only).
+    LogsConfig { debug_ms: u64 },
 }
 
 /// Parse one incoming JSON text message from `/v1/events`, safely ignoring unknown or malformed frames.
@@ -149,6 +153,9 @@ pub fn parse_server_event(raw: &str) -> Option<ServerEvent> {
             Some(ServerEvent::ConfigUpdated { revision })
         }
         "session.revoked" => Some(ServerEvent::SessionRevoked),
+        "logs.config" => Some(ServerEvent::LogsConfig {
+            debug_ms: obj.get("debugMs")?.as_u64()?,
+        }),
         "watch" => {
             let enabled = obj.get("enabled")?.as_bool()?;
             Some(ServerEvent::Watch { enabled })
@@ -171,7 +178,11 @@ pub enum ClientEvent {
         active_tcp: u64,
         #[serde(rename = "deviceInfo", skip_serializing_if = "Option::is_none")]
         device_info: Option<DeviceInfo>,
+        /// This client can upload `logs`; older servers ignore the field.
+        logs: bool,
     },
+    #[serde(rename = "logs")]
+    Logs { entries: Vec<LogEntry> },
     #[serde(rename = "connections")]
     Connections {
         flows: Vec<FlowRow>,
@@ -678,6 +689,7 @@ async fn worker_main(
                 }
 
                 last_connected_gen = Some(ws_gen);
+                log_realtime(&weak, ws_gen, LogEvent::ControlConnected);
                 let connected_at = Instant::now();
                 let exit = run_connected_session(
                     &weak,
@@ -697,6 +709,7 @@ async fn worker_main(
                         continue;
                     }
                     SessionExit::Disconnected => {
+                        log_realtime(&weak, ws_gen, LogEvent::ControlConnectionLost);
                         if connected_at.elapsed() >= cfg.stable_reset_duration {
                             backoff_attempt = 0;
                         }
@@ -728,6 +741,7 @@ async fn worker_main(
                 }
             }
             WsConnectOutcome::Retryable => {
+                log_realtime(&weak, ws_gen, LogEvent::ControlConnectFailed);
                 let delay = compute_backoff(backoff_attempt, cfg.backoff_initial, cfg.backoff_max);
                 backoff_attempt = backoff_attempt.saturating_add(1);
                 if sleep_or_abort(&mut rx, &control, ws_gen, delay).await {
@@ -837,6 +851,8 @@ async fn run_connected_session(
     let mut send_connections_after_refresh = false;
 
     let mut watch_enabled = false;
+    // Set only by `logs.config`, so an older server never receives an unknown message.
+    let mut logs_enabled = false;
     let mut last_rx_at = Instant::now();
     let mut awaiting_pong_since: Option<Instant> = None;
 
@@ -994,6 +1010,15 @@ async fn run_connected_session(
                                     }
                                 } else if !enabled {
                                     send_connections_after_refresh = false;
+                                }
+                            }
+                            Some(ServerEvent::LogsConfig { debug_ms }) => {
+                                if let Some(svc) = weak.upgrade() {
+                                    svc.realtime_set_log_debug(ws_gen, debug_ms);
+                                }
+                                logs_enabled = true;
+                                if !flush_runtime_logs(weak, control, ws, ws_gen, write_timeout).await {
+                                    return SessionExit::Disconnected;
                                 }
                             }
                             None => {}
@@ -1165,6 +1190,11 @@ async fn run_connected_session(
                     close_ws_best_effort(ws).await;
                     return SessionExit::SessionChanged;
                 }
+                if logs_enabled
+                    && !flush_runtime_logs(weak, control, ws, ws_gen, write_timeout).await
+                {
+                    return SessionExit::Disconnected;
+                }
                 let stale_host = host_observation_stale(weak, ws_gen, heartbeat_refresh_age);
                 if stale_host && refresh_task.is_none() {
                     send_heartbeat_after_refresh = true;
@@ -1216,11 +1246,47 @@ async fn run_connected_session(
                     std::future::pending::<()>().await;
                 }
             }, if awaiting_pong_since.is_some() => {
+                log_realtime(weak, ws_gen, LogEvent::ControlHeartbeatTimeout);
                 close_ws_best_effort(ws).await;
                 return SessionExit::Disconnected;
             }
         }
     }
+}
+
+fn log_realtime(weak: &Weak<DingoService>, ws_gen: u64, event: LogEvent) {
+    if let Some(svc) = weak.upgrade() {
+        svc.realtime_log(ws_gen, event);
+    }
+}
+
+/// Returns `false` when the socket failed; the unsent batch is kept for the next connection.
+async fn flush_runtime_logs(
+    weak: &Weak<DingoService>,
+    control: &RealtimeControl,
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws_gen: u64,
+    write_timeout: Duration,
+) -> bool {
+    if !control.is_session_current(ws_gen) {
+        return true;
+    }
+    let Some(svc) = weak.upgrade() else {
+        return true;
+    };
+    let entries = svc.realtime_take_logs(ws_gen);
+    if entries.is_empty() {
+        return true;
+    }
+    let event = ClientEvent::Logs { entries };
+    let Ok(json) = serde_json::to_string(&event) else {
+        return true;
+    };
+    let sent = send_ws_text(ws, json, write_timeout).await;
+    if !sent && let ClientEvent::Logs { entries } = event {
+        svc.realtime_restore_logs(ws_gen, entries);
+    }
+    sent
 }
 
 /// Returns `false` when the socket failed. A stale session sends nothing.

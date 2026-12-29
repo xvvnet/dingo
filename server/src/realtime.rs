@@ -8,6 +8,7 @@
 //! - Inbound messages are bounded (`<= 192 KiB`, `<= 128` active flows per snapshot), strictly
 //!   allowlisted, and sanitized so raw IPs, URLs, credentials, error text, or arbitrary commands
 //!   are never accepted or forwarded to the admin UI.
+//! - Structured client fault logs are filtered and stored by [`crate::runtime_logs`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +22,7 @@ use tokio::sync::mpsc;
 use tokio::task;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
+use crate::runtime_logs::{DebugWindows, UploadBudget};
 use crate::store::{
     now_ms, sanitize_device_info, sanitize_diagnostic_domain, sanitize_diagnostic_label,
     sanitize_diagnostic_network, sanitize_diagnostic_status, AuthenticatedSession, DeviceInfo,
@@ -69,6 +71,12 @@ pub enum ServerEvent {
     SessionRevoked,
     #[serde(rename = "watch")]
     Watch { enabled: bool },
+    /// Only sent to clients whose heartbeat declared `logs`, so older clients never see it.
+    #[serde(rename = "logs.config")]
+    LogsConfig {
+        #[serde(rename = "debugMs")]
+        debug_ms: u64,
+    },
 }
 
 fn default_flow_count() -> u64 {
@@ -120,6 +128,13 @@ enum ClientEvent {
         active_tcp: u64,
         #[serde(default, rename = "deviceInfo")]
         device_info: Option<serde_json::Value>,
+        #[serde(default)]
+        logs: serde_json::Value,
+    },
+    #[serde(rename = "logs")]
+    Logs {
+        #[serde(default)]
+        entries: Vec<serde_json::Value>,
     },
     #[serde(rename = "connections")]
     Connections {
@@ -154,9 +169,9 @@ pub struct ConfigFailureDto {
     pub reason: Option<String>,
 }
 
-const FAILURE_RESOURCES: &[&str] = &["config", "ruleProvider", "proxyProvider", "geoData"];
+pub(crate) const FAILURE_RESOURCES: &[&str] = &["config", "ruleProvider", "proxyProvider", "geoData"];
 const FAILURE_STAGES: &[&str] = &["fetch", "verify", "apply", "store"];
-const FAILURE_REASONS: &[&str] = &[
+pub(crate) const FAILURE_REASONS: &[&str] = &[
     "network",
     "timeout",
     "tls",
@@ -254,6 +269,8 @@ struct ActiveConnection {
     session_id: i64,
     user_id: i64,
     tx: mpsc::Sender<HubCommand>,
+    /// Whether this client declared that it uploads logs.
+    logs: bool,
 }
 
 struct RegisteredConnection {
@@ -292,6 +309,7 @@ pub struct RealtimeHub {
     config: RealtimeConfig,
     next_conn_id: AtomicU64,
     inner: Mutex<HubInner>,
+    log_debug: DebugWindows,
 }
 
 impl Default for RealtimeHub {
@@ -305,6 +323,7 @@ impl RealtimeHub {
         Self {
             config,
             next_conn_id: AtomicU64::new(1),
+            log_debug: DebugWindows::default(),
             inner: Mutex::new(HubInner {
                 active: HashMap::new(),
                 devices: HashMap::new(),
@@ -505,6 +524,43 @@ impl RealtimeHub {
         }
     }
 
+    /// Open or close a device's debug log window. Returns whether a connected, log-capable
+    /// client was told now; others learn it from their next connection.
+    pub fn set_log_debug(&self, user_id: i64, device_id: &str, enabled: bool) -> bool {
+        self.log_debug.set(user_id, device_id, enabled);
+        let debug_ms = self.log_debug.remaining_ms(user_id, device_id);
+        let key = DeviceKey {
+            user_id,
+            device_id: device_id.to_string(),
+        };
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        inner.active.get(&key).is_some_and(|conn| {
+            conn.logs
+                && conn
+                    .tx
+                    .try_send(HubCommand::Send(ServerEvent::LogsConfig { debug_ms }))
+                    .is_ok()
+        })
+    }
+
+    /// Mark this connection log-capable and return the remaining debug window.
+    fn enable_logs(&self, user_id: i64, device_id: &str, conn_id: u64) -> u64 {
+        let key = DeviceKey {
+            user_id,
+            device_id: device_id.to_string(),
+        };
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(conn) = inner.active.get_mut(&key) {
+                if conn.conn_id == conn_id {
+                    conn.logs = true;
+                }
+            }
+        }
+        self.log_debug.remaining_ms(user_id, device_id)
+    }
+
     fn register_connection(&self, session: &AuthenticatedSession) -> Option<RegisteredConnection> {
         self.check_watch_expiry();
         let Ok(mut inner) = self.inner.lock() else {
@@ -530,6 +586,7 @@ impl RealtimeHub {
                 session_id: session.session_id,
                 user_id: session.user_id,
                 tx,
+                logs: false,
             },
         );
 
@@ -1062,6 +1119,8 @@ pub async fn handle_ws_connection(
 
     let mut last_activity = Instant::now();
     let mut invalid_messages: usize = 0;
+    let mut logs_enabled = false;
+    let mut log_budget = UploadBudget::default();
 
     loop {
         let watch_deadline = hub.watch_deadline();
@@ -1111,6 +1170,7 @@ pub async fn handle_ws_connection(
                                 downloaded,
                                 active_tcp,
                                 device_info,
+                                logs,
                             }) => {
                                 let Some(valid_state) = sanitize_tunnel_state(&state) else {
                                     invalid_messages += 1;
@@ -1165,6 +1225,23 @@ pub async fn handle_ws_connection(
                                         }
                                     }
                                 }
+                                if logs.as_bool() == Some(true) && !logs_enabled {
+                                    logs_enabled = true;
+                                    let debug_ms = hub.enable_logs(
+                                        session.user_id,
+                                        &session.device_id,
+                                        conn_id,
+                                    );
+                                    if send_server_event(
+                                        &mut ws_sink,
+                                        &ServerEvent::LogsConfig { debug_ms },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                                 // If client reports an older revision than the current target and
                                 // we haven't pushed that target on this connection yet, reconcile now.
                                 if last_known_target_rev > 0
@@ -1182,6 +1259,26 @@ pub async fn handle_ws_connection(
                                     .is_err()
                                     {
                                         break;
+                                    }
+                                }
+                            }
+                            Ok(ClientEvent::Logs { entries }) => {
+                                if logs_enabled {
+                                    let allow_debug = hub
+                                        .log_debug
+                                        .accepts_debug(session.user_id, &session.device_id);
+                                    let entries = log_budget.sanitize(&entries, allow_debug);
+                                    let store_clone = store.clone();
+                                    let user_id = session.user_id;
+                                    let device_id = session.device_id.clone();
+                                    let written = task::spawn_blocking(move || {
+                                        store_clone.record_runtime_logs(
+                                            user_id, &device_id, &entries, now_ms(),
+                                        )
+                                    })
+                                    .await;
+                                    if !matches!(written, Ok(Ok(()))) {
+                                        eprintln!("warning: failed to store client runtime logs");
                                     }
                                 }
                             }

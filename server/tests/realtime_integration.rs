@@ -1650,3 +1650,130 @@ async fn ws_client_initiated_close_flushes_reply_and_cleans_up_session() {
     drop(ws_bob);
     let _ = ws_alice2.close(None).await;
 }
+
+#[tokio::test]
+async fn runtime_logs_upload_debug_window_filters_and_old_client_compat() {
+    let srv = TestServer::start(
+        Some(TEST_ADMIN_TOKEN),
+        None,
+        RealtimeConfig::default(),
+        LoginLimiterConfig::default(),
+    )
+    .await;
+    let email = "logs@example.com";
+    let device = "device-logs-0001";
+    srv.store
+        .create_user(email, &hash_password("password123").unwrap())
+        .unwrap();
+    let token = srv.login(email, "password123", device).await;
+    let heartbeat = json!({"type": "heartbeat", "revision": 0, "state": "disconnected"});
+
+    // A client that does not declare `logs` never receives the new message type.
+    let mut old = srv.connect_ws(&token).await;
+    send_ws_json(&mut old, heartbeat.clone()).await;
+    assert_no_json_event(&mut old, Duration::from_millis(200)).await;
+    let debug = json!({"email": email, "deviceId": device, "enabled": true});
+    let (status, body) = srv.admin_post("/admin/api/logs/debug", debug.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["delivered"], false);
+    assert_no_json_event(&mut old, Duration::from_millis(200)).await;
+    drop(old);
+
+    let mut ws = srv.connect_ws(&token).await;
+    let mut declaring = heartbeat;
+    declaring["logs"] = json!(true);
+    send_ws_json(&mut ws, declaring).await;
+    let config = recv_json_event(&mut ws, Duration::from_secs(2)).await;
+    assert_eq!(config["type"], "logs.config");
+    let remaining = config["debugMs"].as_u64().unwrap();
+    assert!(remaining > 590_000 && remaining <= 600_000, "{remaining}");
+
+    let at = dingo_server::store::now_ms();
+    let entry = |at: i64, level: &str, module: &str, code: &str| {
+        json!({"at": at, "level": level, "module": module, "code": code, "count": 2,
+               "error": "Bearer secret-token"})
+    };
+    let upload = json!({"type": "logs", "entries": [
+        entry(at - 2, "error", "config", "apply_failed"),
+        entry(at - 1, "warn", "connection", "control_connect_failed"),
+        entry(at, "debug", "connection", "control_connected"),
+        entry(at, "info", "connection", "control_connected"),
+        entry(at, "error", "system", "syslog"),
+        "raw text",
+    ]});
+    send_ws_json(&mut ws, upload.clone()).await;
+    send_ws_json(&mut ws, upload).await;
+
+    let path = format!("/admin/api/logs?email={email}&deviceId={device}");
+    let mut body = json!({});
+    for _ in 0..100 {
+        body = srv.admin_get(&path).await.1;
+        if body["logs"][0]["count"] == 4 {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(body["total"], 3, "{body}");
+    assert_eq!(
+        body["logs"][0],
+        json!({"email": email, "deviceId": device, "at": at, "level": "debug",
+               "module": "connection", "code": "control_connected", "count": 4})
+    );
+    assert!(!body.to_string().contains("secret-token"));
+
+    let (_, page) = srv
+        .admin_get(&format!("{path}&limit=1&offset=1&from={}&to={at}", at - 2))
+        .await;
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["logs"][0]["code"], "control_connect_failed");
+    let (_, errors) = srv
+        .admin_get("/admin/api/logs?level=error&module=config")
+        .await;
+    assert_eq!(errors["total"], 1);
+    for bad in ["level=info", "module=system", "limit=0", "from=2&to=1"] {
+        let (status, _) = srv.admin_get(&format!("/admin/api/logs?{bad}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // Turning debug off reaches the live client and stops debug storage.
+    let mut off = debug.clone();
+    off["enabled"] = json!(false);
+    let (_, reply) = srv.admin_post("/admin/api/logs/debug", off).await;
+    assert_eq!(reply["delivered"], true);
+    assert_eq!(
+        recv_json_event(&mut ws, Duration::from_secs(2)).await,
+        json!({"type": "logs.config", "debugMs": 0})
+    );
+    send_ws_json(
+        &mut ws,
+        json!({"type": "logs", "entries": [
+            entry(at, "debug", "config", "applied"),
+            entry(at, "error", "tunnel", "start_failed"),
+        ]}),
+    )
+    .await;
+    for _ in 0..100 {
+        body = srv.admin_get(&path).await.1;
+        if body["total"] == 4 {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(body["total"], 4);
+    assert!(!body.to_string().contains("\"applied\""));
+
+    let unknown = json!({"email": email, "deviceId": "device-unknown-9", "enabled": true});
+    let (status, _) = srv.admin_post("/admin/api/logs/debug", unknown).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let resp = srv
+        .client
+        .get(srv.http_url("/admin/api/logs"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Seven-day retention.
+    let later = at + dingo_server::store::RUNTIME_LOG_RETENTION_MS + 1;
+    assert_eq!(srv.store.prune_expired_runtime_logs(later).unwrap(), 4);
+}

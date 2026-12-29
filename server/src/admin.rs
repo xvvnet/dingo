@@ -64,7 +64,7 @@ fn lookup_embedded_admin_asset(rel_path: &str) -> Option<&'static EmbeddedAdminA
         .map(|idx| &ADMIN_ASSETS[idx])
 }
 
-struct AdminAuth;
+pub(crate) struct AdminAuth;
 
 impl FromRequestParts<AppState> for AdminAuth {
     type Rejection = ApiError;
@@ -96,7 +96,7 @@ impl FromRequestParts<AppState> for AdminAuth {
     }
 }
 
-struct AdminJson<T>(T);
+pub(crate) struct AdminJson<T>(pub(crate) T);
 
 impl<S, T> FromRequest<S> for AdminJson<T>
 where
@@ -133,7 +133,7 @@ where
     }
 }
 
-struct AdminQuery<T>(T);
+pub(crate) struct AdminQuery<T>(pub(crate) T);
 
 impl<S, T> FromRequestParts<S> for AdminQuery<T>
 where
@@ -169,6 +169,7 @@ pub fn build_admin_router() -> Router<AppState> {
         .route("/config", get(get_config).put(put_config))
         .route("/config/preview", post(preview_config))
         .route("/config/publish", post(publish_config))
+        .merge(crate::runtime_logs::admin_routes())
         .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES));
 
     Router::new()
@@ -194,7 +195,7 @@ fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
     apply_base_security_headers(headers);
 }
 
-fn json_no_store<T: Serialize>(status: StatusCode, payload: &T) -> Response {
+pub(crate) fn json_no_store<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     let mut resp = (status, Json(payload)).into_response();
     apply_security_headers(resp.headers_mut());
     resp

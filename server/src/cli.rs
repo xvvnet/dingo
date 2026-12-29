@@ -610,8 +610,11 @@ fn short_device_id(id: &str) -> &str {
 }
 
 async fn prune_diagnostics_blocking(store: Store) -> Result<usize> {
-    let pruned = task::spawn_blocking(move || store.prune_expired_diagnostics(now_ms()))
-        .await
+    let pruned = task::spawn_blocking(move || {
+        store.prune_expired_runtime_logs(now_ms())?;
+        store.prune_expired_diagnostics(now_ms())
+    })
+    .await
         .context("diagnostics prune worker panicked")??;
     Ok(pruned)
 }

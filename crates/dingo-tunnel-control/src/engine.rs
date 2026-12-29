@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+use dingo_core::runtime_log::{LogEvent, RuntimeLog};
 use dingo_core::api::{ApiError, ControlApi, UreqApiClient};
 use dingo_core::config::{
     OperatorConfig, OperatorConfigState, resolve_default_operator_config, revalidate_cached_config,
@@ -354,6 +355,9 @@ pub struct TunnelControlEngine {
     worker: Mutex<Option<RunningWorker>>,
     shutdown: AtomicBool,
     terminated: AtomicBool,
+    runtime_log: RuntimeLog,
+    /// Last engine state seen by the monitor, to log changes only.
+    logged_state: Mutex<Option<TunnelState>>,
 }
 
 const STALE_SESSION: &str = "Stale session epoch. Tunnel control state changed.";
@@ -413,6 +417,8 @@ impl TunnelControlEngine {
             resource_source: Mutex::new(None),
             worker: Mutex::new(None),
             shutdown: AtomicBool::new(false),
+            runtime_log: RuntimeLog::default(),
+            logged_state: Mutex::new(None),
             terminated: AtomicBool::new(false),
         })
     }
@@ -717,6 +723,12 @@ impl TunnelControlEngine {
         // Ensure clean state if restarted after a prior stop.
         if self.worker.lock().ok().is_some_and(|w| w.is_some()) {
             return Err("Tunnel control worker is already running.".to_owned());
+        }
+
+        // The buffer is per tunnel session: nothing carries over to another account.
+        self.runtime_log.clear();
+        if let Ok(mut state) = self.logged_state.lock() {
+            *state = None;
         }
 
         let now_ms = self.clock.now_ms();
@@ -1140,6 +1152,7 @@ impl TunnelControlEngine {
             downloaded,
             active_tcp,
             device_info,
+            logs: true,
         })
     }
 
@@ -1225,10 +1238,49 @@ impl TunnelControlEngine {
     /// local 35-day `HourlyTracker` and opt-in `TrafficReport` queue, flush due reports, and check
     /// config renewal / expiry. Returns `true` if the worker should keep running, `false` if the
     /// session terminated or shut down.
+    fn log_event(&self, event: LogEvent) {
+        self.runtime_log.record(0, self.clock.now_ms(), event);
+    }
+
+    fn log_engine_state(&self) {
+        let Some(stats) = self.provider.get_stats() else {
+            return;
+        };
+        if let Ok(mut last) = self.logged_state.lock()
+            && last.replace(stats.state) != Some(stats.state)
+        {
+            self.log_event(LogEvent::TunnelState(stats.state));
+        }
+    }
+
+    /// Returns `false` when the socket failed; the unsent batch is kept for the next connection.
+    async fn flush_runtime_logs(
+        &self,
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> bool {
+        let entries = self.runtime_log.take_batch(0);
+        if entries.is_empty() {
+            return true;
+        }
+        let event = ClientEvent::Logs { entries };
+        let Ok(json) = serde_json::to_string(&event) else {
+            return true;
+        };
+        let sent = send_ws_text(ws, json, self.timing.realtime.connect_timeout).await;
+        if !sent && let ClientEvent::Logs { entries } = event {
+            self.runtime_log.restore(0, entries);
+        }
+        sent
+    }
+
     fn run_monitor_tick(self: &Arc<Self>, session_id: &str) -> bool {
         if self.shutdown.load(Ordering::Acquire) {
             return false;
         }
+
+        self.log_engine_state();
 
         // 1. Verify cross-process session integrity (logout, server switch, revocation, token removal).
         if let Some((code, msg)) = self.check_external_session_invalidation() {
@@ -1267,6 +1319,7 @@ impl TunnelControlEngine {
 
         // 5. Hard expiry enforcement: if still expired after renewal attempt, terminate immediately.
         if self.is_active_config_expired() {
+            self.log_event(LogEvent::TunnelConfigExpired);
             self.purge_expired_config(session_id);
             self.trigger_terminate_once(
                 REASON_EXPIRED,
@@ -1756,7 +1809,29 @@ impl TunnelControlEngine {
         self.perform_session_sync_for_epoch(pushed_revision, 0)
     }
 
+    fn log_sync_result(&self, result: &ConfigSyncResult) {
+        match result {
+            ConfigSyncResult::Applied { .. } => self.log_event(LogEvent::ConfigApplied),
+            ConfigSyncResult::Failed { failure, .. } => {
+                self.log_event(LogEvent::ConfigFailed(*failure));
+            }
+            ConfigSyncResult::Revoked
+            | ConfigSyncResult::Stale
+            | ConfigSyncResult::Shutdown => {}
+        }
+    }
+
     fn perform_session_sync_for_epoch(
+        &self,
+        pushed_revision: Option<u64>,
+        expected: u64,
+    ) -> ConfigSyncResult {
+        let result = self.sync_session_config(pushed_revision, expected);
+        self.log_sync_result(&result);
+        result
+    }
+
+    fn sync_session_config(
         &self,
         pushed_revision: Option<u64>,
         expected: u64,
@@ -2068,6 +2143,7 @@ impl TunnelControlEngine {
                         close_ws_best_effort(&mut ws).await;
                         break 'outer;
                     }
+                    self.log_event(LogEvent::ControlConnected);
                     let is_reconnect = connected_once;
                     connected_once = true;
                     let connected_at = Instant::now();
@@ -2085,6 +2161,7 @@ impl TunnelControlEngine {
                     if !keep_running || self.shutdown.load(Ordering::Acquire) {
                         break 'outer;
                     }
+                    self.log_event(LogEvent::ControlConnectionLost);
 
                     if connected_at.elapsed() >= self.timing.realtime.stable_reset_duration {
                         backoff_attempt = 0;
@@ -2130,6 +2207,7 @@ impl TunnelControlEngine {
                     }
                 }
                 WsConnectOutcome::Retryable => {
+                    self.log_event(LogEvent::ControlConnectFailed);
                     let delay = compute_backoff(
                         backoff_attempt,
                         self.timing.realtime.backoff_initial,
@@ -2212,6 +2290,8 @@ impl TunnelControlEngine {
 
         // Each WebSocket must receive its own authenticated watch request.
         let mut watching = false;
+        // Set only by `logs.config`, so an older server never receives an unknown message.
+        let mut logs_enabled = false;
         let mut watch_interval = tokio::time::interval(cfg.watch_interval);
         watch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_rx_at = Instant::now();
@@ -2322,6 +2402,14 @@ impl TunnelControlEngine {
                                     }
                                     watching = enabled;
                                 }
+                                Some(ServerEvent::LogsConfig { debug_ms }) => {
+                                    self.runtime_log
+                                        .set_debug(0, self.clock.now_ms(), debug_ms);
+                                    logs_enabled = true;
+                                    if !self.flush_runtime_logs(ws).await {
+                                        return true;
+                                    }
+                                }
                                 None => {}
                             }
                         }
@@ -2420,6 +2508,9 @@ impl TunnelControlEngine {
                 }
 
                 _ = heartbeat_interval.tick() => {
+                    if logs_enabled && !self.flush_runtime_logs(ws).await {
+                        return true;
+                    }
                     if let Some(hb) = self.build_heartbeat_event(session_id, None)
                         && let Ok(json) = serde_json::to_string(&hb)
                         && !send_ws_text(ws, json, write_timeout).await
@@ -2444,6 +2535,7 @@ impl TunnelControlEngine {
                         std::future::pending::<()>().await;
                     }
                 }, if awaiting_pong_since.is_some() => {
+                    self.log_event(LogEvent::ControlHeartbeatTimeout);
                     close_ws_best_effort(ws).await;
                     return true;
                 }

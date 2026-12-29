@@ -16,6 +16,11 @@ use uuid::Uuid;
 use crate::crypto::ensure_private_dir;
 
 mod compaction;
+mod runtime_logs;
+pub use runtime_logs::{
+    RuntimeLogInput, RuntimeLogQuery, RuntimeLogRow, MAX_RUNTIME_LOGS_PER_DEVICE,
+    RUNTIME_LOG_RETENTION_MS,
+};
 pub use compaction::{
     ReportCompactionStats, REPORT_COMPACTION_BATCH_SIZE, REPORT_COMPACTION_MAX_ROWS_PER_RUN,
     REPORT_DAY_BUCKET_MS, REPORT_DEDUP_RETENTION_MS, REPORT_HOUR_BUCKET_MS,
@@ -2632,6 +2637,9 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
 
     tx.execute_batch(compaction::COMPACTION_SCHEMA_SQL)
         .context("failed to initialize report compaction schema")?;
+
+    tx.execute_batch(runtime_logs::SCHEMA_SQL)
+        .context("failed to initialize runtime log schema")?;
 
     let current_version: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
