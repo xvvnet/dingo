@@ -368,3 +368,92 @@ async fn route_hops_of_65_and_128_characters_are_stored_and_129_is_refused() {
         }
     }
 }
+
+#[tokio::test]
+async fn routes_filters_and_stats_claim_only_what_was_dialed() {
+    let server = Server::start().await;
+    let row = |n: u8, domain: &str, route: Value, outbound: &str, detail: Option<Value>| {
+        let mut entry = sample(n, domain, "closed", detail);
+        entry["route"] = route;
+        entry["policy"] = json!("负载均衡");
+        entry["outbound"] = json!(outbound);
+        entry
+    };
+    let chain = json!(["香港-02", "香港自动", "负载均衡"]);
+    let group = |state: &str, node: Option<&str>| {
+        let mut detail = json!({"routeState": state, "group": "负载均衡"});
+        if let Some(node) = node {
+            detail["node"] = json!(node);
+        }
+        Some(detail)
+    };
+    let status = server
+        .upload(json!([
+            row(1, "moved.test", chain.clone(), "香港-02", group("confirmed", Some("HK 01"))),
+            row(2, "same.test", chain.clone(), "香港-02", group("confirmed", Some("香港-02"))),
+            row(3, "planned.test", chain.clone(), "香港-02", group("planned", None)),
+            row(4, "empty.test", json!(["负载均衡"]), "负载均衡", group("unresolved", None)),
+            row(5, "refused.test", chain.clone(), "香港-02", group("confirmed", None)),
+            row(6, "dropped.test", json!([]), "未知出口", group("planned", None)),
+            row(7, "old.test", json!(["直连"]), "直连", None),
+            row(8, "direct.test", json!(["DIRECT"]), "直连",
+                Some(json!({"routeState": "confirmed", "node": "DIRECT"}))),
+        ]))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let found = |key: &str, value: &str| {
+        let url = reqwest::Url::parse_with_params("http://x/", [(key, value)]).unwrap();
+        url.query().unwrap().to_string()
+    };
+    // Newest first. The preselection matches only the row that really used it.
+    for (key, value, want) in [
+        ("route", "香港-02", &["same.test"][..]),
+        ("route", "香港自动", &["same.test"][..]),
+        ("route", "负载均衡 → HK 01", &["moved.test"][..]),
+        ("route", "HK 01>负载均衡", &["moved.test"][..]),
+        ("route", "负载均衡 → 香港自动 → 香港-02", &["same.test"][..]),
+        ("outbound", "香港-02", &["same.test"][..]),
+        ("outbound", "HK 01", &["moved.test"][..]),
+        ("outbound", "直连", &["direct.test", "old.test"][..]),
+        ("outbound", "DIRECT", &["direct.test"][..]),
+        ("outbound", "负载均衡", &[][..]),
+    ] {
+        assert_eq!(server.domains(&found(key, value)).await, want, "{key}={value}");
+    }
+    let (_, body) = server
+        .admin(&format!(
+            "/connections?limit=1&offset=1&{}",
+            found("route", "负载均衡")
+        ))
+        .await;
+    assert_eq!(body["total"], 6);
+    assert_eq!(body["connections"][0]["domain"], "refused.test");
+    // The stored row is returned as reported.
+    assert_eq!(body["connections"][0]["route"], chain);
+
+    let (status, stats) = server.admin("/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    let mut routes: Vec<(String, i64, bool)> = stats["topRoutes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["route"].as_str().unwrap().to_owned(),
+                r["count"].as_i64().unwrap(),
+                r["unconfirmed"] == true,
+            )
+        })
+        .collect();
+    routes.sort();
+    let want = [
+        ("DIRECT", 1, false),
+        ("HK 01 → 负载均衡", 1, false),
+        ("直连", 1, false),
+        ("负载均衡", 4, true),
+        ("香港-02 → 香港自动 → 负载均衡", 1, false),
+    ]
+    .map(|(route, count, unconfirmed)| (route.to_owned(), count, unconfirmed));
+    assert_eq!(routes, want);
+}

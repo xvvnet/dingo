@@ -508,6 +508,8 @@ struct TopUserDto {
 #[serde(rename_all = "camelCase")]
 struct TopRouteDto {
     route: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unconfirmed: bool,
     uploaded: u64,
     downloaded: u64,
     count: i64,
@@ -976,6 +978,7 @@ async fn get_stats(
             .into_iter()
             .map(|r| TopRouteDto {
                 route: r.route,
+                unconfirmed: r.unconfirmed,
                 uploaded: r.uploaded_bytes,
                 downloaded: r.downloaded_bytes,
                 count: r.count,

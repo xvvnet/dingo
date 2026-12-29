@@ -59,6 +59,8 @@ export interface StatsTopUser {
 
 export interface StatsTopRoute {
   route: string;
+  /** No dial confirms the node: `route` is at most the group. Older servers omit it. */
+  unconfirmed?: boolean;
   uploaded: number;
   downloaded: number;
   count: number;
