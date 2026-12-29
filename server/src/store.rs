@@ -340,6 +340,8 @@ pub struct ConnectionsQuery {
     pub device_id: Option<String>,
     pub domain: Option<String>,
     pub route: Option<String>,
+    /// One Overview route row, exactly: the JSON `[label, unconfirmed]` it was aggregated under.
+    pub route_key: Option<String>,
     pub rule: Option<String>,
     pub policy: Option<String>,
     pub outbound: Option<String>,
@@ -2158,6 +2160,14 @@ impl Store {
             None => None,
         };
 
+        let route_key: Option<(String, bool)> = match query.route_key.as_deref() {
+            Some(raw) => Some(
+                serde_json::from_str(raw)
+                    .map_err(|_| StoreError::InvalidInput("invalid routeKey filter".into()))?,
+            ),
+            None => None,
+        };
+
         let rule_filter = sanitize_optional_filter_label("rule", query.rule.as_deref())?;
         let policy_filter = sanitize_optional_filter_label("policy", query.policy.as_deref())?;
         let outbound_filter = sanitize_optional_filter_label("outbound", query.outbound.as_deref())?;
@@ -2251,7 +2261,7 @@ impl Store {
         )
         .map_err(|e| StoreError::Database(e.into()))?;
 
-        if route_needle.is_some() || outbound_filter.is_some() {
+        if route_needle.is_some() || route_key.is_some() || outbound_filter.is_some() {
             let mut stmt = conn
                 .prepare(
                     &format!(
@@ -2310,6 +2320,10 @@ impl Store {
                 if route_needle
                     .as_deref()
                     .is_some_and(|needle| !route_matches_needle(&effective.path, needle))
+                    || route_key.as_ref().is_some_and(|(label, unconfirmed)| {
+                        effective.unconfirmed != *unconfirmed
+                            || format_route_label(&effective.path) != *label
+                    })
                     || outbound_filter.as_deref().is_some_and(|wanted| {
                         !outbound_matches(effective.outbound.as_deref(), wanted)
                     })

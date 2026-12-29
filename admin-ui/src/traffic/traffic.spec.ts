@@ -29,6 +29,8 @@ import {
   mergeRows,
   parsePort,
   rangeIncludesNow,
+  parseRouteKey,
+  routeKeyOf,
 } from "./connLogic";
 import {
   compareLiveDevices,
@@ -540,5 +542,14 @@ describe("connection rows", () => {
     expect(rangeIncludesNow({ from: 0, to: 2000 }, 1000)).toBe(true);
     expect(rangeIncludesNow({ from: 0, to: 500 }, 1000)).toBe(false);
     expect(rangeIncludesNow({ from: 1500, to: 2000 }, 1000)).toBe(false);
+  });
+});
+
+describe("exact route rows", () => {
+  it("round-trips the key of every kind of row and refuses anything else", () => {
+    for (const [label, unconfirmed] of [["HK 01 → Hong Kong", false], ["Hong Kong", true], ["", false]] as const) {
+      expect(parseRouteKey(routeKeyOf(label, unconfirmed))).toEqual([label, unconfirmed]);
+    }
+    for (const bad of ["", "Hong Kong", "null", "{}", '["a"]', "[1,true]"]) expect(parseRouteKey(bad)).toBeNull();
   });
 });

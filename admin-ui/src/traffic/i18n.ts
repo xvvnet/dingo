@@ -175,7 +175,7 @@ const MESSAGES = {
   "cx.appAria": ["按应用协议筛选", "Filter by app protocol"],
   "cx.portAria": ["按端口筛选", "Filter by port"],
   "cx.proxyAria": ["按代理协议精确筛选", "Filter by exact proxy protocol"],
-  "cx.routeChip": ["路由 {r}", "Route {r}"],
+  "cx.routeChip": ["精确路由 {r}（仅历史）", "Exact route {r} (history only)"],
   "cx.clearRoute": ["清除路由筛选", "Clear route filter"],
   "cx.connChip": ["连接 {id} · 不限时间", "Connection {id} · any time"],
   "cx.nearby": ["按时间附近查看", "Show nearby in time"],

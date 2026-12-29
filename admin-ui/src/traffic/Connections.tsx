@@ -28,6 +28,7 @@ import {
   matchesFilters,
   mergeRows,
   parsePort,
+  parseRouteKey,
   rangeIncludesNow,
   type ConnectionFilters,
   type Row,
@@ -88,8 +89,7 @@ export function Connections(props: PageProps) {
   const [outbound, setOutbound] = createSignal("");
   const [port, setPort] = createSignal("");
   const [proxyProtocol, setProxyProtocol] = createSignal("");
-  // A whole route picked elsewhere: shown group → node, sent to the server as it came.
-  const [pinnedRoute, setPinnedRoute] = createSignal("");
+  const [routeKey, setRouteKey] = createSignal("");
   const [stage, setStage] = createSignal("");
   const [reason, setReason] = createSignal("");
   const [appProtocol, setAppProtocol] = createSignal("");
@@ -147,7 +147,8 @@ export function Connections(props: PageProps) {
     deviceId: deviceId(),
     connectionId: connectionId(),
     domain: domain(),
-    route: pinnedRoute() || route(),
+    route: route(),
+    routeKey: routeKey(),
     rule: rule(),
     policy: policy(),
     outbound: outbound(),
@@ -165,7 +166,8 @@ export function Connections(props: PageProps) {
   // Active connections are pinned to the first page of a range that reaches the present.
   // One exact connection is looked up at any time, so it can be live whatever the range says.
   const atHead = () => props.active() && offset() === 0 && (!!connectionId() || rangeIncludesNow(range()));
-  const liveWanted = createMemo(() => atHead() && (status() === "" || status() === "active"));
+  // An exact route row from Overview counts stored samples only.
+  const liveWanted = createMemo(() => atHead() && !routeKey() && (status() === "" || status() === "active"));
 
   const live = useLivePoll(props, liveWanted, setDevices);
   // Never show an earlier snapshot when the live view comes back.
@@ -312,12 +314,8 @@ export function Connections(props: PageProps) {
     deviceId: setDeviceId,
     connectionId: setConnectionId,
     domain: (v) => (setDomain(v), setDomainInput(v)),
-    route: (v) => {
-      const whole = v.includes(" → ");
-      setPinnedRoute(whole ? v : "");
-      setRoute(whole ? "" : v);
-      setRouteInput(whole ? "" : v);
-    },
+    route: (v) => (setRoute(v), setRouteInput(v)),
+    routeKey: (v) => setRouteKey(parseRouteKey(v) ? v : ""),
     rule: (v) => (setRule(v), setRuleInput(v)),
     policy: (v) => (setPolicy(v), setPolicyInput(v)),
     outbound: (v) => (setOutbound(v), setOutboundInput(v)),
@@ -356,7 +354,7 @@ export function Connections(props: PageProps) {
     const parsedRange = parseRangeParams(p);
     if (parsedRange) setRange(parsedRange);
 
-    const inPanel = filterKeys.filter((k) => !["email", "deviceId", "connectionId", "domain", "route"].includes(k));
+    const inPanel = filterKeys.filter((k) => !["email", "deviceId", "connectionId", "domain", "route", "routeKey"].includes(k));
     if (inPanel.some((k) => p[k])) {
       setMoreOpen(true);
     }
@@ -519,7 +517,7 @@ export function Connections(props: PageProps) {
             value={routeInput()}
             onKeyDown={onSearchKeyDown}
             onInput={(e) => {
-              setPinnedRoute("");
+              setRouteKey("");
               setRouteInput(e.currentTarget.value);
               scheduleTextRefilter();
             }}
@@ -572,21 +570,30 @@ export function Connections(props: PageProps) {
           </button>
         </Show>
 
-        <Show when={pinnedRoute()}>
-          <button
-            type="button"
-            class="tr-chip"
-            onClick={() => {
-              setPinnedRoute("");
-              refilter();
-            }}
-          >
-            <span>{t(props.lang(), "cx.routeChip", { r: displayRouteLabel(pinnedRoute()) })}</span>
-            <i aria-hidden="true">
-              <X size={11} />
-            </i>
-            <span class="tr-vh">{t(props.lang(), "cx.clearRoute")}</span>
-          </button>
+        <Show when={parseRouteKey(routeKey())}>
+          {(key) => (
+            <button
+              type="button"
+              class="tr-chip"
+              data-chip="route"
+              onClick={() => {
+                setRouteKey("");
+                refilter();
+              }}
+            >
+              <span>
+                {t(props.lang(), "cx.routeChip", {
+                  r:
+                    (key()[0] ? displayRouteLabel(key()[0]) : "—") +
+                    (key()[1] ? ` · ${t(props.lang(), "ov.unconfirmed")}` : ""),
+                })}
+              </span>
+              <i aria-hidden="true">
+                <X size={11} />
+              </i>
+              <span class="tr-vh">{t(props.lang(), "cx.clearRoute")}</span>
+            </button>
+          )}
         </Show>
 
         <button

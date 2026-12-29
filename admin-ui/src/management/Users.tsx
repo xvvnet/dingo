@@ -11,6 +11,7 @@ import { DeviceIdCopy, deviceDirectory, deviceKey } from "../devices";
 import { DeviceDiagnostics } from "../diagnostics/DeviceDiagnostics";
 import "./management.css";
 import { failureText } from "../failure";
+import { NO_FILTERS } from "../traffic/connLogic";
 
 type DialogState =
   | null
@@ -312,7 +313,7 @@ export function Users(props: PageProps) {
           <button
             type="button"
             class="mg-btn"
-            onClick={() => props.go("connections", { ...params(), domain: "", route: "", rule: "", policy: "", outbound: "", status: "", network: "" })}
+            onClick={() => props.go("connections", { ...NO_FILTERS, ...params() })}
           >
             <History size={13} aria-hidden="true" />{t("us.dHistory")}
           </button>

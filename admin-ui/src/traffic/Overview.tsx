@@ -16,7 +16,7 @@ import {
   qs,
 } from "./format";
 import { t } from "./i18n";
-import { NO_FILTERS, displayRouteLabel } from "./connLogic";
+import { NO_FILTERS, displayRouteLabel, routeKeyOf } from "./connLogic";
 import {
   buildSeries,
   isLiveRange,
@@ -47,6 +47,8 @@ interface TopItem {
   name: string;
   /** Shown instead of `name`, which stays the filter value. */
   label?: string;
+  /** Route rows: the exact row to open (`routeKeyOf`). */
+  routeKey?: string;
   downloaded: number;
   uploaded: number;
   count?: number;
@@ -198,8 +200,9 @@ export function Overview(props: PageProps) {
     load(true);
   };
 
-  const pickTop = (kind: "domain" | "route" | "user", name: string) => {
-    if (name === "—") return;
+  const pickTop = (kind: "domain" | "route" | "user", { name, routeKey }: TopItem) => {
+    // A route row without a route is still a set of connections; the other "—" rows are not filterable.
+    if (name === "—" && !routeKey) return;
     if (kind === "user") {
       const nextEmail = email() === name ? "" : name;
       setEmail(nextEmail);
@@ -210,7 +213,7 @@ export function Overview(props: PageProps) {
     props.go("connections", {
       ...NO_FILTERS,
       domain: kind === "domain" ? name : "",
-      route: kind === "route" ? name : "",
+      routeKey: routeKey ?? "",
       email: email(),
       deviceId: deviceId(),
       ...rangeToParams(range()),
@@ -251,6 +254,7 @@ export function Overview(props: PageProps) {
       label:
         displayRouteLabel(x.route == null || x.route === "" ? "—" : String(x.route)) +
         (x.unconfirmed ? ` · ${t(props.lang(), "ov.unconfirmed")}` : ""),
+      routeKey: routeKeyOf(String(x.route ?? ""), x.unconfirmed === true),
       downloaded: n0(x.downloaded),
       uploaded: n0(x.uploaded),
       count: x.count,
@@ -327,7 +331,7 @@ export function Overview(props: PageProps) {
                         u: formatBytes(item.uploaded),
                       })}
                       aria-pressed={kind === "user" ? pressed() : undefined}
-                      onClick={() => pickTop(kind, item.name)}
+                      onClick={() => pickTop(kind, item)}
                     >
                       <span class="tr-trow-n" classList={{ "tr-mono": kind === "domain" }}>
                         {shown}
