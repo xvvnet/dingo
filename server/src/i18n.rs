@@ -358,6 +358,16 @@ fn localize_store_invalid_input_zh(msg: &str) -> String {
             "status 必须为 active、closed、blocked、failed 或 timeout".into()
         }
         "latencyMs exceeds i64 range" => "latencyMs 超出 64 位整数范围".into(),
+        "stage filter is not a known stage" => "stage 过滤条件不是已知阶段".into(),
+        "reason filter is not a known reason" => "reason 过滤条件不是已知原因".into(),
+        "appProtocol filter is not a known protocol" => "appProtocol 过滤条件不是已知协议".into(),
+        "proxyProtocol filter is not a valid protocol identifier" => {
+            "proxyProtocol 过滤条件不是有效的协议标识".into()
+        }
+        "port filter must be 1..=65535" => "port 过滤条件必须为 1..=65535".into(),
+        "connectionId filter must be a valid UUID" => {
+            "connectionId 过滤条件必须为有效的 UUID".into()
+        }
         "network filter contains disallowed control characters" => {
             "network 过滤条件包含不允许的控制字符".into()
         }

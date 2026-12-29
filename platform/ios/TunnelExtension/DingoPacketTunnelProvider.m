@@ -1183,7 +1183,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
 
 - (size_t)copyControlSnapshot:(void *)context epoch:(uint64_t)epoch live:(bool)live
                          into:(uint8_t *)out capacity:(size_t)capacity {
-    if (!out || capacity == 0 || capacity > 64 * 1024) {
+    if (!out || capacity == 0 || capacity > 256 * 1024) {
         return 0;
     }
     char *raw = NULL;

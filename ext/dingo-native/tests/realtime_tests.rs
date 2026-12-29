@@ -873,6 +873,7 @@ fn connections_snapshot_bounds_128_active_rows_and_192kib_and_excludes_closed() 
     let mut rows = Vec::new();
     // Closed row must be excluded from live active snapshot.
     rows.push(FlowRow {
+        detail: None,
         id: "closed-row".to_owned(),
         started_at: 1000,
         ended_at: 2000,
@@ -889,6 +890,7 @@ fn connections_snapshot_bounds_128_active_rows_and_192kib_and_excludes_closed() 
     });
     for i in 0..160u64 {
         rows.push(FlowRow {
+            detail: None,
             id: format!("active-{i}"),
             started_at: 2000 + i,
             ended_at: 0,
@@ -951,6 +953,7 @@ fn extended_flow_and_diagnostics_metadata_sanitizes_allowlisted_fields_and_prese
         2,
         vec![
             FlowRow {
+                detail: None,
                 id: "live-udp".to_owned(),
                 started_at: clock.now_ms(),
                 ended_at: 0,
@@ -966,6 +969,7 @@ fn extended_flow_and_diagnostics_metadata_sanitizes_allowlisted_fields_and_prese
                 latency_ms: Some(0),
             },
             FlowRow {
+                detail: None,
                 id: "closed-sanitized".to_owned(),
                 started_at: clock.now_ms() - 500,
                 ended_at: clock.now_ms(),
@@ -981,6 +985,7 @@ fn extended_flow_and_diagnostics_metadata_sanitizes_allowlisted_fields_and_prese
                 latency_ms: None,
             },
             FlowRow {
+                detail: None,
                 id: "failed-raw-err".to_owned(),
                 started_at: clock.now_ms() - 400,
                 ended_at: clock.now_ms(),
@@ -1006,6 +1011,7 @@ fn extended_flow_and_diagnostics_metadata_sanitizes_allowlisted_fields_and_prese
     //    - Legacy sample with all optional fields None still works cleanly (omits None keys on wire).
     host.enqueue_diagnostics(vec![
         DiagnosticConnection {
+            detail: None,
             id: uuid::Uuid::new_v4().to_string(),
             started_at: clock.now_ms() - 500,
             ended_at: clock.now_ms(),
@@ -1067,6 +1073,7 @@ fn extended_flow_and_diagnostics_metadata_sanitizes_allowlisted_fields_and_prese
         },
         // Valid legacy sample with unsafe optional metadata -> unsafe optional fields stripped to None.
         DiagnosticConnection {
+            detail: None,
             id: uuid::Uuid::new_v4().to_string(),
             started_at: clock.now_ms() - 100,
             ended_at: clock.now_ms(),
@@ -1181,6 +1188,7 @@ fn real_ws_auth_header_heartbeat_state_changes_watch_snapshots_ping_pong_and_htt
 
     // Populate active + closed flows, verify NO `connections` sent while watch is false.
     let mut mixed_flows = vec![FlowRow {
+        detail: None,
         id: "ended-only".to_owned(),
         started_at: clock.now_ms() - 100,
         ended_at: clock.now_ms(),
@@ -1197,6 +1205,7 @@ fn real_ws_auth_header_heartbeat_state_changes_watch_snapshots_ping_pong_and_htt
     }];
     for i in 0..140u64 {
         mixed_flows.push(FlowRow {
+            detail: None,
             id: format!("live-{i}"),
             started_at: clock.now_ms() + i,
             ended_at: 0,
@@ -1727,6 +1736,7 @@ fn real_ws_logout_relogin_and_account_switch_never_stale_send_or_cross_revoke() 
     host.set_flows(
         1,
         vec![FlowRow {
+            detail: None,
             id: "alice-flow-1".to_owned(),
             started_at: clock.now_ms(),
             ended_at: 0,

@@ -14,6 +14,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::crypto::ensure_private_dir;
+use crate::flow_detail::{sanitize_proxy_protocol, FlowDetail, APP_PROTOCOLS, REASONS, STAGES};
 
 mod compaction;
 pub use compaction::{
@@ -160,6 +161,8 @@ pub struct DiagnosticConnectionInput {
     pub network: Option<String>,
     pub status: Option<String>,
     pub latency_ms: Option<u64>,
+    /// Raw client object; only allowlisted fields are stored.
+    pub detail: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,12 +333,20 @@ pub struct ConnectionsQuery {
     pub outbound: Option<String>,
     pub network: Option<String>,
     pub status: Option<String>,
+    pub stage: Option<String>,
+    pub reason: Option<String>,
+    pub app_protocol: Option<String>,
+    pub proxy_protocol: Option<String>,
+    pub port: Option<u16>,
+    /// Exact connection id, as returned in each row.
+    pub connection_id: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct AdminConnectionRow {
+    pub sample_id: String,
     pub email: String,
     pub device_id: String,
     pub started_at_ms: i64,
@@ -350,6 +361,7 @@ pub struct AdminConnectionRow {
     pub network: Option<String>,
     pub status: Option<String>,
     pub latency_ms: Option<u64>,
+    pub detail: Option<FlowDetail>,
 }
 
 #[derive(Debug, Clone)]
@@ -1191,6 +1203,7 @@ impl Store {
             network: Option<String>,
             status: Option<String>,
             latency_i64: Option<i64>,
+            detail_json: Option<String>,
         }
 
         let mut validated = Vec::with_capacity(items.len());
@@ -1240,6 +1253,11 @@ impl Store {
                 None => None,
             };
 
+            let detail_json = FlowDetail::sanitize(&item.detail, status.as_deref())
+                .map(|d| serde_json::to_string(&d))
+                .transpose()
+                .map_err(|e| StoreError::Database(anyhow!("failed to encode detail JSON: {e}")))?;
+
             validated.push(ValidatedDiagnostic {
                 sample_id: parsed_uuid.hyphenated().to_string(),
                 started_at_ms: item.started_at_ms,
@@ -1254,6 +1272,7 @@ impl Store {
                 network,
                 status,
                 latency_i64,
+                detail_json,
             });
         }
 
@@ -1278,8 +1297,8 @@ impl Store {
                         user_id, device_id, sample_id,
                         started_at_ms, ended_at_ms, domain,
                         uploaded_bytes, downloaded_bytes, route_json, received_at_ms,
-                        rule, policy, outbound, network, status, latency_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                        rule, policy, outbound, network, status, latency_ms, detail_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 )
                 .map_err(|e| StoreError::Database(e.into()))?;
 
@@ -1301,7 +1320,8 @@ impl Store {
                         entry.outbound,
                         entry.network,
                         entry.status,
-                        entry.latency_i64
+                        entry.latency_i64,
+                        entry.detail_json
                     ])
                     .map_err(|e| StoreError::Database(e.into()))?;
                 if changed == 1 {
@@ -2071,11 +2091,57 @@ impl Store {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    Some(sanitize_diagnostic_status(trimmed, true)?)
+                    // `success` is derived from a confirmed closed row, never stored.
+                    Some(if trimmed.eq_ignore_ascii_case("success") {
+                        "success".to_string()
+                    } else {
+                        sanitize_diagnostic_status(trimmed, true)?
+                    })
                 }
             }
             None => None,
         };
+        let stage_filter = one_of_filter(
+            query.stage.as_deref(),
+            STAGES,
+            "stage filter is not a known stage",
+        )?;
+        let reason_filter = one_of_filter(
+            query.reason.as_deref(),
+            REASONS,
+            "reason filter is not a known reason",
+        )?;
+        let app_protocol_filter = one_of_filter(
+            query.app_protocol.as_deref(),
+            APP_PROTOCOLS,
+            "appProtocol filter is not a known protocol",
+        )?;
+        let proxy_protocol_filter = match query.proxy_protocol.as_deref() {
+            Some(raw) => Some(sanitize_proxy_protocol(raw).ok_or_else(|| {
+                StoreError::InvalidInput(
+                    "proxyProtocol filter is not a valid protocol identifier".into(),
+                )
+            })?),
+            None => None,
+        };
+        if query.port == Some(0) {
+            return Err(StoreError::InvalidInput(
+                "port filter must be 1..=65535".into(),
+            ));
+        }
+
+        // Ids are stored in canonical form, so normalise before the exact match.
+        let connection_id_filter = query
+            .connection_id
+            .as_deref()
+            .map(|raw| {
+                Uuid::parse_str(raw)
+                    .map(|id| id.hyphenated().to_string())
+                    .map_err(|_| {
+                        StoreError::InvalidInput("connectionId filter must be a valid UUID".into())
+                    })
+            })
+            .transpose()?;
 
         let limit = query.limit.clamp(1, 500);
         let offset = query.offset;
@@ -2091,9 +2157,11 @@ impl Store {
         if let Some(needle) = route_needle {
             let mut stmt = conn
                 .prepare(
-                    "SELECT u.email, d.device_id, d.started_at_ms, d.ended_at_ms,
+                    &format!(
+                        "SELECT u.email, d.device_id, d.started_at_ms, d.ended_at_ms,
                             d.domain, d.route_json, d.uploaded_bytes, d.downloaded_bytes,
-                            d.rule, d.policy, d.outbound, d.network, d.status, d.latency_ms
+                            d.rule, d.policy, d.outbound, d.network, d.status, d.latency_ms,
+                            d.detail_json, d.sample_id
                      FROM diagnostic_connections d
                      JOIN users u ON u.id = d.user_id
                      WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
@@ -2105,8 +2173,9 @@ impl Store {
                        AND (?7 IS NULL OR d.policy = ?7)
                        AND (?8 IS NULL OR d.outbound = ?8)
                        AND (?9 IS NULL OR d.network = ?9)
-                       AND (?10 IS NULL OR d.status = ?10)
-                     ORDER BY d.ended_at_ms DESC, d.received_at_ms DESC, d.sample_id DESC",
+                       {CONNECTION_FILTER_SQL}
+                     ORDER BY d.ended_at_ms DESC, d.received_at_ms DESC, d.sample_id DESC"
+                    ),
                 )
                 .map_err(|e| StoreError::Database(e.into()))?;
 
@@ -2121,7 +2190,13 @@ impl Store {
                     policy_filter,
                     outbound_filter,
                     network_filter,
-                    status_filter
+                    status_filter,
+                    stage_filter,
+                    reason_filter,
+                    app_protocol_filter,
+                    proxy_protocol_filter,
+                    query.port,
+                    connection_id_filter
                 ])
                 .map_err(|e| StoreError::Database(e.into()))?;
 
@@ -2136,7 +2211,11 @@ impl Store {
                 let idx = total as usize;
                 total += 1;
                 if idx >= offset && connections.len() < limit {
+                    let detail = parse_detail(
+                        row.get(14).map_err(|e| StoreError::Database(e.into()))?,
+                    );
                     connections.push(AdminConnectionRow {
+                        sample_id: row.get(15).map_err(|e| StoreError::Database(e.into()))?,
                         email: row.get(0).map_err(|e| StoreError::Database(e.into()))?,
                         device_id: row.get(1).map_err(|e| StoreError::Database(e.into()))?,
                         started_at_ms: row.get(2).map_err(|e| StoreError::Database(e.into()))?,
@@ -2155,11 +2234,15 @@ impl Store {
                         policy: row.get(9).map_err(|e| StoreError::Database(e.into()))?,
                         outbound: row.get(10).map_err(|e| StoreError::Database(e.into()))?,
                         network: row.get(11).map_err(|e| StoreError::Database(e.into()))?,
-                        status: row.get(12).map_err(|e| StoreError::Database(e.into()))?,
+                        status: FlowDetail::admin_status(
+                            row.get(12).map_err(|e| StoreError::Database(e.into()))?,
+                            detail.as_ref(),
+                        ),
                         latency_ms: row
                             .get::<_, Option<i64>>(13)
                             .map_err(|e| StoreError::Database(e.into()))?
                             .and_then(|v| u64::try_from(v).ok()),
+                        detail,
                     });
                 }
             }
@@ -2169,7 +2252,8 @@ impl Store {
 
         let total_i64: i64 = conn
             .query_row(
-                "SELECT COUNT(*)
+                &format!(
+                    "SELECT COUNT(*)
                  FROM diagnostic_connections d
                  JOIN users u ON u.id = d.user_id
                  WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
@@ -2181,7 +2265,8 @@ impl Store {
                    AND (?7 IS NULL OR d.policy = ?7)
                    AND (?8 IS NULL OR d.outbound = ?8)
                    AND (?9 IS NULL OR d.network = ?9)
-                   AND (?10 IS NULL OR d.status = ?10)",
+                   {CONNECTION_FILTER_SQL}"
+                ),
                 params![
                     query.from_ms,
                     query.to_ms,
@@ -2192,7 +2277,13 @@ impl Store {
                     policy_filter,
                     outbound_filter,
                     network_filter,
-                    status_filter
+                    status_filter,
+                    stage_filter,
+                    reason_filter,
+                    app_protocol_filter,
+                    proxy_protocol_filter,
+                    query.port,
+                    connection_id_filter
                 ],
                 |row| row.get(0),
             )
@@ -2203,9 +2294,11 @@ impl Store {
 
         let mut stmt = conn
             .prepare(
-                "SELECT u.email, d.device_id, d.started_at_ms, d.ended_at_ms,
+                &format!(
+                    "SELECT u.email, d.device_id, d.started_at_ms, d.ended_at_ms,
                         d.domain, d.route_json, d.uploaded_bytes, d.downloaded_bytes,
-                        d.rule, d.policy, d.outbound, d.network, d.status, d.latency_ms
+                        d.rule, d.policy, d.outbound, d.network, d.status, d.latency_ms,
+                            d.detail_json, d.sample_id
                  FROM diagnostic_connections d
                  JOIN users u ON u.id = d.user_id
                  WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
@@ -2217,9 +2310,10 @@ impl Store {
                    AND (?7 IS NULL OR d.policy = ?7)
                    AND (?8 IS NULL OR d.outbound = ?8)
                    AND (?9 IS NULL OR d.network = ?9)
-                   AND (?10 IS NULL OR d.status = ?10)
+                   {CONNECTION_FILTER_SQL}
                  ORDER BY d.ended_at_ms DESC, d.received_at_ms DESC, d.sample_id DESC
-                 LIMIT ?11 OFFSET ?12",
+                 LIMIT ?17 OFFSET ?18"
+                ),
             )
             .map_err(|e| StoreError::Database(e.into()))?;
 
@@ -2236,6 +2330,12 @@ impl Store {
                     outbound_filter,
                     network_filter,
                     status_filter,
+                    stage_filter,
+                    reason_filter,
+                    app_protocol_filter,
+                    proxy_protocol_filter,
+                    query.port,
+                    connection_id_filter,
                     limit_i64,
                     offset_i64
                 ],
@@ -2245,7 +2345,9 @@ impl Store {
                     let latency_ms = row
                         .get::<_, Option<i64>>(13)?
                         .and_then(|v| u64::try_from(v).ok());
+                    let detail = parse_detail(row.get(14)?);
                     Ok(AdminConnectionRow {
+                        sample_id: row.get(15)?,
                         email: row.get(0)?,
                         device_id: row.get(1)?,
                         started_at_ms: row.get(2)?,
@@ -2258,8 +2360,9 @@ impl Store {
                         policy: row.get(9)?,
                         outbound: row.get(10)?,
                         network: row.get(11)?,
-                        status: row.get(12)?,
+                        status: FlowDetail::admin_status(row.get(12)?, detail.as_ref()),
                         latency_ms,
+                        detail,
                     })
                 },
             )
@@ -2452,6 +2555,34 @@ impl Store {
     }
 }
 
+/// Status, `detail` and id predicates shared by the Admin connection queries (`?10`..`?16`). A
+/// closed row the engine confirmed counts as `success` and no longer as `closed`.
+const CONNECTION_FILTER_SQL: &str = "AND (?10 IS NULL OR ?10 = CASE WHEN d.status = 'closed' \
+         AND json_extract(d.detail_json, '$.success') = 1 THEN 'success' ELSE d.status END)
+     AND (?11 IS NULL OR json_extract(d.detail_json, '$.stage') = ?11)
+     AND (?12 IS NULL OR json_extract(d.detail_json, '$.reason') = ?12)
+     AND (?13 IS NULL OR json_extract(d.detail_json, '$.appProtocol') = ?13)
+     AND (?14 IS NULL OR json_extract(d.detail_json, '$.proxyProtocol') = ?14)
+     AND (?15 IS NULL OR json_extract(d.detail_json, '$.port') = ?15)
+     AND (?16 IS NULL OR d.sample_id = ?16)";
+
+fn parse_detail(json: Option<String>) -> Option<FlowDetail> {
+    serde_json::from_str(&json?).ok()
+}
+
+fn one_of_filter<'a>(
+    raw: Option<&'a str>,
+    allowed: &[&str],
+    message: &str,
+) -> Result<Option<&'a str>, StoreError> {
+    match raw {
+        Some(value) if !allowed.contains(&value) => {
+            Err(StoreError::InvalidInput(message.into()))
+        }
+        other => Ok(other),
+    }
+}
+
 pub fn format_route_label(route: &[String]) -> String {
     if route.is_empty() {
         String::new()
@@ -2547,6 +2678,7 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             network TEXT CHECK (network IS NULL OR network IN ('tcp', 'udp')),
             status TEXT CHECK (status IS NULL OR status IN ('active', 'closed', 'blocked', 'failed', 'timeout')),
             latency_ms INTEGER CHECK (latency_ms IS NULL OR latency_ms >= 0),
+            detail_json TEXT,
             PRIMARY KEY (user_id, device_id, sample_id)
         );
 
@@ -2606,6 +2738,10 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         (
             "latency_ms",
             "ALTER TABLE diagnostic_connections ADD COLUMN latency_ms INTEGER CHECK (latency_ms IS NULL OR latency_ms >= 0)",
+        ),
+        (
+            "detail_json",
+            "ALTER TABLE diagnostic_connections ADD COLUMN detail_json TEXT",
         ),
     ];
 
