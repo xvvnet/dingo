@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AdminApi } from "../api/client";
-import { readLogs, readResults } from "./data";
-import { codeLabel, moduleLabel, reasonLabel, stageLabel } from "./names";
+import { isTruncation, measuredAt, readLogs, readResults, untested } from "./data";
+import { codeLabel, moduleLabel, probeReasonLabel, reasonLabel, stageLabel } from "./names";
 import { DEBUG_MS, deviceRuns, timeoutOf } from "./runs";
 
 afterEach(() => {
@@ -76,7 +76,7 @@ it("reports a timeout and a server refusal, then allows another run", async () =
 
   vi.stubGlobal("fetch", async () => Response.json({ error: "Device is offline" }, { status: 409 }));
   await runs.run("current");
-  expect(runs.state().outcome?.failure).toEqual({ code: "server", message: "Device is offline" });
+  expect(runs.state().outcome?.failure).toEqual({ code: "server", message: "Device is offline", apiCode: "", retryAfter: undefined });
   expect(timeoutOf("all")).toBeGreaterThan(timeoutOf("dns"));
 });
 
@@ -132,7 +132,7 @@ it("restores DEBUG after a reload, ignoring replies overtaken by a newer request
   const gone = runs.refreshDebug();
   replies[3]!(Response.json({ error: "Device not found" }, { status: 404 }));
   await gone;
-  expect(runs.state()).toMatchObject({ debugKnown: false, debugUntil: 0, debugQueryError: "Device not found" });
+  expect(runs.state()).toMatchObject({ gone: true, debugKnown: false, debugUntil: 0, debugQueryError: "" });
 });
 
 it("names known log codes and reasons in both languages and keeps unknown ones", () => {
@@ -143,4 +143,62 @@ it("names known log codes and reasons in both languages and keeps unknown ones",
   expect(reasonLabel("timeout", "zh")).toBe("超时");
   expect(reasonLabel("timeout", "en")).toBe("Timed out");
   expect([moduleLabel("dns", "zh"), codeLabel("dns", "E1", "en"), reasonLabel("constructor", "en")]).toEqual(["dns", "E1", "constructor"]);
+});
+
+it("forgets results when the device is gone, including late replies", async () => {
+  const replies: Array<(r: Response) => void> = [];
+  vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => replies.push(resolve)));
+  const runs = deviceRuns(api(), "a@x", "d1");
+  const first = runs.run("health");
+  replies[0]!(Response.json({ results: [{ node: "n1", ok: true }] }));
+  await first;
+
+  const second = runs.run("dns");
+  replies[1]!(Response.json({ error: "No active session", code: "device_not_found" }, { status: 404 }));
+  await second;
+  expect(runs.state()).toMatchObject({ gone: true, outcome: null, nodes: [], running: "" });
+
+  runs.forget();
+  expect(runs.state().gone).toBe(false);
+  const late = runs.run("current");
+  runs.forget();
+  replies[2]!(Response.json({ results: [{ node: "old", ok: true }] }));
+  await late;
+  expect(runs.state()).toMatchObject({ outcome: null, nodes: [], running: "" });
+
+  // A 404 without the server's own error means the admin API is off, not that the device left.
+  const off = runs.refreshDebug();
+  replies[3]!(new Response("not found", { status: 404 }));
+  await off;
+  expect(runs.state().gone).toBe(false);
+});
+
+it("keeps the server's error code and retry time for the page to word", async () => {
+  vi.stubGlobal("fetch", async () =>
+    Response.json({ error: "Too many", code: "rate_limited" }, { status: 429, headers: { "Retry-After": "58" } }));
+  const runs = deviceRuns(api(), "a@x", "d1");
+  await runs.run("download");
+  expect(runs.state().outcome?.failure).toEqual({ code: "server", message: "Too many", apiCode: "rate_limited", retryAfter: 58 });
+});
+
+it("tells untested rows from failures and offers only real nodes", async () => {
+  const rows = [
+    { node: "n1", ok: false, checkedAt: 5, reason: "not_measured" },
+    { node: "n2", ok: false, checkedAt: 5, reason: "check_failed" },
+    { node: "n3", ok: false, checkedAt: 5, reason: "marked_down" },
+    { node: "member", group: "Auto", ok: true, checkedAt: 5, latencyMs: 0 },
+    { ok: false, checkedAt: 5, reason: "truncated" },
+  ];
+  const read = readResults({ results: rows })!;
+  expect(read.map(untested)).toEqual([true, false, false, false, false]);
+  expect(read.map(measuredAt)).toEqual([null, 5, null, 5, 5]);
+  expect(read.filter(isTruncation)).toHaveLength(1);
+  expect(read[3]!.latencyMs).toBe(0);
+  expect([probeReasonLabel("marked_down", "en"), probeReasonLabel("not_run", "zh"), probeReasonLabel("new_word", "zh")])
+    .toEqual(["Marked down after failed connections", "时间用尽，未测试", "new_word"]);
+
+  vi.stubGlobal("fetch", async () => Response.json({ results: rows }));
+  const runs = deviceRuns(api(), "a@x", "d1");
+  await runs.run("health");
+  expect(runs.state().nodes).toEqual(["n1", "n2", "n3"]);
 });

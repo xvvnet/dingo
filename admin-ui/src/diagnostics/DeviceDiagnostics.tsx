@@ -1,9 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup } from "solid-js";
 import type { AdminApi } from "../api/client";
+import { deviceDirectory } from "../devices/directory";
 import { bytesParts, dateLong } from "../format";
 import type { Language } from "../shared";
-import { KINDS, type Kind } from "./data";
+import { KINDS, isTruncation, measuredAt, untested, type Kind } from "./data";
 import { t, type MessageKey } from "./i18n";
+import { probeReasonLabel } from "./names";
 import { deviceRuns, type Failure } from "./runs";
 import "./diagnostics.css";
 
@@ -18,6 +20,15 @@ export interface DeviceDiagnosticsProps {
   deviceName?: string;
   revoked?: boolean;
 }
+
+const ERROR_CODES = [
+  "no_config", "device_offline", "unsupported_client", "tunnel_inactive", "revision_mismatch", "probe_busy",
+  "session_changed", "rate_limited", "server_busy", "probe_timeout", "probe_failed", "unknown_node",
+] as const;
+const errorKey = (code: string): MessageKey | "" => {
+  const known = ERROR_CODES.find((c) => c === code);
+  return known ? `e.${known}` : "";
+};
 
 const size = (bytes: number) => bytesParts(bytes).join(" ");
 const DEBUG_POLL_MS = 5000;
@@ -38,6 +49,14 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
   const [node, setNode] = createSignal("");
   const [now, setNow] = createSignal(Date.now());
   createEffect(on(runs, () => setNode("")));
+  const dead = () => props.revoked === true || state().gone;
+
+  // A revoked sign-in takes its results and DEBUG window with it.
+  createEffect(on([runs, () => props.revoked === true], ([device, revoked]) => {
+    if (revoked) device.forget();
+  }));
+  // The server noticed first: bring the names and sign-in states up to date.
+  createEffect(on(() => state().gone, (gone) => { if (gone) void deviceDirectory(props.api).refresh(); }, { defer: true }));
 
   // Restore the server's DEBUG setting, then follow it while a window is open.
   createEffect(on([runs, () => props.active !== false, () => props.revoked === true], ([device, active, revoked]) => {
@@ -72,17 +91,22 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
     return s.debugQueryError ? "" : tr("debugChecking");
   };
   const kindName = (kind: Kind) => tr(`k.${kind}`);
-  const blocked = () => props.revoked === true || !!state().running;
-  const failureText = (f: Failure) =>
-    f.code === "server" ? [f.message, tr("hint")].filter(Boolean).join(props.lang === "en" ? ". " : "。") : tr(f.code);
+  const blocked = () => dead() || !!state().running;
+  const failureText = (f: Failure) => {
+    if (f.code !== "server") return tr(f.code);
+    if (f.apiCode === "rate_limited" && f.retryAfter) return tr("e.rate_limited_in", { n: f.retryAfter });
+    const known = errorKey(f.apiCode);
+    return known ? tr(known) : [f.message, tr("hint")].filter(Boolean).join(props.lang === "en" ? ". " : "。");
+  };
 
   const submitNode = (event: SubmitEvent) => {
     event.preventDefault();
-    if (!props.revoked) void runs().run("node", node().trim());
+    if (!dead()) void runs().run("node", node().trim());
   };
 
   const Results = () => {
-    const rows = () => state().outcome?.results ?? [];
+    const all = () => state().outcome?.results ?? [];
+    const rows = () => all().filter((r) => !isTruncation(r));
     // Only columns that some result fills.
     const has = (pick: (r: ReturnType<typeof rows>[number]) => unknown) => rows().some((r) => !!pick(r) || pick(r) === 0);
     const cols = createMemo(() => ({
@@ -92,10 +116,12 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
       latency: has((r) => r.latencyMs),
       data: has((r) => r.bytes),
       speed: has((r) => r.bytes && r.durationMs),
-      checked: has((r) => r.checkedAt),
+      checked: has((r) => measuredAt(r)),
       reason: has((r) => r.reason),
     }));
     return (
+      <>
+      <Show when={all().length > rows().length}><p class="dg-note muted">{tr("truncated")}</p></Show>
       <div class="dg-table">
         <table>
           <thead>
@@ -118,18 +144,19 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
                   <Show when={cols().node}><td class="dg-long" data-label={tr("c.node")}>{r.node || "—"}</td></Show>
                   <Show when={cols().group}><td data-label={tr("c.group")}>{r.group || "—"}</td></Show>
                   <Show when={cols().protocol}><td data-label={tr("c.protocol")}>{r.protocol || "—"}</td></Show>
-                  <td data-label={tr("c.status")} class={r.ok ? "dg-ok" : "dg-bad"}>{tr(r.ok ? "ok" : "fail")}</td>
+                  <td data-label={tr("c.status")} class={r.ok ? "dg-ok" : untested(r) ? "muted" : "dg-bad"}>{tr(r.ok ? "ok" : untested(r) ? "untested" : "fail")}</td>
                   <Show when={cols().latency}><td data-label={tr("c.latency")}>{r.latencyMs == null ? "—" : tr("ms", { n: Math.round(r.latencyMs) })}</td></Show>
                   <Show when={cols().speed}><td data-label={tr("c.speed")}>{r.bytes != null && r.durationMs ? `${size((r.bytes * 1000) / r.durationMs)}/s` : "—"}</td></Show>
                   <Show when={cols().data}><td data-label={tr("c.data")}>{r.bytes == null ? "—" : size(r.bytes)}</td></Show>
-                  <Show when={cols().checked}><td data-label={tr("c.checked")}>{r.checkedAt ? dateLong(r.checkedAt, props.lang, true) : "—"}</td></Show>
-                  <Show when={cols().reason}><td class="dg-long" data-label={tr("c.reason")}>{r.reason || "—"}</td></Show>
+                  <Show when={cols().checked}><td data-label={tr("c.checked")}>{measuredAt(r) ? dateLong(measuredAt(r)!, props.lang, true) : "—"}</td></Show>
+                  <Show when={cols().reason}><td class="dg-long" data-label={tr("c.reason")}>{probeReasonLabel(r.reason, props.lang) || "—"}</td></Show>
                 </tr>
               )}
             </For>
           </tbody>
         </table>
       </div>
+      </>
     );
   };
 
@@ -138,21 +165,21 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
       <div class="dg-head">
         <h3 id={`${ids}-h`}>{tr("panel")}<Show when={props.deviceName}><span class="muted"> · {props.deviceName}</span></Show></h3>
         <div class="dg-debug">
-          <Show when={!props.revoked}>
+          <Show when={!dead()}>
             <span class={remaining() > 0 ? "dg-left" : "muted"} role="status" data-debug-state>{debugText()}</span>
           </Show>
-          <button type="button" data-debug="on" disabled={props.revoked || state().debugBusy || remaining() > 0} onClick={() => void runs().setDebug(true)}>
+          <button type="button" data-debug="on" disabled={dead() || state().debugBusy || remaining() > 0} onClick={() => void runs().setDebug(true)}>
             {tr("debugOn")}
           </button>
-          <button type="button" data-debug="off" disabled={props.revoked || state().debugBusy} onClick={() => void runs().setDebug(false)}>
+          <button type="button" data-debug="off" disabled={dead() || state().debugBusy} onClick={() => void runs().setDebug(false)}>
             {tr("debugOff")}
           </button>
         </div>
       </div>
-      <Show when={state().debugError}>
+      <Show when={!dead() && state().debugError}>
         <p class="error" role="alert">{tr("debugFail", { m: state().debugError })}</p>
       </Show>
-      <Show when={!props.revoked && state().debugQueryError}>
+      <Show when={!dead() && state().debugQueryError}>
         <p class="error" role="alert">{tr("debugQueryFail", { m: state().debugQueryError })}</p>
       </Show>
 
@@ -179,9 +206,9 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
           <button type="submit" data-kind="node" disabled={blocked() || !node().trim()}>{tr("testNode")}</button>
         </form>
       </div>
-      <p class="dg-note muted">{tr(props.revoked ? "revoked" : "manual")}</p>
+      <p class="dg-note muted" role={dead() ? "status" : undefined}>{tr(dead() ? "revoked" : "manual")}</p>
 
-      <div aria-live="polite">
+      <div aria-live="polite" hidden={dead()}>
         <Show when={state().running}>
           {(kind) => <p class="dg-running"><span class="spin" aria-hidden="true" />{tr("running", { k: kindName(kind() as Kind) })}</p>}
         </Show>

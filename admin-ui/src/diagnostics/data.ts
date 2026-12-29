@@ -66,6 +66,16 @@ export function readLogs(raw: unknown): { total: number; logs: LogEntry[] } {
   return { total: amount(body?.total) ?? 0, logs };
 }
 
+/** Rows the engine never tried: neither a success nor a failure. */
+export const untested = (r: DiagnosticResult) => !r.ok && (r.reason === "not_measured" || r.reason === "not_run");
+
+/** When the row was measured, or null. Rows without a measurement carry the time they were written. */
+export const measuredAt = (r: DiagnosticResult) =>
+  untested(r) || (!r.ok && r.reason === "marked_down") ? null : r.checkedAt || null;
+
+/** The engine's marker that rows were left out; it describes no node. */
+export const isTruncation = (r: DiagnosticResult) => !r.ok && !r.node && r.reason === "truncated";
+
 /** Null when the body is not a diagnostics reply at all. */
 export function readResults(raw: unknown): DiagnosticResult[] | null {
   const list = record(raw)?.results;

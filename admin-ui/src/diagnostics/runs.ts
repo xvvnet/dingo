@@ -7,7 +7,10 @@ import { readResults, type DiagnosticResult, type Kind } from "./data";
 export const DEBUG_MS = 10 * 60_000;
 export const timeoutOf = (kind: Kind) => (kind === "all" || kind === "health" || kind === "download" ? 120_000 : 60_000);
 
-export type Failure = { code: "timeout" | "invalid" } | { code: "server"; message: string };
+export type Failure =
+  | { code: "timeout" | "invalid" }
+  /** `apiCode` is the server's stable error code, so the page can word it in the current language. */
+  | { code: "server"; message: string; apiCode: string; retryAfter?: number };
 
 export interface Outcome {
   kind: Kind;
@@ -19,6 +22,8 @@ export interface Outcome {
 
 export interface RunState {
   running: Kind | "";
+  /** The server no longer has a sign-in for this device (signed out, revoked or deleted). */
+  gone: boolean;
   outcome: Outcome | null;
   /** Node names learnt from earlier results, offered for single-node tests. */
   nodes: string[];
@@ -41,6 +46,8 @@ export interface DeviceRuns {
   setDebug(enabled: boolean): Promise<void>;
   /** Read the server's setting; restores it after a reload and follows the device reconnecting. */
   refreshDebug(): Promise<void>;
+  /** Drop everything learnt so far, including replies still on their way. */
+  forget(): void;
 }
 
 /** `since` is when the request left, so the shown time never outlasts the device's. */
@@ -52,6 +59,18 @@ function readDebug(body: unknown, since: number): { until: number; delivered: bo
   const left = typeof r.remainingMs === "number" ? r.remainingMs : typeof r.expiresAt === "number" ? r.expiresAt - since : DEBUG_MS;
   return { until: since + Math.min(DEBUG_MS, Math.max(0, left)), delivered };
 }
+
+const fieldOf = (e: unknown, name: "code" | "error"): string => {
+  const data = e instanceof ApiError && e.data && typeof e.data === "object" ? (e.data as Record<string, unknown>) : {};
+  return typeof data[name] === "string" ? (data[name] as string) : "";
+};
+
+/** A 404 that carries the server's own error: the device, not the admin API, is what is missing. */
+const isGone = (e: unknown) => e instanceof ApiError && e.status === 404 && !!fieldOf(e, "error");
+
+/** Group rows of the health table name the group's current member, which may not be a node itself. */
+const nodeNames = (kind: Kind, results: DiagnosticResult[]) =>
+  results.filter((r) => r.node && !(kind === "health" && r.group) && r.reason !== "rejected" && r.reason !== "no_route").map((r) => r.node);
 
 // One entry per signed-in API and device. Every panel showing a device shares it, so a test cannot
 // be started twice and a late reply only ever lands on the device it was asked about.
@@ -67,12 +86,24 @@ export function deviceRuns(api: AdminApi, email: string, deviceId: string): Devi
 }
 
 function create(api: AdminApi, email: string, deviceId: string): DeviceRuns {
-  const [state, setState] = createSignal<RunState>({ running: "", outcome: null, nodes: [], debugBusy: false, debugKnown: false, debugUntil: 0, debugDelivered: false, debugOffPending: false, debugError: "", debugQueryError: "" });
+  const fresh: RunState = { running: "", gone: false, outcome: null, nodes: [], debugBusy: false, debugKnown: false, debugUntil: 0, debugDelivered: false, debugOffPending: false, debugError: "", debugQueryError: "" };
+  const [state, setState] = createSignal<RunState>(fresh);
   const patch = (next: Partial<RunState>) => setState((s) => ({ ...s, ...next }));
   const message = (e: unknown) => (e instanceof Error ? e.message : "");
   // A reply is applied only while nothing newer has been sent.
   let sequence = 0;
   let querying = 0; // Sequence number of the status query in flight.
+  let epoch = 0; // Moves on when the device's results are forgotten.
+
+  const forget = () => {
+    epoch++;
+    sequence++;
+    setState(fresh);
+  };
+  const lost = () => {
+    forget();
+    patch({ gone: true });
+  };
 
   const refreshDebug = async () => {
     if (state().debugBusy || (querying && querying === sequence)) return;
@@ -85,6 +116,7 @@ function create(api: AdminApi, email: string, deviceId: string): DeviceRuns {
       const { until, delivered } = reply;
       const previous = state().debugUntil;
       patch({
+        gone: false,
         debugKnown: true,
         // A window that ran out stays on show as expired rather than merely off.
         debugUntil: until || (previous && previous <= Date.now() ? previous : 0),
@@ -94,9 +126,8 @@ function create(api: AdminApi, email: string, deviceId: string): DeviceRuns {
       });
     } catch (e) {
       if (mine !== sequence) return;
-      // 404: the device is no longer signed in, so no window applies to it.
-      const gone = e instanceof ApiError && e.status === 404;
-      patch({ debugQueryError: message(e) || "failed", ...(gone ? { debugKnown: false, debugUntil: 0, debugOffPending: false } : {}) });
+      if (isGone(e)) return lost();
+      patch({ debugQueryError: message(e) || "failed" });
     } finally {
       if (querying === mine) querying = 0;
     }
@@ -105,12 +136,15 @@ function create(api: AdminApi, email: string, deviceId: string): DeviceRuns {
   return {
     state,
     refreshDebug,
+    forget,
     async run(kind, node = "") {
       if (state().running || (kind === "node" && !node)) return;
       patch({ running: kind });
+      const mine = epoch;
       const signal = AbortSignal.timeout(timeoutOf(kind));
       const done = (results: DiagnosticResult[], failure?: Failure) => {
-        const nodes = [...new Set([...state().nodes, ...results.map((r) => r.node).filter(Boolean)])];
+        if (mine !== epoch) return;
+        const nodes = [...new Set([...state().nodes, ...nodeNames(kind, results)])];
         patch({ running: "", nodes, outcome: { kind, node, finishedAt: Date.now(), results, failure } });
       };
       try {
@@ -118,18 +152,26 @@ function create(api: AdminApi, email: string, deviceId: string): DeviceRuns {
         const results = readResults(body);
         done(results ?? [], results ? undefined : { code: "invalid" });
       } catch (e) {
-        const timedOut = signal.aborted || (e instanceof ApiError && (e.status === 408 || e.status === 504));
-        done([], timedOut ? { code: "timeout" } : { code: "server", message: message(e) });
+        const apiCode = fieldOf(e, "code");
+        if (apiCode === "device_not_found") {
+          if (mine === epoch) lost();
+          return;
+        }
+        // A coded 504 is the server's own answer; an uncoded one comes from something in between.
+        const timedOut = signal.aborted || (!apiCode && e instanceof ApiError && (e.status === 408 || e.status === 504));
+        done([], timedOut ? { code: "timeout" } : { code: "server", message: message(e), apiCode, retryAfter: e instanceof ApiError ? e.retryAfter : undefined });
       }
     },
     async setDebug(enabled) {
       if (state().debugBusy) return;
       patch({ debugBusy: true, debugError: "" });
+      const mine = epoch;
       sequence++; // Overtakes any status query in flight; none starts while this one is busy.
       const since = Date.now();
       try {
         const reply = readDebug(await api.request("POST", "/logs/debug", { email, deviceId, enabled }, AbortSignal.timeout(30_000)), since);
         if (!reply) throw new Error("invalid response");
+        if (mine !== epoch) return;
         patch({
           debugBusy: false,
           debugKnown: true,
@@ -139,6 +181,8 @@ function create(api: AdminApi, email: string, deviceId: string): DeviceRuns {
           debugQueryError: "",
         });
       } catch (e) {
+        if (mine !== epoch) return;
+        if (isGone(e)) return lost();
         patch({ debugBusy: false, debugError: message(e) });
         // The server may have applied it before the reply was lost.
         await refreshDebug();
