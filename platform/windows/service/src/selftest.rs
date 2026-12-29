@@ -55,6 +55,7 @@ fn check_protocol_and_framing() -> Result<(), String> {
         diagnostics: Some(true),
         expires_at: Some(2_000_000_000),
         resource_source: None,
+        probe: None,
     };
     if format!("{req:?}").contains("do-not-log") {
         return Err("HostRequest Debug output leaked YAML payload".to_owned());
@@ -97,6 +98,7 @@ fn check_protocol_and_framing() -> Result<(), String> {
         active_tcp: 1,
         flows: vec![serde_json::json!({"id": "f1"})],
         partial: false,
+        probe_result: None,
     };
     let encoded = encode_response_json(&resp);
     let decoded: HostResponse =
@@ -166,6 +168,10 @@ struct OfflineEngine {
 }
 
 impl EngineHandle for OfflineEngine {
+    fn probe_handle(&self) -> Option<dingo_engine::probe::ProbeHandle> {
+        None
+    }
+
     fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
         self.alive.then(|| {
             dingo_engine::stats::Traffic::new(

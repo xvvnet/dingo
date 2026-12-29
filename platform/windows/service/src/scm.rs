@@ -301,6 +301,8 @@ mod win {
         // Step 6: Graceful shutdown: stop pipe workers, tear down engine, restore DNS/routes.
         logging::info("DingoService stop signal received");
         ctx_ref.report_status(SERVICE_STOP_PENDING, NO_ERROR, SHUTDOWN_WAIT_HINT_MS);
+        // A probe would otherwise hold its pipe worker until the probe's own deadline.
+        dingo_engine::probe::cancel();
         pipe_server.join();
 
         ctx_ref.report_status(SERVICE_STOP_PENDING, NO_ERROR, SHUTDOWN_WAIT_HINT_MS);

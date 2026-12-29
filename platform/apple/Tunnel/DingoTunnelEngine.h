@@ -13,7 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
  *
  * Caller must serialize lifecycle calls (`start*`, `reload*`, `restart*`, `stop`)
  * on a single serial control queue. `statusSnapshot*`, `readStatsWithState:...`,
- * `renewExpiry:*`, `updateNetworkKind:`, `closeAllTCPFlows`, and
+ * `probeWithRequest:`, `renewExpiry:*`, `updateNetworkKind:`, `closeAllTCPFlows`, and
  * `handleMemoryPressureCritical:` are safe to call from any thread.
  */
 @interface DingoTunnelEngine : NSObject
@@ -227,6 +227,13 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (NSDictionary<NSString *, id> *)statusSnapshotWithDiagnostics:(BOOL)diagnosticsEnabled
                                              collectConnections:(BOOL)collectConnections;
+
+/**
+ * Run one fixed diagnostic. `request` is {"id","revision","kind","node"?} as JSON; the answer is
+ * {"id","results"} or {"error"} as JSON. Blocks for up to 47 s, or until the engine stops, so
+ * call it on a concurrent queue and hold no lock.
+ */
+- (NSData *)probeWithRequest:(NSData *)request;
 
 /**
  * Active in-TUN DNS health probe via `meow_tun_health_probe`.

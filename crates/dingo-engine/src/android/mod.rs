@@ -319,6 +319,15 @@ impl AndroidEngine {
         Some(crate::stats::Traffic::read(&running.core.tunnel))
     }
 
+    /// What [`crate::probe`] needs. Release the engine lock before running one.
+    pub fn probe_handle(&self) -> Option<crate::probe::ProbeHandle> {
+        let running = self.running.as_ref()?;
+        if running.net.exit_reason().is_some() {
+            return None;
+        }
+        running.core.probe_handle()
+    }
+
     /// Current bounded traffic, opt-in diagnostics and flow telemetry, in the
     /// same JSON shape as the Windows engine (`uploaded`, `downloaded`,
     /// `connections`, `flows`, `activeTcp`, `partial`). Errors when stopped or

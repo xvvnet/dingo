@@ -10,6 +10,12 @@ signed-in instance (`dingo`) or the origin (`direct`), always over the physical 
 without falling back to the other. A running iOS tunnel picks up a changed setting within
 about two seconds; the other hosts are told at once.
 
+[probe.rs](probe.rs) runs the fixed device diagnostics in the running engine. Windows and
+Android include it through `crates/dingo-engine`; the Apple builds copy it next to
+`diagnostics.rs`, and patch 0009 adds its C function. It connects to `www.gstatic.com` and
+`speed.cloudflare.com` (5 MB or 10 seconds at most) and asks the configured DNS servers for
+`cloudflare.com`. A probe records nothing in the engine's own health checks.
+
 From the repository root on macOS with Xcode, Rust and CMake installed:
 
 ```sh

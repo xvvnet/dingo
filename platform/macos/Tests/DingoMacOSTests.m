@@ -155,6 +155,7 @@ int dingo_set_resource_source(const char *source, const char *server_url, const 
     return 0;
 }
 void dingo_clear_resource_source(void) { gResourceSource[0] = '\0'; }
+char *dingo_probe(const char *request, int64_t revision) { (void)request; (void)revision; return NULL; }
 
 void dingo_enable_diagnostics(int enabled) {
     gDiagEnableCalls++;

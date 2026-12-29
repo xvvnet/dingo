@@ -131,6 +131,8 @@ DIAG_BASE_SRC="$ROOT/engine/diagnostics.rs"
 DIAG_IOS_PATCH="$ROOT/engine/ios/diagnostics-mobile.patch"
 MANAGED_PATCH="$ROOT/platform/ios/Patches/managed-samples.patch"
 DIAG_OVERLAY_DST="$CRATE_DIR/src/dingo_diagnostics.rs"
+PROBE_SRC="$ROOT/engine/probe.rs"
+PROBE_DST="$CRATE_DIR/src/dingo_probe.rs"
 CARGO_TARGET_DIR="${DINGO_IOS_ENGINE_CARGO_TARGET_DIR:-${CARGO_TARGET_DIR:-$IOS_ENGINE_ROOT/cargo-target}}"
 export CARGO_TARGET_DIR
 
@@ -330,7 +332,7 @@ wire_cbindgen_excludes() {
         {
             print
             if (in_export && !inserted && $0 == "prefix = \"\"") {
-                print "exclude = [\"dingo_ios_control_snapshot\", \"dingo_enable_diagnostics\", \"dingo_recent_diagnostics\", \"dingo_recent_flows\", \"dingo_set_resource_source\", \"dingo_clear_resource_source\"]"
+                print "exclude = [\"dingo_ios_control_snapshot\", \"dingo_enable_diagnostics\", \"dingo_recent_diagnostics\", \"dingo_recent_flows\", \"dingo_set_resource_source\", \"dingo_clear_resource_source\", \"dingo_probe\"]"
                 inserted = 1
             }
         }
@@ -366,7 +368,7 @@ if [[ -d "$IOS_PATCH_DIR" ]]; then
     done < <(LC_ALL=C find "$IOS_PATCH_DIR" -maxdepth 1 -type f -name '*.patch' | sort)
 fi
 
-OVERLAY_WIRING_SPEC="ios-overlay-v3:mod=dingo_diagnostics:cbindgen-exclude=dingo_ios_control_snapshot,dingo_enable_diagnostics,dingo_recent_diagnostics,dingo_recent_flows,dingo_set_resource_source,dingo_clear_resource_source"
+OVERLAY_WIRING_SPEC="ios-overlay-v4:mod=dingo_diagnostics:cbindgen-exclude=dingo_ios_control_snapshot,dingo_enable_diagnostics,dingo_recent_diagnostics,dingo_recent_flows,dingo_set_resource_source,dingo_clear_resource_source,dingo_probe"
 
 compute_base_input_hash() {
     {
@@ -423,7 +425,8 @@ case "$SYNC_MODE" in
         git -C "$SRC_DIR" reset -q --hard "$MEOW_IOS_COMMIT"
         git -C "$SRC_DIR" clean -q -fd \
             -e 'core/rust/meow-ios-ffi/include/meow_core.h' \
-            -e 'core/rust/meow-ios-ffi/src/dingo_diagnostics.rs'
+            -e 'core/rust/meow-ios-ffi/src/dingo_diagnostics.rs' \
+            -e 'core/rust/meow-ios-ffi/src/dingo_probe.rs'
         for p in "${PATCH_FILES[@]}"; do
             echo "    applying $(basename "$p")"
             git -C "$SRC_DIR" apply --whitespace=nowarn "$p"
@@ -447,6 +450,10 @@ case "$SYNC_MODE" in
         echo "==> iOS meow-ios checkout, patches, and mobile overlay already up to date"
         ;;
 esac
+
+# Declared by 0009-device-probe.patch. The same file is a module of crates/dingo-engine.
+refuse_if_symlink "$PROBE_SRC"
+install_if_changed "$PROBE_SRC" "$PROBE_DST"
 
 # Build against the repository's meow-config (engine/meow-config). A config file next to the
 # crate also covers `cargo metadata` in scripts/notices.py.
@@ -705,7 +712,8 @@ PY
         _dingo_recent_diagnostics \
         _dingo_recent_flows \
         _dingo_set_resource_source \
-        _dingo_clear_resource_source; do
+        _dingo_clear_resource_source \
+        _dingo_probe; do
         if ! grep -qx "$sym" <<< "$defined_syms"; then
             echo "error: required symbol missing from $out_dir/libmeow_core.a: $sym" >&2
             exit 1

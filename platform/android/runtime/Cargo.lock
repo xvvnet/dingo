@@ -1118,6 +1118,7 @@ dependencies = [
  "meow-dns",
  "meow-lwip",
  "meow-proxy",
+ "meow-transport",
  "meow-tunnel",
  "parking_lot",
  "rand 0.9.5",

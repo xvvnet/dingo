@@ -68,6 +68,7 @@ meow-config = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4
 ] }
 meow-dns = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8", features = ["encrypted"] }
 meow-proxy = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8", default-features = false }
+meow-transport = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8", default-features = false, features = ["tls"] }
 meow-tunnel = { git = "https://github.com/meow-rs/meow-rs", rev = "1409ded27b5c4c61ef68e96b4387102c9fc995d8" }
 
 [target.'cfg(unix)'.dependencies]

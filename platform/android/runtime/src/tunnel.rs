@@ -15,10 +15,12 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dingo_core::host::HostBridge;
+use dingo_core::probe::{ProbeRequest, ProbeResult};
 use dingo_core::types::{
     ControlErrorKind, DiagnosticConnection, FlowRow, HostAction, HostRequest, HostResourceSource,
     HostResponse, MAX_STATUS_FLOW_BYTES, MAX_STATUS_FLOW_ROWS, TunnelState,
 };
+use dingo_engine::probe::ProbeHandle;
 use zeroize::Zeroizing;
 
 /// Maximum sleep slice for the expiry watchdog while a tunnel with an expiry deadline is active.
@@ -60,6 +62,7 @@ pub trait VpnHostOps: Send + Sync {
 /// Abstract running engine handle matching `dingo_engine::AndroidEngine`.
 pub trait TunnelEngine: Send {
     fn traffic(&self) -> Option<dingo_engine::stats::Traffic>;
+    fn probe_handle(&self) -> Option<ProbeHandle>;
     fn reload(&mut self, yaml: &str) -> Result<(), String>;
     fn set_diagnostics(&mut self, enabled: bool);
     fn status(&mut self) -> Result<serde_json::Value, String>;
@@ -102,6 +105,10 @@ pub struct RealAndroidEngine(dingo_engine::AndroidEngine);
 impl TunnelEngine for RealAndroidEngine {
     fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
         self.0.traffic()
+    }
+
+    fn probe_handle(&self) -> Option<ProbeHandle> {
+        self.0.probe_handle()
     }
 
     fn reload(&mut self, yaml: &str) -> Result<(), String> {
@@ -522,6 +529,48 @@ where
             connected_at: meta.connected_at_ms,
             ..HostResponse::default()
         })
+    }
+
+    /// Runs for up to `dingo_engine::probe::MAX_PROBE_TIME` on the caller's thread, holding no
+    /// lock meanwhile: the tunnel can still be changed, and stopping the engine ends the probe.
+    fn handle_probe(&self, request: Option<&ProbeRequest>) -> HostResponse {
+        match self.run_probe(request) {
+            Ok(result) => HostResponse {
+                state: TunnelState::Connected,
+                probe_result: Some(result),
+                partial: true,
+                ..HostResponse::default()
+            },
+            Err(error) => HostResponse::error(error),
+        }
+    }
+
+    fn run_probe(&self, request: Option<&ProbeRequest>) -> Result<ProbeResult, &'static str> {
+        // The engine crate has its own copy of the wire types.
+        let request = serde_json::to_vec(request.ok_or("failed")?).map_err(|_| "failed")?;
+        let request = dingo_engine::probe::ProbeRequest::parse(&request)?;
+        let (handle, revision) = self.probe_target()?;
+        let result = handle.run(request, revision)?;
+        serde_json::to_value(result)
+            .and_then(serde_json::from_value)
+            .map_err(|_| "failed")
+    }
+
+    /// The running engine and its revision.
+    fn probe_target(&self) -> Result<(ProbeHandle, u64), &'static str> {
+        let meta = self.meta.lock().map_err(|_| "failed")?;
+        let expired = meta
+            .expires_at_secs
+            .is_some_and(|expires| self.clock.now_secs() >= expires);
+        if meta.state != TunnelState::Connected || expired {
+            return Err("inactive");
+        }
+        if meta.reloading {
+            return Err("busy");
+        }
+        let engine = self.engine.try_lock().map_err(|_| "busy")?;
+        let handle = engine.as_ref().and_then(TunnelEngine::probe_handle);
+        Ok((handle.ok_or("inactive")?, meta.revision))
     }
 
     fn query_status(
@@ -1194,7 +1243,7 @@ where
                 )
             }
             HostAction::Disconnect => self.handle_disconnect(),
-            HostAction::Probe => HostResponse::error("unsupported"),
+            HostAction::Probe => self.handle_probe(req.probe.as_ref()),
         };
         resp.request_id = req.request_id.unwrap_or(0);
         resp.session_epoch = req.session_epoch.unwrap_or(0);
@@ -1348,6 +1397,10 @@ mod tests {
     impl TunnelEngine for FakeEngine {
         fn traffic(&self) -> Option<dingo_engine::stats::Traffic> {
             Some(dingo_engine::stats::Traffic::new(self.up, self.down))
+        }
+
+        fn probe_handle(&self) -> Option<ProbeHandle> {
+            None
         }
 
         fn reload(&mut self, _yaml: &str) -> Result<(), String> {
@@ -1519,6 +1572,15 @@ mod tests {
         assert_eq!(sample.connected_at, conn.connected_at);
         assert!(sample.sampled_at.is_some());
         assert!(sample.flows.is_empty() && sample.connections.is_empty());
+
+        // The fake has no real engine to probe.
+        let probe = HostRequest::probe(ProbeRequest {
+            id: "a".into(),
+            revision: 2,
+            kind: dingo_core::probe::ProbeKind::Health,
+            node: None,
+        });
+        assert_eq!(mgr.request(&probe).error.as_deref(), Some("inactive"));
 
         let notif = mgr.notification_status();
         assert_eq!(notif.state, TunnelState::Connected);

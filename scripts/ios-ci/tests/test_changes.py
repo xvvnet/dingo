@@ -83,10 +83,10 @@ class ChangesTests(unittest.TestCase):
             self.addCleanup(os.chdir, os.getcwd())
             os.chdir(repo)
             subprocess.check_call(["git", "init", "-q"])
-            for path in ("engine/meow-config/src/lib.rs", "crates/dingo-engine/src/lib.rs"):
+            for path in ("engine/meow-config/src/lib.rs", "engine/probe.rs", "crates/dingo-engine/src/lib.rs"):
                 with self.subTest(path=path):
                     before = keys.package_inputs("service")
-                    Path(path).parent.mkdir(parents=True)
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
                     Path(path).write_text("// changed\n")
                     subprocess.check_call(["git", "add", path])
                     self.assertNotEqual(keys.package_inputs("service"), before)
@@ -153,6 +153,9 @@ class ChangesTests(unittest.TestCase):
             {"engine", "ios"},
         )
         self.assertEqual(self.changes.affected("engine/diagnostics.rs"), {"engine", "ios"})
+        self.assertEqual(
+            self.changes.affected("engine/probe.rs"), {"engine", "win_service", "ios", "android"}
+        )
         self.assertEqual(self.changes.affected("engine/smoke/run.sh"), {"engine"})
         self.assertEqual(self.changes.affected("scripts/build-engine.sh"), {"engine"})
 

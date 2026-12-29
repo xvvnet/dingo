@@ -16,6 +16,7 @@ ENGINE_PATHS = (
     "engine/patches",
     "engine/meow-config",
     "engine/diagnostics.rs",
+    "engine/probe.rs",
     "engine/ios",
     "platform/ios/Patches/managed-samples.patch",
     "scripts/build-ios-engine.sh",
