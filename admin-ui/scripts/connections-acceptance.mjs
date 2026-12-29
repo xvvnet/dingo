@@ -22,6 +22,7 @@ const ALICE = "alice@example.test";
 const BOB = "bob@example.test";
 const CAROL = "carol@example.test"; // Routing scenarios only.
 const DAVE = "dave@example.test"; // Overview route rows only.
+const ERIN = "erin@example.test"; // Paging only.
 
 let dir, server, browser, pump;
 const sockets = [];
@@ -126,7 +127,7 @@ const LIVE = [
 
 async function run() {
   dir = await mkdtemp(join(tmpdir(), "dingo-connections-"));
-  for (const email of [ALICE, BOB, CAROL, DAVE]) {
+  for (const email of [ALICE, BOB, CAROL, DAVE, ERIN]) {
     execFileSync(bin, ["--data-dir", dir, "user", "create", "--email", email, "--password-stdin"], {
       env,
       input: password + "\n",
@@ -517,6 +518,45 @@ async function run() {
   await users.locator("button[aria-controls][aria-expanded=false]").first().click();
   await users.getByRole("button", { name: "Connection history" }).click();
   await chip.waitFor({ state: "detached" });
+
+  // Paging while uploads continue: 120 rows ending in the same millisecond, and new ones between pages.
+  const erin = await login(ERIN, "dev-1");
+  const paged = (from, count, name, endedAt) =>
+    Array.from({ length: count }, (_, i) => sample(from + i, `${name}-${from + i}.example.com`, { status: "closed", endedAt }));
+  for (let from = 1000; from < 1120; from += 30) await call("/v1/diagnostics", erin, { connections: paged(from, 30, "old", now - 20_000) });
+  await page.locator('nav a[href="#/connections"]').click();
+  await route.fill("");
+  await userSelect.selectOption(ERIN);
+  const names50 = async (first) => {
+    await view.locator("tbody tr.tr-row .tr-domain", { hasText: first }).first().waitFor();
+    return rows.locator("td .tr-domain").allTextContents();
+  };
+  const older = view.getByRole("button", { name: "Next page" });
+  const prev = view.getByRole("button", { name: "Previous page" });
+  const turn = async (button, first) => {
+    await button.click();
+    return names50(first);
+  };
+  const first = await names50("old-1119.");
+  await call("/v1/diagnostics", erin, { connections: paged(2000, 20, "new", now - 1000) });
+  const second = await turn(older, "old-1069.");
+  await call("/v1/diagnostics", erin, { connections: paged(3000, 20, "newer", now - 500) });
+  const third = await turn(older, "old-1019.");
+  assert.deepEqual([first.length, second.length, third.length], [50, 50, 20]);
+  assert.equal(new Set([...first, ...second, ...third]).size, 120, "no row repeated or skipped");
+  assert.ok(await older.isDisabled(), "last page");
+  assert.match(await view.locator(".tr-pager span").first().innerText(), /101.+120.+160/);
+  assert.deepEqual(await turn(prev, "old-1069."), second, "the previous page is unchanged");
+  // Back on the first page, everything that arrived is at the top.
+  assert.ok((await turn(prev, "newer-3019."))[20].startsWith("new-2019."));
+  assert.ok(await prev.isDisabled());
+  // A changed filter starts again at its first page.
+  await turn(older, "old-1109.");
+  const domain = view.getByRole("searchbox", { name: /domain/i });
+  await domain.fill("old-10");
+  await view.locator(".tr-pager span", { hasText: /^1\D+50\D+100\b/ }).waitFor();
+  assert.equal((await names50("old-1099."))[0], "old-1099.example.com");
+  assert.ok(await prev.isDisabled(), "filtering returns to the first page");
 
   assert.deepEqual(problems, [], `browser reported problems:\n${problems.join("\n")}`);
   console.log("connections acceptance ok (synthetic data, real server and browser)");

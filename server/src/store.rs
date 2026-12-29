@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{
-    params, Connection, Error as SqliteError, ErrorCode, OptionalExtension, Transaction,
-    TransactionBehavior,
+    params, params_from_iter, types::Value, Connection, Error as SqliteError, ErrorCode,
+    OptionalExtension, Transaction, TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use crate::crypto::ensure_private_dir;
 use crate::flow_detail::{
-    effective_route, outbound_matches, sanitize_proxy_protocol, FlowDetail, APP_PROTOCOLS, REASONS,
-    STAGES,
+    effective_route, outbound_matches, sanitize_proxy_protocol, EffectiveRoute, FlowDetail,
+    APP_PROTOCOLS, REASONS, STAGES,
 };
 
 mod compaction;
@@ -356,6 +356,8 @@ pub struct ConnectionsQuery {
     pub connection_id: Option<String>,
     pub limit: usize,
     pub offset: usize,
+    /// `next_cursor` of an earlier page: continue after its last row, whatever arrived since.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +384,8 @@ pub struct AdminConnectionRow {
 pub struct AdminConnectionsPage {
     pub total: u64,
     pub connections: Vec<AdminConnectionRow>,
+    /// Set when older rows follow this page.
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2251,248 +2255,242 @@ impl Store {
             .transpose()?;
 
         let limit = query.limit.clamp(1, 500);
-        let offset = query.offset;
+        let cursor: Option<PageCursor> = match query.cursor.as_deref() {
+            Some(raw) => Some(
+                serde_json::from_str(raw)
+                    .map_err(|_| StoreError::InvalidInput("invalid cursor".into()))?,
+            ),
+            None => None,
+        };
         let cutoff = now.saturating_sub(DIAGNOSTICS_RETENTION_MS);
+        let empty = AdminConnectionsPage {
+            total: 0,
+            connections: Vec::new(),
+            next_cursor: None,
+        };
+        let db = |e: rusqlite::Error| StoreError::Database(e.into());
 
         let conn = self.lock_conn()?;
         conn.execute(
             "DELETE FROM diagnostic_connections WHERE received_at_ms < ?1",
             params![cutoff],
         )
-        .map_err(|e| StoreError::Database(e.into()))?;
+        .map_err(db)?;
 
-        if route_needle.is_some() || route_key.is_some() || outbound_filter.is_some() {
-            let mut stmt = conn
-                .prepare(
-                    &format!(
-                        "SELECT u.email, d.device_id, d.started_at_ms, d.ended_at_ms,
-                            d.domain, d.route_json, d.uploaded_bytes, d.downloaded_bytes,
-                            d.rule, d.policy, d.outbound, d.network, d.status, d.latency_ms,
-                            d.detail_json, d.sample_id
-                     FROM diagnostic_connections d
-                     JOIN users u ON u.id = d.user_id
-                     WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
-                       AND (?2 IS NULL OR d.ended_at_ms < ?2)
-                       AND (?3 IS NULL OR u.email = ?3)
-                       AND (?4 IS NULL OR d.device_id = ?4)
-                       AND (?5 IS NULL OR INSTR(d.domain, ?5) > 0)
-                       AND (?6 IS NULL OR d.rule = ?6)
-                       AND (?7 IS NULL OR d.policy = ?7)
-                       AND (?9 IS NULL OR d.network = ?9)
-                       {CONNECTION_FILTER_SQL}
-                     ORDER BY d.ended_at_ms DESC, d.received_at_ms DESC, d.sample_id DESC"
-                    ),
-                )
-                .map_err(|e| StoreError::Database(e.into()))?;
-
-            let mut rows = stmt
-                .query(params![
-                    query.from_ms,
-                    query.to_ms,
-                    email,
-                    device_id,
-                    domain_needle,
-                    rule_filter,
-                    policy_filter,
-                    rusqlite::types::Null, // ?8: outbound is matched below
-                    network_filter,
-                    status_filter,
-                    stage_filter,
-                    reason_filter,
-                    app_protocol_filter,
-                    proxy_protocol_filter,
-                    query.port,
-                    connection_id_filter
-                ])
-                .map_err(|e| StoreError::Database(e.into()))?;
-
-            let mut total: u64 = 0;
-            let mut connections = Vec::with_capacity(limit);
-            while let Some(row) = rows.next().map_err(|e| StoreError::Database(e.into()))? {
-                let route_json: String = row.get(5).map_err(|e| StoreError::Database(e.into()))?;
-                let route: Vec<String> = serde_json::from_str(&route_json).unwrap_or_default();
-                let detail =
-                    parse_detail(row.get(14).map_err(|e| StoreError::Database(e.into()))?);
-                let outbound: Option<String> =
-                    row.get(10).map_err(|e| StoreError::Database(e.into()))?;
-                let effective =
-                    effective_route(route.clone(), outbound.as_deref(), detail.as_ref());
-                if route_needle
-                    .as_deref()
-                    .is_some_and(|needle| !route_matches_needle(&effective.path, needle))
-                    || route_key.as_ref().is_some_and(|(label, unconfirmed)| {
-                        effective.unconfirmed != *unconfirmed
-                            || format_route_label(&effective.path) != *label
-                    })
-                    || outbound_filter.as_deref().is_some_and(|wanted| {
-                        !outbound_matches(effective.outbound.as_deref(), wanted)
-                    })
-                {
-                    continue;
-                }
-                let idx = total as usize;
-                total += 1;
-                if idx >= offset && connections.len() < limit {
-                    connections.push(AdminConnectionRow {
-                        sample_id: row.get(15).map_err(|e| StoreError::Database(e.into()))?,
-                        email: row.get(0).map_err(|e| StoreError::Database(e.into()))?,
-                        device_id: row.get(1).map_err(|e| StoreError::Database(e.into()))?,
-                        started_at_ms: row.get(2).map_err(|e| StoreError::Database(e.into()))?,
-                        ended_at_ms: row.get(3).map_err(|e| StoreError::Database(e.into()))?,
-                        domain: row.get(4).map_err(|e| StoreError::Database(e.into()))?,
-                        route,
-                        uploaded_bytes: row
-                            .get::<_, i64>(6)
-                            .map_err(|e| StoreError::Database(e.into()))?
-                            .max(0) as u64,
-                        downloaded_bytes: row
-                            .get::<_, i64>(7)
-                            .map_err(|e| StoreError::Database(e.into()))?
-                            .max(0) as u64,
-                        rule: row.get(8).map_err(|e| StoreError::Database(e.into()))?,
-                        policy: row.get(9).map_err(|e| StoreError::Database(e.into()))?,
-                        outbound,
-                        network: row.get(11).map_err(|e| StoreError::Database(e.into()))?,
-                        status: FlowDetail::admin_status(
-                            row.get(12).map_err(|e| StoreError::Database(e.into()))?,
-                            detail.as_ref(),
-                        ),
-                        latency_ms: row
-                            .get::<_, Option<i64>>(13)
-                            .map_err(|e| StoreError::Database(e.into()))?
-                            .and_then(|v| u64::try_from(v).ok()),
-                        detail,
-                    });
-                }
+        // Only the conditions in use are written, so each can be answered by its index.
+        let mut filter = SqlFilter::default();
+        if let Some(from) = query.from_ms {
+            filter.add("d.ended_at_ms >= ?", from);
+        }
+        if let Some(to) = query.to_ms {
+            filter.add("d.ended_at_ms < ?", to);
+        }
+        if let Some(email) = email {
+            let user_id: Option<i64> = conn
+                .query_row("SELECT id FROM users WHERE email = ?1", [email], |r| r.get(0))
+                .optional()
+                .map_err(db)?;
+            let Some(user_id) = user_id else {
+                return Ok(empty);
+            };
+            filter.add("d.user_id = ?", user_id);
+        }
+        if let Some(device_id) = device_id {
+            filter.add("d.device_id = ?", device_id.to_owned());
+        }
+        if let Some(needle) = domain_needle {
+            filter.add("INSTR(d.domain, ?) > 0", needle);
+        }
+        for (clause, value) in [
+            ("d.rule = ?", rule_filter),
+            ("d.policy = ?", policy_filter),
+            ("d.network = ?", network_filter),
+        ] {
+            if let Some(value) = value {
+                filter.add(clause, value);
             }
-
-            return Ok(AdminConnectionsPage { total, connections });
+        }
+        // A closed row the engine confirmed counts as `success` and no longer as `closed`.
+        match status_filter.as_deref() {
+            Some("success") => filter.clauses.push(
+                "d.status = 'closed' AND json_extract(d.detail_json, '$.success') = 1".into(),
+            ),
+            Some("closed") => filter.clauses.push(
+                "d.status = 'closed' AND json_extract(d.detail_json, '$.success') IS NOT 1".into(),
+            ),
+            Some(status) => filter.add("d.status = ?", status.to_owned()),
+            None => {}
+        }
+        for (clause, value) in [
+            ("json_extract(d.detail_json, '$.stage') = ?", stage_filter),
+            ("json_extract(d.detail_json, '$.reason') = ?", reason_filter),
+            (
+                "json_extract(d.detail_json, '$.appProtocol') = ?",
+                app_protocol_filter,
+            ),
+        ] {
+            if let Some(value) = value {
+                filter.add(clause, value.to_owned());
+            }
+        }
+        if let Some(protocol) = proxy_protocol_filter {
+            filter.add("json_extract(d.detail_json, '$.proxyProtocol') = ?", protocol);
+        }
+        if let Some(port) = query.port {
+            filter.add("json_extract(d.detail_json, '$.port') = ?", i64::from(port));
+        }
+        let by_id = connection_id_filter.is_some();
+        if let Some(id) = connection_id_filter {
+            filter.add("d.sample_id = ?", id);
         }
 
-        let total_i64: i64 = conn
+        let by_route =
+            route_needle.is_some() || route_key.is_some() || outbound_filter.is_some();
+        if by_route {
+            let routes = matching_routes(&conn, |effective| {
+                route_needle
+                    .as_deref()
+                    .is_none_or(|needle| route_matches_needle(&effective.path, needle))
+                    && route_key.as_ref().is_none_or(|(label, unconfirmed)| {
+                        effective.unconfirmed == *unconfirmed
+                            && format_route_label(&effective.path) == *label
+                    })
+                    && outbound_filter.as_deref().is_none_or(|wanted| {
+                        outbound_matches(effective.outbound.as_deref(), wanted)
+                    })
+            })
+            .map_err(db)?;
+            if routes.is_empty() {
+                return Ok(empty);
+            }
+            let routes = serde_json::to_string(&routes)
+                .map_err(|e| StoreError::Database(anyhow!("failed to encode routes: {e}")))?;
+            filter.add(
+                &format!("{ROUTE_SQL} IN (SELECT value FROM json_each(?))"),
+                routes,
+            );
+        }
+
+        // An id names a handful of rows at most; never let another index outrank it.
+        let index = if by_id {
+            "INDEXED BY idx_diag_conn_sample"
+        } else if by_route {
+            "INDEXED BY idx_diag_conn_route"
+        } else {
+            ""
+        };
+        let total: i64 = conn
             .query_row(
                 &format!(
-                    "SELECT COUNT(*)
-                 FROM diagnostic_connections d
-                 JOIN users u ON u.id = d.user_id
-                 WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
-                   AND (?2 IS NULL OR d.ended_at_ms < ?2)
-                   AND (?3 IS NULL OR u.email = ?3)
-                   AND (?4 IS NULL OR d.device_id = ?4)
-                   AND (?5 IS NULL OR INSTR(d.domain, ?5) > 0)
-                   AND (?6 IS NULL OR d.rule = ?6)
-                   AND (?7 IS NULL OR d.policy = ?7)
-                   AND (?9 IS NULL OR d.network = ?9)
-                   {CONNECTION_FILTER_SQL}"
+                    "SELECT COUNT(*) FROM diagnostic_connections d {index} {}",
+                    filter.where_sql()
                 ),
-                params![
-                    query.from_ms,
-                    query.to_ms,
-                    email,
-                    device_id,
-                    domain_needle,
-                    rule_filter,
-                    policy_filter,
-                    rusqlite::types::Null, // ?8 unused
-                    network_filter,
-                    status_filter,
-                    stage_filter,
-                    reason_filter,
-                    app_protocol_filter,
-                    proxy_protocol_filter,
-                    query.port,
-                    connection_id_filter
-                ],
+                params_from_iter(&filter.args),
                 |row| row.get(0),
             )
-            .map_err(|e| StoreError::Database(e.into()))?;
+            .map_err(db)?;
 
-        let limit_i64 = i64::try_from(limit).unwrap_or(50);
-        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        // Sorting a route's rows is cheap while they are few. When they are many, walking the
+        // history newest first fills the page almost at once.
+        let index = if by_route && !by_id && total > ROUTE_SORT_LIMIT {
+            if let Some(clause) = filter.clauses.last_mut() {
+                clause.insert(0, '+');
+            }
+            ""
+        } else {
+            index
+        };
 
+        if let Some((ended, received, sample, user, device)) = cursor {
+            // The single-column bound lets the time index skip straight to the cursor.
+            filter.add("d.ended_at_ms <= ?", ended);
+            filter.clauses.push(
+                "(d.ended_at_ms, d.received_at_ms, d.sample_id, d.user_id, d.device_id) \
+                 < (?, ?, ?, ?, ?)"
+                    .into(),
+            );
+            filter.args.extend([
+                Value::from(ended),
+                Value::from(received),
+                Value::from(sample),
+                Value::from(user),
+                Value::from(device),
+            ]);
+        }
+        let where_sql = filter.where_sql();
+        // One extra row tells whether another page follows.
+        filter.args.push(Value::from(limit as i64 + 1));
+        filter
+            .args
+            .push(Value::from(i64::try_from(query.offset).unwrap_or(i64::MAX)));
+
+        // CROSS JOIN keeps history as the outer loop, in index order.
         let mut stmt = conn
-            .prepare(
-                &format!(
-                    "SELECT u.email, d.device_id, d.started_at_ms, d.ended_at_ms,
+            .prepare(&format!(
+                "SELECT u.email, d.device_id, d.started_at_ms, d.ended_at_ms,
                         d.domain, d.route_json, d.uploaded_bytes, d.downloaded_bytes,
                         d.rule, d.policy, d.outbound, d.network, d.status, d.latency_ms,
-                            d.detail_json, d.sample_id
-                 FROM diagnostic_connections d
-                 JOIN users u ON u.id = d.user_id
-                 WHERE (?1 IS NULL OR d.ended_at_ms >= ?1)
-                   AND (?2 IS NULL OR d.ended_at_ms < ?2)
-                   AND (?3 IS NULL OR u.email = ?3)
-                   AND (?4 IS NULL OR d.device_id = ?4)
-                   AND (?5 IS NULL OR INSTR(d.domain, ?5) > 0)
-                   AND (?6 IS NULL OR d.rule = ?6)
-                   AND (?7 IS NULL OR d.policy = ?7)
-                   AND (?9 IS NULL OR d.network = ?9)
-                   {CONNECTION_FILTER_SQL}
-                 ORDER BY d.ended_at_ms DESC, d.received_at_ms DESC, d.sample_id DESC
-                 LIMIT ?17 OFFSET ?18"
-                ),
-            )
-            .map_err(|e| StoreError::Database(e.into()))?;
+                        d.detail_json, d.sample_id, d.received_at_ms, d.user_id
+                 FROM diagnostic_connections d {index}
+                 CROSS JOIN users u ON u.id = d.user_id
+                 {where_sql}
+                 ORDER BY d.ended_at_ms DESC, d.received_at_ms DESC, d.sample_id DESC,
+                          d.user_id DESC, d.device_id DESC
+                 LIMIT ? OFFSET ?"
+            ))
+            .map_err(db)?;
 
         let rows = stmt
-            .query_map(
-                params![
-                    query.from_ms,
-                    query.to_ms,
-                    email,
-                    device_id,
-                    domain_needle,
-                    rule_filter,
-                    policy_filter,
-                    rusqlite::types::Null, // ?8 unused
-                    network_filter,
-                    status_filter,
-                    stage_filter,
-                    reason_filter,
-                    app_protocol_filter,
-                    proxy_protocol_filter,
-                    query.port,
-                    connection_id_filter,
-                    limit_i64,
-                    offset_i64
-                ],
-                |row| {
-                    let route_json: String = row.get(5)?;
-                    let route: Vec<String> = serde_json::from_str(&route_json).unwrap_or_default();
-                    let latency_ms = row
-                        .get::<_, Option<i64>>(13)?
-                        .and_then(|v| u64::try_from(v).ok());
-                    let detail = parse_detail(row.get(14)?);
-                    Ok(AdminConnectionRow {
-                        sample_id: row.get(15)?,
-                        email: row.get(0)?,
-                        device_id: row.get(1)?,
-                        started_at_ms: row.get(2)?,
-                        ended_at_ms: row.get(3)?,
-                        domain: row.get(4)?,
-                        route,
-                        uploaded_bytes: row.get::<_, i64>(6)?.max(0) as u64,
-                        downloaded_bytes: row.get::<_, i64>(7)?.max(0) as u64,
-                        rule: row.get(8)?,
-                        policy: row.get(9)?,
-                        outbound: row.get(10)?,
-                        network: row.get(11)?,
-                        status: FlowDetail::admin_status(row.get(12)?, detail.as_ref()),
-                        latency_ms,
-                        detail,
-                    })
-                },
-            )
-            .map_err(|e| StoreError::Database(e.into()))?;
+            .query_map(params_from_iter(&filter.args), |row| {
+                let route_json: String = row.get(5)?;
+                let route: Vec<String> = serde_json::from_str(&route_json).unwrap_or_default();
+                let latency_ms = row
+                    .get::<_, Option<i64>>(13)?
+                    .and_then(|v| u64::try_from(v).ok());
+                let detail = parse_detail(row.get(14)?);
+                let row_out = AdminConnectionRow {
+                    sample_id: row.get(15)?,
+                    email: row.get(0)?,
+                    device_id: row.get(1)?,
+                    started_at_ms: row.get(2)?,
+                    ended_at_ms: row.get(3)?,
+                    domain: row.get(4)?,
+                    route,
+                    uploaded_bytes: row.get::<_, i64>(6)?.max(0) as u64,
+                    downloaded_bytes: row.get::<_, i64>(7)?.max(0) as u64,
+                    rule: row.get(8)?,
+                    policy: row.get(9)?,
+                    outbound: row.get(10)?,
+                    network: row.get(11)?,
+                    status: FlowDetail::admin_status(row.get(12)?, detail.as_ref()),
+                    latency_ms,
+                    detail,
+                };
+                Ok((row_out, row.get::<_, i64>(16)?, row.get::<_, i64>(17)?))
+            })
+            .map_err(db)?;
 
-        let mut connections = Vec::with_capacity(limit);
-        for r in rows {
-            connections.push(r.map_err(|e| StoreError::Database(e.into()))?);
-        }
+        let mut rows = rows.collect::<Result<Vec<_>, _>>().map_err(db)?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = match rows.last() {
+            Some((last, received, user)) if more => Some(
+                serde_json::to_string(&(
+                    last.ended_at_ms,
+                    received,
+                    &last.sample_id,
+                    user,
+                    &last.device_id,
+                ))
+                .map_err(|e| StoreError::Database(anyhow!("failed to encode cursor: {e}")))?,
+            ),
+            _ => None,
+        };
 
         Ok(AdminConnectionsPage {
-            total: total_i64.max(0) as u64,
-            connections,
+            total: total.max(0) as u64,
+            connections: rows.into_iter().map(|(row, _, _)| row).collect(),
+            next_cursor,
         })
     }
 
@@ -2672,16 +2670,92 @@ impl Store {
     }
 }
 
-/// Status, `detail` and id predicates shared by the Admin connection queries (`?10`..`?16`). A
-/// closed row the engine confirmed counts as `success` and no longer as `closed`.
-const CONNECTION_FILTER_SQL: &str = "AND (?10 IS NULL OR ?10 = CASE WHEN d.status = 'closed' \
-         AND json_extract(d.detail_json, '$.success') = 1 THEN 'success' ELSE d.status END)
-     AND (?11 IS NULL OR json_extract(d.detail_json, '$.stage') = ?11)
-     AND (?12 IS NULL OR json_extract(d.detail_json, '$.reason') = ?12)
-     AND (?13 IS NULL OR json_extract(d.detail_json, '$.appProtocol') = ?13)
-     AND (?14 IS NULL OR json_extract(d.detail_json, '$.proxyProtocol') = ?14)
-     AND (?15 IS NULL OR json_extract(d.detail_json, '$.port') = ?15)
-     AND (?16 IS NULL OR d.sample_id = ?16)";
+/// Everything `effective_route` reads of a row, as one value. It is indexed, so the distinct
+/// routes of the whole history are found, and their rows selected, without reading the history.
+/// `idx_diag_conn_route` only serves queries that spell the expression exactly like this.
+/// `|| ''` drops the JSON subtype a writer's `json()` leaves on the text: with it the index would
+/// hold a nested array where later reads compute a string, and be corrupt.
+const ROUTE_SQL: &str = "json_array(route_json || '', outbound, \
+     json_extract(detail_json, '$.routeState'), json_extract(detail_json, '$.node'), \
+     json_extract(detail_json, '$.group'), json_extract(detail_json, '$.stage'))";
+
+/// Above this many matches a route filter reads history in time order instead of sorting them.
+const ROUTE_SORT_LIMIT: i64 = 50_000;
+
+/// `(ended_at_ms, received_at_ms, sample_id, user_id, device_id)` of a page's last row: the sort
+/// order of the connection history, unique per row.
+type PageCursor = (i64, i64, String, i64, String);
+
+/// A `WHERE` clause and its positional arguments.
+#[derive(Default)]
+struct SqlFilter {
+    clauses: Vec<String>,
+    args: Vec<Value>,
+}
+
+impl SqlFilter {
+    fn add(&mut self, clause: &str, value: impl Into<Value>) {
+        self.clauses.push(clause.to_owned());
+        self.args.push(value.into());
+    }
+
+    fn where_sql(&self) -> String {
+        if self.clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", self.clauses.join(" AND "))
+        }
+    }
+}
+
+/// The values of `ROUTE_SQL` whose effective route is `wanted`. Each distinct value is read and
+/// judged once, however many rows share it.
+fn matching_routes(
+    conn: &Connection,
+    wanted: impl Fn(&EffectiveRoute) -> bool,
+) -> rusqlite::Result<Vec<String>> {
+    type Route = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    // Each step seeks past the previous value in the index, skipping all rows that share it.
+    let mut stmt = conn.prepare_cached(&format!(
+        "WITH RECURSIVE routes(route) AS (
+             SELECT MIN({ROUTE_SQL}) FROM diagnostic_connections
+             UNION ALL
+             SELECT (SELECT MIN({ROUTE_SQL}) FROM diagnostic_connections
+                     WHERE {ROUTE_SQL} > routes.route)
+             FROM routes WHERE routes.route IS NOT NULL
+         )
+         SELECT route FROM routes WHERE route IS NOT NULL"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut matching = Vec::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let Ok((route_json, outbound, route_state, node, group, stage)) =
+            serde_json::from_str::<Route>(&key)
+        else {
+            continue;
+        };
+        let detail = FlowDetail {
+            route_state,
+            node,
+            group,
+            stage,
+            ..FlowDetail::default()
+        };
+        let route = serde_json::from_str(&route_json).unwrap_or_default();
+        if wanted(&effective_route(route, outbound.as_deref(), Some(&detail))) {
+            matching.push(key);
+        }
+    }
+    Ok(matching)
+}
 
 fn parse_detail(json: Option<String>) -> Option<FlowDetail> {
     serde_json::from_str(&json?).ok()
@@ -2878,6 +2952,14 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             ON diagnostic_connections(outbound, ended_at_ms DESC) WHERE outbound IS NOT NULL;",
     )
     .context("failed to create diagnostic_connections filter indexes")?;
+
+    tx.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS idx_diag_conn_sample
+            ON diagnostic_connections(sample_id);
+         CREATE INDEX IF NOT EXISTS idx_diag_conn_route
+            ON diagnostic_connections({ROUTE_SQL}, ended_at_ms DESC);"
+    ))
+    .context("failed to create diagnostic_connections lookup indexes")?;
 
     tx.execute_batch(compaction::COMPACTION_SCHEMA_SQL)
         .context("failed to initialize report compaction schema")?;

@@ -580,6 +580,8 @@ struct ConnectionsQueryParams {
     limit: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_opt_usize")]
     offset: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -616,6 +618,8 @@ struct ConnectionItemDto {
 struct ConnectionsResponse {
     total: u64,
     connections: Vec<ConnectionItemDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1055,6 +1059,7 @@ async fn get_connections(
         connection_id,
         limit,
         offset,
+        cursor: clean_opt_str(params.cursor),
     };
     let store = state.store.clone();
 
@@ -1071,6 +1076,7 @@ async fn get_connections(
 
     let body = ConnectionsResponse {
         total: page.total,
+        next_cursor: page.next_cursor,
         connections: page
             .connections
             .into_iter()

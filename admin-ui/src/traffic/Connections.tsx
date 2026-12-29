@@ -102,7 +102,12 @@ export function Connections(props: PageProps) {
   const [moreOpen, setMoreOpen] = createSignal(false);
 
   const [limit, setLimit] = createSignal(50);
-  const [offset, setOffset] = createSignal(0);
+  // Each page after the first starts at the cursor the one before it returned, so rows that arrive
+  // meanwhile neither repeat nor push others off a page.
+  const [cursors, setCursors] = createSignal<readonly string[]>([]);
+  const [nextCursor, setNextCursor] = createSignal("");
+  const offset = () => cursors().length * limit();
+  const firstPage = () => setCursors([]);
   const [total, setTotal] = createSignal(0);
   const [rows, setRows] = createSignal<Row[]>([]);
   const [devices, setDevices] = createSignal<LiveDevice[]>([]);
@@ -215,6 +220,7 @@ export function Connections(props: PageProps) {
     if (!silent) {
       setBusy(true);
       setError(null);
+      setNextCursor("");
     }
 
     const f = filters();
@@ -228,7 +234,7 @@ export function Connections(props: PageProps) {
           status: activeOnly ? "" : f.status,
           port: parsePort(f.port),
           limit: limit(),
-          offset: offset(),
+          cursor: cursors().at(-1),
         })}`,
         ac.signal,
       )
@@ -244,9 +250,10 @@ export function Connections(props: PageProps) {
           setTotal(nextTotal);
           setRows(nextRows);
           if (!silent) setOpenRows(new Set<string>());
-          if (offset() > 0 && offset() >= nextTotal) {
-            const clamped = Math.max(0, Math.floor((nextTotal - 1) / limit()) * limit());
-            setOffset(clamped);
+          setNextCursor(activeOnly ? "" : (res?.nextCursor ?? ""));
+          // Everything from this page on has expired or been removed.
+          if (cursors().length && !nextRows.length) {
+            firstPage();
             load();
           }
         },
@@ -278,13 +285,13 @@ export function Connections(props: PageProps) {
     setOutbound(outboundInput().trim());
     setPort(portInput().trim() && String(parsePort(portInput()) ?? ""));
     setProxyProtocol(proxyInput().trim());
-    setOffset(0);
+    firstPage();
   };
 
   // Any condition the user changes leaves the exact-connection lookup.
   const refilter = () => {
     setConnectionId("");
-    setOffset(0);
+    firstPage();
     load();
   };
 
@@ -336,7 +343,7 @@ export function Connections(props: PageProps) {
   const clearAllFilters = () => {
     cancelDebounce();
     for (const k of filterKeys) setters[k]("");
-    setOffset(0);
+    firstPage();
     load();
   };
 
@@ -358,7 +365,7 @@ export function Connections(props: PageProps) {
     if (inPanel.some((k) => p[k])) {
       setMoreOpen(true);
     }
-    setOffset(0);
+    firstPage();
     if (wasActive) {
       load();
     }
@@ -418,7 +425,7 @@ export function Connections(props: PageProps) {
   });
 
   const prevDisabled = () => Boolean(error()) || offset() <= 0;
-  const nextDisabled = () => Boolean(error()) || offset() + rows().length >= total() || rows().length === 0;
+  const nextDisabled = () => Boolean(error()) || !nextCursor();
 
   const select = (
     aria: "cx.stageAria" | "cx.reasonAria" | "cx.appAria",
@@ -975,7 +982,7 @@ export function Connections(props: PageProps) {
             value={String(limit())}
             onChange={(e) => {
               setLimit(Number(e.currentTarget.value));
-              setOffset(0);
+              firstPage();
               load();
             }}
           >
@@ -993,7 +1000,7 @@ export function Connections(props: PageProps) {
             aria-label={t(props.lang(), "cx.prev")}
             disabled={prevDisabled()}
             onClick={() => {
-              setOffset(Math.max(0, offset() - limit()));
+              setCursors(cursors().slice(0, -1));
               load();
             }}
           >
@@ -1005,7 +1012,7 @@ export function Connections(props: PageProps) {
             aria-label={t(props.lang(), "cx.next")}
             disabled={nextDisabled()}
             onClick={() => {
-              setOffset(offset() + limit());
+              setCursors([...cursors(), nextCursor()]);
               load();
             }}
           >
