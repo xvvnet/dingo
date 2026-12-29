@@ -1,3 +1,4 @@
+import { deviceKey } from "../devices/identity";
 import type { LiveDevice, LiveFlowWithDevice } from "./types";
 
 export type DeviceFilter = "" | "online" | "offline" | "applied" | "pending" | "failed";
@@ -26,7 +27,7 @@ export interface LiveFlowFilterCriteria {
 }
 
 export function flowKey(f: LiveFlowWithDevice): string {
-  return `f|${f.device.deviceId}|${f.id || `${f.startedAt}|${f.domain}`}`;
+  return `f|${deviceKey(f.device.email, f.device.deviceId)}|${f.id || `${f.startedAt}|${f.domain}`}`;
 }
 
 export function compareLiveDevices(a: LiveDevice, b: LiveDevice): number {

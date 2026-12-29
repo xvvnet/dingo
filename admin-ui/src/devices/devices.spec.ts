@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AdminApi } from "../api/client";
 import { readDeviceInfo } from "../management/data";
-import { matchesLiveDevice, matchesLiveFlow } from "../traffic/liveLogic";
+import { flowKey, matchesLiveDevice, matchesLiveFlow } from "../traffic/liveLogic";
 import { readLive } from "../traffic/types";
 import { deviceDirectory } from "./directory";
 import { describeDevice, type DeviceRecord } from "./identity";
@@ -36,6 +36,20 @@ describe("describeDevice", () => {
   it("uses the platform alone for clients that report nothing else", () => {
     expect(describeOne({ os: "iOS", osVersion: "18.2", arch: "arm64" })).toEqual({ name: "iOS 18.2", detail: "", text: "iOS 18.2" });
     expect(describeOne({ os: "android", osVersion: "15" }).name).toBe("Android 15");
+  });
+
+  it("reads what current mobile clients report", () => {
+    expect(describeOne({ model: "iPhone", os: "iOS", osVersion: "18.2" }).text).toBe("iPhone · iOS 18.2");
+    expect(describeOne({ model: "iPad", os: "iOS", osVersion: "18.2" }).text).toBe("iPad · iOS 18.2");
+    expect(describeOne({ model: "Google Pixel 9", os: "Android", osVersion: "Android" }).text).toBe("Google Pixel 9 · Android");
+    const windows = describeOne({ name: "PC", model: "Dell XPS", os: "Windows", osVersion: "11" });
+    expect(windows.text).toBe("PC · Dell XPS · Windows 11");
+  });
+
+  it("never repeats the platform for records that only say Android", () => {
+    expect(describeOne({ os: "Android", osVersion: "Android" }).text).toBe("Android");
+    expect(describeOne({ model: "Android", os: "Android", osVersion: "Android" }).text).toBe("Android");
+    expect(describeOne({ model: "Android", os: "android", osVersion: "15" }).text).toBe("Android 15");
   });
 
   it("falls back to a short identifier, never the whole one", () => {
@@ -99,6 +113,20 @@ describe("deviceDirectory", () => {
     expect(deviceDirectory(second.api).list("a@x.test")).toHaveLength(0);
   });
 
+  it("says when the latest load failed, until one succeeds", async () => {
+    let fail = true;
+    const { api } = fakeApi(() => {
+      if (fail) throw new Error("offline");
+      return { devices: rows };
+    });
+    const directory = deviceDirectory(api);
+    await directory.refresh();
+    expect(directory.failed()).toBe(true);
+    fail = false;
+    await directory.refresh();
+    expect(directory.failed()).toBe(false);
+  });
+
   it("keeps what it knows when a reload fails", async () => {
     let fail = false;
     const { api } = fakeApi(() => {
@@ -125,6 +153,11 @@ describe("live filtering by device", () => {
   it("does not mix accounts that share a device ID", () => {
     expect(matchesLiveFlow({ ...alice!.flows[0]!, device: alice! }, flow)).toBe(true);
     expect(matchesLiveFlow({ ...bob!.flows[0]!, device: bob! }, flow)).toBe(false);
+  });
+
+  it("keys flows of accounts that share a device ID apart", () => {
+    const a = { ...alice!.flows[0]!, id: "1", device: alice! };
+    expect(flowKey(a)).not.toBe(flowKey({ ...a, device: bob! }));
   });
 
   it("finds a device by the name shown for it", () => {

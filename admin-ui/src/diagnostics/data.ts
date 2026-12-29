@@ -1,6 +1,4 @@
-import { dayText, type Lang } from "../format";
-import { arr, infoText, readDevices } from "../management/data";
-import { t } from "./i18n";
+import { arr, infoText } from "../management/data";
 
 /** Defensive readers for the logs and diagnostics endpoints. All times are Unix milliseconds. */
 
@@ -89,51 +87,4 @@ export function readResults(raw: unknown): DiagnosticResult[] | null {
     });
   }
   return out;
-}
-
-export interface NamedDevice {
-  email: string;
-  deviceId: string;
-  revoked: boolean;
-  name: string;
-  model: string;
-  createdAt: number;
-}
-
-export function readNamedDevices(raw: unknown): NamedDevice[] {
-  const out: NamedDevice[] = [];
-  for (const item of arr(record(raw)?.devices)) {
-    const email = id(record(item)?.email, 254);
-    const [device] = readDevices({ devices: [item] });
-    if (!device) continue;
-    out.push({
-      email,
-      deviceId: device.deviceId,
-      revoked: device.revoked,
-      name: device.info?.name ?? "",
-      model: device.info?.model || device.info?.modelId || "",
-      createdAt: device.createdAt,
-    });
-  }
-  return out;
-}
-
-export const deviceKey = (email: string, deviceId: string) => JSON.stringify([email, deviceId]);
-
-/** Name and model, never the raw ID. Devices of one user that read alike get their sign-in date. */
-export function deviceLabels(devices: readonly NamedDevice[], lang: Lang): Map<string, string> {
-  const base = (d: NamedDevice) => [...new Set([d.name, d.model].filter(Boolean))].join(" · ") || t(lang, "lg.unnamed");
-  const seen = new Map<string, number>();
-  for (const d of devices) seen.set(`${d.email}\n${base(d)}`, (seen.get(`${d.email}\n${base(d)}`) ?? 0) + 1);
-  const used = new Map<string, number>();
-  return new Map(devices.map((d) => {
-    let label = base(d);
-    if (seen.get(`${d.email}\n${label}`)! > 1) {
-      if (d.createdAt) label += ` · ${t(lang, "lg.since", { d: dayText(d.createdAt, lang) })}`;
-      const n = (used.get(`${d.email}\n${label}`) ?? 0) + 1;
-      used.set(`${d.email}\n${label}`, n);
-      if (n > 1) label += ` (${n})`;
-    }
-    return [deviceKey(d.email, d.deviceId), label];
-  }));
 }

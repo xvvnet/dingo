@@ -1,6 +1,7 @@
 import { createSignal, type Accessor } from "solid-js";
 import { ApiError, type AdminApi } from "../api/client";
-import { deviceKey, readResults, type DiagnosticResult, type Kind } from "./data";
+import { deviceKey } from "../devices/identity";
+import { readResults, type DiagnosticResult, type Kind } from "./data";
 
 export const DEBUG_MS = 10 * 60_000;
 export const timeoutOf = (kind: Kind) => (kind === "all" || kind === "health" || kind === "download" ? 120_000 : 60_000);

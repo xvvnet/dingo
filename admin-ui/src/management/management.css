@@ -131,6 +131,9 @@
 .mg-kv dt { color: var(--muted); }
 .mg-kv dd { margin: 0; overflow-wrap: anywhere; }
 .mg-dev-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.mg-diag { margin-top: 12px; border-top: 1px solid var(--mg-line-soft); }
+.mg-diag .dg { padding: 12px 0 0; }
+.mg-diag .dg td { background: none; }
 
 /* ── dialogs ── */
 .mg-dialog { width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--ink); box-shadow: 0 18px 50px rgba(0, 0, 0, .28); overflow: auto; }

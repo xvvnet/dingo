@@ -54,9 +54,6 @@ const MESSAGES = {
   "lg.diagnose": ["诊断此设备", "Diagnose this device"],
   "lg.pick": ["选择用户和设备后可进行诊断", "Choose a user and a device to run diagnostics"],
   "lg.devicesFail": ["设备名称加载失败", "Could not load device names"],
-  "lg.unnamed": ["未命名设备", "Unnamed device"],
-  "lg.unknown": ["未知设备", "Unknown device"],
-  "lg.since": ["{d} 登录", "signed in {d}"],
 } as const;
 
 export type MessageKey = keyof typeof MESSAGES;
