@@ -13,7 +13,10 @@
 //!   background sampler and on every `status()` poll (<= 128 rows, <= 192 KiB).
 //! - Status and `latencyMs` are derived truthfully from `ConnNotes` (TCP) and
 //!   actual `dial_udp`/relay outcomes (UDP); raw notes, error strings, IPs,
-//!   CIDRs, ports, URLs, credentials, process names, and YAML are never emitted.
+//!   CIDRs, URLs, credentials, process names, and YAML are never emitted.
+//! - `detail` (`meow_config::flow_detail`) adds only enums, the destination port,
+//!   a fixed protocol identifier and sanitized group/node names, each omitted
+//!   when it was not observed.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -24,6 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meow_common::conn_notes::ConnNotes;
 use meow_common::{AdapterType, MeowError, Metadata, Network, ProxyAdapter};
+use meow_config::flow_detail::{
+    self, AppProtocol, FlowDetail, MAX_ROUTE_HOPS, TcpFlow, UdpDetail, is_timeout_text,
+};
 use meow_tunnel::Tunnel;
 use meow_tunnel::statistics::{ConnectionDetail, ConnectionInfo, RECENTLY_CLOSED_CAPACITY};
 use parking_lot::Mutex;
@@ -34,7 +40,6 @@ use uuid::Uuid;
 const DIAG_MAX_BATCH_SIZE: usize = 32;
 const DIAG_MAX_PAYLOAD_BYTES: usize = 60 * 1024;
 const DIAG_SEEN_IDS_CAPACITY: usize = 1024;
-const MAX_ROUTE_HOPS: usize = 16;
 const MAX_LABEL_CHARS: usize = 128;
 
 // Local flow collector caps (matching `engine/diagnostics.rs`).
@@ -120,6 +125,8 @@ pub struct DiagnosticConnection {
     pub network: FlowNetwork,
     pub status: FlowStatus,
     pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<FlowDetail>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -129,6 +136,9 @@ pub struct FlowRow {
     pub started_at: u64,
     pub ended_at: u64,
     pub domain: String,
+    /// The whole chain, leaf first like [`DiagnosticConnection::route`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub route: Vec<String>,
     pub rule: String,
     pub policy: String,
     pub outbound: String,
@@ -138,6 +148,8 @@ pub struct FlowRow {
     pub network: FlowNetwork,
     pub status: FlowStatus,
     pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<FlowDetail>,
 }
 
 /// Top-level JSON object returned by `Engine::status`.
@@ -300,12 +312,13 @@ impl TelemetryHub {
         rule_name: &str,
         rule_payload: &str,
         proxy: &dyn ProxyAdapter,
+        detail: FlowDetail,
     ) -> UdpFlowGuard {
         let tunnel_id = Arc::as_ptr(tunnel.statistics()) as usize;
         let started_at = u64::try_from(now_unix_ms().max(1)).unwrap_or(1);
         let id = Uuid::new_v4();
         let (chain, _) = connection_chain_and_leaf_type(proxy, metadata);
-        let route = sanitize_route(chain.iter().map(String::as_str));
+        let route = flow_detail::route(chain.iter().map(String::as_str));
         let rule = format_rule_label(rule_name, rule_payload);
         let (policy, outbound) = format_policy_and_outbound_strs(&chain, &rule);
         let domain = sanitize_domain(&metadata.host)
@@ -325,6 +338,7 @@ impl TelemetryHub {
             uploaded: AtomicU64::new(0),
             downloaded: AtomicU64::new(0),
             outcome: AtomicU8::new(UDP_OUTCOME_CLOSED),
+            detail: UdpDetail::new(detail),
         });
         let tracked = self.udp.lock().begin_active(Arc::clone(&flow));
         UdpFlowGuard {
@@ -345,6 +359,7 @@ impl TelemetryHub {
         proxy: &dyn ProxyAdapter,
         started_at: u64,
         status: FlowStatus,
+        detail: FlowDetail,
     ) {
         let tunnel_id = Arc::as_ptr(tunnel.statistics()) as usize;
         let ended_at = u64::try_from(now_unix_ms().max(1))
@@ -353,7 +368,7 @@ impl TelemetryHub {
             .max(1);
         let id = Uuid::new_v4();
         let (chain, _) = connection_chain_and_leaf_type(proxy, metadata);
-        let route = sanitize_route(chain.iter().map(String::as_str));
+        let route = flow_detail::route(chain.iter().map(String::as_str));
         let rule = format_rule_label(rule_name, rule_payload);
         let (policy, outbound) = format_policy_and_outbound_strs(&chain, &rule);
         let domain = sanitize_domain(&metadata.host)
@@ -376,9 +391,20 @@ impl TelemetryHub {
                 downloaded: 0,
                 status,
                 latency_ms: None,
+                detail: detail.into_option(),
             },
         );
     }
+}
+
+/// The route part of a UDP flow's detail; `notes` are its dial's, once it dialed.
+pub fn udp_detail(
+    proxy: &dyn ProxyAdapter,
+    metadata: &Metadata,
+    app_protocol: Option<AppProtocol>,
+    notes: Option<&ConnNotes>,
+) -> FlowDetail {
+    flow_detail::udp_detail(proxy, metadata, app_protocol, notes)
 }
 
 /// Helper to check whether a proxy adapter represents a REJECT/blocked action.
@@ -395,7 +421,7 @@ pub fn classify_meow_error(err: &MeowError) -> FlowStatus {
     {
         return FlowStatus::Timeout;
     }
-    if is_timeout_error_text(&err.to_string()) {
+    if is_timeout_text(&err.to_string()) {
         FlowStatus::Timeout
     } else {
         FlowStatus::Failed
@@ -423,6 +449,7 @@ struct UdpActiveFlow {
     uploaded: AtomicU64,
     downloaded: AtomicU64,
     outcome: AtomicU8,
+    detail: UdpDetail,
 }
 
 impl UdpActiveFlow {
@@ -432,6 +459,7 @@ impl UdpActiveFlow {
             started_at: self.started_at,
             ended_at: 0,
             domain: self.domain.clone(),
+            route: self.route.clone(),
             rule: self.rule.clone(),
             policy: self.policy.clone(),
             outbound: self.outbound.clone(),
@@ -441,6 +469,7 @@ impl UdpActiveFlow {
             network: FlowNetwork::Udp,
             status: FlowStatus::Active,
             latency_ms: None,
+            detail: self.detail.active(),
         }
     }
 }
@@ -468,6 +497,19 @@ impl UdpFlowHandle {
             );
         }
     }
+
+    /// Record why the relay broke, for the row's status and its detail.
+    pub fn fail(&self, err: &MeowError, writing: bool) {
+        self.flow
+            .detail
+            .fail(flow_detail::classify_relay_error(err, writing));
+        self.set_outcome(classify_meow_error(err));
+    }
+
+    /// The engine is ending the flow itself.
+    pub fn interrupt(&self) {
+        self.flow.detail.interrupt();
+    }
 }
 
 /// RAII guard for a live TUN UDP flow.
@@ -486,10 +528,6 @@ impl UdpFlowGuard {
 
     pub fn add_upload(&self, bytes: u64) {
         self.flow.uploaded.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    pub fn set_outcome(&self, status: FlowStatus) {
-        self.handle().set_outcome(status);
     }
 }
 
@@ -520,6 +558,7 @@ struct UdpClosedFlow {
     downloaded: u64,
     status: FlowStatus,
     latency_ms: Option<u64>,
+    detail: Option<FlowDetail>,
 }
 
 impl UdpClosedFlow {
@@ -529,6 +568,7 @@ impl UdpClosedFlow {
             started_at: self.started_at,
             ended_at: self.ended_at.max(self.started_at).max(1),
             domain: self.domain.clone(),
+            route: self.route.clone(),
             rule: self.rule.clone(),
             policy: self.policy.clone(),
             outbound: self.outbound.clone(),
@@ -538,6 +578,7 @@ impl UdpClosedFlow {
             network: FlowNetwork::Udp,
             status: self.status,
             latency_ms: self.latency_ms,
+            detail: self.detail.clone(),
         }
     }
 }
@@ -591,6 +632,8 @@ impl UdpFlowTracker {
         };
         let status = FlowStatus::from_udp_outcome_code(flow.outcome.load(Ordering::Acquire));
         let final_ended_at = ended_at.max(flow.started_at).max(1);
+        let uploaded = flow.uploaded.load(Ordering::Relaxed);
+        let downloaded = flow.downloaded.load(Ordering::Relaxed);
         self.push_closed(UdpClosedFlow {
             id_u128: flow.id_u128,
             id_str: flow.id_str.clone(),
@@ -601,10 +644,11 @@ impl UdpFlowTracker {
             rule: flow.rule.clone(),
             policy: flow.policy.clone(),
             outbound: flow.outbound.clone(),
-            uploaded: flow.uploaded.load(Ordering::Relaxed),
-            downloaded: flow.downloaded.load(Ordering::Relaxed),
+            uploaded,
+            downloaded,
             status,
             latency_ms: None,
+            detail: flow.detail.ended(uploaded, downloaded),
         });
     }
 
@@ -847,7 +891,7 @@ impl DiagnosticsCollector {
             let uploaded = u64::try_from(detail.info.counters.upload_bytes().max(0)).unwrap_or(0);
             let downloaded =
                 u64::try_from(detail.info.counters.download_bytes().max(0)).unwrap_or(0);
-            let route = sanitize_route(detail.info.chains.iter().map(AsRef::as_ref));
+            let route = flow_detail::route(detail.info.chains.iter().map(AsRef::as_ref));
             let rule = format_rule_label(&detail.info.rule, &detail.info.rule_payload);
             let (policy, outbound) = format_policy_and_outbound(&detail.info.chains, &rule);
             let network = FlowNetwork::from(detail.info.metadata.network);
@@ -855,6 +899,17 @@ impl DiagnosticsCollector {
             let (status, latency_ms) =
                 classify_connection_outcome(network, &detail.info.chains, notes, true);
             debug_assert_ne!(status, FlowStatus::Active);
+            let detail = flow_detail::tcp_detail(
+                &TcpFlow {
+                    metadata: &detail.info.metadata,
+                    chains: &detail.info.chains,
+                    notes,
+                    closed: true,
+                    blocked: status == FlowStatus::Blocked,
+                    uploaded,
+                    downloaded,
+                },
+            );
 
             candidates.push(DiagnosticConnection {
                 id,
@@ -870,6 +925,7 @@ impl DiagnosticsCollector {
                 network,
                 status,
                 latency_ms,
+                detail,
             });
         }
 
@@ -913,6 +969,7 @@ impl DiagnosticsCollector {
                 network: FlowNetwork::Udp,
                 status: closed.status,
                 latency_ms: closed.latency_ms,
+                detail: closed.detail.clone(),
             });
         }
 
@@ -1152,6 +1209,11 @@ impl FlowCollector {
         let mut active_tcp: u64 = 0;
 
         for info in active_infos {
+            // meow lists UDP dials here too, under ids of its own. The tracker's rows
+            // are the ones that carry the rule and turn into history.
+            if info.metadata.network == Network::Udp {
+                continue;
+            }
             if info.metadata.is_internal() || self.seen_closed.contains(&info.id.as_u128()) {
                 continue;
             }
@@ -1292,19 +1354,6 @@ fn note_texts_indicate_blocked(texts: &[String]) -> bool {
     })
 }
 
-fn is_timeout_error_text(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    (lower.contains("exceeded the ") && lower.contains("deadline"))
-        || lower.contains("timed out")
-        || lower.contains("idle timeout")
-        || lower.contains("connect timeout")
-        || lower.contains("handshake timeout")
-        || lower.contains("deadline has elapsed")
-        || lower == "timeout"
-        || lower.ends_with(": timeout")
-        || lower.ends_with(" timeout")
-}
-
 fn classify_connection_outcome(
     network: FlowNetwork,
     chains: &[Arc<str>],
@@ -1336,19 +1385,19 @@ fn classify_connection_outcome(
     for text in texts_slice {
         if let Some(rest) = text.strip_prefix("Failed after ") {
             let err_part = rest.split_once(": ").map(|(_, err)| err).unwrap_or(rest);
-            outcome = Some(if is_timeout_error_text(err_part) {
+            outcome = Some(if is_timeout_text(err_part) {
                 FlowStatus::Timeout
             } else {
                 FlowStatus::Failed
             });
         } else if let Some(err_part) = text.strip_prefix("Writing the buffered request failed: ") {
-            outcome = Some(if is_timeout_error_text(err_part) {
+            outcome = Some(if is_timeout_text(err_part) {
                 FlowStatus::Timeout
             } else {
                 FlowStatus::Failed
             });
         } else if let Some(err_part) = text.strip_prefix("Ended with an error: ") {
-            outcome = Some(if is_timeout_error_text(err_part) {
+            outcome = Some(if is_timeout_text(err_part) {
                 FlowStatus::Timeout
             } else {
                 FlowStatus::Failed
@@ -1450,19 +1499,6 @@ fn sanitize_label(raw: &str) -> Option<String> {
     }
 }
 
-fn sanitize_route<'a>(hops: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut out = Vec::new();
-    for hop in hops {
-        if out.len() >= MAX_ROUTE_HOPS {
-            break;
-        }
-        if let Some(label) = sanitize_label(hop) {
-            out.push(label);
-        }
-    }
-    out
-}
-
 fn format_outbound_label(raw: &str) -> Option<String> {
     let label = sanitize_label(raw)?;
     match label.to_ascii_uppercase().as_str() {
@@ -1502,6 +1538,8 @@ fn format_rule_label(rule_type: &str, rule_payload: &str) -> String {
 fn format_policy_and_outbound(chains: &[Arc<str>], rule: &str) -> (String, String) {
     let outbound = chains
         .first()
+        // A longer chain was cut before its leaf.
+        .filter(|_| chains.len() <= MAX_ROUTE_HOPS)
         .and_then(|hop| format_outbound_label(hop))
         .unwrap_or_else(|| "未知出口".to_string());
     let policy = if chains.len() >= 2 {
@@ -1518,6 +1556,8 @@ fn format_policy_and_outbound(chains: &[Arc<str>], rule: &str) -> (String, Strin
 fn format_policy_and_outbound_strs(chains: &[String], rule: &str) -> (String, String) {
     let outbound = chains
         .first()
+        // A longer chain was cut before its leaf.
+        .filter(|_| chains.len() <= MAX_ROUTE_HOPS)
         .and_then(|hop| format_outbound_label(hop))
         .unwrap_or_else(|| "未知出口".to_string());
     let policy = if chains.len() >= 2 {
@@ -1555,12 +1595,24 @@ fn flow_row_from_info(
     let downloaded = u64::try_from(info.counters.download_bytes().max(0)).unwrap_or(0);
     let network = FlowNetwork::from(info.metadata.network);
     let (status, latency_ms) = classify_connection_outcome(network, &info.chains, notes, closed);
+    let detail = flow_detail::tcp_detail(
+        &TcpFlow {
+            metadata: &info.metadata,
+            chains: &info.chains,
+            notes,
+            closed,
+            blocked: status == FlowStatus::Blocked,
+            uploaded,
+            downloaded,
+        },
+    );
 
     Some(FlowRow {
         id: info.id.to_string(),
         started_at,
         ended_at: final_ended_at,
         domain,
+        route: flow_detail::route(info.chains.iter().map(AsRef::as_ref)),
         rule,
         policy,
         outbound,
@@ -1570,6 +1622,7 @@ fn flow_row_from_info(
         network,
         status,
         latency_ms,
+        detail,
     })
 }
 
@@ -1760,7 +1813,14 @@ mod tests {
             ..Default::default()
         };
         {
-            let g = hub.start_udp_flow(&tunnel, &meta1, "DOMAIN-SUFFIX", "example.com", &direct);
+            let g = hub.start_udp_flow(
+                &tunnel,
+                &meta1,
+                "DOMAIN-SUFFIX",
+                "example.com",
+                &direct,
+                FlowDetail::default(),
+            );
             g.add_upload(120);
             g.handle().add_download(340);
         }
@@ -1793,6 +1853,7 @@ mod tests {
             &reject,
             now_unix_ms_u64(),
             FlowStatus::Blocked,
+            FlowDetail::default(),
         );
 
         let s3 = hub.snapshot_status(&tunnel, true);
@@ -1860,6 +1921,7 @@ mod tests {
                 &direct,
                 now,
                 FlowStatus::Closed,
+                FlowDetail::default(),
             );
         }
 

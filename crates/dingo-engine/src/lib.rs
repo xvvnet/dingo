@@ -29,6 +29,8 @@ pub mod stats;
 pub mod android;
 
 #[cfg(test)]
+mod detail_tests;
+#[cfg(test)]
 pub(crate) mod test_util;
 
 #[cfg(unix)]

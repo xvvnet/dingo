@@ -248,3 +248,9 @@ pub(crate) fn parse_packet(pkt: &[u8]) -> Option<ParsedPacket> {
         _ => None,
     }
 }
+
+/// lwIP solicits IPv6 routers on its own process-wide timer, so this packet can turn
+/// up in any test's TUN at any time.
+pub(crate) fn is_router_solicitation(packet: &[u8]) -> bool {
+    packet.len() > 40 && packet[0] >> 4 == 6 && packet[6] == 58 && packet[40] == 133
+}

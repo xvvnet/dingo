@@ -16,6 +16,7 @@ pub mod ech_dns;
     not(any(target_os = "ios", target_os = "android"))
 ))]
 pub mod external_ui;
+pub mod flow_detail;
 pub mod geodata;
 pub mod internal_http;
 pub mod persist;

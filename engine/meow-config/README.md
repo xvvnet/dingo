@@ -23,3 +23,8 @@ another. `diff -r` against the upstream directory must show only the Dingo chang
 downloaded from. `rule_provider.rs`, `geodata.rs` and `lib.rs` call it instead of picking a
 proxy, `MATCH` or a direct fallback, and their messages name only the resource host.
 `internal_http.rs` only exposes its request function to that module.
+
+`src/flow_detail.rs` derives the `detail` object of Dingo's flow rows from connection
+notes, typed dial errors and a flow's first bytes, for `engine/diagnostics.rs` and
+`crates/dingo-engine` alike. `WrappedProxy` in `proxy_parser.rs` runs every node's dial
+through its `note_node`, so a flow names the node its group really dialed.
