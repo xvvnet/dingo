@@ -1917,8 +1917,18 @@ async fn probe_device(srv: &TestServer, device_id: &str, capable: bool, state: &
         heartbeat["capabilities"] = json!(["probe"]);
     }
     send_ws_json(&mut ws, heartbeat).await;
-    sleep(Duration::from_millis(80)).await;
-    ws
+    for _ in 0..200 {
+        let (_, live) = srv.admin_get("/admin/api/live").await;
+        if live["devices"].as_array().is_some_and(|devices| {
+            devices.iter().any(|d| {
+                d["deviceId"] == device_id && d["online"] == true && d["state"] == state
+            })
+        }) {
+            return ws;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the heartbeat of {device_id} never reached the hub");
 }
 
 async fn probe(srv: &TestServer, device_id: &str, kind: &str, node: Option<&str>) -> (StatusCode, Value) {
@@ -1936,7 +1946,6 @@ async fn admin_probe_targets_one_current_session_and_separates_failures() {
         None,
         RealtimeConfig {
             db_poll_interval: Duration::from_secs(30),
-            probe_timeout: Some(Duration::from_millis(600)),
             ..Default::default()
         },
         LoginLimiterConfig::default(),
@@ -2003,15 +2012,6 @@ async fn admin_probe_targets_one_current_session_and_separates_failures() {
         assert_eq!((got, &body["code"]), (status, &json!(code)));
     }
 
-    // Silence times out; the late answer is dropped without closing the socket.
-    let ((status, body), command) = tokio::join!(
-        probe(&srv, "dev-b", "all", None),
-        recv_json_event(&mut other, Duration::from_secs(2))
-    );
-    assert_eq!((status, &body["code"]), (StatusCode::GATEWAY_TIMEOUT, &json!("probe_timeout")));
-    send_ws_json(&mut other, json!({"type": "probe.result", "id": command["id"], "results": []})).await;
-    assert_no_json_event(&mut other, Duration::from_millis(100)).await;
-
     let mut failing = probe_device(&srv, "dev-fail", true, "connected").await;
     let answer = async {
         let command = recv_json_event(&mut failing, Duration::from_secs(2)).await;
@@ -2039,6 +2039,36 @@ async fn admin_probe_targets_one_current_session_and_separates_failures() {
     };
     let ((status, body), ()) = tokio::join!(probe(&srv, "dev-rev", "dns", None), publish);
     assert_eq!((status, &body["code"]), (StatusCode::CONFLICT, &json!("revision_mismatch")));
+}
+
+/// Apart from the test above: only here does nothing have to finish within the short timeout.
+#[tokio::test]
+async fn a_silent_device_times_out_and_its_late_answer_is_dropped() {
+    let srv = TestServer::start(
+        Some(TEST_ADMIN_TOKEN),
+        None,
+        RealtimeConfig {
+            db_poll_interval: Duration::from_secs(30),
+            probe_timeout: Some(Duration::from_millis(100)),
+            ..Default::default()
+        },
+        LoginLimiterConfig::default(),
+    )
+    .await;
+    let pw = hash_password("probe-pw-123").unwrap();
+    srv.store.create_user("probe@example.com", &pw).unwrap();
+    srv.store
+        .set_profile("probe@example.com", "rules:\n  - MATCH,DIRECT\n")
+        .unwrap();
+    let mut ws = probe_device(&srv, "dev-silent", true, "connected").await;
+    let ((status, body), command) = tokio::join!(
+        probe(&srv, "dev-silent", "all", None),
+        recv_json_event(&mut ws, Duration::from_secs(2))
+    );
+    assert_eq!((status, &body["code"]), (StatusCode::GATEWAY_TIMEOUT, &json!("probe_timeout")));
+    // The late answer does not close the socket.
+    send_ws_json(&mut ws, json!({"type": "probe.result", "id": command["id"], "results": []})).await;
+    assert_no_json_event(&mut ws, Duration::from_millis(100)).await;
 }
 
 #[tokio::test]
