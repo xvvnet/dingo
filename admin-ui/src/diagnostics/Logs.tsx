@@ -1,5 +1,6 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import { For, Show, createEffect, createSignal, on, onCleanup } from "solid-js";
 import { ChevronLeft, ChevronRight, RefreshCw, Search } from "lucide-solid";
+import { DeviceIdCopy, DeviceIdentity, DeviceSelect, deviceDirectory } from "../devices";
 import { qs } from "../format";
 import type { PageProps } from "../shared";
 import { ErrorState, Spinner } from "../traffic/components/Badges";
@@ -11,7 +12,7 @@ import { parseRangeParams, plainWindow } from "../traffic/timeRange";
 import type { TimeRange } from "../traffic/types";
 import "../traffic/traffic.css";
 import { DeviceDiagnostics } from "./DeviceDiagnostics";
-import { LEVELS, deviceKey, deviceLabels, readLogs, readNamedDevices, type LogEntry, type NamedDevice } from "./data";
+import { LEVELS, readLogs, type LogEntry } from "./data";
 import { t, type MessageKey } from "./i18n";
 
 const PAGE_SIZES = [50, 100, 200] as const;
@@ -33,14 +34,12 @@ export function Logs(props: PageProps) {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const [open, setOpen] = createSignal<LogEntry | null>(null);
-  const [devices, setDevices] = createSignal<NamedDevice[]>([]);
-  const [devicesFailed, setDevicesFailed] = createSignal(false);
   const tableCols = useVisibleColumns(5);
 
+  const directory = deviceDirectory(props.api);
   const tr = (key: MessageKey, params?: Record<string, string | number>) => t(props.lang(), key, params);
 
   let ctrl: AbortController | null = null;
-  let deviceCtrl: AbortController | null = null;
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let wasActive = false;
 
@@ -85,22 +84,6 @@ export function Logs(props: PageProps) {
       });
   };
 
-  // Names and models only decorate the list: their failure never hides the logs.
-  const loadDevices = () => {
-    deviceCtrl?.abort();
-    const ac = (deviceCtrl = new AbortController());
-    props.api
-      .get<unknown>("/devices", ac.signal)
-      .then((body) => {
-        if (ac.signal.aborted) return;
-        setDevices(readNamedDevices(body));
-        setDevicesFailed(false);
-      })
-      .catch((e: unknown) => {
-        if (!ac.signal.aborted && !isAbortError(e)) setDevicesFailed(true);
-      });
-  };
-
   const refilter = () => {
     setOffset(0);
     load();
@@ -125,12 +108,11 @@ export function Logs(props: PageProps) {
   createEffect(on(props.active, (active) => {
     wasActive = active;
     if (active) {
-      loadDevices();
+      void directory.refresh();
       load();
     } else {
       if (debounce !== undefined) applyModule();
       ctrl?.abort();
-      deviceCtrl?.abort();
       setBusy(false);
     }
   }));
@@ -138,13 +120,8 @@ export function Logs(props: PageProps) {
   onCleanup(() => {
     clearTimeout(debounce);
     ctrl?.abort();
-    deviceCtrl?.abort();
   });
 
-  const labels = createMemo(() => deviceLabels(devices(), props.lang()));
-  const label = (user: string, id: string) => labels().get(deviceKey(user, id)) ?? tr("lg.unknown");
-  const userDevices = createMemo(() => devices().filter((d) => d.email === email()));
-  const selected = createMemo(() => userDevices().find((d) => d.deviceId === deviceId()));
   const unknownUser = () => !!email() && !props.users().some((u) => u.email === email());
 
   const viewConnections = (user: string, id: string, from: number, to: number, connectionId = "") =>
@@ -177,7 +154,7 @@ export function Logs(props: PageProps) {
             class="tr-btn tr-btn-icon tr-btn-ghost"
             aria-label={tt(props.lang(), "refresh")}
             title={tt(props.lang(), "refresh")}
-            onClick={() => { loadDevices(); load(); }}
+            onClick={() => { void directory.refresh(); load(); }}
           >
             <RefreshCw size={15} aria-hidden="true" />
           </button>
@@ -190,17 +167,14 @@ export function Logs(props: PageProps) {
           <For each={props.users()}>{(u) => <option value={u.email} selected={u.email === email()}>{u.email}</option>}</For>
           <Show when={unknownUser()}><option value={email()} selected>{email()}</option></Show>
         </select>
-        <select class="tr-sel" data-filter="device" aria-label={tr("lg.device")} disabled={!email()} value={deviceId()} onChange={(e) => { setDeviceId(e.currentTarget.value); refilter(); }}>
-          <option value="">{tt(props.lang(), "all.devices")}</option>
-          <For each={userDevices()}>
-            {(d) => (
-              <option value={d.deviceId} selected={d.deviceId === deviceId()}>
-                {label(d.email, d.deviceId)}{d.revoked ? tt(props.lang(), "sfx.revoked") : ""}
-              </option>
-            )}
-          </For>
-          <Show when={deviceId() && !selected()}><option value={deviceId()} selected>{tr("lg.unknown")}</option></Show>
-        </select>
+        <DeviceSelect
+          api={props.api}
+          lang={props.lang}
+          active={props.active}
+          email={email}
+          value={deviceId}
+          onChange={(next) => { setDeviceId(next); refilter(); }}
+        />
         <select class="tr-sel" data-filter="level" aria-label={tr("lg.level")} value={level()} onChange={(e) => { setLevel(e.currentTarget.value); refilter(); }}>
           <option value="">{tr("lg.levels")}</option>
           <For each={LEVELS}>{(value) => <option value={value} selected={value === level()}>{value.toUpperCase()}</option>}</For>
@@ -230,7 +204,7 @@ export function Logs(props: PageProps) {
           </button>
         </Show>
       </div>
-      <Show when={devicesFailed()}><p class="error" role="alert">{tr("lg.devicesFail")}</p></Show>
+      <Show when={directory.failed()}><p class="error" role="alert">{tr("lg.devicesFail")}</p></Show>
 
       <Show when={email() && deviceId()} fallback={<p class="muted dg-pick">{tr("lg.pick")}</p>}>
         <div class="panel dg-host">
@@ -240,8 +214,8 @@ export function Logs(props: PageProps) {
             active={props.active()}
             email={email()}
             deviceId={deviceId()}
-            deviceName={label(email(), deviceId())}
-            revoked={selected()?.revoked}
+            deviceName={directory.label(email(), deviceId(), props.lang()).name}
+            revoked={directory.find(email(), deviceId())?.revoked}
           />
         </div>
       </Show>
@@ -287,7 +261,7 @@ export function Logs(props: PageProps) {
                             <td class="tr-hide-sm">
                               <div class="tr-who">
                                 <span title={row.email}>{row.email || "—"}</span>
-                                <span>{label(row.email, row.deviceId)}</span>
+                                <DeviceIdentity api={props.api} lang={props.lang} email={row.email} deviceId={row.deviceId} go={props.go} />
                               </div>
                             </td>
                             <td class="tr-hide-sm">{row.module || "—"}</td>
@@ -298,7 +272,13 @@ export function Logs(props: PageProps) {
                               <td colSpan={tableCols.cols()}>
                                 <dl class="tr-kv">
                                   <dt>{tr("lg.user")}</dt><dd>{row.email || "—"}</dd>
-                                  <dt>{tr("lg.device")}</dt><dd>{label(row.email, row.deviceId)}</dd>
+                                  <dt>{tr("lg.device")}</dt>
+                                  <dd>
+                                    <DeviceIdentity api={props.api} lang={props.lang} email={row.email} deviceId={row.deviceId} go={props.go} />
+                                    <Show when={row.deviceId}>
+                                      <div><DeviceIdCopy deviceId={row.deviceId} lang={props.lang} /></div>
+                                    </Show>
+                                  </dd>
                                   <dt>{tr("lg.time")}</dt><dd>{when(row.at, props.lang())}</dd>
                                   <dt>{tr("lg.module")}</dt><dd>{row.module || "—"}</dd>
                                   <dt>{tr("lg.code")}</dt><dd class="tr-mono">{row.code || "—"}</dd>

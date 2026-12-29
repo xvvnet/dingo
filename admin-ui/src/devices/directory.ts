@@ -22,6 +22,8 @@ export interface DeviceDirectory {
   put(email: string, response: unknown): void;
   /** Reloads every user's devices. Never rejects: what is already known stays on failure. */
   refresh(): Promise<void>;
+  /** Reactive. True while the latest load of every user's devices has failed. */
+  failed(): boolean;
 }
 
 type ByEmail = ReadonlyMap<string, readonly DeviceRecord[]>;
@@ -43,6 +45,7 @@ function parseAll(response: unknown): ByEmail {
 
 function createDirectory(api: AdminApi): DeviceDirectory {
   const [byEmail, setByEmail] = createSignal<ByEmail>(new Map());
+  const [failed, setFailed] = createSignal(false);
   /** Pairs already answered for by a request, so a device the server does not list is not asked for again. */
   const asked = new Set<string>();
   /** Pairs missed while a request was already on its way, which may or may not answer for them. */
@@ -62,9 +65,11 @@ function createDirectory(api: AdminApi): DeviceDirectory {
         late.clear();
         try {
           setByEmail(parseAll(await api.get<unknown>("/devices")));
+          setFailed(false);
           if ([...late.values()].some((m) => !list(m.email).some((d) => d.deviceId === m.deviceId))) again = true;
         } catch {
           // Names are optional: rows keep their short identifiers until a later reload succeeds.
+          setFailed(true);
         }
       } while (again);
       running = null;
@@ -96,6 +101,7 @@ function createDirectory(api: AdminApi): DeviceDirectory {
   return {
     find,
     list,
+    failed,
     label: (email, deviceId, lang) => describeDevice(deviceId, find(email, deviceId)?.info ?? null, list(email), lang),
     put(email, response) {
       const key = email.toLowerCase();

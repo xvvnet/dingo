@@ -1,5 +1,5 @@
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, type JSX } from "solid-js";
-import { ChevronDown, History, KeyRound, LogOut, Plus, Radio, Search, TrendingUp, UserCheck, UserX } from "lucide-solid";
+import { ChevronDown, History, KeyRound, LogOut, Plus, Radio, ScrollText, Search, TrendingUp, UserCheck, UserX } from "lucide-solid";
 import type { PageProps } from "../shared";
 import type { User } from "../api/types";
 import { APPLY_STATUS, errorText, initial, isAbort, qs, readDevices, readLive, readUsage, type DeviceRow, type LiveDevice, type Usage } from "./data";
@@ -8,6 +8,7 @@ import { ConfirmModal, Spinner } from "./Modal";
 import { CreateUserModal, ResetPasswordModal } from "./UserDialogs";
 import { useI18n } from "./useI18n";
 import { DeviceIdCopy, deviceDirectory, deviceKey } from "../devices";
+import { DeviceDiagnostics } from "../diagnostics/DeviceDiagnostics";
 import "./management.css";
 import { failureText } from "../failure";
 
@@ -315,6 +316,20 @@ export function Users(props: PageProps) {
           >
             <History size={13} aria-hidden="true" />{t("us.dHistory")}
           </button>
+          <button type="button" class="mg-btn" onClick={() => props.go("logs", { ...params(), level: "", module: "" })}>
+            <ScrollText size={13} aria-hidden="true" />{t("nav.logs")}
+          </button>
+        </div>
+        <div class="mg-diag">
+          <DeviceDiagnostics
+            api={props.api}
+            lang={props.lang()}
+            active={props.active()}
+            email={p.email}
+            deviceId={p.d.deviceId}
+            deviceName={directory.label(p.email, p.d.deviceId, props.lang()).name}
+            revoked={p.d.revoked}
+          />
         </div>
       </>
     );

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AdminApi } from "../api/client";
-import { deviceKey, deviceLabels, readLogs, readNamedDevices, readResults } from "./data";
+import { readLogs, readResults } from "./data";
 import { DEBUG_MS, deviceRuns, timeoutOf } from "./runs";
 
 afterEach(() => {
@@ -28,20 +28,6 @@ it("reads logs defensively and keeps extra fields without device IDs", () => {
 it("rejects a body without results and drops impossible numbers", () => {
   expect(readResults({ id: "1" })).toBeNull();
   expect(readResults({ results: [{ ok: "yes", latencyMs: -1 }] })).toMatchObject([{ ok: false, latencyMs: null }]);
-});
-
-it("labels devices by name and model, telling twins apart without IDs", () => {
-  const devices = readNamedDevices({
-    devices: [
-      { email: "a@x", deviceId: "secret-1", deviceInfo: { name: "Phone", model: "Pixel" } },
-      { email: "a@x", deviceId: "secret-2", deviceInfo: { name: "Phone", model: "Pixel" } },
-      { email: "a@x", deviceId: "secret-3" },
-    ],
-  });
-  const labels = deviceLabels(devices, "en");
-  expect(labels.get(deviceKey("a@x", "secret-1"))).toBe("Phone · Pixel");
-  expect(labels.get(deviceKey("a@x", "secret-2"))).toBe("Phone · Pixel (2)");
-  expect(labels.get(deviceKey("a@x", "secret-3"))).toBe("Unnamed device");
 });
 
 it("runs one test per device at a time and keeps late replies with their device", async () => {

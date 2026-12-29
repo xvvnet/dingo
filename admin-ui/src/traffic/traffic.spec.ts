@@ -260,7 +260,7 @@ describe("live parsing & sorting", () => {
     expect([...list].sort((x, y) => compareLiveFlows(x, y, "new")).map((f) => f.id)).toEqual(["b", "c", "a"]);
     expect([...list].sort((x, y) => compareLiveFlows(x, y, "traffic")).map((f) => f.id)).toEqual(["c", "a", "b"]);
     expect([...list].sort((x, y) => compareLiveFlows(x, y, "latency")).map((f) => f.id)).toEqual(["c", "b", "a"]);
-    expect(flowKey(list[0])).toBe("f|d2|a");
+    expect(flowKey(list[0])).toBe("f|a@example.com\nd2|a");
 
     expect(matchesLiveDevice(devB, { email: "a@example.com", devStatus: "online", query: "d2" })).toBe(true);
     expect(matchesLiveDevice(devA, { email: "", devStatus: "online", query: "" })).toBe(false);

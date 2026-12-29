@@ -32,9 +32,7 @@ const MESSAGES = {
 
   "f.user": ["用户", "User"],
   "all.users": ["全部用户", "All users"],
-  "all.devices": ["全部设备", "All devices"],
   "sfx.disabled": ["（已停用）", " (disabled)"],
-  "sfx.revoked": ["（已下线）", " (signed out)"],
 
   never: ["从未", "Never"],
   "ago.now": ["刚刚", "Just now"],
