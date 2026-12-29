@@ -1,0 +1,31 @@
+/* Self-contained so the panel looks the same wherever it is embedded. */
+.dg { container-type: inline-size; display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; min-width: 0; }
+.dg-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.dg h3 { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.dg-debug, .dg-actions, .dg-node { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dg-left { color: var(--accent-ink); font-size: 12px; }
+.dg-node input { width: 170px; }
+.dg-note, .dg-result { font-size: 12px; }
+.dg-running { display: flex; align-items: center; gap: 8px; }
+.dg-table { max-height: 420px; overflow: auto; }
+.dg-long { min-width: 140px; white-space: normal; overflow-wrap: anywhere; }
+.dg-ok { color: var(--ok); }
+.dg-bad { color: var(--danger); }
+
+/* Narrow hosts: each result becomes a labelled block. */
+@container (max-width: 560px) {
+  .dg thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .dg table, .dg tbody, .dg tr, .dg td { display: block; }
+  .dg tr { padding: 6px 0; border-bottom: .5px solid var(--line); }
+  .dg td { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; border: 0; text-align: right; }
+  .dg td::before { content: attr(data-label); color: var(--muted); white-space: nowrap; }
+  .dg td { white-space: normal; overflow-wrap: anywhere; }
+  .dg-long { min-width: 0; }
+  .dg-node { flex: 1 1 100%; }
+  .dg-node input { flex: 1; min-width: 0; }
+}
+
+/* Placement on the Logs page. */
+.dg-host { margin-bottom: 12px; }
+.dg-pick { margin-bottom: 12px; font-size: 12px; }
+.badge.warn { background: var(--soft); color: var(--accent-ink); }

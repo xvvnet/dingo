@@ -1,6 +1,6 @@
 import { ErrorBoundary, For, Show, Suspense, createComputed, createEffect, createResource, createSignal, on, onCleanup, type Accessor, type Component, type Signal } from "solid-js";
 import { Dynamic } from "solid-js/web";
-import { Activity, LogOut, Radio, Route as RouteIcon, Server, SlidersHorizontal, Users } from "lucide-solid";
+import { Activity, LogOut, Radio, Route as RouteIcon, ScrollText, Server, SlidersHorizontal, Users } from "lucide-solid";
 import type { AdminApi } from "../api/client";
 import type { User } from "../api/types";
 import logo from "../dingo.svg";
@@ -15,6 +15,7 @@ const ICONS: Record<Route, Component<{ size?: number; "aria-hidden"?: "true" }>>
   overview: Activity,
   live: Radio,
   connections: RouteIcon,
+  logs: ScrollText,
   users: Users,
   config: SlidersHorizontal,
   service: Server,
