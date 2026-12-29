@@ -1,10 +1,46 @@
 import { readFailure, type ConfigFailure } from "../failure";
 
-export type FlowStatus = "active" | "closed" | "blocked" | "failed" | "timeout";
+export type FlowStatus = "active" | "success" | "failed" | "timeout" | "blocked" | "closed";
 export type ApplyStatus = "applied" | "pending" | "failed" | "offline";
 export type DeviceVpnState = "connected" | "connecting" | "disconnecting" | "disconnected" | "error";
 export type NetworkKind = "tcp" | "udp" | "";
-export type BadgeTone = "" | "ok" | "info" | "warn" | "bad";
+export type BadgeTone = "" | "ok" | "info" | "warn" | "bad" | "active" | "timeout" | "block";
+
+export const FLOW_STAGES = ["dns", "routing", "dial", "handshake", "relay"] as const;
+export const FLOW_REASONS = [
+  "noAvailableNodes",
+  "dnsFailed",
+  "connectionRefused",
+  "connectionReset",
+  "networkUnreachable",
+  "tlsFailed",
+  "authFailed",
+  "timeout",
+  "udpUnsupported",
+  "writeFailed",
+  "noResponse",
+  "unknown",
+] as const;
+export const APP_PROTOCOLS = ["http", "tls", "https", "quic", "dns"] as const;
+export const ROUTE_STATES = ["confirmed", "planned", "unresolved"] as const;
+
+export type FlowStage = (typeof FLOW_STAGES)[number];
+export type FlowReason = (typeof FLOW_REASONS)[number];
+export type AppProtocol = (typeof APP_PROTOCOLS)[number];
+export type RouteState = (typeof ROUTE_STATES)[number];
+
+/** Optional diagnostics on history and live flows; older data omits it or any of its fields. */
+export interface FlowDetail {
+  success?: boolean;
+  stage?: FlowStage;
+  reason?: FlowReason;
+  port?: number;
+  appProtocol?: AppProtocol;
+  proxyProtocol?: string;
+  routeState?: RouteState;
+  group?: string;
+  node?: string;
+}
 
 export type PresetKey = "1h" | "24h" | "7d" | "30d";
 export type TimeRange = { preset: PresetKey } | { preset?: undefined; from: number; to: number };
@@ -59,6 +95,8 @@ export interface DevicesResponse {
 }
 
 export interface ConnectionRecord {
+  id?: string;
+  detail?: unknown;
   email: string;
   deviceId: string;
   startedAt: number;
@@ -94,6 +132,7 @@ export interface LiveFlow {
   network: NetworkKind;
   status: FlowStatus | "";
   latency: number | null;
+  detail: FlowDetail;
 }
 
 export interface LiveDevice {
@@ -122,14 +161,15 @@ export interface LiveResponse {
 }
 
 export const FLOW_STATUS_TONE: Readonly<Record<FlowStatus, BadgeTone>> = {
-  active: "ok",
-  closed: "",
-  blocked: "warn",
+  active: "active",
+  success: "ok",
   failed: "bad",
-  timeout: "warn",
+  timeout: "timeout",
+  blocked: "block",
+  closed: "",
 };
 
-export const FLOW_STATUS_KEYS: readonly FlowStatus[] = ["active", "closed", "blocked", "failed", "timeout"];
+export const FLOW_STATUS_KEYS: readonly FlowStatus[] = ["active", "success", "failed", "timeout", "blocked", "closed"];
 
 export const APPLY_STATUS_TONE: Readonly<Record<ApplyStatus, BadgeTone>> = {
   applied: "ok",
@@ -176,9 +216,33 @@ export function str(x: unknown, max = 256): string {
   return x.length > max ? x.slice(0, max) : x;
 }
 
+export function oneOf<T extends string>(list: readonly T[], v: unknown): T | undefined {
+  return list.includes(v as T) ? (v as T) : undefined;
+}
+
+export function readDetail(raw: unknown): FlowDetail {
+  const d = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const port = d.port;
+  return {
+    success: typeof d.success === "boolean" ? d.success : undefined,
+    stage: oneOf(FLOW_STAGES, d.stage),
+    reason: oneOf(FLOW_REASONS, d.reason),
+    port: typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535 ? port : undefined,
+    appProtocol: oneOf(APP_PROTOCOLS, d.appProtocol),
+    proxyProtocol: str(d.proxyProtocol, 32) || undefined,
+    routeState: oneOf(ROUTE_STATES, d.routeState),
+    group: str(d.group) || undefined,
+    node: str(d.node) || undefined,
+  };
+}
+
+/** A latency of 0 means "not measured", never a zero-millisecond result. */
+export function readLatency(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+}
+
 export function readFlow(raw: unknown): LiveFlow {
   const f = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const lat = f.latencyMs;
   return {
     id: str(f.id, 64),
     startedAt: n0(f.startedAt),
@@ -192,7 +256,8 @@ export function readFlow(raw: unknown): LiveFlow {
     count: n0(f.count),
     network: isNetworkKind(f.network) ? f.network : "",
     status: isFlowStatus(f.status) ? f.status : "",
-    latency: typeof lat === "number" && Number.isFinite(lat) && lat >= 0 ? lat : null,
+    latency: readLatency(f.latencyMs),
+    detail: readDetail(f.detail),
   };
 }
 

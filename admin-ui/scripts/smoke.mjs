@@ -70,8 +70,15 @@ async function run() {
   page.on("console", (m) => m.type() === "error" && problems.push(`console: ${m.text()}`));
   page.on("response", (r) => r.status() >= 400 && problems.push(`HTTP ${r.status()} ${new URL(r.url()).pathname}`));
   page.on("requestfailed", (r) => !/ABORTED/.test(r.failure()?.errorText ?? "") && problems.push(`failed ${new URL(r.url()).pathname}`));
-  page.on("request", (request) => { if (watches(request)) started++; });
-  page.on("requestfinished", (request) => { if (watches(request)) finished++; });
+  // Connections also watches /live for its active rows; the cadence checked here is the Live page's.
+  const counted = new WeakSet();
+  page.on("request", (request) => {
+    if (watches(request) && page.url().endsWith("#/live")) {
+      counted.add(request);
+      started++;
+    }
+  });
+  page.on("requestfinished", (request) => { if (counted.has(request)) finished++; });
   await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
   await page.clock.pauseAt(new Date("2026-01-01T01:00:00Z"));
 

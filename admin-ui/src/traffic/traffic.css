@@ -5,6 +5,10 @@
   --tr-up: #2f7fd1;
   --tr-ok: #2c9f57;
   --tr-warn: #d68c14;
+  --tr-active: #8f7000;
+  --tr-active-bg: #e6b800;
+  --tr-timeout: #c25e00;
+  --tr-block: #7c4dcc;
   --tr-faint: color-mix(in srgb, var(--muted, #74747d) 68%, transparent);
   --tr-hair: color-mix(in srgb, var(--line, #e5e5e9) 62%, transparent);
   --tr-hov: color-mix(in srgb, var(--ink, #1d1d20) 4%, transparent);
@@ -22,6 +26,10 @@
     --tr-up: #5aa3f0;
     --tr-ok: #3fb96c;
     --tr-warn: #e5a93c;
+    --tr-active: #f2d13d;
+    --tr-active-bg: #f2d13d;
+    --tr-timeout: #ff9442;
+    --tr-block: #b592f5;
   }
 }
 
@@ -463,6 +471,21 @@
   color: var(--danger, #d7372a);
 }
 
+.tr-badge-active {
+  background: color-mix(in srgb, var(--tr-active-bg) 20%, transparent);
+  color: var(--tr-active);
+}
+
+.tr-badge-timeout {
+  background: color-mix(in srgb, var(--tr-timeout) 14%, transparent);
+  color: var(--tr-timeout);
+}
+
+.tr-badge-block {
+  background: color-mix(in srgb, var(--tr-block) 14%, transparent);
+  color: var(--tr-block);
+}
+
 .tr-sk {
   display: block;
   border-radius: 5px;
@@ -892,6 +915,8 @@
 .tr-col-route { width: 20%; }
 .tr-col-user { width: 15%; }
 .tr-col-state, .tr-col-counter { width: 92px; }
+.tr-history .tr-col-state,
+.tr-wr .tr-col-state { width: 112px; }
 .tr-col-latency { width: 78px; }
 .tr-col-duration, .tr-col-bytes { width: 88px; }
 .tr-col-vpn, .tr-col-revision, .tr-col-last { width: 104px; }
@@ -1080,6 +1105,50 @@
   font-weight: 500;
 }
 
+/* Protocol and failure lines under a connection's domain stay readable at every width. */
+.tr-meta,
+.tr-reason {
+  display: block;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--muted, #74747d);
+}
+
+.tr-domain {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tr-reason {
+  color: var(--danger, #d7372a);
+}
+
+.tr-reason-timeout {
+  color: var(--tr-timeout);
+}
+
+.tr-reason-block {
+  color: var(--tr-block);
+}
+
+.tr-planned {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--tr-faint);
+}
+
+.tr-port {
+  width: 88px;
+}
+
+.tr-field[aria-invalid="true"] {
+  box-shadow: inset 0 0 0 1.5px var(--danger, #d7372a);
+}
+
 .tr-more {
   padding: 9px 16px;
   border-top: 1px solid var(--tr-hair);
@@ -1185,6 +1254,24 @@
     white-space: normal;
     overflow-wrap: anywhere;
   }
+  .tr-history .tr-col-state,
+  .tr-wr .tr-col-state { width: 84px; }
+  .tr-history .tr-col-bytes,
+  .tr-wr .tr-col-bytes { width: 70px; }
+  .tr-tbl.tr-history .tr-row td,
+  .tr-tbl.tr-wr .tr-row td { padding-left: 4px; padding-right: 4px; }
+  .tr-tbl.tr-history .tr-row td:first-child,
+  .tr-tbl.tr-history .tr-row td:nth-child(2),
+  .tr-tbl.tr-wr .tr-row td:nth-child(2) { padding-left: 12px; }
+  .tr-tbl.tr-history .tr-row td:last-child,
+  .tr-tbl.tr-wr .tr-row td:last-child { padding-right: 8px; }
+  .tr-history .tr-row td.tr-num,
+  .tr-wr .tr-row td.tr-num { font-size: 11.5px; }
+  .tr-history .tr-badge,
+  .tr-wr .tr-badge { padding: 0 6px; }
+  .tr-history .tr-badge i,
+  .tr-wr .tr-badge i { display: none; }
+  .tr-domain { white-space: normal; overflow-wrap: anywhere; }
   .tr-badge-xsd {
     height: auto;
     padding: 0;
