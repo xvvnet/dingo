@@ -575,7 +575,7 @@ fn fast_timing() -> ControlTiming {
             tls_config_override: None,
             device_info_override: Some(Some(DeviceInfo {
                 name: None,
-                model: None,
+                model: Some("iPad".to_owned()),
                 model_id: None,
                 os: Some("iOS".to_owned()),
                 os_version: Some("18.2".to_owned()),
@@ -902,7 +902,7 @@ fn ws_config_update_reload_failure_managed_watch_and_revocation_terminate() {
         .unwrap();
     assert_eq!(first_hb["deviceInfo"]["os"], "iOS");
     assert!(first_hb["deviceInfo"].get("name").is_none());
-    assert!(first_hb["deviceInfo"].get("model").is_none());
+    assert_eq!(first_hb["deviceInfo"]["model"], "iPad");
     assert!(first_hb["deviceInfo"].get("modelId").is_none());
 
     assert!(env.state_store.load().unwrap().diagnostics_auto);

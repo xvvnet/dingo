@@ -1,6 +1,6 @@
 # Dingo 隐私声明
 
-2026 年 12 月 22 日更新 · [English](#dingo-privacy-notice)
+2026 年 12 月 29 日更新 · [English](#dingo-privacy-notice)
 
 Dingo 是一套开源、可自行部署、集中管理的 VPN 与代理软件，包含客户端、服务端和管理后台。任何人都可以部署自己的实例，管理自己的用户、节点和路由规则。
 
@@ -16,7 +16,7 @@ Dingo 是一套开源、可自行部署、集中管理的 VPN 与代理软件，
 | 设备与配置管理 | 管理员可查看账号邮箱、设备标识、登录与最近在线时间、连接状态、配置版本及生效结果。依平台和版本，还可查看设备名称、机型、系统版本、架构及客户端版本，用于识别设备、分配配置和撤销访问。 |
 | 用量与连接 | 管理员可按账号、设备和时段查看收发流量。macOS 和 Windows 客户端登录后默认向所连接的实例提供连接样本，1.7.0 之后的 iOS 和 Android 客户端也采用这一行为。管理员可查看部分已结束的连接，并在打开实时视图时查看活跃连接。记录可能包含域名、起止时间、流量、协议、匹配规则、线路、出口、状态和建连耗时。域名可能反映你的浏览活动。 |
 
-**1.7.0 移动端（iOS 和 Android）**默认向所选实例提供账号、设备标识、处理器架构、系统与应用版本、连接状态、配置版本及分时段流量汇总。设备自定义名称、逐条连接的域名和线路、实时连接列表默认不发送到管理后台。
+**1.7.0 移动端（iOS 和 Android）**默认向所选实例提供账号、设备标识、处理器架构、系统与应用版本、连接状态、配置版本及分时段流量汇总。设备自定义名称、逐条连接的域名和线路、实时连接列表默认不发送到管理后台。1.8.0 之后的移动端还会发送设备类别（iPhone、iPad 等，仅 iOS）或厂商与产品型号（仅 Android），不含序列号或硬件唯一标识。
 
 扫描设置二维码时，客户端在设备上识别二维码，摄像头画面不会发送给实例或项目维护者。
 
@@ -40,7 +40,7 @@ Dingo 是一套开源、可自行部署、集中管理的 VPN 与代理软件，
 
 # Dingo Privacy Notice
 
-Updated December 22, 2026 · [中文](#dingo-隐私声明)
+Updated December 29, 2026 · [中文](#dingo-隐私声明)
 
 Dingo is open-source, self-hosted VPN and proxy software with centralized management. It includes a client, a server and an admin dashboard. Anyone can deploy an instance and manage its users, nodes and routing rules.
 
@@ -56,7 +56,7 @@ Check the server address shown before signing in. Some builds include a default 
 | Devices and configuration | Administrators can see account email, device ID, sign-in and last-seen times, connection state, configuration revision and whether it was applied. Depending on platform and version, they may also see device name, model, OS version, architecture and app version. These details help identify devices, assign configurations and revoke access. |
 | Usage and connections | Administrators can view bytes sent and received by account, device and time period. macOS and Windows clients share connection samples with the selected instance by default after sign-in. This also applies to iOS and Android versions after 1.7.0. Administrators can view sampled past connections and request active connections while the live view is open. Records may include domains, start and end times, byte counts, protocol, matched rules, routes, outbound nodes, status and connection latency. Domains can reveal browsing activity. |
 
-**The 1.7.0 mobile clients (iOS and Android)** share account and device identifiers, processor architecture, system and app versions, connection state, configuration revision and traffic totals by time period with your instance by default. By default, they do not send your custom device name, per-connection domains and routes, or live connection lists to the dashboard.
+**The 1.7.0 mobile clients (iOS and Android)** share account and device identifiers, processor architecture, system and app versions, connection state, configuration revision and traffic totals by time period with your instance by default. By default, they do not send your custom device name, per-connection domains and routes, or live connection lists to the dashboard. Mobile clients after 1.8.0 also send the device class (such as iPhone or iPad, on iOS) or the manufacturer and product model (on Android), with no serial number or unique hardware identifier.
 
 Setup QR codes are decoded on your device. Camera images are never sent to the instance or the project maintainers.
 
