@@ -2210,3 +2210,34 @@ fn real_ws_sends_device_info_only_on_first_heartbeat_per_connection_and_for_exis
     let hb_none = conn_none.wait_for_text(Duration::from_secs(2), |m| m["type"] == "heartbeat");
     assert!(hb_none.get("deviceInfo").is_none());
 }
+
+#[test]
+fn real_ws_runtime_logs_are_sent_only_after_logs_config_and_carry_no_error_text() {
+    let server = TestWsServer::start_plain();
+    let (svc, api, host, _secrets, _clock) = build_service_for_url(&server.http_url(), 41);
+    svc.start_realtime_with_config(fast_realtime_config());
+    login(&svc, "alice@example.test");
+    let _ = svc.handle_request(ClientRequest::Connect);
+    let conn = server.wait_for_conn(0, Duration::from_secs(3));
+    let _ = conn.wait_for_text(Duration::from_secs(2), |m| {
+        m["type"] == "heartbeat" && m["logs"] == true
+    });
+
+    api.bump_profile(2, "mode: rule\n");
+    host.set_fail_next_reload("password=hunter2 at secret-node");
+    conn.send_json(&serde_json::json!({"type": "config.updated", "revision": 2}));
+    let _ = conn.wait_for_text(Duration::from_secs(2), |m| m["type"] == "config.failed");
+    settle();
+    // An older server never sends `logs.config`, so it never sees a `logs` message.
+    assert!(!conn.text_messages().iter().any(|m| m["type"] == "logs"));
+
+    conn.send_json(&serde_json::json!({"type": "logs.config", "debugMs": 0}));
+    let logs = conn.wait_for_text(Duration::from_secs(2), |m| m["type"] == "logs");
+    let entries = logs["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["module"] == "config"
+        && e["code"] == "apply_failed"
+        && e["level"] == "error"));
+    assert!(entries.iter().all(|e| e["level"] != "debug"));
+    let text = logs.to_string();
+    assert!(!text.contains("hunter2") && !text.contains("secret-node"));
+}

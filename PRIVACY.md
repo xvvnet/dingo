@@ -15,6 +15,7 @@ Dingo 是一套开源、可自行部署、集中管理的 VPN 与代理软件，
 | 接入与登录 | 自动获取服务公钥时，客户端先向该地址请求公钥，无需账号或密码。登录时，服务器用邮箱和密码验证身份。标准服务端保存密码哈希，管理后台不显示密码。 |
 | 设备与配置管理 | 管理员可查看账号邮箱、设备标识、登录与最近在线时间、连接状态、配置版本及生效结果。依平台和版本，还可查看设备名称、机型、系统版本、架构及客户端版本，用于识别设备、分配配置和撤销访问。 |
 | 用量与连接 | 管理员可按账号、设备和时段查看收发流量。macOS 和 Windows 客户端登录后默认向所连接的实例提供连接样本，1.7.0 之后的 iOS 和 Android 客户端也采用这一行为。管理员可查看部分已结束的连接，并在打开实时视图时查看活跃连接。记录可能包含域名、起止时间、流量、协议、匹配规则、线路、出口、状态和建连耗时。域名可能反映你的浏览活动。 |
+| 故障日志 | 登录后，各平台客户端默认向所连接的实例发送 Dingo 自身的结构化故障记录：时间、级别、模块、固定的事件代码及原因分类和次数，用于排障。管理员可临时开启某台设备的调试级记录，最长 10 分钟。记录不包含系统日志、原始错误文本、凭据、配置内容、域名或网络正文。 |
 
 **1.7.0 移动端（iOS 和 Android）**默认向所选实例提供账号、设备标识、处理器架构、系统与应用版本、连接状态、配置版本及分时段流量汇总。设备自定义名称、逐条连接的域名和线路、实时连接列表默认不发送到管理后台。1.8.0 之后的移动端还会发送设备类别（iPhone、iPad 等，仅 iOS）或厂商与产品型号（仅 Android），不含序列号或硬件唯一标识。
 
@@ -26,7 +27,7 @@ Dingo 是一套开源、可自行部署、集中管理的 VPN 与代理软件，
 
 客户端在设备上保存登录会话、服务设置、已验证的配置及本地用量历史。登录凭据使用系统提供的安全存储机制保护。退出登录会清除客户端的会话令牌和缓存的服务配置，服务器上的历史记录由实例管理员管理。
 
-标准服务端将记录保存在部署者指定的数据库中。连接样本的保留期为 7 天。流量统计按时间逐步汇总，原始用量记录保留 24 小时，分钟统计保留 7 天，小时统计保留 90 天，按日汇总的用量没有默认到期时间。账号和设备记录可能在下线后继续保留。服务器所在地、访问权限、网络日志、备份及其保留期限由部署者决定。
+标准服务端将记录保存在部署者指定的数据库中。连接样本和故障日志的保留期为 7 天。流量统计按时间逐步汇总，原始用量记录保留 24 小时，分钟统计保留 7 天，小时统计保留 90 天，按日汇总的用量没有默认到期时间。账号和设备记录可能在下线后继续保留。服务器所在地、访问权限、网络日志、备份及其保留期限由部署者决定。
 
 如需查询、更正或删除账号、设备及使用记录，请联系提供账号或服务器地址的管理员。项目维护者无法代为访问或删除独立部署中的记录。
 
@@ -55,6 +56,7 @@ Check the server address shown before signing in. Some builds include a default 
 | Setup and sign-in | Automatic key discovery requests the server's public key without your email or password. At sign-in the server verifies your email and password. The standard server stores a password hash and the dashboard does not display passwords. |
 | Devices and configuration | Administrators can see account email, device ID, sign-in and last-seen times, connection state, configuration revision and whether it was applied. Depending on platform and version, they may also see device name, model, OS version, architecture and app version. These details help identify devices, assign configurations and revoke access. |
 | Usage and connections | Administrators can view bytes sent and received by account, device and time period. macOS and Windows clients share connection samples with the selected instance by default after sign-in. This also applies to iOS and Android versions after 1.7.0. Administrators can view sampled past connections and request active connections while the live view is open. Records may include domains, start and end times, byte counts, protocol, matched rules, routes, outbound nodes, status and connection latency. Domains can reveal browsing activity. |
+| Fault logs | After sign-in, clients on every platform send structured records of Dingo's own faults to the selected instance by default: time, level, module, a fixed event code and reason category, and a count. They are used for troubleshooting. An administrator can enable debug-level events for one device for at most 10 minutes. These records contain no system logs, raw error text, credentials, configuration contents, domains or traffic. |
 
 **The 1.7.0 mobile clients (iOS and Android)** share account and device identifiers, processor architecture, system and app versions, connection state, configuration revision and traffic totals by time period with your instance by default. By default, they do not send your custom device name, per-connection domains and routes, or live connection lists to the dashboard. Mobile clients after 1.8.0 also send the device class (such as iPhone or iPad, on iOS) or the manufacturer and product model (on Android), with no serial number or unique hardware identifier.
 
@@ -66,7 +68,7 @@ Dashboard connection records exclude page contents, messages and full URLs. Your
 
 The client stores session information, service settings, verified configurations and local usage history on your device. The operating system's security mechanisms protect session credentials. Signing out clears the local session token and cached service configuration. The instance administrator manages records already stored on the server.
 
-The standard server stores records in a database chosen by the operator. It retains connection samples for 7 days. It progressively aggregates usage, keeping raw usage records for 24 hours, minute totals for 7 days and hourly totals for 90 days. Daily totals have no default expiry. Account and device records may remain after sign-out. The operator determines server location, access permissions, network logging, backups and their retention periods.
+The standard server stores records in a database chosen by the operator. It retains connection samples and fault logs for 7 days. It progressively aggregates usage, keeping raw usage records for 24 hours, minute totals for 7 days and hourly totals for 90 days. Daily totals have no default expiry. Account and device records may remain after sign-out. The operator determines server location, access permissions, network logging, backups and their retention periods.
 
 For access, corrections or deletion of account, device or usage records, contact the administrator who supplied your account or server address. Project maintainers cannot access or delete records in independently operated deployments on your behalf.
 

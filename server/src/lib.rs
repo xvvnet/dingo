@@ -8,5 +8,6 @@ pub mod flow_detail;
 pub mod i18n;
 pub mod realtime;
 pub mod resources;
+pub mod runtime_logs;
 pub mod store;
 pub mod updates;
