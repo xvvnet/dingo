@@ -1446,6 +1446,10 @@ fn aggregate_hourly_persistence_report_flushing_and_bounded_idempotent_stop() {
         now_ms,
         Some((1, now_secs + 3600, "port: 7890\n")),
     );
+    // Auto diagnostics makes the engine ask for a sample, used below as a sync point.
+    let mut disk = env.state_store.load().unwrap();
+    disk.diagnostics_auto = true;
+    env.state_store.save(&disk).unwrap();
     let rev1 = sign_config(&env.signing, &env.device_id, 1, now_secs + 3600, "port: 7890\n");
     let api = Arc::new(MockApi::new(Ok(rev1)));
     let clock = Arc::new(FakeClock::new(now_ms));
@@ -1478,9 +1482,16 @@ fn aggregate_hourly_persistence_report_flushing_and_bounded_idempotent_stop() {
         fast_timing(),
     );
 
+    // A monitor tick requests the sample only after it has observed the counters, so
+    // the request proves the initial baseline (1000/2000) has been taken.
+    let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+    *provider.on_sample.lock().unwrap() = Some(Box::new(move || observed_tx.send(()).unwrap()));
+    *provider.sample.lock().unwrap() = Some(HostResponse::default());
+
     eng.start(1, now_secs + 3600).unwrap();
-    // Wait for initial baseline observation.
-    std::thread::sleep(Duration::from_millis(80));
+    observed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial baseline observation");
 
     // A metadata write from the app must survive report creation, ack, and shutdown.
     {
