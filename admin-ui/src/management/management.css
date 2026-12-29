@@ -126,6 +126,8 @@
 .mg-only-sm { display: none; }
 .mg-two { display: grid; gap: 3px; justify-items: start; }
 .mg-sm { color: var(--muted); font-size: 11.5px; }
+/* A failure reason is long; wrapping it keeps the table inside its panel at every width. */
+.mg-two .mg-sm { white-space: normal; }
 .mg-detail-row td { white-space: normal; background: color-mix(in srgb, var(--ink) 2.5%, transparent); }
 .mg-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; font-size: 12px; }
 .mg-kv dt { color: var(--muted); }
@@ -172,10 +174,15 @@
   .mg-stat-v { margin: 0; }
   .mg-hide-sm { display: none; }
   .mg-only-sm { display: block; }
-  .mg-two .mg-sm { white-space: normal; }
   .mg-acts { width: 100%; }
   .mg-acts .mg-btn { flex: 1 1 calc(50% - 6px); min-height: 36px; }
   .mg-table th, .mg-table td { padding: 9px 8px; }
+}
+/* On phones the sign-out button may take two lines, so it never pushes the table sideways. */
+@media (max-width: 440px) {
+  .mg-table th, .mg-table td { padding-inline: 6px; }
+  .mg-table .mg-act { white-space: normal; }
+  .mg .mg-act .mg-btn { min-height: 36px; padding: 4px 8px; white-space: normal; line-height: 1.25; }
 }
 @media (max-width: 760px) {
   .mg-sv { padding: 2px 14px; }

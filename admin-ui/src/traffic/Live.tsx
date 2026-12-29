@@ -367,7 +367,7 @@ export function Live(props: PageProps) {
           <option value="">{t(props.lang(), "all.users")}</option>
           <For each={props.users()}>
             {(u) => (
-              <option value={u.email}>
+              <option value={u.email} selected={u.email === email()}>
                 {u.email}
                 {u.disabled ? t(props.lang(), "sfx.disabled") : ""}
               </option>
@@ -759,6 +759,10 @@ export function Live(props: PageProps) {
                             </td>
                             <td title={f.domain}>
                               <DomainCell row={row} lang={props.lang} />
+                              <div class="tr-who tr-alt-sm">
+                                <span>{f.device.email || "—"}</span>
+                                <DeviceIdentity api={props.api} lang={props.lang} email={f.device.email} deviceId={f.device.deviceId} />
+                              </div>
                             </td>
                             <td class="tr-hide-sm">
                               <div class="tr-who">
@@ -814,7 +818,7 @@ export function Live(props: PageProps) {
                                   <dt>{t(props.lang(), "kv.device")}</dt>
                                   <dd>
                                     <DeviceIdentity api={props.api} lang={props.lang} email={f.device.email} deviceId={f.device.deviceId} go={props.go} focusKey={`od|${k}`} />
-                                    <div><DeviceIdCopy deviceId={f.device.deviceId} lang={props.lang} /></div>
+                                    <div><DeviceIdCopy deviceId={f.device.deviceId} lang={props.lang} focusKey={`oc|${k}`} /></div>
                                   </dd>
                                   <dt>{t(props.lang(), "cx.route")}</dt>
                                   <dd>{displayRoute(row.route).join(" → ") || "—"}</dd>
@@ -848,6 +852,7 @@ export function Live(props: PageProps) {
                                   <button
                                     type="button"
                                     class="tr-btn"
+                                    data-k={`oh|${k}`}
                                     onClick={() =>
                                       props.go("connections", {
                                         ...NO_FILTERS,

@@ -241,23 +241,21 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 @media (max-width: 760px) {
   .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .side {
-    flex-direction: row; align-items: center; gap: 4px; overflow: auto hidden;
+    position: relative; flex-direction: row; align-items: center; gap: 4px; overflow: auto hidden;
     padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 8px max(10px, env(safe-area-inset-left));
     border-right: 0; border-bottom: .5px solid var(--ring);
   }
   .brand { padding: 0 4px 0 6px; }
   .nav { flex-direction: row; width: auto; }
-  .nav a, .nav-button { width: auto; min-height: 34px; padding: 0 10px; }
-  .nav .label { position: static; width: auto; height: auto; margin: 0; overflow: visible; clip: auto; }
+  .nav a, .nav-button { width: auto; min-height: 34px; padding: 0 9px; }
   .nav-button { width: 34px; padding: 0; }
   .main { padding: 18px max(14px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
   .page-header :where(h1, h2) { font-size: 19px; }
   .login-lang .label { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); }
   .login-lang { width: 34px; padding: 0; }
 }
-@media (max-width: 680px) {
-  .nav .label { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); }
-  .nav a { padding: 0 9px; }
+@media (max-width: 360px) {
+  .nav a { padding: 0 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

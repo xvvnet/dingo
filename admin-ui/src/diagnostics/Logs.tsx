@@ -239,6 +239,10 @@ export function Logs(props: PageProps) {
                             <td title={row.code}>
                               {codeLabel(row.module, row.code, props.lang()) || "—"}
                               <Show when={reason(row)}><span class="muted"> · {reasonLabel(reason(row), props.lang())}</span></Show>
+                              <div class="tr-who tr-alt-sm">
+                                <span>{row.email || "—"}</span>
+                                <DeviceIdentity api={props.api} lang={props.lang} email={row.email} deviceId={row.deviceId} />
+                              </div>
                             </td>
                           </tr>
                           <Show when={expanded()}>

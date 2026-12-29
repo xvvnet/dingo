@@ -53,7 +53,7 @@ export function DeviceIdentity(props: DeviceIdentityProps) {
 }
 
 /** The full device ID with a copy button, for detail views only. */
-export function DeviceIdCopy(props: { deviceId: string; lang: () => Language }) {
+export function DeviceIdCopy(props: { deviceId: string; lang: () => Language; focusKey?: string }) {
   const [copied, setCopied] = createSignal(false);
   let code!: HTMLElement;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -77,6 +77,7 @@ export function DeviceIdCopy(props: { deviceId: string; lang: () => Language }) 
       <button
         type="button"
         class="dev-copy-btn"
+        data-k={props.focusKey}
         aria-label={words(props.lang(), copied() ? "copied" : "copy")}
         title={words(props.lang(), copied() ? "copied" : "copy")}
         onClick={copy}
