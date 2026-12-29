@@ -37,7 +37,7 @@ use dingo_core::coordination::{
     SessionEpoch, SessionEpochLock, SharedCoordinationStore, WS_LEASE_HEARTBEAT_MS, WS_LEASE_TTL_MS,
 };
 use dingo_core::operator::resolve_effective_operator;
-use dingo_core::probe::{ProbeRequest, ProbeRow};
+use dingo_core::probe::{ProbeKind, ProbeRequest, ProbeRow};
 use dingo_core::service::realtime::{
     ClientEvent, PROBE_CAPABILITIES, RealtimeConfig, ServerEvent, WsConnectOutcome,
     build_connections_event,
@@ -1253,6 +1253,44 @@ impl TunnelControlEngine {
             return Err("failed");
         }
         Ok(rows)
+    }
+
+    /// Read the health the engine already recorded, at most once a minute, and warn about
+    /// nodes and groups that are down. Sends no traffic and stays off the probe slot.
+    fn log_node_health(&self, session_id: &str) {
+        if !self.provider.supports_probe() || self.probe_running.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(revision) = self.provider.get_stats().map(|stats| {
+            if stats.revision > 0 {
+                stats.revision
+            } else {
+                self.session.lock().ok().map_or(0, |guard| {
+                    guard.as_ref().map_or(0, |rt| rt.active_revision)
+                })
+            }
+        }) else {
+            return;
+        };
+        let Ok(epoch) = self.probe_target(session_id, revision) else {
+            return;
+        };
+        if !self.runtime_log.health_due(0, self.clock.now_ms()) {
+            return;
+        }
+        let request = ProbeRequest {
+            id: "health-log".to_owned(),
+            revision,
+            kind: ProbeKind::Health,
+            node: None,
+        };
+        let Ok(rows) = self.provider.probe(epoch, &request) else {
+            return;
+        };
+        if self.probe_target(session_id, revision) == Ok(epoch) {
+            self.runtime_log
+                .record_health(0, self.clock.now_ms(), rows);
+        }
     }
 
     // One in-flight POST per session. The engine retains its own bounded, deduplicated
@@ -2620,8 +2658,14 @@ impl TunnelControlEngine {
                 }
 
                 _ = heartbeat_interval.tick() => {
-                    if logs_enabled && !self.flush_runtime_logs(ws).await {
-                        return true;
+                    if logs_enabled {
+                        if !self.flush_runtime_logs(ws).await {
+                            return true;
+                        }
+                        // Detached, so a slow host never delays heartbeats.
+                        let eng = Arc::clone(self);
+                        let sid = session_id.to_owned();
+                        tokio::task::spawn_blocking(move || eng.log_node_health(&sid));
                     }
                     if let Some(hb) = self.build_heartbeat_event(session_id, None)
                         && let Ok(json) = serde_json::to_string(&hb)

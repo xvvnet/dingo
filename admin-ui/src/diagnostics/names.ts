@@ -29,6 +29,8 @@ const CODE: Labels = {
   "config.apply_failed": ["配置应用失败", "Config apply failed"],
   "config.store_failed": ["配置保存失败", "Config save failed"],
   "network.request_failed": ["网络请求失败", "Network request failed"],
+  "network.node_unhealthy": ["节点健康异常", "Node unhealthy"],
+  "network.group_unhealthy": ["节点组健康异常", "Proxy group unhealthy"],
   "tunnel.runtime_error": ["隧道运行错误", "Tunnel runtime error"],
   "tunnel.start_failed": ["隧道启动失败", "Tunnel start failed"],
   "tunnel.config_expired": ["配置已过期", "Config expired"],
@@ -62,5 +64,12 @@ const FLOW_REASONS = [
 
 export const stageLabel = (stage: string, lang: Language) =>
   STAGES.includes(stage) ? trafficText(lang, `st.${stage}` as MsgKey) : stage;
+/* Reasons of node and group health warnings. */
+const HEALTH_REASON: Labels = {
+  check_failed: ["健康检查失败", "Health check failed"],
+  marked_down: ["连续拨号失败", "Marked down after failed dials"],
+};
+
 export const reasonLabel = (reason: string, lang: Language) =>
-  FLOW_REASONS.includes(reason) ? trafficText(lang, `re.${reason}` as MsgKey) : pick(REASON, reason, lang, reason);
+  FLOW_REASONS.includes(reason) ? trafficText(lang, `re.${reason}` as MsgKey)
+    : pick(HEALTH_REASON, reason, lang, pick(REASON, reason, lang, reason));

@@ -1,16 +1,18 @@
 //! Bounded in-memory buffer of structured Dingo fault events, uploaded over `/v1/events`.
 //!
-//! Privacy is structural: an entry holds only closed enum values, a timestamp and a count, so
-//! raw errors, system logs, credentials, configuration and payloads cannot be represented.
+//! Privacy is structural: an entry holds only closed values, a timestamp and a count, so raw
+//! errors, system logs, credentials, configuration and payloads cannot be represented. The one
+//! exception is node health (see [`RuntimeLog::record_health`]), which names the node or group.
 //! Nothing is written to disk. Warnings and errors are always kept; debug events only while an
 //! administrator's debug window is open (at most [`MAX_DEBUG_MS`]).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::probe::ProbeRow;
 use crate::types::{ConfigFailure, ConfigReason, ConfigResource, ConfigStage, TunnelState};
 
 /// Buffered entries awaiting upload.
@@ -21,6 +23,10 @@ pub const MAX_LOG_BATCH: usize = 32;
 pub const MAX_DEBUG_MS: u64 = 10 * 60 * 1000;
 /// Repeats within this long of the first occurrence only raise `count`.
 const DEDUP_WINDOW_MS: u64 = 60 * 1000;
+/// How often the realtime loops read the engine's recorded node health.
+pub const HEALTH_READ_INTERVAL_MS: u64 = 60 * 1000;
+/// Most new health warnings from one read; the rest follow on later reads.
+const MAX_HEALTH_WARNINGS: usize = MAX_LOG_BATCH / 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -110,10 +116,30 @@ pub struct LogEntry {
     pub module: &'static str,
     pub code: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<ConfigReason>,
+    pub reason: Option<LogReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<ConfigResource>,
+    /// Set only on node health warnings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum LogReason {
+    Config(ConfigReason),
+    Health(HealthReason),
+}
+
+/// Why the engine's own health checks consider a node or group down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthReason {
+    CheckFailed,
+    MarkedDown,
 }
 
 #[derive(Debug, Default)]
@@ -124,6 +150,9 @@ struct Inner {
     /// Monotonic and wall-clock deadlines: either passing ends debug, so device sleep
     /// (which pauses the monotonic clock) cannot stretch the window.
     debug_until: Option<(Instant, u64)>,
+    /// Nodes `(false, name)` and groups `(true, name)` already reported as down.
+    unhealthy: HashSet<(bool, String)>,
+    health_read_at: Option<u64>,
 }
 
 impl Inner {
@@ -172,7 +201,7 @@ impl RuntimeLog {
             e.level == d.level
                 && e.module == d.module
                 && e.code == d.code
-                && e.reason == d.reason
+                && e.reason == d.reason.map(LogReason::Config)
                 && e.resource == d.resource
                 && now_ms.saturating_sub(e.at) <= DEDUP_WINDOW_MS
         }) {
@@ -184,10 +213,90 @@ impl RuntimeLog {
             level: d.level,
             module: d.module,
             code: d.code,
-            reason: d.reason,
+            reason: d.reason.map(LogReason::Config),
             resource: d.resource,
+            node: None,
+            group: None,
             count: 1,
         });
+    }
+
+    /// Whether the recorded node health should be read again; a `true` starts the interval.
+    pub fn health_due(&self, scope: u64, now_ms: u64) -> bool {
+        let Ok(mut inner) = self.0.lock() else {
+            return false;
+        };
+        inner.enter(scope);
+        let due = inner
+            .health_read_at
+            .is_none_or(|at| now_ms.abs_diff(at) >= HEALTH_READ_INTERVAL_MS);
+        if due {
+            inner.health_read_at = Some(now_ms);
+        }
+        due
+    }
+
+    /// Warn once for each node or group that the rows of a `health` probe show as down, and
+    /// again only after it has been seen healthy. A row without a measurement, or one left out
+    /// of the result, says nothing either way.
+    pub fn record_health(&self, scope: u64, now_ms: u64, rows: Vec<ProbeRow>) {
+        let Ok(mut inner) = self.0.lock() else {
+            return;
+        };
+        inner.enter(scope);
+        let complete = !rows
+            .iter()
+            .any(|row| row.reason.as_deref() == Some("truncated"));
+        let mut rows: Vec<ProbeRow> = rows.into_iter().map(ProbeRow::sanitize).collect();
+        // Groups first: they matter most when only some warnings fit.
+        rows.sort_by_key(|row| row.group.is_none());
+        let mut present = HashSet::new();
+        let mut warned = 0;
+        for row in rows {
+            let is_group = row.group.is_some();
+            let Some(name) = row.group.as_ref().or(row.node.as_ref()) else {
+                continue;
+            };
+            let key = (is_group, name.clone());
+            present.insert(key.clone());
+            if row.ok {
+                inner.unhealthy.remove(&key);
+                continue;
+            }
+            let reason = match row.reason.as_deref() {
+                Some("check_failed") => HealthReason::CheckFailed,
+                Some("marked_down") => HealthReason::MarkedDown,
+                _ => continue,
+            };
+            // A full buffer keeps its faults; the warning is retried on a later read.
+            if inner.unhealthy.contains(&key)
+                || warned >= MAX_HEALTH_WARNINGS
+                || inner.entries.len() >= MAX_BUFFERED_LOGS
+            {
+                continue;
+            }
+            warned += 1;
+            inner.unhealthy.insert(key);
+            inner.push(LogEntry {
+                at: now_ms,
+                level: LogLevel::Warn,
+                module: "network",
+                code: if is_group {
+                    "group_unhealthy"
+                } else {
+                    "node_unhealthy"
+                },
+                reason: Some(LogReason::Health(reason)),
+                resource: None,
+                node: row.node,
+                group: row.group,
+                count: 1,
+            });
+        }
+        // Forget what left the configuration.
+        if complete {
+            inner.unhealthy.retain(|key| present.contains(key));
+        }
     }
 
     /// Open (or with `0` close) the debug window, clamped to [`MAX_DEBUG_MS`].
@@ -294,6 +403,88 @@ mod tests {
         log.record(2, 1, LogEvent::ControlConnected);
         log.restore(1, unsent);
         assert!(log.take_batch(2).is_empty());
+    }
+
+    fn row(group: Option<&str>, node: &str, reason: Option<&str>) -> ProbeRow {
+        ProbeRow {
+            node: Some(node.to_owned()),
+            group: group.map(str::to_owned),
+            ok: reason.is_none(),
+            reason: reason.map(str::to_owned),
+            ..ProbeRow::default()
+        }
+    }
+
+    fn drain(log: &RuntimeLog, scope: u64) -> Vec<LogEntry> {
+        std::iter::from_fn(|| Some(log.take_batch(scope)).filter(|b| !b.is_empty()))
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn health_warns_once_per_outage_and_again_after_recovery() {
+        let log = RuntimeLog::default();
+        let down = || {
+            vec![
+                row(None, "HK 1", Some("check_failed")),
+                row(Some("Auto"), "HK 1", Some("marked_down")),
+                row(None, "new", Some("not_measured")),
+            ]
+        };
+        log.record_health(1, 5, down());
+        let batch = drain(&log, 1);
+        assert_eq!(
+            serde_json::to_string(&batch).unwrap(),
+            r#"[{"at":5,"level":"warn","module":"network","code":"group_unhealthy","reason":"marked_down","node":"HK 1","group":"Auto","count":1},{"at":5,"level":"warn","module":"network","code":"node_unhealthy","reason":"check_failed","node":"HK 1","count":1}]"#
+        );
+
+        // Still down, unmeasured, or cut from a truncated result: nothing new.
+        log.record_health(1, 6, down());
+        log.record_health(1, 7, vec![row(None, "HK 1", Some("not_measured"))]);
+        log.record_health(1, 8, vec![row(None, "", Some("truncated"))]);
+        log.record_health(1, 9, down());
+        // The group was left out of the complete result at 7, so it counts as new.
+        assert_eq!(drain(&log, 1).len(), 1);
+
+        log.record_health(1, 10, vec![row(None, "HK 1", None)]);
+        log.record_health(1, 11, vec![row(None, "HK 1", Some("check_failed"))]);
+        assert_eq!(codes(&drain(&log, 1)), ["node_unhealthy"]);
+
+        // Another account starts from nothing.
+        log.record_health(2, 12, vec![row(None, "HK 1", Some("check_failed"))]);
+        assert_eq!(drain(&log, 2).len(), 1);
+    }
+
+    #[test]
+    fn a_widespread_outage_is_paced_and_never_evicts_faults() {
+        let log = RuntimeLog::default();
+        let down = || {
+            (0..40)
+                .map(|i| row(None, &format!("n{i}"), Some("check_failed")))
+                .collect::<Vec<_>>()
+        };
+        for expected in [MAX_HEALTH_WARNINGS, MAX_HEALTH_WARNINGS, 8, 0] {
+            log.record_health(1, 0, down());
+            assert_eq!(drain(&log, 1).len(), expected);
+        }
+
+        for i in 0..MAX_BUFFERED_LOGS as u64 {
+            log.record(2, i * (DEDUP_WINDOW_MS + 1), LogEvent::ControlConnectFailed);
+        }
+        log.record_health(2, 0, down());
+        let kept = drain(&log, 2);
+        assert!(kept.iter().all(|e| e.code == "control_connect_failed"));
+        log.record_health(2, 0, down());
+        assert_eq!(drain(&log, 2).len(), MAX_HEALTH_WARNINGS);
+    }
+
+    #[test]
+    fn health_reads_are_spaced() {
+        let log = RuntimeLog::default();
+        assert!(log.health_due(1, 1_000));
+        assert!(!log.health_due(1, 1_000 + HEALTH_READ_INTERVAL_MS - 1));
+        assert!(log.health_due(1, 1_000 + HEALTH_READ_INTERVAL_MS));
+        assert!(log.health_due(2, 1_000 + HEALTH_READ_INTERVAL_MS));
     }
 
     #[test]

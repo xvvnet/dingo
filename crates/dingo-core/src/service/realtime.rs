@@ -1259,10 +1259,17 @@ async fn run_connected_session(
                     close_ws_best_effort(ws).await;
                     return SessionExit::SessionChanged;
                 }
-                if logs_enabled
-                    && !flush_runtime_logs(weak, control, ws, ws_gen, write_timeout).await
-                {
-                    return SessionExit::Disconnected;
+                if logs_enabled {
+                    if !flush_runtime_logs(weak, control, ws, ws_gen, write_timeout).await {
+                        return SessionExit::Disconnected;
+                    }
+                    // Detached, so a slow host never delays heartbeats.
+                    let weak = weak.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Some(svc) = weak.upgrade() {
+                            svc.realtime_log_node_health(ws_gen);
+                        }
+                    });
                 }
                 let stale_host = host_observation_stale(weak, ws_gen, heartbeat_refresh_age);
                 if stale_host && refresh_task.is_none() {
