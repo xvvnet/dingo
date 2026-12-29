@@ -13,8 +13,10 @@ use crate::config::{
 use crate::coordination::{SessionEpoch, SharedCoordinationStore, WS_LEASE_TTL_MS};
 use crate::host::HostBridge;
 use crate::i18n::Locale;
+use crate::probe::{ProbeRequest, ProbeRow, probe_error};
 use crate::service::realtime::{
-    ClientEvent, ConfigSyncOutcome, RealtimeConfig, RealtimeControl, RealtimeCredentials,
+    ClientEvent, ConfigSyncOutcome, PROBE_CAPABILITIES, RealtimeConfig, RealtimeControl,
+    RealtimeCredentials,
 };
 use crate::storage::{PersistedState, ResourceSourceStore, SecretStore, StateStore};
 use crate::telemetry::{FlowTracker, HourlyTracker, TrafficDeltaTracker};
@@ -213,6 +215,15 @@ pub struct DingoService {
     state: Mutex<ServiceState>,
     realtime_control: Arc<RealtimeControl>,
     realtime_started: AtomicBool,
+    probe_running: AtomicBool,
+}
+
+struct ProbeSlot<'a>(&'a AtomicBool);
+
+impl Drop for ProbeSlot<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for DingoService {
@@ -460,6 +471,7 @@ impl DingoService {
             state: Mutex::new(service_state),
             realtime_control,
             realtime_started: AtomicBool::new(false),
+            probe_running: AtomicBool::new(false),
         }
     }
 
@@ -3535,6 +3547,11 @@ impl DingoService {
             0
         };
         Some(ClientEvent::Heartbeat {
+            capabilities: if self.policy.allow_remote_diagnostics {
+                PROBE_CAPABILITIES
+            } else {
+                &[]
+            },
             revision,
             state,
             uploaded: st.last_host.uploaded,
@@ -3542,6 +3559,53 @@ impl DingoService {
             active_tcp,
             device_info,
         })
+    }
+
+    /// Run one admin-requested probe on the host, without holding `op_lock`. The session and the
+    /// applied revision are checked before and after, so a result never crosses either.
+    pub(crate) fn run_realtime_probe(
+        &self,
+        expected_gen: u64,
+        request: ProbeRequest,
+    ) -> Result<Vec<ProbeRow>, &'static str> {
+        if !self.policy.allow_remote_diagnostics {
+            return Err("unsupported");
+        }
+        if self.probe_running.swap(true, Ordering::AcqRel) {
+            return Err("busy");
+        }
+        let _slot = ProbeSlot(&self.probe_running);
+        self.check_probe_target(expected_gen, request.revision)?;
+        let (id, revision) = (request.id.clone(), request.revision);
+        let reply = self
+            .request_host(0, HostRequest::probe(request))
+            .ok_or("failed")?;
+        self.check_probe_target(expected_gen, revision)?;
+        if let Some(error) = reply.error.as_deref() {
+            return Err(probe_error(error));
+        }
+        match reply.probe_result {
+            Some(result) if result.id == id => Ok(result.results),
+            // A host that ignores the action answers with a plain status.
+            None => Err("unsupported"),
+            Some(_) => Err("failed"),
+        }
+    }
+
+    fn check_probe_target(&self, expected_gen: u64, revision: u64) -> Result<(), &'static str> {
+        if self.session_superseded() || !self.realtime_control.is_session_current(expected_gen) {
+            return Err("failed");
+        }
+        let st = self.state.lock().map_err(|_| "failed")?;
+        if st.session_generation != expected_gen || st.auth_transition || st.token.is_none() {
+            Err("failed")
+        } else if st.last_host.state != TunnelState::Connected {
+            Err("inactive")
+        } else if Self::effective_revision(&st) != revision {
+            Err("revision")
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn allows_live_watch_flows(&self) -> bool {

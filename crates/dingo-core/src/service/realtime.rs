@@ -37,6 +37,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use url::{Host, Url};
 
+use crate::probe::{ProbeRequest, ProbeRow, sanitize_probe_rows};
 use crate::service::DingoService;
 use crate::types::{ConfigFailure, DeviceInfo, FlowRow, TunnelState};
 
@@ -127,12 +128,13 @@ impl std::fmt::Debug for RealtimeConfig {
 
 /// Typed server -> client control event received over `/v1/events`.
 ///
-/// Only the three contract-defined event types are accepted; no arbitrary commands exist.
+/// Only the contract-defined event types are accepted; no arbitrary commands exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
     ConfigUpdated { revision: u64 },
     SessionRevoked,
     Watch { enabled: bool },
+    Probe(ProbeRequest),
 }
 
 /// Parse one incoming JSON text message from `/v1/events`, safely ignoring unknown or malformed frames.
@@ -153,6 +155,14 @@ pub fn parse_server_event(raw: &str) -> Option<ServerEvent> {
             let enabled = obj.get("enabled")?.as_bool()?;
             Some(ServerEvent::Watch { enabled })
         }
+        "probe" => {
+            let mut fields = obj.clone();
+            fields.remove("type");
+            serde_json::from_value::<ProbeRequest>(fields.into())
+                .ok()
+                .filter(ProbeRequest::is_valid)
+                .map(ServerEvent::Probe)
+        }
         _ => None,
     }
 }
@@ -171,6 +181,18 @@ pub enum ClientEvent {
         active_tcp: u64,
         #[serde(rename = "deviceInfo", skip_serializing_if = "Option::is_none")]
         device_info: Option<DeviceInfo>,
+        /// Server requests this client answers. Older servers ignore the field.
+        #[serde(skip_serializing_if = "<[&str]>::is_empty")]
+        capabilities: &'static [&'static str],
+    },
+    #[serde(rename = "probe.result")]
+    ProbeResult {
+        id: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        results: Vec<ProbeRow>,
+        /// One of [`crate::probe::PROBE_ERRORS`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'static str>,
     },
     #[serde(rename = "connections")]
     Connections {
@@ -185,6 +207,19 @@ pub enum ClientEvent {
         #[serde(flatten)]
         failure: ConfigFailure,
     },
+}
+
+/// Advertised in heartbeats by clients that answer `probe` requests.
+pub const PROBE_CAPABILITIES: &[&str] = &["probe"];
+
+impl ClientEvent {
+    pub fn probe_result(id: String, outcome: Result<Vec<ProbeRow>, &'static str>) -> Self {
+        let (results, error) = match outcome {
+            Ok(rows) => (sanitize_probe_rows(rows), None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        Self::ProbeResult { id, results, error }
+    }
 }
 
 /// Build a strictly bounded `connections` snapshot (`<= 128` sanitized active rows and
@@ -833,6 +868,7 @@ async fn run_connected_session(
     }
 
     let mut refresh_task: Option<JoinHandle<()>> = None;
+    let mut probe_task: Option<(String, JoinHandle<ProbeOutcome>)> = None;
     let mut send_heartbeat_after_refresh = false;
     let mut send_connections_after_refresh = false;
 
@@ -996,6 +1032,18 @@ async fn run_connected_session(
                                     send_connections_after_refresh = false;
                                 }
                             }
+                            Some(ServerEvent::Probe(request)) => {
+                                if probe_task.is_none() {
+                                    let id = request.id.clone();
+                                    probe_task =
+                                        Some((id, spawn_probe_task(weak.clone(), ws_gen, request)));
+                                } else if let Ok(json) = serde_json::to_string(
+                                    &ClientEvent::probe_result(request.id, Err("busy")),
+                                ) && !send_ws_text(ws, json, write_timeout).await
+                                {
+                                    return SessionExit::Disconnected;
+                                }
+                            }
                             None => {}
                         }
                     }
@@ -1015,6 +1063,27 @@ async fn run_connected_session(
                         awaiting_pong_since = None;
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        return SessionExit::Disconnected;
+                    }
+                }
+            }
+
+            outcome = async {
+                match probe_task.as_mut() {
+                    Some((_, handle)) => handle.await,
+                    None => std::future::pending().await,
+                }
+            }, if probe_task.is_some() => {
+                if let Some((id, _)) = probe_task.take() {
+                    // A session change drops the result with the socket.
+                    if !control.is_session_current(ws_gen) {
+                        close_ws_best_effort(ws).await;
+                        return SessionExit::SessionChanged;
+                    }
+                    let outcome = outcome.unwrap_or(Err("failed"));
+                    if let Ok(json) = serde_json::to_string(&ClientEvent::probe_result(id, outcome))
+                        && !send_ws_text(ws, json, write_timeout).await
+                    {
                         return SessionExit::Disconnected;
                     }
                 }
@@ -1267,6 +1336,28 @@ fn spawn_host_refresh_task(weak: Weak<DingoService>, ws_gen: u64) -> JoinHandle<
             return;
         };
         svc.refresh_realtime_host_state(ws_gen);
+    })
+}
+
+type ProbeOutcome = Result<Vec<ProbeRow>, &'static str>;
+
+/// The host call runs apart from the socket loop, so heartbeats continue. A host that outlives
+/// the timeout keeps the service's probe slot until it returns.
+fn spawn_probe_task(
+    weak: Weak<DingoService>,
+    ws_gen: u64,
+    request: ProbeRequest,
+) -> JoinHandle<ProbeOutcome> {
+    tokio::spawn(async move {
+        let timeout = request.kind.device_timeout();
+        let call = tokio::task::spawn_blocking(move || {
+            let svc = weak.upgrade().ok_or("failed")?;
+            svc.run_realtime_probe(ws_gen, request)
+        });
+        match tokio::time::timeout(timeout, call).await {
+            Ok(joined) => joined.unwrap_or(Err("failed")),
+            Err(_) => Err("timeout"),
+        }
     })
 }
 

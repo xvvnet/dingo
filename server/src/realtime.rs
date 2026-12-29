@@ -9,6 +9,8 @@
 //!   allowlisted, and sanitized so raw IPs, URLs, credentials, error text, or arbitrary commands
 //!   are never accepted or forwarded to the admin UI.
 
+pub mod probe;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,6 +48,8 @@ pub struct RealtimeConfig {
     pub ping_interval: Duration,
     pub idle_timeout: Duration,
     pub max_connections: usize,
+    /// Test override of how long an admin probe waits; `None` uses the per-kind limit.
+    pub probe_timeout: Option<Duration>,
 }
 
 impl Default for RealtimeConfig {
@@ -56,6 +60,7 @@ impl Default for RealtimeConfig {
             ping_interval: DEFAULT_WS_PING_INTERVAL,
             idle_timeout: DEFAULT_WS_IDLE_TIMEOUT,
             max_connections: DEFAULT_MAX_WS_CONNECTIONS,
+            probe_timeout: None,
         }
     }
 }
@@ -69,6 +74,8 @@ pub enum ServerEvent {
     SessionRevoked,
     #[serde(rename = "watch")]
     Watch { enabled: bool },
+    #[serde(rename = "probe")]
+    Probe(probe::ProbeCommand),
 }
 
 fn default_flow_count() -> u64 {
@@ -120,6 +127,17 @@ enum ClientEvent {
         active_tcp: u64,
         #[serde(default, rename = "deviceInfo")]
         device_info: Option<serde_json::Value>,
+        // Untyped so an unexpected value never rejects the heartbeat.
+        #[serde(default)]
+        capabilities: serde_json::Value,
+    },
+    #[serde(rename = "probe.result")]
+    ProbeResult {
+        id: String,
+        #[serde(default)]
+        results: Vec<serde_json::Value>,
+        #[serde(default)]
+        error: Option<String>,
     },
     #[serde(rename = "connections")]
     Connections {
@@ -254,6 +272,9 @@ struct ActiveConnection {
     session_id: i64,
     user_id: i64,
     tx: mpsc::Sender<HubCommand>,
+    /// Set by this connection's own heartbeats.
+    probe_capable: bool,
+    probe: Option<probe::PendingProbe>,
 }
 
 struct RegisteredConnection {
@@ -286,6 +307,8 @@ struct HubInner {
     devices: HashMap<DeviceKey, DeviceRuntime>,
     watch_enabled: bool,
     watch_until: Option<Instant>,
+    /// Last accepted probe per device; `true` keys time downloads.
+    probe_history: HashMap<(DeviceKey, bool), Instant>,
 }
 
 pub struct RealtimeHub {
@@ -310,6 +333,7 @@ impl RealtimeHub {
                 devices: HashMap::new(),
                 watch_enabled: false,
                 watch_until: None,
+                probe_history: HashMap::new(),
             }),
         }
     }
@@ -411,6 +435,7 @@ impl RealtimeHub {
                 rt.failed_revision = None;
             }
         }
+        probe::cancel_for_user(&mut inner, user_id);
         for conn in inner.active.values() {
             if conn.user_id == user_id {
                 let _ = conn
@@ -530,6 +555,8 @@ impl RealtimeHub {
                 session_id: session.session_id,
                 user_id: session.user_id,
                 tx,
+                probe_capable: false,
+                probe: None,
             },
         );
 
@@ -683,6 +710,21 @@ impl RealtimeHub {
         entry.downloaded = downloaded;
         entry.active_tcp = active_tcp;
         true
+    }
+
+    fn record_probe_capability(&self, user_id: i64, device_id: &str, conn_id: u64, capable: bool) {
+        let key = DeviceKey {
+            user_id,
+            device_id: device_id.to_string(),
+        };
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(conn) = inner.active.get_mut(&key) {
+            if conn.conn_id == conn_id {
+                conn.probe_capable = capable;
+            }
+        }
     }
 
     fn record_device_info(
@@ -1111,6 +1153,7 @@ pub async fn handle_ws_connection(
                                 downloaded,
                                 active_tcp,
                                 device_info,
+                                capabilities,
                             }) => {
                                 let Some(valid_state) = sanitize_tunnel_state(&state) else {
                                     invalid_messages += 1;
@@ -1132,6 +1175,14 @@ pub async fn handle_ws_connection(
                                     active_tcp,
                                 );
                                 if recorded {
+                                    hub.record_probe_capability(
+                                        session.user_id,
+                                        &session.device_id,
+                                        conn_id,
+                                        capabilities
+                                            .as_array()
+                                            .is_some_and(|c| c.iter().any(|v| v == "probe")),
+                                    );
                                     if let Some(info) =
                                         device_info.as_ref().and_then(sanitize_device_info)
                                     {
@@ -1184,6 +1235,16 @@ pub async fn handle_ws_connection(
                                         break;
                                     }
                                 }
+                            }
+                            Ok(ClientEvent::ProbeResult { id, results, error }) => {
+                                hub.record_probe_result(
+                                    session.user_id,
+                                    &session.device_id,
+                                    conn_id,
+                                    &id,
+                                    &results,
+                                    error.as_deref(),
+                                );
                             }
                             Ok(ClientEvent::Connections { flows, partial }) => {
                                 let truncated = flows.len() > MAX_LIVE_FLOWS;

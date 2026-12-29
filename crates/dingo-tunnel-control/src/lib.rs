@@ -16,6 +16,9 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 
+use dingo_core::probe::{
+    MAX_PROBE_RESULT_BYTES, ProbeRequest, ProbeResult, ProbeRow, probe_error,
+};
 use dingo_core::types::HostResourceSource;
 use serde_json::json;
 use zeroize::Zeroize as _;
@@ -62,6 +65,9 @@ pub struct DingoTunnelControlCallbacks {
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char) -> bool,
     >,
     pub release_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub control_probe: Option<
+        unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, *mut u8, usize) -> usize,
+    >,
 }
 
 /// C ABI struct matching `DingoTunnelControlConfig` in `include/dingo_tunnel_control.h`.
@@ -120,6 +126,28 @@ impl TunnelProviderAdapter for CCallbackAdapter {
         page.as_object_mut()?
             .insert("state".into(), json!("connected"));
         serde_json::from_value(page).ok()
+    }
+
+    fn supports_probe(&self) -> bool {
+        self.callbacks.control_probe.is_some()
+    }
+
+    fn probe(&self, epoch: u64, request: &ProbeRequest) -> Result<Vec<ProbeRow>, &'static str> {
+        let callback = self.callbacks.control_probe.ok_or("unsupported")?;
+        let input = serde_json::to_vec(request).map_err(|_| "failed")?;
+        let mut buf = vec![0u8; MAX_PROBE_RESULT_BYTES];
+        // SAFETY: both buffers are valid for the synchronous callback only.
+        let len = unsafe {
+            callback(
+                self.callbacks.ctx,
+                epoch,
+                input.as_ptr(),
+                input.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        parse_probe_reply(buf.get(..len).ok_or("failed")?, &request.id)
     }
 
     fn get_stats(&self) -> Option<EngineStats> {
@@ -230,6 +258,19 @@ impl TunnelProviderAdapter for CCallbackAdapter {
         // SAFETY: `c_reason` is valid NUL-terminated UTF-8 for the duration of the callback.
         unsafe { cb(self.callbacks.ctx, reason_code, c_reason.as_ptr()) };
     }
+}
+
+/// `{"id","results"}` or `{"error"}` from `control_probe`; nothing written means unavailable.
+fn parse_probe_reply(raw: &[u8], id: &str) -> Result<Vec<ProbeRow>, &'static str> {
+    if raw.is_empty() {
+        return Err("failed");
+    }
+    let reply: serde_json::Value = serde_json::from_slice(raw).map_err(|_| "failed")?;
+    if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
+        return Err(probe_error(error));
+    }
+    let result: ProbeResult = serde_json::from_value(reply).map_err(|_| "failed")?;
+    (result.id == id).then_some(result.results).ok_or("failed")
 }
 
 unsafe fn read_optional_c_str(ptr: *const c_char) -> Option<String> {
@@ -521,4 +562,19 @@ pub unsafe extern "C" fn dingo_tunnel_control_destroy(handle: *mut DingoTunnelCo
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dingo_tunnel_control_free_string(s: *mut c_char) {
     unsafe { free_c_string(s, false) };
+}
+
+#[cfg(test)]
+mod probe_reply_tests {
+    use super::parse_probe_reply;
+
+    #[test]
+    fn replies_must_match_the_request_and_errors_are_closed_values() {
+        let rows = parse_probe_reply(br#"{"id":"a","results":[{"ok":true}]}"#, "a").unwrap();
+        assert!(rows[0].ok);
+        assert_eq!(parse_probe_reply(br#"{"id":"b","results":[]}"#, "a"), Err("failed"));
+        assert_eq!(parse_probe_reply(br#"{"error":"timeout"}"#, "a"), Err("timeout"));
+        assert_eq!(parse_probe_reply(br#"{"error":"dial 10.0.0.1"}"#, "a"), Err("failed"));
+        assert_eq!(parse_probe_reply(b"", "a"), Err("failed"));
+    }
 }

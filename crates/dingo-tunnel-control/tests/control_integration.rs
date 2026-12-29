@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+use dingo_core::probe::{ProbeRequest, ProbeRow};
 use dingo_core::api::{ApiError, ControlApi};
 use dingo_core::config::{OperatorConfig, OperatorConfigState, build_signing_message};
 use dingo_core::coordination::{SharedCoordinationStore, WS_LEASE_TTL_MS};
@@ -226,6 +227,20 @@ fn diagnostic_page() -> HostResponse {
 }
 
 impl TunnelProviderAdapter for FakeProvider {
+    fn supports_probe(&self) -> bool {
+        true
+    }
+
+    fn probe(&self, epoch: u64, request: &ProbeRequest) -> Result<Vec<ProbeRow>, &'static str> {
+        assert!(epoch > 0);
+        Ok(vec![ProbeRow {
+            node: request.node.clone(),
+            ok: true,
+            latency_ms: Some(42),
+            ..ProbeRow::default()
+        }])
+    }
+
     fn set_resource_source(&self, source: &HostResourceSource) -> Result<(), String> {
         self.resource_sources.lock().unwrap().push(source.clone());
         Ok(())
@@ -1505,6 +1520,16 @@ fn exercise_app_handoff(replace_lease: bool) {
         ws.received().iter().any(|m| m["type"] == "connections" && m["flows"][0]["id"] == "live")
     }));
     ws.push(json!({"type":"watch", "enabled":false}));
+
+    // Probes go straight to the provider, for the running revision only.
+    ws.push(json!({"type":"probe", "id":"p-1", "revision":1, "kind":"node", "node":"HK 1"}));
+    ws.push(json!({"type":"probe", "id":"p-2", "revision":9, "kind":"dns"}));
+    let reply = |id: &str| ws.received().into_iter().find(|m| m["id"] == id);
+    assert!(wait_until(Duration::from_secs(2), || reply("p-1").is_some() && reply("p-2").is_some()));
+    let replies = [reply("p-1").unwrap(), reply("p-2").unwrap()];
+    // The second may arrive while the first still holds the slot.
+    assert_eq!(replies[0]["results"][0]["latencyMs"], 42);
+    assert!(replies[1]["error"] == "revision" || replies[1]["error"] == "busy");
     assert!(provider.sample.lock().unwrap().is_some());
     assert!(api.uploads.lock().unwrap().is_empty());
 
@@ -1652,6 +1677,7 @@ fn c_abi_symbols_handle_nulls_prepare_start_sync_wake_stop_and_destroy_safely() 
             control_snapshot: None,
             on_resource_source: None,
             release_ctx: None,
+            control_probe: None,
         };
 
         let handle = dingo_tunnel_control_create(&cfg, &cbs);

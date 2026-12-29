@@ -714,6 +714,7 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
         request_id: 0,
         session_epoch: 0,
         error_kind: None,
+        probe_result: None,
     });
     // An old host may omit both ids. The current caller must still receive its own id.
     let status_snap = served_status(&svc, &host, 103);

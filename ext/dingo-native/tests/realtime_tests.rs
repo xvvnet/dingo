@@ -197,6 +197,22 @@ impl HostBridge for FakeHostBridge {
                 st.partial = false;
             }
             HostAction::Traffic => return HostResponse::default(),
+            HostAction::Probe => {
+                let probe = req.probe.as_ref().expect("probe request");
+                return HostResponse {
+                    probe_result: Some(dingo_core::probe::ProbeResult {
+                        id: probe.id.clone(),
+                        results: vec![dingo_core::probe::ProbeRow {
+                            node: probe.node.clone(),
+                            ok: true,
+                            latency_ms: Some(42),
+                            checked_at: 1_700_000_000_000,
+                            ..Default::default()
+                        }],
+                    }),
+                    ..st.clone()
+                };
+            }
             HostAction::Status => {
                 let mut out = st.clone();
                 if req.diagnostics == Some(true) {
@@ -1178,6 +1194,22 @@ fn real_ws_auth_header_heartbeat_state_changes_watch_snapshots_ping_pong_and_htt
         m["type"] == "heartbeat" && m["state"] == "connected"
     });
     assert_eq!(hb1["revision"], 1);
+    assert_eq!(hb1["capabilities"], serde_json::json!(["probe"]));
+
+    // A probe for the applied revision reaches the host; another revision never does.
+    conn.send_json(&serde_json::json!(
+        {"type": "probe", "id": "p-1", "revision": 1, "kind": "node", "node": "SG-01"}
+    ));
+    let answered = conn.wait_for_text(Duration::from_secs(2), |m| m["id"] == "p-1");
+    assert_eq!(answered["type"], "probe.result");
+    assert_eq!(answered["results"][0]["node"], "SG-01");
+    assert_eq!(answered["results"][0]["latencyMs"], 42);
+    assert!(answered.get("error").is_none());
+    conn.send_json(&serde_json::json!(
+        {"type": "probe", "id": "p-2", "revision": 9, "kind": "all"}
+    ));
+    let refused = conn.wait_for_text(Duration::from_secs(2), |m| m["id"] == "p-2");
+    assert_eq!(refused["error"], "revision");
 
     // Populate active + closed flows, verify NO `connections` sent while watch is false.
     let mut mixed_flows = vec![FlowRow {

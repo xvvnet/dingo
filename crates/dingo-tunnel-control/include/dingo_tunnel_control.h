@@ -110,6 +110,26 @@ typedef struct DingoTunnelControlCallbacks {
     );
     /** Transfer one retained context reference on successful create. Released after all workers. */
     void (*release_ctx)(void *ctx);
+    /**
+     * Run one fixed diagnostic. `request_json` (not NUL-terminated) is
+     * {"id","revision","kind","node"?} with kind health|node|all|dns|current|download; `node`
+     * only for "node". Write {"id","results":[...]} or {"error":"<reason>"} to `out` and return
+     * the bytes written, or zero on a stale epoch. Each result is {node?, group?, protocol?,
+     * ok, latencyMs?, checkedAt, bytes?, durationMs?, reason?} with times in milliseconds.
+     * Reasons: unsupported, busy, timeout, revision, inactive, unknownNode, failed.
+     *
+     * Called on a dedicated thread and may block: at most 55 s for "all", 40 s for
+     * "download", 15 s for "node" and "dns", 7 s otherwise. MUST NOT hold a lock that
+     * get_stats, reload or stop need. NULL if the provider cannot probe.
+     */
+    size_t (*control_probe)(
+        void *ctx,
+        uint64_t epoch,
+        const uint8_t *request_json,
+        size_t request_len,
+        uint8_t *out,
+        size_t capacity
+    );
 } DingoTunnelControlCallbacks;
 
 /**
