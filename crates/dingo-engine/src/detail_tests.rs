@@ -428,6 +428,10 @@ fn errors_map_to_reasons_without_their_text() {
             is(Stage::Handshake, Reason::ConnectionReset),
         ),
         (
+            MeowError::Io(ErrorKind::UnexpectedEof.into()),
+            is(Stage::Handshake, Reason::Unknown),
+        ),
+        (
             MeowError::Io(ErrorKind::HostUnreachable.into()),
             is(Stage::Dial, Reason::NetworkUnreachable),
         ),

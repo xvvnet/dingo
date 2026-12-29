@@ -35,8 +35,8 @@ pub mod android;
 mod detail_tests;
 #[cfg(test)]
 mod probe_tests;
-#[cfg(test)]
-pub(crate) mod test_util;
+#[cfg(any(test, feature = "host-test"))]
+pub mod test_util;
 
 #[cfg(unix)]
 pub use android::AndroidEngine;

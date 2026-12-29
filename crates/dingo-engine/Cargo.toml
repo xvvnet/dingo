@@ -27,6 +27,11 @@ name = "dingo_engine_shared"
 
 [workspace]
 
+[features]
+# For tests of embedders only: start `AndroidEngine` off Android, where sockets cannot be
+# protected, and build packets for its TUN fd. Enable it in `[dev-dependencies]` alone.
+host-test = []
+
 [dependencies]
 anyhow = "1"
 futures = "0.3"

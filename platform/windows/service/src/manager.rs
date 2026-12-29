@@ -7,9 +7,9 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dingo_engine::probe::{ProbeHandle, ProbeRequest};
 use zeroize::Zeroizing;
@@ -23,6 +23,8 @@ use crate::protocol::{
 /// Maximum sleep slice for the expiry watchdog while a tunnel with an expiry deadline is active.
 /// Keeps wall-clock drift bounded even if the system clock jumps without a power-resume event.
 const WATCHDOG_MAX_SLEEP_SECS: u64 = 30;
+/// How long a probe waits for the engine, inside what `dingo_core::probe` allows over its limits.
+const PROBE_ENGINE_WAIT: Duration = Duration::from_millis(500);
 
 /// Stable identity of a verified OS process instance (`pid` + kernel creation timestamp).
 /// Combined with retaining the open Win32 process handle, this prevents PID reuse from confusing
@@ -886,8 +888,26 @@ where
         }
     }
 
-    /// The running engine and its revision.
+    /// The running engine and its revision. A status read holds the engine for a moment, which is
+    /// not the `busy` of a running probe, so wait for it without holding any lock.
     fn probe_target(&self, caller: &CallerIdentity) -> Result<(ProbeHandle, u64), &'static str> {
+        let deadline = Instant::now() + PROBE_ENGINE_WAIT;
+        loop {
+            if let Some(target) = self.try_probe_target(caller)? {
+                return Ok(target);
+            }
+            if Instant::now() >= deadline {
+                return Err("busy");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `None` while something else holds the engine.
+    fn try_probe_target(
+        &self,
+        caller: &CallerIdentity,
+    ) -> Result<Option<(ProbeHandle, u64)>, &'static str> {
         let meta = self.meta.lock().map_err(|_| "failed")?;
         meta.check_owner(caller).map_err(|_| "failed")?;
         let expired = meta
@@ -899,9 +919,13 @@ where
         if meta.reloading {
             return Err("busy");
         }
-        let engine = self.engine.try_lock().map_err(|_| "busy")?;
+        let engine = match self.engine.try_lock() {
+            Ok(engine) => engine,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err("failed"),
+        };
         let handle = engine.as_ref().and_then(EngineHandle::probe_handle);
-        Ok((handle.ok_or("inactive")?, meta.revision))
+        Ok(Some((handle.ok_or("inactive")?, meta.revision)))
     }
 
     fn handle_status(
@@ -2463,6 +2487,14 @@ mod tests {
         let refused = mgr.handle_raw_request(&bob(), probe);
         assert_eq!(refused.error.as_deref(), Some("failed"));
         assert_eq!(refused.probe_result, None);
+        // A status read holding the engine for a moment is not a running probe.
+        thread::scope(|scope| {
+            let reading = mgr.engine.lock().unwrap();
+            let waiting = scope.spawn(|| mgr.handle_raw_request(&alice(), probe).error);
+            thread::sleep(Duration::from_millis(50));
+            drop(reading);
+            assert_eq!(waiting.join().unwrap().as_deref(), Some("inactive"));
+        });
 
         let denied = mgr.handle_raw_request(&bob(), br#"{"action":"traffic"}"#);
         assert!(denied.sampled_at.is_none());

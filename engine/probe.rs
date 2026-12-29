@@ -61,6 +61,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// With [`ROUTE_TIMEOUT`], inside the limit of [`ProbeKind::Current`].
 const LATENCY_TIMEOUT: Duration = Duration::from_millis(3_900);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Under the resolver's own five seconds, so a server that never answers is always a `timeout`.
+const DNS_TIMEOUT: Duration = Duration::from_millis(4_500);
 const ALL_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const ALL_CONCURRENCY: usize = 4;
@@ -670,7 +672,7 @@ async fn download(mut row: ProbeRow, proxy: &Arc<dyn Proxy>) -> ProbeRow {
 }
 
 /// Read and discard up to `limit` bytes for up to `time`.
-async fn read_body(
+pub(crate) async fn read_body(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
     limit: u64,
     time: Duration,
@@ -697,10 +699,7 @@ async fn dns(tunnel: &Tunnel) -> ProbeRow {
     let started = Instant::now();
     // Boxed: the Apple engine's workers have 1 MiB stacks, and this future is large.
     let asked = Box::pin(meow_dns::DnsServer::handle_query(&query, &resolver));
-    let answer = within(CONNECT_TIMEOUT, async {
-        asked.await.map_err(|_| "dns_failed")
-    })
-    .await;
+    let answer = within(DNS_TIMEOUT, async { asked.await.map_err(|_| "dns_failed") }).await;
     let elapsed = started.elapsed();
     let row = ProbeRow {
         checked_at: unix_ms(SystemTime::now()),

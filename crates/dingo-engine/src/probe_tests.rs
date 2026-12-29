@@ -1,7 +1,7 @@
 //! `engine/probe.rs` inside a real engine, against local listeners.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,7 @@ struct Fixture {
     core: EngineCore,
     accepted: Arc<AtomicUsize>,
     dns: Arc<Mutex<Vec<Vec<u8>>>>,
+    dns_answers: Arc<AtomicBool>,
 }
 
 impl Fixture {
@@ -78,12 +79,17 @@ impl Fixture {
         let dns_addr = socket.local_addr().unwrap();
         let dns = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&dns);
+        let dns_answers = Arc::new(AtomicBool::new(true));
+        let answers = Arc::clone(&dns_answers);
         tokio::spawn(async move {
             let mut buffer = [0u8; 1500];
             while let Ok((len, peer)) = socket.recv_from(&mut buffer).await {
                 let query = buffer[..len].to_vec();
                 let mut request = hickory_proto::op::Message::from_vec(&query).unwrap();
                 seen.lock().unwrap().push(query);
+                if !answers.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let name = request.queries[0].name.clone();
                 request.metadata.message_type = hickory_proto::op::MessageType::Response;
                 request.add_answer(hickory_proto::rr::Record::from_rdata(
@@ -103,6 +109,7 @@ impl Fixture {
             core,
             accepted,
             dns,
+            dns_answers,
         }
     }
 
@@ -343,7 +350,23 @@ async fn dns_asks_the_configured_server_every_time() {
         })
         .count();
     assert_eq!(asked, 2);
+
+    engine.dns_answers.store(false, Ordering::SeqCst);
+    let rows = engine.run(ProbeKind::Dns, None).await;
+    assert_eq!(reasons(&rows), [Some("timeout")]);
     engine.stop();
+}
+
+#[tokio::test]
+async fn a_download_stops_at_the_byte_limit_or_the_time_limit() {
+    let limit = probe::MAX_DOWNLOAD_BYTES;
+    let mut endless = tokio::io::repeat(0);
+    let (bytes, _, reason) = probe::read_body(&mut endless, limit, Duration::from_secs(60)).await;
+    assert_eq!((bytes, reason), (limit, None));
+
+    let (mut stalled, _peer) = tokio::io::duplex(64);
+    let (bytes, _, reason) = probe::read_body(&mut stalled, limit, Duration::from_millis(50)).await;
+    assert_eq!((bytes, reason), (0, Some("time_limit")));
 }
 
 /// The real targets, over DIRECT: `cargo test -- --ignored live_targets`.
