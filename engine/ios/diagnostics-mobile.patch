@@ -1,8 +1,7 @@
 diff --git a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
-index 85160ca..cb89067 100644
 --- a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
 +++ b/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs
-@@ -74,22 +74,17 @@ const MAX_ROUTE_LABEL_CHARS: usize = 64;
+@@ -81,22 +81,17 @@
  const SEEN_ID_CAPACITY: usize = 2048;
  const EMPTY_PAYLOAD: &str = r#"{"connections":[]}"#;
  
@@ -34,7 +33,7 @@ index 85160ca..cb89067 100644
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
  #[serde(rename_all = "lowercase")]
-@@ -1122,64 +1117,16 @@ fn udp_tracker() -> &'static Mutex<UdpFlowTracker> {
+@@ -1166,64 +1161,16 @@
      STATE.get_or_init(|| Mutex::new(UdpFlowTracker::default()))
  }
  
@@ -103,7 +102,7 @@ index 85160ca..cb89067 100644
  }
  
  /// Clear local flow collector and UDP flow tracker state when the engine stops
-@@ -2813,38 +2760,17 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+@@ -2894,38 +2841,17 @@
  /// exported. Disabling stops diagnostic export and resets diagnostics collector
  /// state without disrupting local flow statistics.
  #[no_mangle]
@@ -149,7 +148,7 @@ index 85160ca..cb89067 100644
          .into_raw()
  }
  
-@@ -3757,8 +3683,14 @@ mod tests {
+@@ -3827,6 +3753,11 @@
          assert!(!snap3.partial);
      }
  
@@ -158,13 +157,18 @@ index 85160ca..cb89067 100644
 +        LOCK.get_or_init(|| Mutex::new(())).lock()
 +    }
 +
+     fn test_runtime() -> tokio::runtime::Runtime {
+         tokio::runtime::Builder::new_current_thread()
+             .enable_all()
+@@ -3909,6 +3840,7 @@
+ 
      #[test]
      fn udp_tracker_lifecycle_respects_bounds_and_diagnostics_opt_in_boundary() {
 +        let _global = test_global_lock();
          let tunnel = make_tunnel();
          let tid = Arc::as_ptr(tunnel.statistics()) as usize;
          udp_tracker().lock().reset_for_tunnel(tid);
-@@ -3911,21 +3843,29 @@ mod tests {
+@@ -4113,21 +4045,29 @@
              ));
          }
  
@@ -207,7 +211,7 @@ index 85160ca..cb89067 100644
          assert_eq!(all_ids.len(), 150);
  
          // 2. Upstream 256-entry ring wrap (previous head UUID missing & len == 256) -> MUST signal partial!
-@@ -3949,12 +3889,14 @@ mod tests {
+@@ -4151,12 +4091,14 @@
          let wrap_poll = fc.collect_from_parts(tid, &[], &wrapped_newest_first);
          assert_eq!(wrap_poll.flows.len(), FLOW_MAX_ROWS_PER_CALL);
          assert!(wrap_poll.partial, "ring wrap must signal partial=true");
@@ -228,7 +232,7 @@ index 85160ca..cb89067 100644
  
          // 3. Active sampling (> 128 active connections + pending closed) -> reports true activeTcp, reserves closed slots, signals partial!
          let mut many_active = Vec::new();
-@@ -4043,4 +3985,202 @@ mod tests {
+@@ -4245,4 +4187,204 @@
          assert_eq!(snap.flows.len(), FLOW_MAX_ROWS_PER_CALL);
          assert_eq!(snap.flows[0].domain, "seq-2199.example.com");
      }
@@ -313,6 +317,7 @@ index 85160ca..cb89067 100644
 +                uploaded: AtomicU64::new(0),
 +                downloaded: AtomicU64::new(0),
 +                outcome: AtomicU8::new(UDP_OUTCOME_CLOSED),
++                detail: UdpDetail::default(),
 +            }));
 +            (g, id_str)
 +        };
@@ -332,6 +337,7 @@ index 85160ca..cb89067 100644
 +                downloaded: 0,
 +                status,
 +                latency_ms: None,
++                detail: None,
 +            }
 +        };
 +

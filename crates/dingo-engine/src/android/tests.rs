@@ -24,7 +24,7 @@ use super::*;
 use crate::routing::{DINGO_TUN_DNS_V4, DINGO_TUN_DNS_V6, DINGO_TUN_IPV4, DINGO_TUN_IPV6};
 use crate::test_util::{
     ENGINE_TEST_LOCK, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, build_tcp_packet,
-    build_udp_packet, parse_packet, test_home,
+    build_udp_packet, is_router_solicitation, parse_packet, test_home,
 };
 
 const YAML_V4: &str = r#"
@@ -82,13 +82,17 @@ impl Peer {
     /// Next packet from the engine, or `None` after `dur`.
     async fn recv(&self, dur: Duration) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; 65535];
-        match timeout(dur, self.sock.recv(&mut buf)).await {
-            Ok(Ok(n)) => {
-                buf.truncate(n);
-                Some(buf)
+        let received = timeout(dur, async {
+            loop {
+                let n = self.sock.recv(&mut buf).await?;
+                if !is_router_solicitation(&buf[..n]) {
+                    return std::io::Result::Ok(n);
+                }
             }
-            _ => None,
-        }
+        });
+        let n = received.await.ok()?.ok()?;
+        buf.truncate(n);
+        Some(buf)
     }
 }
 
@@ -354,12 +358,10 @@ fn stream_pair() -> (OwnedFd, UnixStream) {
 
 fn assert_peer_saw_eof(mut peer: UnixStream) {
     use std::io::Read;
-    let mut buf = [0u8; 1];
-    assert_eq!(
-        peer.read(&mut buf).unwrap(),
-        0,
-        "engine must close its fd end"
-    );
+    let mut sent = Vec::new();
+    peer.read_to_end(&mut sent)
+        .expect("engine must close its fd end");
+    assert!(sent.is_empty() || is_router_solicitation(&sent), "{sent:?}");
 }
 
 #[cfg(not(target_os = "android"))]

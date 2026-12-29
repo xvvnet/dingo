@@ -25,7 +25,12 @@ use std::time::{Duration, Instant};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use lwip::NetStack;
+use meow_common::conn_notes::ConnNotes;
 use meow_common::{ConnType, Metadata, Network, ProxyConn};
+use meow_config::flow_detail::{
+    AppProtocol, Failure, ObservedStream, Reason, Stage, udp_app_protocol, udp_dial_failure,
+    watch_udp_dial,
+};
 use meow_tunnel::{MatchedRule, PreHandleVerdict, ResolvedTarget, Tunnel, UsingProxy};
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -39,7 +44,7 @@ use crate::dns_hijack::{
 };
 use crate::routing::{DINGO_TUN_MTU, TunNets, is_looping_dst};
 use crate::stats::{
-    FlowStatus, TelemetryHub, classify_meow_error, is_blocked_proxy, now_unix_ms_u64,
+    FlowStatus, TelemetryHub, classify_meow_error, is_blocked_proxy, now_unix_ms_u64, udp_detail,
 };
 
 /// Post-handshake sniff window for TCP flows accepted by lwIP (mihomo parity).
@@ -166,15 +171,21 @@ pub(crate) async fn dispatch_tcp_flow(
         ..Default::default()
     };
 
-    meow_tunnel::tcp::handle_tcp(
-        tunnel.inner(),
-        Box::new(TunTcpConn {
-            prefix,
-            pos: 0,
-            inner: std::sync::Mutex::new(tcp),
-        }),
-        metadata,
-    )
+    // The tunnel keeps appending to notes its inbound opened, so what the client
+    // speaks is on record even when the dial fails.
+    ConnNotes::scope(tunnel.inner().connection_notes(), async {
+        let tcp = ObservedStream::new(tcp, &prefix);
+        meow_tunnel::tcp::handle_tcp(
+            tunnel.inner(),
+            Box::new(TunTcpConn {
+                prefix,
+                pos: 0,
+                inner: std::sync::Mutex::new(tcp),
+            }),
+            metadata,
+        )
+        .await;
+    })
     .await;
 }
 
@@ -353,6 +364,7 @@ pub(crate) async fn run_udp_loop(
             evict_udp_lru(&mut flows);
         }
 
+        let app_protocol = udp_app_protocol(&data);
         let (tx, rx) = mpsc::channel(UDP_FLOW_QUEUE);
         if tx.try_send(data).is_err() {
             continue;
@@ -377,6 +389,7 @@ pub(crate) async fn run_udp_loop(
                 flow_reply_tx,
                 key,
                 last_activity,
+                app_protocol,
             )
             .await
             {
@@ -404,13 +417,14 @@ fn evict_udp_lru(flows: &mut HashMap<UdpFlowKey, UdpFlowEntry>) {
     }
 }
 
-async fn relay_udp_flow(
+pub(crate) async fn relay_udp_flow(
     tunnel: &Tunnel,
     telemetry: &Arc<TelemetryHub>,
     mut rx: mpsc::Receiver<Vec<u8>>,
     reply_tx: mpsc::Sender<UdpReplyMsg>,
     key: UdpFlowKey,
     last_activity: Arc<AtomicU64>,
+    app_protocol: Option<AppProtocol>,
 ) -> Result<(), String> {
     let (src, dst) = key;
     let mut metadata = Metadata {
@@ -455,6 +469,7 @@ async fn relay_udp_flow(
             proxy.as_ref(),
             started_at,
             FlowStatus::Blocked,
+            udp_detail(proxy.as_ref(), &metadata, app_protocol, None).blocked(),
         );
         return Err("rejected by rule".to_string());
     }
@@ -468,6 +483,8 @@ async fn relay_udp_flow(
             proxy.as_ref(),
             started_at,
             FlowStatus::Failed,
+            udp_detail(proxy.as_ref(), &metadata, app_protocol, None)
+                .failed(Failure::new(Stage::Dns, Reason::DnsFailed)),
         );
         return Err("UDP destination could not be resolved".to_string());
     };
@@ -482,27 +499,35 @@ async fn relay_udp_flow(
     );
 
     let mut flush = inner.udp_flush_watch();
-    let conn: Arc<dyn meow_common::ProxyPacketConn> =
-        match inner.dial_udp(proxy.as_ref(), &metadata).await {
-            Ok(c) => Arc::from(c),
-            Err(e) => {
-                telemetry.record_immediate_udp_outcome(
-                    tunnel,
-                    &metadata,
-                    &rule_name,
-                    &rule_payload,
-                    proxy.as_ref(),
-                    started_at,
-                    classify_meow_error(&e),
-                );
-                return Err(format!("dial_udp via {}: {e}", proxy.name()));
-            }
-        };
+    let (dialed, notes) = watch_udp_dial(inner.dial_udp(proxy.as_ref(), &metadata)).await;
+    let detail = udp_detail(proxy.as_ref(), &metadata, app_protocol, Some(&notes));
+    let conn: Arc<dyn meow_common::ProxyPacketConn> = match dialed {
+        Ok(c) => Arc::from(c),
+        Err(e) => {
+            telemetry.record_immediate_udp_outcome(
+                tunnel,
+                &metadata,
+                &rule_name,
+                &rule_payload,
+                proxy.as_ref(),
+                started_at,
+                classify_meow_error(&e),
+                detail.failed(udp_dial_failure(&e, &notes)),
+            );
+            return Err(format!("dial_udp via {}: {e}", proxy.name()));
+        }
+    };
     // Drop route snapshot after dial so long-lived flows don't pin old generations.
     drop(_route);
 
-    let flow_guard =
-        telemetry.start_udp_flow(tunnel, &metadata, &rule_name, &rule_payload, proxy.as_ref());
+    let flow_guard = telemetry.start_udp_flow(
+        tunnel,
+        &metadata,
+        &rule_name,
+        &rule_payload,
+        proxy.as_ref(),
+        detail,
+    );
     let flow_handle = flow_guard.handle();
 
     let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(UDP_FLOW_QUEUE);
@@ -520,7 +545,7 @@ async fn relay_udp_flow(
                         }
                     }
                     Err(e) => {
-                        flow_handle.set_outcome(classify_meow_error(&e));
+                        flow_handle.fail(&e, false);
                         return Err(format!("downstream read: {e}"));
                     }
                 }
@@ -533,12 +558,15 @@ async fn relay_udp_flow(
     let result = loop {
         tokio::select! {
             () = &mut idle => break Ok(()),
-            () = flush.flushed() => break Ok(()),
+            () = flush.flushed() => {
+                flow_handle.interrupt();
+                break Ok(());
+            }
             queued = rx.recv() => match queued {
                 Some(data) => {
                     let n = data.len() as u64;
                     if let Err(e) = conn.write_packet(&data, &dst_addr).await {
-                        flow_guard.set_outcome(classify_meow_error(&e));
+                        flow_guard.handle().fail(&e, true);
                         break Err(format!("upstream write {dst_addr}: {e}"));
                     }
                     flow_guard.add_upload(n);
@@ -955,6 +983,7 @@ mod tests {
             reply_tx,
             key,
             Arc::new(AtomicU64::new(0)),
+            None,
         )
         .await;
         assert!(res.unwrap_err().contains("rejected"));
@@ -996,7 +1025,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lwip_in_memory_hijacks_ipv4_and_ipv6_in_tun_dns_queries() {
-        use crate::test_util::{build_ipv4_udp_packet, build_ipv6_udp_packet};
+        use crate::test_util::{
+            build_ipv4_udp_packet, build_ipv6_udp_packet, is_router_solicitation,
+        };
         use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
         use hickory_proto::rr::{Name, RData, RecordType};
         use std::net::Ipv4Addr;
@@ -1054,11 +1085,16 @@ mod tests {
         );
         stack_sink.send(pkt4).await.expect("inject IPv4 DNS query");
 
-        let egress4 = timeout(Duration::from_secs(5), stack_stream.next())
-            .await
-            .expect("IPv4 DNS reply timed out")
-            .expect("lwIP stream open")
-            .expect("IPv4 packet bytes");
+        let egress4 = loop {
+            let packet = timeout(Duration::from_secs(5), stack_stream.next())
+                .await
+                .expect("IPv4 DNS reply timed out")
+                .expect("lwIP stream open")
+                .expect("IPv4 packet bytes");
+            if !is_router_solicitation(&packet) {
+                break packet;
+            }
+        };
         assert_eq!(egress4[0] >> 4, 4, "expected IPv4 reply packet");
         let ihl = ((egress4[0] & 0x0f) as usize) * 4;
         assert_eq!(egress4[9], 17, "expected UDP protocol");
@@ -1095,11 +1131,16 @@ mod tests {
         );
         stack_sink.send(pkt6).await.expect("inject IPv6 DNS query");
 
-        let egress6 = timeout(Duration::from_secs(5), stack_stream.next())
-            .await
-            .expect("IPv6 DNS reply timed out")
-            .expect("lwIP stream open")
-            .expect("IPv6 packet bytes");
+        let egress6 = loop {
+            let packet = timeout(Duration::from_secs(5), stack_stream.next())
+                .await
+                .expect("IPv6 DNS reply timed out")
+                .expect("lwIP stream open")
+                .expect("IPv6 packet bytes");
+            if !is_router_solicitation(&packet) {
+                break packet;
+            }
+        };
         assert_eq!(egress6[0] >> 4, 6, "expected IPv6 reply packet");
         assert_eq!(egress6[6], 17, "expected UDP next header");
         assert_eq!(&egress6[8..24], &DINGO_TUN_DNS_V6.octets());
