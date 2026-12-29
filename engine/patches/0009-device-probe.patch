@@ -1,0 +1,64 @@
+diff --git a/core/rust/meow-ios-ffi/src/dingo_probe_ffi.rs b/core/rust/meow-ios-ffi/src/dingo_probe_ffi.rs
+new file mode 100644
+index 0000000..8eba2a5
+--- /dev/null
++++ b/core/rust/meow-ios-ffi/src/dingo_probe_ffi.rs
+@@ -0,0 +1,32 @@
++//! C ABI for `dingo_probe` (engine/probe.rs in Dingo).
++
++use std::ffi::CString;
++use std::os::raw::c_char;
++
++use crate::dingo_probe::{to_json, ProbeHandle, ProbeOutcome, ProbeRequest};
++
++/// Run one fixed diagnostic in the running engine. `request` is
++/// `{"id","revision","kind","node"?}`; `revision` is the configuration the engine runs.
++/// Returns `{"id","results"}` or `{"error"}`, freed with `meow_string_free`; never NULL.
++///
++/// Blocks for up to 47 s, or until `meow_engine_stop`. Call it on a thread of its own, without
++/// a lock that stopping or reading the engine needs.
++///
++/// # Safety
++/// `request` must be NULL or a NUL-terminated string valid for this call.
++#[no_mangle]
++pub unsafe extern "C" fn dingo_probe(request: *const c_char, revision: i64) -> *mut c_char {
++    let request = crate::cstr_to_str(request).unwrap_or_default();
++    let outcome = std::panic::catch_unwind(|| run(request, revision)).unwrap_or(Err("failed"));
++    CString::new(to_json(&outcome))
++        .unwrap_or_else(|_| c"{\"error\":\"failed\"}".to_owned())
++        .into_raw()
++}
++
++fn run(request: &str, revision: i64) -> ProbeOutcome {
++    let request = ProbeRequest::parse(request.as_bytes())?;
++    let runtime = crate::get_engine_runtime().handle().clone();
++    ProbeHandle::new(runtime, crate::engine::tunnel)
++        .ok_or("inactive")?
++        .run(request, u64::try_from(revision).unwrap_or(0))
++}
+diff --git a/core/rust/meow-ios-ffi/src/engine.rs b/core/rust/meow-ios-ffi/src/engine.rs
+index acef057..49ae818 100644
+--- a/core/rust/meow-ios-ffi/src/engine.rs
++++ b/core/rust/meow-ios-ffi/src/engine.rs
+@@ -853,6 +853,8 @@ pub fn stop() {
+     let Some(state) = slot().lock().take() else {
+         return;
+     };
++    // The runtime outlives the engine, so a running probe would too.
++    crate::dingo_probe::cancel();
+ 
+     // Abort periodic group health-check tasks immediately on stop rather than
+     // waiting for each task's next interval tick to observe TunnelInner drop.
+diff --git a/core/rust/meow-ios-ffi/src/lib.rs b/core/rust/meow-ios-ffi/src/lib.rs
+index 66e2d64..25d325e 100644
+--- a/core/rust/meow-ios-ffi/src/lib.rs
++++ b/core/rust/meow-ios-ffi/src/lib.rs
+@@ -21,6 +21,8 @@
+ 
+ mod diagnostics;
+ mod dingo_error;
++mod dingo_probe;
++mod dingo_probe_ffi;
+ mod dingo_resource_source;
+ mod engine;
+ mod file_log;

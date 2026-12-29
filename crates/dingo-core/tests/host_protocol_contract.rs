@@ -175,6 +175,7 @@ fn host_request_constructors_and_fixture_round_trip() {
         ("connectCorrelated", HostAction::Connect, 102u64, 7u64),
         ("reloadCorrelated", HostAction::Reload, 103u64, 7u64),
         ("disconnectCorrelated", HostAction::Disconnect, 104u64, 7u64),
+        ("probeCorrelated", HostAction::Probe, 105u64, 7u64),
     ] {
         let raw = &fixture.requests[name];
         let parsed: HostRequest =

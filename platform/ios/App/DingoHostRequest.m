@@ -5,6 +5,7 @@
 #import <time.h>
 
 @interface DingoHostRequest ()
+@property (nonatomic, readwrite, copy, nullable) NSDictionary<NSString *, id> *probe;
 - (instancetype)initWithAction:(DingoHostAction)action
                      requestId:(uint64_t)requestId
                   sessionEpoch:(uint64_t)sessionEpoch
@@ -112,6 +113,23 @@
                                        yaml:nil
                                    revision:0
                                   expiresAt:0];
+    }
+
+    if ([action isEqualToString:DingoIPCCommandProbe]) {
+        id probe = req[DingoIPCFieldProbe];
+        if (![probe isKindOfClass:[NSDictionary class]]) {
+            *errorResponse = DingoHostSerializeErrorSnapshotWithContext(
+                requestId, sessionEpoch, @"Missing or invalid 'probe' field", DingoIOSErrorKindInvalidRequest, NO);
+            return nil;
+        }
+        DingoHostRequest *request = [[self alloc] initWithAction:DingoHostActionProbe
+                                                       requestId:requestId
+                                                    sessionEpoch:sessionEpoch
+                                                            yaml:nil
+                                                        revision:0
+                                                       expiresAt:0];
+        request.probe = probe;
+        return request;
     }
 
     if ([action isEqualToString:@"status"]) {

@@ -7,6 +7,7 @@
 use std::fmt;
 use std::io::{Read, Write};
 
+use dingo_engine::probe::{ProbeRequest, ProbeResult};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -81,6 +82,8 @@ pub struct HostRequest {
     pub expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_source: Option<ResourceSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeRequest>,
 }
 
 impl fmt::Debug for HostRequest {
@@ -92,6 +95,7 @@ impl fmt::Debug for HostRequest {
             .field("diagnostics", &self.diagnostics)
             .field("expires_at", &self.expires_at)
             .field("resource_source", &self.resource_source)
+            .field("probe", &self.probe.as_ref().map(|probe| probe.kind))
             .finish()
     }
 }
@@ -125,6 +129,9 @@ pub struct HostResponse {
     pub flows: Vec<serde_json::Value>,
     #[serde(default)]
     pub partial: bool,
+    /// Only on replies to `probe`; one that did not run sets `error` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_result: Option<ProbeResult>,
 }
 
 impl Default for HostResponse {
@@ -147,6 +154,7 @@ impl HostResponse {
             active_tcp: 0,
             flows: Vec::new(),
             partial: false,
+            probe_result: None,
         }
     }
 
@@ -163,6 +171,7 @@ impl HostResponse {
             active_tcp: 0,
             flows: Vec::new(),
             partial: false,
+            probe_result: None,
         }
     }
 }
@@ -170,6 +179,7 @@ impl HostResponse {
 /// Strictly validated request produced from a raw UTF-8 JSON payload.
 pub enum ValidatedRequest {
     Traffic,
+    Probe(ProbeRequest),
     Status {
         diagnostics: bool,
         revision: Option<u64>,
@@ -237,6 +247,7 @@ impl fmt::Debug for ValidatedRequest {
                 .field("resource_source", resource_source)
                 .finish(),
             Self::Traffic => write!(f, "Traffic"),
+            Self::Probe(probe) => write!(f, "Probe({:?})", probe.kind),
             Self::Disconnect => write!(f, "Disconnect"),
         }
     }
@@ -350,7 +361,7 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
     for key in map.keys() {
         if !matches!(
             key.as_str(),
-            "action" | "yaml" | "revision" | "diagnostics" | "expiresAt" | "resourceSource"
+            "action" | "yaml" | "revision" | "diagnostics" | "expiresAt" | "resourceSource" | "probe"
         ) {
             return Err("Unexpected field in host request".to_owned());
         }
@@ -363,6 +374,16 @@ pub fn parse_and_validate_request(raw: &[u8]) -> Result<ValidatedRequest, String
     else {
         return Err("Missing or invalid 'action' field".to_owned());
     };
+
+    if action == "probe" {
+        return match map.get("probe") {
+            Some(probe) if map.len() == 2 => ProbeRequest::parse(probe.to_string().as_bytes())
+                .map(ValidatedRequest::Probe)
+                .map_err(str::to_owned),
+            _ => Err("failed".to_owned()),
+        };
+    }
+    reject_unexpected_field(map, "probe", action)?;
 
     match action {
         "status" => {
@@ -618,6 +639,21 @@ mod tests {
     }
 
     #[test]
+    fn probe_requests_carry_only_a_probe() {
+        let parse = |raw: &str| parse_and_validate_request(raw.as_bytes());
+        let probe = r#"{"id":"a","revision":3,"kind":"node","node":"HK 1"}"#;
+        assert!(matches!(
+            parse(&format!(r#"{{"action":"probe","probe":{probe}}}"#)),
+            Ok(ValidatedRequest::Probe(request)) if request.node.as_deref() == Some("HK 1")
+        ));
+        assert!(parse(r#"{"action":"probe"}"#).is_err());
+        assert!(parse(&format!(r#"{{"action":"probe","revision":3,"probe":{probe}}}"#)).is_err());
+        assert!(parse(&format!(r#"{{"action":"status","probe":{probe}}}"#)).is_err());
+        let addressed = r#"{"id":"a","revision":3,"kind":"dns","url":"https://example.com"}"#;
+        assert!(parse(&format!(r#"{{"action":"probe","probe":{addressed}}}"#)).is_err());
+    }
+
+    #[test]
     fn host_request_debug_redacts_yaml() {
         let req = HostRequest {
             action: "connect".to_owned(),
@@ -630,6 +666,7 @@ mod tests {
                 server_url: Some("https://dingo.example".to_owned()),
                 token: Some("super-sensitive-token".to_owned()),
             }),
+            probe: None,
         };
         let raw = serde_json::to_vec(&req).unwrap();
         let validated = parse_and_validate_request(&raw).unwrap();

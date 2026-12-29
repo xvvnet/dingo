@@ -94,6 +94,17 @@ int dingo_set_resource_source(const char *source, const char *server_url, const 
 }
 void dingo_clear_resource_source(void) { gResourceSource[0] = '\0'; }
 
+// Echoes the revision the engine was asked to probe under.
+static _Atomic int gProbeCalls = 0;
+char *dingo_probe(const char *request, int64_t revision) {
+    gProbeCalls++;
+    char out[256];
+    snprintf(out, sizeof(out), strstr(request, "\"busy\"") ? "{\"error\":\"busy\"}"
+             : "{\"id\":\"p1\",\"results\":[{\"ok\":true,\"latencyMs\":%lld,\"checkedAt\":1}]}",
+             (long long)revision);
+    return strdup(out);
+}
+
 void dingo_enable_diagnostics(int enabled) {
     gDiagEnableCalls++;
     gDiagEnabled = enabled ? 1 : 0;
@@ -376,6 +387,22 @@ static void TestProviderDiagnosticsIPv6ReloadAndExpiry(void) {
           [r[DingoIPCFieldDownloaded] longLongValue] == 456 && r[DingoIPCFieldSampledAt] &&
           !r[DingoIPCFieldFlows] && !r[DingoIPCFieldConnections] && gDiagEnabled == 1 &&
           gDiagRecentCalls == 0 && gFlowsRecentCalls == 1, "traffic only reads counters");
+
+    r = SendAppMessageSync(provider, @{DingoIPCCommandKey: DingoIPCCommandProbe,
+                                       DingoIPCFieldProbe: @{@"id": @"p1", @"kind": @"health"}});
+    CHECK([r[DingoIPCFieldOK] boolValue] && [r[DingoIPCFieldProbeResult][@"id"] isEqual:@"p1"] &&
+          [r[DingoIPCFieldProbeResult][@"results"][0][@"ok"] boolValue] && gProbeCalls == 1,
+          "probe returns the engine's rows");
+    CHECK([DingoProbeReplyJSON(r, @"timeout") containsString:@"probeResult"] &&
+          [DingoProbeReplyJSON(nil, @"timeout") containsString:@"\"timeout\""] &&
+          [DingoProbeReplyJSON(@{DingoIPCFieldOK: @NO, DingoIPCFieldError: @"Unknown IPC command 'probe'"},
+                               @"timeout") containsString:@"\"unsupported\""],
+          "host maps probe replies");
+    r = SendAppMessageSync(provider, @{DingoIPCCommandKey: DingoIPCCommandProbe,
+                                       DingoIPCFieldProbe: @{@"id": @"busy"}});
+    CHECK(![r[DingoIPCFieldOK] boolValue] && [r[DingoIPCFieldError] isEqual:@"busy"], "probe error word");
+    r = SendAppMessageSync(provider, @{DingoIPCCommandKey: DingoIPCCommandProbe});
+    CHECK([r[DingoIPCFieldError] isEqual:@"failed"] && gProbeCalls == 2, "probe needs a request");
 
     snprintf(gFlowsJSON, sizeof(gFlowsJSON),
              "{\"activeTcp\":3,\"flows\":[{\"id\":\"f2\",\"startedAt\":15,\"endedAt\":25,\"domain\":\"dingo.test\",\"rule\":\"AI 服务\",\"policy\":\"PROXY\",\"outbound\":\"hk-01\",\"uploaded\":15,\"downloaded\":29,\"count\":1,\"network\":\"udp\",\"status\":\"blocked\",\"latencyMs\":null}],\"partial\":true}");

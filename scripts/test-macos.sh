@@ -264,6 +264,7 @@ char *dingo_recent_diagnostics(void) { return 0; }
 char *dingo_recent_flows(void) { return 0; }
 int dingo_set_resource_source(const char *s, const char *u, const char *t) { (void)s; (void)u; (void)t; return 0; }
 void dingo_clear_resource_source(void) {}
+char *dingo_probe(const char *request, long long revision) { (void)request; (void)revision; return 0; }
 EOF
     "$CLANG" -c -arch "$ARCH" -isysroot "$SDK_PATH" -mmacosx-version-min=14.0 \
         -I"$ENGINE_TEST_DIR" "$ENGINE_TEST_DIR/stub.c" -o "$ENGINE_TEST_DIR/stub.o"

@@ -11,6 +11,7 @@ typedef NS_ENUM(NSUInteger, DingoHostAction) {
     DingoHostActionReload,
     DingoHostActionDisconnect,
     DingoHostActionTraffic,
+    DingoHostActionProbe,
 };
 
 /// Validated form of the JSON request Rust passes to `dingo_host_request`.
@@ -31,6 +32,8 @@ DINGO_HOST_INTERNAL
 @property (nonatomic, readonly) int64_t revision;
 /// 0 when absent.
 @property (nonatomic, readonly) int64_t expiresAt;
+/// probe only: the request the engine validates.
+@property (nonatomic, readonly, copy, nullable) NSDictionary<NSString *, id> *probe;
 
 /// Returns nil and sets `errorResponse` to a ready-to-return error snapshot JSON when invalid.
 + (nullable instancetype)requestFromJSONString:(NSString *)jsonString

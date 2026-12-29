@@ -339,6 +339,8 @@ static NSString *DingoIOSFallbackMessageForTerminationReason(uint32_t reasonCode
 @end
 
 @interface DingoPacketTunnelProvider ()
+- (size_t)runControlProbe:(void *)context epoch:(uint64_t)epoch request:(NSData *)request
+                     into:(uint8_t *)out capacity:(size_t)capacity;
 - (BOOL)handleControlGetStats:(DingoTunnelEngineStats *)outStats;
 - (size_t)copyControlSnapshot:(void *)context epoch:(uint64_t)epoch live:(bool)live
                          into:(uint8_t *)out capacity:(size_t)capacity;
@@ -362,6 +364,18 @@ static size_t DingoIOSControlSnapshotCB(void *ctx, uint64_t epoch, bool live,
     @autoreleasepool {
         DingoIOSControlCallbackBox *box = (__bridge DingoIOSControlCallbackBox *)ctx;
         return [box.provider copyControlSnapshot:ctx epoch:epoch live:live into:out capacity:capacity];
+    }
+}
+
+static size_t DingoIOSControlProbeCB(void *ctx, uint64_t epoch, const uint8_t *request_json,
+                                     size_t request_len, uint8_t *out, size_t capacity) {
+    if (!ctx || !request_json || !out) {
+        return 0;
+    }
+    @autoreleasepool {
+        DingoIOSControlCallbackBox *box = (__bridge DingoIOSControlCallbackBox *)ctx;
+        NSData *request = [NSData dataWithBytes:request_json length:request_len];
+        return [box.provider runControlProbe:ctx epoch:epoch request:request into:out capacity:capacity];
     }
 }
 
@@ -724,6 +738,7 @@ static void DingoIOSControlTerminateCB(void *ctx,
     cbs.ctx = retainedBox;
     cbs.get_stats = DingoIOSControlGetStatsCB;
     cbs.control_snapshot = DingoIOSControlSnapshotCB;
+    cbs.control_probe = DingoIOSControlProbeCB;
     cbs.release_ctx = DingoIOSReleaseContext;
     cbs.on_reload_config = DingoIOSControlReloadConfigCB;
     cbs.on_renew_expiry = DingoIOSControlRenewExpiryCB;
@@ -1204,6 +1219,26 @@ static void DingoIOSControlTerminateCB(void *ctx,
     }
     meow_string_free(raw);
     return len <= capacity ? len : 0;
+}
+
+- (size_t)runControlProbe:(void *)context epoch:(uint64_t)epoch request:(NSData *)request
+                     into:(uint8_t *)out capacity:(size_t)capacity {
+    DingoTunnelEngine *engine = nil;
+    @synchronized (self) {
+        if (!_controlHandle || _controlHandle.callbackContext != context ||
+            _tunnelSessionEpoch != epoch) {
+            return 0;
+        }
+        engine = _engine;
+    }
+    // Outside the lock: this blocks until the probe ends or the engine stops.
+    NSData *answer = [engine probeWithRequest:request]
+        ?: [@"{\"error\":\"inactive\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    if (answer.length > capacity) {
+        return 0;
+    }
+    memcpy(out, answer.bytes, answer.length);
+    return answer.length;
 }
 
 - (BOOL)handleControlGetStats:(DingoTunnelEngineStats *)outStats {
@@ -1978,6 +2013,33 @@ static void DingoIOSControlTerminateCB(void *ctx,
         };
         completionHandler(DingoIOSEncodeJSONResponseWithContext(sample, requestID, resolved,
             stale ? DingoIOSErrorKindStaleSession : nil));
+        return;
+    }
+
+    if ([cmd isEqualToString:DingoIPCCommandProbe]) {
+        uint64_t resolved = 0;
+        BOOL stale = [self checkRequestedEpoch:requestedEpoch diskEpoch:diskEpoch resolved:&resolved];
+        DingoTunnelEngine *engine = nil;
+        DingoProviderStateSnapshot policy = [self policySnapshot];
+        if (!stale && policy.tunnel_established && !policy.stopping && !self.reasserting) {
+            @synchronized (self) {
+                engine = _engine;
+            }
+        }
+        id probe = msg[DingoIPCFieldProbe];
+        if (!engine || ![probe isKindOfClass:[NSDictionary class]]) {
+            completionHandler(DingoIOSEncodeJSONResponseWithContext(@{
+                DingoIPCFieldOK: @NO, DingoIPCFieldState: DingoStateError,
+                DingoIPCFieldError: engine || stale ? @"failed" : @"inactive",
+            }, requestID, resolved, stale ? DingoIOSErrorKindStaleSession : nil));
+            return;
+        }
+        NSData *request = [NSJSONSerialization dataWithJSONObject:probe options:0 error:NULL];
+        // Blocks until the probe ends, so never on the control queue.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            completionHandler(DingoIOSEncodeJSONResponseWithContext(
+                DingoProbeProviderReply([engine probeWithRequest:request]), requestID, resolved, nil));
+        });
         return;
     }
 

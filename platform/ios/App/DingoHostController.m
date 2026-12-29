@@ -276,6 +276,8 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
     switch (request.action) {
         case DingoHostActionTraffic:
             return [self handleTrafficWithRequest:request];
+        case DingoHostActionProbe:
+            return [self handleProbeWithRequest:request];
         case DingoHostActionStatus:
             return [self handleStatusWithRequest:request];
         case DingoHostActionConnect:
@@ -591,6 +593,36 @@ static NSString *DingoIdleState(NSString *_Nullable recordedError) {
         return DingoTrafficReplyJSON(nil);
     }
     return DingoTrafficReplyJSON(reply);
+#endif
+}
+
+/// Not on the mutation queue: a probe may take DingoProbeTimeoutSec.
+- (NSString *)handleProbeWithRequest:(DingoHostRequest *)request {
+    uint64_t epoch = 0;
+    NSString *stale = [self staleResponseIfSupersededRequest:request source:@"host.probe"
+                                                      epoch:&epoch includeStatusFields:NO];
+    if (stale) return stale;
+#if TARGET_OS_SIMULATOR
+    return DingoProbeReplyJSON(nil, @"inactive");
+#else
+    NETunnelProviderSession *session;
+    @synchronized (self) {
+        session = (NETunnelProviderSession *)_trafficManager.connection;
+    }
+    if (session.status != NEVPNStatusConnected) return DingoProbeReplyJSON(nil, @"inactive");
+    NSMutableDictionary *cmd = [@{
+        DingoIPCCommandKey: DingoIPCCommandProbe,
+        DingoIPCFieldProbe: request.probe,
+        DingoIOSIPCFieldSessionEpoch: @(epoch),
+    } mutableCopy];
+    if (request.requestId) cmd[DingoIOSIPCFieldRequestID] = @(request.requestId);
+    NSDictionary *reply = [DingoHostProviderIPC sendJSON:cmd toSession:session
+                                                 timeout:DingoProbeTimeoutSec error:NULL];
+    if (reply && (![reply[DingoIOSIPCFieldRequestID] isEqual:@(request.requestId)] ||
+                  ![reply[DingoIOSIPCFieldSessionEpoch] isEqual:@(epoch)])) {
+        return DingoProbeReplyJSON(nil, @"failed");
+    }
+    return DingoProbeReplyJSON(reply, @"timeout");
 #endif
 }
 
