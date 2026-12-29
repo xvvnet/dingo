@@ -30,6 +30,7 @@ use crate::realtime::{handle_ws_connection, RealtimeHub, MAX_WS_MESSAGE_BYTES};
 use crate::resources::ResourceProxy;
 use crate::updates::{self, UpdateProxy};
 use crate::store::{
+    DiagnosticsOrigin,
     normalize_email, now_secs, sanitize_device_info, validate_device_id, AuthenticatedSession,
     DiagnosticConnectionInput, ReportInput, ReportInsertOutcome, Store, StoreError,
     MAX_DIAGNOSTIC_BATCH,
@@ -888,8 +889,16 @@ async fn post_diagnostics(
     }
 
     let store = state.store.clone();
+    let origin = DiagnosticsOrigin {
+        session_id: session.session_id,
+        config_revision: state.realtime.reported_revision(
+            session.user_id,
+            &session.device_id,
+            session.session_id,
+        ),
+    };
     let outcome = task::spawn_blocking(move || {
-        store.record_diagnostics(session.user_id, &session.device_id, &items)
+        store.record_session_diagnostics(session.user_id, &session.device_id, origin, &items)
     })
     .await
     .map_err(|_| ApiError::internal())?
