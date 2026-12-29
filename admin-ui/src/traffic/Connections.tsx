@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, ListFilter, RefreshCw, Search, X } from "luc
 import type { PageProps } from "../shared";
 import { ErrorState, FlowStatusBadge, RouteView, Spinner, Tag } from "./components/Badges";
 import { DeviceIdCopy, DeviceIdentity, DeviceSelect, deviceDirectory } from "../devices";
-import { DiagnosticItems, DomainCell } from "./components/FlowInfo";
+import { DiagnosticItems, DomainCell, RouteNote } from "./components/FlowInfo";
 import { RangeControl } from "./components/RangeControl";
 import { useVisibleColumns } from "./components/useVisibleColumns";
 import {
@@ -879,9 +879,7 @@ export function Connections(props: PageProps) {
                             </td>
                             <td class="tr-hide-sm">
                               <RouteView route={displayRoute(c().route)} />
-                              <Show when={c().detail.routeState === "planned"}>
-                                <span class="tr-planned">{t(props.lang(), "planned")}</span>
-                              </Show>
+                              <RouteNote row={c()} lang={props.lang} class="tr-planned" />
                             </td>
                             <td class="tr-hide-sm tr-hide-m2">
                               <div class="tr-who">
@@ -911,7 +909,9 @@ export function Connections(props: PageProps) {
                                   <dt>{t(props.lang(), "cx.domain")}</dt>
                                   <dd class="tr-mono">{c().domain || "—"}</dd>
                                   <dt>{t(props.lang(), "cx.route")}</dt>
-                                  <dd>{displayRoute(c().route).join(" → ") || "—"}</dd>
+                                  <dd>
+                                    {displayRoute(c().route).join(" → ") || "—"} <RouteNote row={c()} lang={props.lang} class="tr-planned" />
+                                  </dd>
                                   <DiagnosticItems row={c()} lang={props.lang} />
                                   <dt>{t(props.lang(), "kv.status")}</dt>
                                   <dd>{c().status ? t(props.lang(), `fs.${c().status as FlowStatus}`) : "—"}</dd>

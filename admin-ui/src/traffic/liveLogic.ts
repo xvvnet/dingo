@@ -1,5 +1,5 @@
 import { deviceKey } from "../devices/identity";
-import { displayRoute, liveRoute } from "./connLogic";
+import { effectiveRoute, outboundMatches, routeTexts } from "./connLogic";
 import type { LiveDevice, LiveFlowWithDevice } from "./types";
 
 export type DeviceFilter = "" | "online" | "offline" | "applied" | "pending" | "failed";
@@ -72,12 +72,12 @@ export function matchesLiveFlow(f: LiveFlowWithDevice, c: LiveFlowFilterCriteria
   if (c.network && f.network !== c.network) return false;
   if (c.appProtocol && f.detail.appProtocol !== c.appProtocol) return false;
   if (c.policy && f.policy !== c.policy) return false;
-  if (c.outbound && f.outbound !== c.outbound) return false;
+  const effective = effectiveRoute(f.route, f.outbound, f.detail);
+  if (c.outbound && !outboundMatches(effective.outbound, c.outbound)) return false;
   if (c.minLatency && !(f.latency != null && f.latency >= c.minLatency)) return false;
   if (!c.query) return true;
-  // Both orders: as shown (group → node) and as stored, which history filtering takes.
-  const route = liveRoute(f);
-  return `${displayRoute(route).join(" → ")}\n${route.join(" → ")}\n${f.domain}\n${f.device.email}\n${f.device.deviceId}\n${f.rule}\n${f.policy}\n${f.outbound}\n${f.detail.group ?? ""}\n${f.detail.node ?? ""}\n${c.deviceText?.(f.device) ?? ""}`
+  // The raw preselection is left out, so a node the flow never used cannot be found.
+  return `${routeTexts(effective.route).join("\n")}\n${f.domain}\n${f.device.email}\n${f.device.deviceId}\n${f.rule}\n${f.policy}\n${effective.outbound}\n${f.detail.group ?? ""}\n${c.deviceText?.(f.device) ?? ""}`
     .toLowerCase()
     .includes(c.query);
 }

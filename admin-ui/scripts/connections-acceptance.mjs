@@ -20,6 +20,7 @@ const password = randomBytes(16).toString("hex");
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("DINGO_")));
 const ALICE = "alice@example.test";
 const BOB = "bob@example.test";
+const CAROL = "carol@example.test"; // Routing scenarios only.
 
 let dir, server, browser, pump;
 const sockets = [];
@@ -56,12 +57,12 @@ function sample(n, domain, extra = {}) {
   };
 }
 
-const tlsFailed = { stage: "handshake", reason: "tlsFailed", appProtocol: "tls", port: 443, proxyProtocol: "trojan", routeState: "planned" };
+const tlsFailed = { stage: "handshake", reason: "tlsFailed", appProtocol: "tls", port: 443, proxyProtocol: "trojan", routeState: "confirmed", group: "Proxy", node: "HK-01" };
 const HISTORY = [
   sample(1, "success.example.com", {
     status: "closed",
     latencyMs: 42,
-    detail: { success: true, appProtocol: "https", port: 443, proxyProtocol: "ss", routeState: "confirmed" },
+    detail: { success: true, appProtocol: "https", port: 443, proxyProtocol: "ss", routeState: "confirmed", group: "Proxy", node: "HK-01" },
   }),
   sample(2, "legacy.example.com", { route: [], status: "closed", network: undefined }),
   sample(3, "failed.example.com", { status: "failed", latencyMs: 0, detail: tlsFailed }),
@@ -73,9 +74,31 @@ const HISTORY = [
   sample(9, "longhop.example.com", { status: "closed", route: [LONG_HOP, "Proxy"] }),
 ];
 
+// Load balancing: the client reports the preselected chain, `detail` what the dial did.
+const PICKED = ["香港-02", "香港自动", "负载均衡"];
+const balanced = (n, domain, detail, extra = {}) =>
+  sample(n, domain, {
+    status: "closed",
+    route: PICKED,
+    policy: "负载均衡",
+    outbound: "香港-02",
+    detail: detail && { group: "负载均衡", ...detail },
+    ...extra,
+  });
+const ROUTING = [
+  balanced(301, "moved.example.com", { routeState: "confirmed", node: "HK 01" }),
+  balanced(302, "same.example.com", { routeState: "confirmed", node: "香港-02" }),
+  balanced(303, "planned.example.com", { routeState: "planned" }),
+  balanced(304, "empty.example.com", { routeState: "unresolved" }, { route: ["负载均衡"], outbound: "负载均衡" }),
+  // A dropped chain: `policy` and `outbound` must not be turned into one.
+  balanced(305, "dropped.example.com", { routeState: "planned", group: undefined }, { route: [], outbound: "未知出口" }),
+  balanced(306, "older.example.com", undefined, { route: [], outbound: "JP-02" }),
+];
+const LIVE_ROUTING = balanced(307, "moving.example.com", { routeState: "confirmed", node: "HK 01" }, { endedAt: 0, status: "active" });
+
 /** Active flows of the current client, and of one that predates `status`, `route` and `detail`. */
 const LIVE = [
-  { id: uuid(101), startedAt: now - 5000, domain: "live.example.com", uploaded: 1, downloaded: 2, rule: "MATCH", policy: "Proxy", outbound: "HK-01", route: CHAIN, network: "tcp", status: "active", latencyMs: 0, detail: { appProtocol: "tls", port: 443, proxyProtocol: "ss", routeState: "confirmed" } },
+  { id: uuid(101), startedAt: now - 5000, domain: "live.example.com", uploaded: 1, downloaded: 2, rule: "MATCH", policy: "Proxy", outbound: "HK-01", route: CHAIN, network: "tcp", status: "active", latencyMs: 0, detail: { appProtocol: "tls", port: 443, proxyProtocol: "ss", routeState: "confirmed", group: "Proxy", node: "HK-01" } },
   { id: uuid(102), startedAt: now - 6000, domain: "live-legacy.example.com", uploaded: 3, downloaded: 4, rule: "MATCH", policy: "Proxy", outbound: "JP-02" },
   // Already in history: the stale live entry must not be listed twice.
   { id: uuid(1), startedAt: now - 60_000, domain: "success.example.com", uploaded: 1, downloaded: 1, rule: "MATCH", policy: "Proxy", outbound: "HK-01", route: CHAIN, network: "tcp", status: "active" },
@@ -84,7 +107,7 @@ const LIVE = [
 
 async function run() {
   dir = await mkdtemp(join(tmpdir(), "dingo-connections-"));
-  for (const email of [ALICE, BOB]) {
+  for (const email of [ALICE, BOB, CAROL]) {
     execFileSync(bin, ["--data-dir", dir, "user", "create", "--email", email, "--password-stdin"], {
       env,
       input: password + "\n",
@@ -324,6 +347,85 @@ async function run() {
   await next.click();
   await rowOf("success").waitFor();
   assert.equal(await rowOf("success").count(), 1);
+
+  // Routing truth, over the same server: history filters, stats, then both languages in the browser.
+  const carol = await login(CAROL, "dev-1");
+  await call("/v1/diagnostics", carol, { connections: ROUTING });
+  const carolSocket = new WebSocket(`ws://127.0.0.1:${port}/v1/events`, { headers: { Authorization: `Bearer ${carol}` } });
+  sockets.push(carolSocket);
+  await once(carolSocket, "open");
+  const sendRouting = () => carolSocket.send(JSON.stringify({ type: "connections", flows: [LIVE_ROUTING], partial: false }));
+  sendRouting();
+  sockets.push({ close: clearInterval.bind(null, setInterval(sendRouting, 1000)) });
+  const carols = async (query) => names(`email=${CAROL}&${query}`);
+  const encoded = encodeURIComponent;
+  assert.deepEqual(await carols(`route=${encoded("香港-02")}`), ["same"]);
+  assert.deepEqual(await carols(`route=${encoded("负载均衡 → HK 01")}`), ["moved"]);
+  assert.deepEqual(await carols(`outbound=${encoded("香港-02")}`), ["same"]);
+  const top = (await call(`/admin/api/stats?email=${CAROL}`, token)).topRoutes
+    .map((r) => [r.route, r.count, r.unconfirmed === true])
+    .sort();
+  assert.deepEqual(
+    top,
+    [["", 1, false], ["", 1, true], ["HK 01 → 负载均衡", 1, false], ["负载均衡", 2, true], ["香港-02 → 香港自动 → 负载均衡", 1, false]].sort(),
+  );
+
+  for (const [locale, unconfirmed, planned, partial, unresolved, statsNote] of [
+    ["en-US", "Unconfirmed", "Planned, unconfirmed", "Path unconfirmed", "Node unresolved", "Node unconfirmed"],
+    ["zh-CN", "未确认", "预选未确认", "中间路径未确认", "节点未确定", "节点未确认"],
+  ]) {
+    const other = await (await browser.newContext({ locale, viewport: { width: 1400, height: 1000 } })).newPage();
+    other.setDefaultTimeout(10000);
+    other.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+    other.on("console", (m) => m.type() === "error" && problems.push(`console: ${m.text()}`));
+    await other.goto(`${base}/admin/`);
+    await other.fill("input[name=token]", token);
+    await other.click("button[type=submit]");
+    await other.locator("nav.side").waitFor();
+    await other.locator('nav a[href="#/connections"]').click();
+    const table = other.locator("[data-page=connections]:not([hidden])");
+    await table.locator(".tr-filters select").first().selectOption(CAROL);
+    const row = (name) =>
+      table.locator("tbody tr.tr-row").filter({ has: other.locator(".tr-domain", { hasText: new RegExp(`^${name}\\.example`) }) });
+    await row("moving").waitFor();
+    const cell = async (name) => (await row(name).locator("td").nth(2).innerText()).replace(/\s*›\s*/g, "›").replace(/\s+/g, " ").trim();
+    for (const name of ["moved", "moving"]) assert.equal(await cell(name), `负载均衡›HK 01 ${partial}`, `${locale} ${name}`);
+    assert.equal(await cell("same"), "负载均衡›香港自动›香港-02");
+    assert.equal(await cell("planned"), `负载均衡 ${planned}`);
+    assert.equal(await cell("empty"), `负载均衡 ${unresolved}`);
+    assert.equal((await cell("dropped")).replace("— ", "—"), `—${planned}`);
+    assert.equal(await cell("older"), "—");
+    await row("planned").locator("td").first().click();
+    const detail = await table.locator("tr.tr-det").innerText();
+    assert.ok(detail.includes(unconfirmed) && !detail.includes("香港"), `${locale} planned detail:\n${detail}`);
+    await row("planned").locator("td").first().click();
+    // Search in the order the route is shown; the unused preselection finds only the row that used it.
+    const box = table.locator("input[type=search]").and(table.getByRole("searchbox", { name: /route|路由/i }));
+    const left = async (query, want) => {
+      await box.fill(query);
+      let got;
+      for (let i = 0; i < 300; i++) {
+        got = (await table.locator("tbody tr.tr-row td .tr-domain").allTextContents()).map((d) => d.split(".")[0]).sort();
+        if (JSON.stringify(got) === JSON.stringify(want)) break;
+        await delay(20);
+      }
+      assert.deepEqual(got, want, `${locale} search ${query}`);
+    };
+    await left("负载均衡 → HK 01", ["moved", "moving"]);
+    await left("香港-02", ["same"]);
+    await left("", ["dropped", "empty", "moved", "moving", "older", "planned", "same"]);
+
+    await other.locator('nav a[href="#/live"]').click();
+    const live = other.locator("[data-page=live]:not([hidden])");
+    const flowRow = live.locator("tbody tr.tr-row").filter({ hasText: "moving.example.com" });
+    const liveCell = await flowRow.innerText();
+    assert.ok(liveCell.includes("HK 01") && liveCell.includes(partial) && !liveCell.includes("香港-02"), `${locale} live:\n${liveCell}`);
+
+    await other.locator('nav a[href="#/overview"]').click();
+    const overview = other.locator("[data-page=overview]:not([hidden])");
+    await overview.getByText(`负载均衡 · ${statsNote}`).waitFor();
+    await other.context().close();
+  }
 
   assert.deepEqual(problems, [], `browser reported problems:\n${problems.join("\n")}`);
   console.log("connections acceptance ok (synthetic data, real server and browser)");

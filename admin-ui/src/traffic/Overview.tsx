@@ -248,7 +248,9 @@ export function Overview(props: PageProps) {
   const topRoutes = createMemo<TopItem[]>(() =>
     arr<StatsTopRoute>(snap()?.r.topRoutes).map((x) => ({
       name: x.route == null || x.route === "" ? "—" : String(x.route),
-      label: displayRouteLabel(x.route == null || x.route === "" ? "—" : String(x.route)),
+      label:
+        displayRouteLabel(x.route == null || x.route === "" ? "—" : String(x.route)) +
+        (x.unconfirmed ? ` · ${t(props.lang(), "ov.unconfirmed")}` : ""),
       downloaded: n0(x.downloaded),
       uploaded: n0(x.uploaded),
       count: x.count,
