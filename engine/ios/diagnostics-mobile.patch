@@ -148,26 +148,6 @@ diff --git a/core/rust/meow-ios-ffi/src/dingo_diagnostics.rs b/core/rust/meow-io
          .into_raw()
  }
  
-@@ -3827,6 +3753,11 @@
-         assert!(!snap3.partial);
-     }
- 
-+    fn test_global_lock() -> parking_lot::MutexGuard<'static, ()> {
-+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-+        LOCK.get_or_init(|| Mutex::new(())).lock()
-+    }
-+
-     fn test_runtime() -> tokio::runtime::Runtime {
-         tokio::runtime::Builder::new_current_thread()
-             .enable_all()
-@@ -3909,6 +3840,7 @@
- 
-     #[test]
-     fn udp_tracker_lifecycle_respects_bounds_and_diagnostics_opt_in_boundary() {
-+        let _global = test_global_lock();
-         let tunnel = make_tunnel();
-         let tid = Arc::as_ptr(tunnel.statistics()) as usize;
-         udp_tracker().lock().reset_for_tunnel(tid);
 @@ -4113,21 +4045,29 @@
              ));
          }

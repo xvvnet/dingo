@@ -3827,6 +3827,12 @@ mod tests {
         assert!(!snap3.partial);
     }
 
+    /// Serialises the tests that use the process-wide trackers with those that start
+    /// the engine: a start hands the UDP tracker to its own tunnel and a stop clears it.
+    fn test_global_lock() -> parking_lot::MutexGuard<'static, ()> {
+        crate::engine::LEDGER_TESTS.lock()
+    }
+
     fn test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3909,6 +3915,7 @@ mod tests {
 
     #[test]
     fn udp_tracker_lifecycle_respects_bounds_and_diagnostics_opt_in_boundary() {
+        let _global = test_global_lock();
         let tunnel = make_tunnel();
         let tid = Arc::as_ptr(tunnel.statistics()) as usize;
         udp_tracker().lock().reset_for_tunnel(tid);
