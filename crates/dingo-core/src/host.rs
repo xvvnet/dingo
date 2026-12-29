@@ -199,6 +199,8 @@ mod windows_bridge {
     const CONNECT_RELOAD_TIMEOUT: Duration = Duration::from_secs(20);
     const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(10);
     const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Above the longest [`crate::probe::ProbeKind::device_timeout`].
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(58);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum ServiceProcessState {
@@ -305,6 +307,7 @@ mod windows_bridge {
             HostAction::Disconnect => DISCONNECT_TIMEOUT,
             HostAction::Status => STATUS_TIMEOUT,
             HostAction::Traffic => Duration::from_millis(450),
+            HostAction::Probe => PROBE_TIMEOUT,
         }
     }
 
@@ -429,6 +432,7 @@ mod windows_bridge {
                         }
                     }
                     HostAction::Traffic => HostResponse::default(),
+                    HostAction::Probe => HostResponse::error(err.message()),
                     HostAction::Status => {
                         if err.is_unavailable() {
                             if let Some(prev) = self.get_last_error() {
@@ -825,6 +829,7 @@ impl HostBridge for UnsupportedPlatformHostBridge {
             HostAction::Connect | HostAction::Reload => {
                 HostResponse::error("Dingo tunnel is only supported on macOS and Windows.")
             }
+            HostAction::Probe => HostResponse::error("unsupported"),
         }
     }
 }

@@ -1194,6 +1194,7 @@ where
                 )
             }
             HostAction::Disconnect => self.handle_disconnect(),
+            HostAction::Probe => HostResponse::error("unsupported"),
         };
         resp.request_id = req.request_id.unwrap_or(0);
         resp.session_epoch = req.session_epoch.unwrap_or(0);

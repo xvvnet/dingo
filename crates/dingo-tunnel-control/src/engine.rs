@@ -37,8 +37,10 @@ use dingo_core::coordination::{
     SessionEpoch, SessionEpochLock, SharedCoordinationStore, WS_LEASE_HEARTBEAT_MS, WS_LEASE_TTL_MS,
 };
 use dingo_core::operator::resolve_effective_operator;
+use dingo_core::probe::{ProbeRequest, ProbeRow};
 use dingo_core::service::realtime::{
-    ClientEvent, RealtimeConfig, ServerEvent, WsConnectOutcome, build_connections_event,
+    ClientEvent, PROBE_CAPABILITIES, RealtimeConfig, ServerEvent, WsConnectOutcome,
+    build_connections_event,
     build_events_ws_url, build_platform_tls_config, close_ws_best_effort, compute_backoff,
     connect_events_ws_with_timeout, flush_ws, parse_server_event, resolve_initial_device_info,
     send_ws_ping, send_ws_text,
@@ -102,6 +104,18 @@ pub trait TunnelProviderAdapter: Send + Sync {
     /// Read one bounded engine page under the owning tunnel epoch.
     fn control_snapshot(&self, _epoch: u64, _live: bool) -> Option<HostResponse> {
         None
+    }
+
+    /// Whether [`Self::probe`] is implemented; advertised to the server.
+    fn supports_probe(&self) -> bool {
+        false
+    }
+
+    /// Run one fixed diagnostic on the engine. Blocks, on a thread of its own, and must bound
+    /// its own runtime without holding locks that stats, reload or stop need. Errors are
+    /// [`dingo_core::probe::PROBE_ERRORS`].
+    fn probe(&self, _epoch: u64, _request: &ProbeRequest) -> Result<Vec<ProbeRow>, &'static str> {
+        Err("unsupported")
     }
 
     /// Apply a freshly verified signed YAML configuration (live reload).
@@ -353,12 +367,23 @@ pub struct TunnelControlEngine {
     /// What the engine was last given.
     resource_source: Mutex<Option<EngineResourceSource>>,
     worker: Mutex<Option<RunningWorker>>,
+    probe_running: AtomicBool,
     shutdown: AtomicBool,
     terminated: AtomicBool,
     runtime_log: RuntimeLog,
     /// Last engine state seen by the monitor, to log changes only.
     logged_state: Mutex<Option<TunnelState>>,
 }
+
+struct ProbeSlot<'a>(&'a AtomicBool);
+
+impl Drop for ProbeSlot<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+type ProbeOutcome = Result<Vec<ProbeRow>, &'static str>;
 
 const STALE_SESSION: &str = "Stale session epoch. Tunnel control state changed.";
 
@@ -416,6 +441,7 @@ impl TunnelControlEngine {
             session: Mutex::new(None),
             resource_source: Mutex::new(None),
             worker: Mutex::new(None),
+            probe_running: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             runtime_log: RuntimeLog::default(),
             logged_state: Mutex::new(None),
@@ -1146,6 +1172,11 @@ impl TunnelControlEngine {
             None => (TunnelState::Connected, 0, 0, active_rev, 0),
         };
         Some(ClientEvent::Heartbeat {
+            capabilities: if self.provider.supports_probe() {
+                PROBE_CAPABILITIES
+            } else {
+                &[]
+            },
             revision,
             state,
             uploaded,
@@ -1184,6 +1215,44 @@ impl TunnelControlEngine {
         let (_, json) = build_connections_event(snapshot.flows, snapshot.partial);
         self.snapshot_access(session_id, true)?;
         Some(json)
+    }
+
+    /// The epoch to probe under, when this session is still current and its engine runs
+    /// `revision`.
+    fn probe_target(&self, session_id: &str, revision: u64) -> Result<u64, &'static str> {
+        let (epoch, _) = self.snapshot_access(session_id, true).ok_or("failed")?;
+        let stats = self.provider.get_stats().ok_or("inactive")?;
+        if stats.state != TunnelState::Connected {
+            return Err("inactive");
+        }
+        let active = if stats.revision > 0 {
+            stats.revision
+        } else {
+            let guard = self.session.lock().map_err(|_| "failed")?;
+            guard.as_ref().map_or(0, |rt| rt.active_revision)
+        };
+        (active == revision).then_some(epoch).ok_or("revision")
+    }
+
+    fn run_probe(
+        &self,
+        session_id: &str,
+        request: &ProbeRequest,
+    ) -> Result<Vec<ProbeRow>, &'static str> {
+        if !self.provider.supports_probe() {
+            return Err("unsupported");
+        }
+        if self.probe_running.swap(true, Ordering::AcqRel) {
+            return Err("busy");
+        }
+        let _slot = ProbeSlot(&self.probe_running);
+        let epoch = self.probe_target(session_id, request.revision)?;
+        let rows = self.provider.probe(epoch, request)?;
+        // A result never crosses a logout, account switch or configuration change.
+        if self.probe_target(session_id, request.revision)? != epoch {
+            return Err("failed");
+        }
+        Ok(rows)
     }
 
     // One in-flight POST per session. The engine retains its own bounded, deduplicated
@@ -2288,6 +2357,8 @@ impl TunnelControlEngine {
         );
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let mut probe_task: Option<(String, JoinHandle<ProbeOutcome>)> = None;
+
         // Each WebSocket must receive its own authenticated watch request.
         let mut watching = false;
         // Set only by `logs.config`, so an older server never receives an unknown message.
@@ -2410,6 +2481,28 @@ impl TunnelControlEngine {
                                         return true;
                                     }
                                 }
+                                Some(ServerEvent::Probe(request)) => {
+                                    if probe_task.is_none() {
+                                        let eng = Arc::clone(self);
+                                        let sid = session_id.to_owned();
+                                        let id = request.id.clone();
+                                        let timeout = request.kind.device_timeout();
+                                        let call = tokio::task::spawn_blocking(move || {
+                                            eng.run_probe(&sid, &request)
+                                        });
+                                        probe_task = Some((id, tokio::spawn(async move {
+                                            match tokio::time::timeout(timeout, call).await {
+                                                Ok(joined) => joined.unwrap_or(Err("failed")),
+                                                Err(_) => Err("timeout"),
+                                            }
+                                        })));
+                                    } else if let Ok(json) = serde_json::to_string(
+                                        &ClientEvent::probe_result(request.id, Err("busy")),
+                                    ) && !send_ws_text(ws, json, write_timeout).await
+                                    {
+                                        return true;
+                                    }
+                                }
                                 None => {}
                             }
                         }
@@ -2429,6 +2522,25 @@ impl TunnelControlEngine {
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                             return true;
                         }
+                    }
+                }
+
+                outcome = async {
+                    match probe_task.as_mut() {
+                        Some((_, handle)) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                }, if probe_task.is_some() => {
+                    if let Some((id, _)) = probe_task.take()
+                        && !self.shutdown.load(Ordering::Acquire)
+                        && self.snapshot_access(session_id, true).is_some()
+                        && let Ok(json) = serde_json::to_string(&ClientEvent::probe_result(
+                            id,
+                            outcome.unwrap_or(Err("failed")),
+                        ))
+                        && !send_ws_text(ws, json, write_timeout).await
+                    {
+                        return true;
                     }
                 }
 

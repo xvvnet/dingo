@@ -1,3 +1,4 @@
+use crate::probe::{ProbeRequest, ProbeResult};
 use serde::{Deserialize, Serialize};
 
 pub use crate::flow_detail::FlowDetail;
@@ -920,15 +921,17 @@ pub enum HostAction {
     Connect,
     Disconnect,
     Reload,
+    Probe,
 }
 
 impl HostAction {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Status,
         Self::Traffic,
         Self::Connect,
         Self::Disconnect,
         Self::Reload,
+        Self::Probe,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -938,6 +941,7 @@ impl HostAction {
             Self::Connect => "connect",
             Self::Disconnect => "disconnect",
             Self::Reload => "reload",
+            Self::Probe => "probe",
         }
     }
 }
@@ -1036,9 +1040,21 @@ pub struct HostRequest {
     /// to a running engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_source: Option<HostResourceSource>,
+    /// Only on [`HostAction::Probe`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeRequest>,
 }
 
 impl HostRequest {
+    pub fn probe(probe: ProbeRequest) -> Self {
+        Self {
+            action: HostAction::Probe,
+            diagnostics: None,
+            probe: Some(probe),
+            ..Self::status(false)
+        }
+    }
+
     pub fn traffic() -> Self {
         Self {
             action: HostAction::Traffic,
@@ -1057,6 +1073,7 @@ impl HostRequest {
             diagnostics: Some(diagnostics),
             expires_at: None,
             resource_source: None,
+            probe: None,
         }
     }
 
@@ -1078,6 +1095,7 @@ impl HostRequest {
             diagnostics: Some(diagnostics),
             expires_at: exp,
             resource_source: None,
+            probe: None,
         }
     }
 
@@ -1091,6 +1109,7 @@ impl HostRequest {
             diagnostics: Some(diagnostics),
             expires_at: (expires_at > 0).then_some(expires_at),
             resource_source: None,
+            probe: None,
         }
     }
 
@@ -1104,6 +1123,7 @@ impl HostRequest {
             diagnostics: None,
             expires_at: None,
             resource_source: None,
+            probe: None,
         }
     }
 
@@ -1117,6 +1137,7 @@ impl HostRequest {
             diagnostics: Some(diagnostics),
             expires_at: (expires_at > 0).then_some(expires_at),
             resource_source: None,
+            probe: None,
         }
     }
 }
@@ -1193,6 +1214,10 @@ pub struct HostResponse {
     pub flows: Vec<FlowRow>,
     #[serde(default)]
     pub partial: bool,
+    /// Only in the reply to [`HostAction::Probe`]. A failed probe sets `error` to one of
+    /// [`crate::probe::PROBE_ERRORS`] instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_result: Option<ProbeResult>,
 }
 
 impl Default for HostResponse {
@@ -1212,6 +1237,7 @@ impl Default for HostResponse {
             active_tcp: 0,
             flows: Vec::new(),
             partial: false,
+            probe_result: None,
         }
     }
 }
@@ -1279,6 +1305,7 @@ impl HostResponse {
             active_tcp: 0,
             flows: Vec::new(),
             partial: false,
+            probe_result: None,
         }
     }
 }
