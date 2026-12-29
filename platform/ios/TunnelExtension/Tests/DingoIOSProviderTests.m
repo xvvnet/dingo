@@ -154,7 +154,15 @@ void dingo_enable_diagnostics(int enabled) {
     }
 }
 
+// Non-zero replaces the private page with one of exactly this many bytes.
+static size_t gControlPageBytes = 0;
+
 char *dingo_ios_control_snapshot(bool live) {
+    if (gControlPageBytes) {
+        char *page = calloc(gControlPageBytes + 1, 1);
+        memset(page, 'x', gControlPageBytes);
+        return page;
+    }
     return strdup(live ? gFlowsJSON : gDiagJSON);
 }
 
@@ -957,6 +965,21 @@ static void TestInlineStartLocalFlowsPrivacyAndStopOrder(void) {
           "stale session cannot collect");
     CHECK(callbacks.control_snapshot(callbacks.ctx, stats.session_epoch, false, page, 1) == 0,
           "oversized page dropped");
+
+    // Pages above 64 KiB reach the control worker whole, up to its 192 KiB budget plus envelope.
+    static uint8_t largePage[192 * 1024 + 1024];
+    size_t pageSizes[] = {64 * 1024 + 1, sizeof(largePage), sizeof(largePage) + 1};
+    for (size_t i = 0; i < 3; i++) {
+        gControlPageBytes = pageSizes[i];
+        memset(largePage, 0, sizeof(largePage));
+        size_t copied = callbacks.control_snapshot(callbacks.ctx, stats.session_epoch, true,
+                                                   largePage, sizeof(largePage));
+        BOOL fits = pageSizes[i] <= sizeof(largePage);
+        CHECK(copied == (fits ? pageSizes[i] : 0) &&
+              (!fits || (largePage[0] == 'x' && largePage[copied - 1] == 'x')),
+              "large private page is whole or dropped");
+    }
+    gControlPageBytes = 0;
 
     // IPC sync forwards to Rust control and frees returned string.
     // Probe: through app IPC, and from the control worker under the running epoch only.
