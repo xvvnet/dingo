@@ -20,9 +20,11 @@ export interface DeviceDiagnosticsProps {
 }
 
 const size = (bytes: number) => bytesParts(bytes).join(" ");
+const DEBUG_POLL_MS = 5000;
 
 /**
- * On-demand diagnostics and temporary DEBUG logging for one device. Nothing runs without a click.
+ * On-demand diagnostics and temporary DEBUG logging for one device. Nothing runs on the device
+ * without a click; only the DEBUG setting is read from the server.
  *
  * To embed (for example in a Users device row):
  *   <DeviceDiagnostics api={props.api} lang={props.lang()} active={props.active()}
@@ -36,6 +38,16 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
   const [node, setNode] = createSignal("");
   const [now, setNow] = createSignal(Date.now());
   createEffect(on(runs, () => setNode("")));
+
+  // Restore the server's DEBUG setting, then follow it while a window is open.
+  createEffect(on([runs, () => props.active !== false, () => props.revoked === true], ([device, active, revoked]) => {
+    if (!active || revoked) return;
+    void device.refreshDebug();
+    const timer = setInterval(() => {
+      if (device.state().debugUntil > Date.now()) void device.refreshDebug();
+    }, DEBUG_POLL_MS);
+    onCleanup(() => clearInterval(timer));
+  }));
 
   createEffect(() => {
     if (props.active === false || !state().debugUntil) return;
@@ -51,6 +63,14 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
   const remaining = () => Math.max(0, Math.ceil((state().debugUntil - now()) / 1000));
   const clock = () => `${Math.floor(remaining() / 60)}:${String(remaining() % 60).padStart(2, "0")}`;
   const tr = (key: MessageKey, params?: Record<string, string | number>) => t(props.lang, key, params);
+  const debugText = () => {
+    const s = state();
+    if (remaining() > 0) return tr(s.debugDelivered ? "debugSent" : "debugWaiting", { t: clock() });
+    if (s.debugUntil) return tr("debugExpired");
+    if (s.debugOffPending) return tr("debugOffPending");
+    if (s.debugKnown) return tr("debugIdle");
+    return s.debugQueryError ? "" : tr("debugChecking");
+  };
   const kindName = (kind: Kind) => tr(`k.${kind}`);
   const blocked = () => props.revoked === true || !!state().running;
   const failureText = (f: Failure) =>
@@ -118,8 +138,8 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
       <div class="dg-head">
         <h3 id={`${ids}-h`}>{tr("panel")}<Show when={props.deviceName}><span class="muted"> · {props.deviceName}</span></Show></h3>
         <div class="dg-debug">
-          <Show when={remaining() > 0}>
-            <span class="dg-left">{tr("debugLeft", { t: clock() })}</span>
+          <Show when={!props.revoked}>
+            <span class={remaining() > 0 ? "dg-left" : "muted"} role="status" data-debug-state>{debugText()}</span>
           </Show>
           <button type="button" data-debug="on" disabled={props.revoked || state().debugBusy || remaining() > 0} onClick={() => void runs().setDebug(true)}>
             {tr("debugOn")}
@@ -131,6 +151,9 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
       </div>
       <Show when={state().debugError}>
         <p class="error" role="alert">{tr("debugFail", { m: state().debugError })}</p>
+      </Show>
+      <Show when={!props.revoked && state().debugQueryError}>
+        <p class="error" role="alert">{tr("debugQueryFail", { m: state().debugQueryError })}</p>
       </Show>
 
       <div class="dg-actions">
