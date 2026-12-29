@@ -1,4 +1,5 @@
 import { deviceKey } from "../devices/identity";
+import { displayRoute, liveRoute } from "./connLogic";
 import type { LiveDevice, LiveFlowWithDevice } from "./types";
 
 export type DeviceFilter = "" | "online" | "offline" | "applied" | "pending" | "failed";
@@ -74,7 +75,9 @@ export function matchesLiveFlow(f: LiveFlowWithDevice, c: LiveFlowFilterCriteria
   if (c.outbound && f.outbound !== c.outbound) return false;
   if (c.minLatency && !(f.latency != null && f.latency >= c.minLatency)) return false;
   if (!c.query) return true;
-  return `${f.domain}\n${f.device.email}\n${f.device.deviceId}\n${f.rule}\n${f.policy}\n${f.outbound}\n${f.detail.group ?? ""}\n${f.detail.node ?? ""}\n${c.deviceText?.(f.device) ?? ""}`
+  // Both orders: as shown (group → node) and as stored, which history filtering takes.
+  const route = liveRoute(f);
+  return `${displayRoute(route).join(" → ")}\n${route.join(" → ")}\n${f.domain}\n${f.device.email}\n${f.device.deviceId}\n${f.rule}\n${f.policy}\n${f.outbound}\n${f.detail.group ?? ""}\n${f.detail.node ?? ""}\n${c.deviceText?.(f.device) ?? ""}`
     .toLowerCase()
     .includes(c.query);
 }

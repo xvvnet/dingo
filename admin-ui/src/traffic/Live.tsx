@@ -783,7 +783,7 @@ export function Live(props: PageProps) {
                             </td>
                             <td class="tr-hide-xs">
                               <div class="tr-two">
-                                <span title={f.detail.node || f.outbound}>
+                                <span title={displayRoute(row.route).join(" → ")}>
                                   {textOrDash(f.detail.node || f.outbound)}
                                 </span>
                                 <Show when={f.detail.routeState === "planned"}>
