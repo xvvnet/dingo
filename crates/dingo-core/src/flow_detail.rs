@@ -17,6 +17,7 @@ const REASONS: &[&str] = &[
     "dnsFailed",
     "connectionRefused",
     "connectionReset",
+    "connectionClosed",
     "networkUnreachable",
     "tlsFailed",
     "authFailed",

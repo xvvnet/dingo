@@ -429,7 +429,30 @@ fn errors_map_to_reasons_without_their_text() {
         ),
         (
             MeowError::Io(ErrorKind::UnexpectedEof.into()),
+            is(Stage::Handshake, Reason::ConnectionClosed),
+        ),
+        (
+            MeowError::RelayHopFailed {
+                hop: 1,
+                source: Box::new(MeowError::Io(ErrorKind::UnexpectedEof.into())),
+            },
+            is(Stage::Handshake, Reason::ConnectionClosed),
+        ),
+        // A more specific text wins, and a failed write is no evidence of a hang-up.
+        (
+            MeowError::Io(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "tls handshake eof",
+            )),
+            is(Stage::Handshake, Reason::TlsFailed),
+        ),
+        (
+            MeowError::Io(ErrorKind::BrokenPipe.into()),
             is(Stage::Handshake, Reason::Unknown),
+        ),
+        (
+            MeowError::Io(ErrorKind::TimedOut.into()),
+            is(Stage::Dial, Reason::Timeout),
         ),
         (
             MeowError::Io(ErrorKind::HostUnreachable.into()),
@@ -442,6 +465,20 @@ fn errors_map_to_reasons_without_their_text() {
     ] {
         assert_eq!(dial(err), expected);
     }
+    // Without a proxy there is no handshake to hang up in.
+    assert_eq!(
+        classify_dial_error(
+            &MeowError::Io(ErrorKind::UnexpectedEof.into()),
+            Network::Tcp,
+            true
+        ),
+        is(Stage::Dial, Reason::Unknown)
+    );
+    // Once relaying, an end of stream is how connections normally finish.
+    assert_eq!(
+        classify_relay_error(&MeowError::Io(ErrorKind::UnexpectedEof.into()), false),
+        is(Stage::Relay, Reason::Unknown)
+    );
     assert_eq!(
         classify_dial_error(&MeowError::UdpNotSupported, Network::Udp, false),
         is(Stage::Dial, Reason::UdpUnsupported)

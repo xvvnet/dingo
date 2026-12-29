@@ -89,6 +89,7 @@ const FLOW_REASONS = [
   "dnsFailed",
   "connectionRefused",
   "connectionReset",
+  "connectionClosed",
   "networkUnreachable",
   "tlsFailed",
   "authFailed",
