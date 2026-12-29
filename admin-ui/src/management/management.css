@@ -114,24 +114,23 @@
 .mg-sec-h h3 { margin: 0; font-size: 13px; font-weight: 600; }
 .mg-sec-h .muted { font-size: 12px; }
 
-.mg-devwrap { border: 1px solid var(--mg-line-soft); border-radius: 10px; }
+.mg-devwrap { position: relative; border: 1px solid var(--mg-line-soft); border-radius: 10px; }
 .mg-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .mg-table th { padding: 8px 12px; text-align: left; color: var(--muted); font-size: 11.5px; font-weight: 500; white-space: nowrap; border-bottom: 1px solid var(--line); }
 .mg-table td { padding: 10px 12px; vertical-align: middle; border-bottom: 1px solid var(--mg-line-soft); }
 .mg-table tbody tr:last-child td { border-bottom: 0; }
 .mg-act { text-align: right; width: 1%; white-space: nowrap; }
-.mg-dev { display: grid; gap: 1px; min-width: 0; justify-items: start; }
+.mg-dev { display: grid; gap: 1px; min-width: 0; justify-items: start; white-space: normal; }
 .mg-dev-name { font-weight: 550; overflow-wrap: anywhere; }
-.mg-dev-sys { color: var(--muted); font-size: 11.5px; }
-.mg-dev-id { color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
-.mg-dev-id.solo { color: var(--ink); font-size: 12px; }
+.mg-dev-sys { color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
 .mg-only-sm { display: none; }
 .mg-two { display: grid; gap: 3px; justify-items: start; }
 .mg-sm { color: var(--muted); font-size: 11.5px; }
-.mg-detail-row td { background: color-mix(in srgb, var(--ink) 2.5%, transparent); }
+.mg-detail-row td { white-space: normal; background: color-mix(in srgb, var(--ink) 2.5%, transparent); }
 .mg-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; font-size: 12px; }
 .mg-kv dt { color: var(--muted); }
 .mg-kv dd { margin: 0; overflow-wrap: anywhere; }
+.mg-dev-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 
 /* ── dialogs ── */
 .mg-dialog { width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--ink); box-shadow: 0 18px 50px rgba(0, 0, 0, .28); overflow: auto; }
@@ -159,6 +158,8 @@
 .mg-meta b { font-weight: 550; color: var(--ink); }
 
 /* ── small screens ── */
+/* The sign-in date moves to the device's details, leaving room for its name. */
+@media (max-width: 1360px) { .mg-hide-md { display: none; } }
 @media (max-width: 960px) {
   .mg-split { grid-template-columns: minmax(0, 1fr); }
   .mg-list { position: static; max-height: 280px; }
@@ -168,6 +169,7 @@
   .mg-stat-v { margin: 0; }
   .mg-hide-sm { display: none; }
   .mg-only-sm { display: block; }
+  .mg-two .mg-sm { white-space: normal; }
   .mg-acts { width: 100%; }
   .mg-acts .mg-btn { flex: 1 1 calc(50% - 6px); min-height: 36px; }
   .mg-table th, .mg-table td { padding: 9px 8px; }

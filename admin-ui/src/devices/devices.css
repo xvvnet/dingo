@@ -1,0 +1,12 @@
+/* Shared device identity. Colours come from the shell's variables; sizes follow the surrounding table. */
+.dev { display: inline-flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: 100%; line-height: 1.35; text-align: left; }
+.dev > .dev-name { max-width: 100%; overflow-wrap: anywhere; white-space: normal; color: var(--ink); font-weight: 500; }
+.dev > .dev-detail { max-width: 100%; overflow-wrap: anywhere; white-space: normal; color: var(--muted); font-size: 11px; }
+.dev-open { padding: 0; border: 0; border-radius: 4px; background: none; font: inherit; text-align: left; cursor: pointer; }
+.dev > .dev-open:hover { color: var(--accent-ink); text-decoration: underline; }
+.dev-open:focus-visible, .dev-copy-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dev-copy { position: relative; display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.dev-copy code { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-family: var(--mono); font-size: 11.5px; user-select: all; }
+.dev-copy-btn { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.dev-copy-btn:hover { background: var(--hover); color: var(--ink); }
+.dev-vh { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
