@@ -172,6 +172,9 @@ struct FakeProvider {
     resource_sources: Mutex<Vec<HostResourceSource>>,
     /// A provider without the `control_probe` callback.
     no_probe: bool,
+    health_reads: AtomicUsize,
+    /// Keeps a health read from returning, as a slow host would.
+    hold_health: AtomicBool,
 }
 
 impl Default for FakeProvider {
@@ -194,6 +197,8 @@ impl Default for FakeProvider {
             renewals: Mutex::new(Vec::new()),
             terminations: Mutex::new(Vec::new()),
             no_probe: false,
+            health_reads: AtomicUsize::new(0),
+            hold_health: AtomicBool::new(false),
         }
     }
 }
@@ -237,6 +242,10 @@ impl TunnelProviderAdapter for FakeProvider {
     fn probe(&self, epoch: u64, request: &ProbeRequest) -> Result<Vec<ProbeRow>, &'static str> {
         assert!(epoch > 0);
         if request.kind == ProbeKind::Health {
+            self.health_reads.fetch_add(1, Ordering::SeqCst);
+            wait_until(Duration::from_secs(10), || {
+                !self.hold_health.load(Ordering::SeqCst)
+            });
             return Ok(vec![ProbeRow {
                 node: Some("HK 1".to_owned()),
                 reason: Some("marked_down".to_owned()),
@@ -1026,8 +1035,10 @@ fn logs_and_probe_negotiate_independently_with_and_without_a_probe_callback() {
         let api = Arc::new(MockApi::new(Ok(rev1)));
         let provider = Arc::new(FakeProvider {
             no_probe,
+            hold_health: AtomicBool::new(true),
             ..FakeProvider::default()
         });
+        let clock = Arc::new(FakeClock::new(now_ms));
         *provider.fail_reload_for_rev.lock().unwrap() = Some(2);
         let eng = TunnelControlEngine::new_with_deps(
             TunnelControlConfigInput {
@@ -1043,7 +1054,7 @@ fn logs_and_probe_negotiate_independently_with_and_without_a_probe_callback() {
             Arc::new(SharedKeychainFactory {
                 backend: env.keychain.clone(),
             }),
-            Arc::new(FakeClock::new(now_ms)) as Arc<dyn Clock>,
+            Arc::clone(&clock) as Arc<dyn Clock>,
             fast_timing(),
         );
         eng.start(1, now_secs + 3600).unwrap();
@@ -1087,7 +1098,13 @@ fn logs_and_probe_negotiate_independently_with_and_without_a_probe_callback() {
                 .iter()
                 .any(|e| e["module"] == "config" && e["code"] == "apply_failed")
         );
+        let reads = || provider.health_reads.load(Ordering::SeqCst);
+        if !no_probe {
+            assert!(wait_until(Duration::from_secs(2), || reads() == 1));
+        }
+        // Answered while the health read is still out.
         probe("after-logs");
+        assert!(provider.hold_health.swap(false, Ordering::SeqCst));
         if !no_probe {
             wait_for(&|m| {
                 m["type"] == "logs"
@@ -1103,6 +1120,17 @@ fn logs_and_probe_negotiate_independently_with_and_without_a_probe_callback() {
         *provider.sample.lock().unwrap() = Some(diagnostic_page());
         ws.push(json!({"type":"watch", "enabled":true}));
         wait_for(&|m| m["type"] == "connections" && m["flows"][0]["id"] == "live");
+
+        // Many heartbeats, one read a minute. In steps, so the socket lease stays renewed.
+        for _ in 0..11 {
+            clock.advance_ms(5_000);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(reads(), usize::from(!no_probe));
+        clock.advance_ms(5_000);
+        if !no_probe {
+            assert!(wait_until(Duration::from_secs(2), || reads() == 2));
+        }
         eng.stop();
     }
 }
