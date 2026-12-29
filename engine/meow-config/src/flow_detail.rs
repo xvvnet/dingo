@@ -67,6 +67,7 @@ tokens! {
         DnsFailed => "dnsFailed",
         ConnectionRefused => "connectionRefused",
         ConnectionReset => "connectionReset",
+        ConnectionClosed => "connectionClosed",
         NetworkUnreachable => "networkUnreachable",
         TlsFailed => "tlsFailed",
         AuthFailed => "authFailed",
@@ -319,13 +320,17 @@ pub fn classify_dial_error(err: &MeowError, network: Network, direct: bool) -> F
         MeowError::RelayHopFailed { source, .. } => classify_dial_error(source, network, direct),
         MeowError::Io(e) => {
             let lower = e.to_string().to_ascii_lowercase();
-            let reason = kind_reason(e.kind()).unwrap_or_else(|| text_reason(&lower));
+            let mut reason = kind_reason(e.kind()).unwrap_or_else(|| text_reason(&lower));
             // Only a connection that was accepted can end.
             let ended = matches!(
                 e.kind(),
                 io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
             );
             if ended && !direct {
+                // It hung up with a reply still owed. A broken pipe names only our own write.
+                if reason == Reason::Unknown && e.kind() == io::ErrorKind::UnexpectedEof {
+                    reason = Reason::ConnectionClosed;
+                }
                 return handshake(reason);
             }
             Failure::new(dial_stage(reason, &lower, direct), reason)

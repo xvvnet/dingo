@@ -832,7 +832,12 @@ fn engine_e2e_probes_and_flows_report_what_the_engine_measured() {
     );
     for (domain, node, stage, reason) in [
         ("down.example.test", "refused", "dial", "connectionRefused"),
-        ("cut.example.test", "hangs-up", "handshake", "unknown"),
+        (
+            "cut.example.test",
+            "hangs-up",
+            "handshake",
+            "connectionClosed",
+        ),
     ] {
         let (local, stored) = world.sample(&device, domain);
         println!("sample {stored}");
@@ -850,6 +855,15 @@ fn engine_e2e_probes_and_flows_report_what_the_engine_measured() {
                 &detail["success"]
             ),
             (&json!(node), &json!(stage), &json!(reason), &json!(false))
+        );
+        // The admin's reason filter knows the word and finds this connection.
+        let path = format!("/admin/api/connections?reason={reason}");
+        let (status, found) = world.admin.http(&path, None);
+        assert_eq!(status, 200, "{found}");
+        let found = found["connections"].as_array().unwrap();
+        assert!(
+            found.iter().any(|row| row["id"] == stored["id"]),
+            "{found:?}"
         );
         // The server derives the log entry from that sample.
         let logs = world.logs(&device, "flow_failed");

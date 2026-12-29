@@ -142,6 +142,7 @@ const MESSAGES = {
   "re.dnsFailed": ["域名解析失败", "DNS lookup failed"],
   "re.connectionRefused": ["连接被拒绝", "Connection refused"],
   "re.connectionReset": ["连接被重置", "Connection reset"],
+  "re.connectionClosed": ["连接提前关闭", "Connection closed early"],
   "re.networkUnreachable": ["网络不可达", "Network unreachable"],
   "re.tlsFailed": ["TLS 失败", "TLS failed"],
   "re.authFailed": ["认证失败", "Authentication failed"],
