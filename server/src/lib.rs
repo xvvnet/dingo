@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config_compiler;
 pub mod connection;
 pub mod crypto;
+pub mod flow_detail;
 pub mod i18n;
 pub mod realtime;
 pub mod resources;

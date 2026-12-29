@@ -696,6 +696,7 @@ fn ios_app_preserves_local_flows_and_yields_managed_reporting_to_extension() {
         }],
         active_tcp: 2,
         flows: vec![FlowRow {
+            detail: None,
             id: "flow-ios-1".to_owned(),
             started_at: now_ms - 1_000,
             ended_at: 0,

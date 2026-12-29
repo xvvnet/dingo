@@ -352,6 +352,9 @@ pub struct DiagnosticConnectionEntry {
     pub status: Option<String>,
     #[serde(default)]
     pub latency_ms: Option<u64>,
+    /// Untyped so an unrecognised value never rejects the batch.
+    #[serde(default)]
+    pub detail: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -880,6 +883,7 @@ async fn post_diagnostics(
             network: entry.network,
             status: entry.status,
             latency_ms: entry.latency_ms,
+            detail: entry.detail,
         });
     }
 
