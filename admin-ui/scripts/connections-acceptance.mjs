@@ -277,13 +277,13 @@ async function run() {
     [ALICE, "dev-1", HISTORY[2].endedAt - 300_000, HISTORY[2].endedAt + 300_000],
   );
   const logsView = page.locator("[data-page=logs]:not([hidden])");
-  const logRow = logsView.locator("tbody tr.tr-row").filter({ hasText: "flow_failed" });
+  const logRow = logsView.locator("tbody tr.tr-row");
   await logRow.first().waitFor();
 
   // Merged log → its representative connection.
   const around = logsView.locator("[data-action=around]");
   for (let i = 0; i < (await logRow.count()); i++) {
-    await logRow.nth(i).click();
+    await logRow.nth(i).locator("td").first().click();
     if ((await logsView.locator("tr.tr-det").innerText()).includes(uuid(3))) break;
   }
   await around.click();
