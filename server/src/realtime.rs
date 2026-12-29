@@ -1226,6 +1226,9 @@ pub async fn handle_ws_connection(
     let mut ping_timer = time::interval_at(Instant::now() + ping_dur, ping_dur);
     ping_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    // At most one check runs at a time, off this loop so a slow database never delays the socket.
+    let mut session_check: Option<task::JoinHandle<Result<Option<u64>, StoreError>>> = None;
+
     let mut last_activity = Instant::now();
     let mut invalid_messages: usize = 0;
     let mut logs_enabled = false;
@@ -1486,27 +1489,22 @@ pub async fn handle_ws_connection(
                 }
             }
 
-            _ = db_poll.tick() => {
-                let store_clone = store.clone();
-                let hash_clone = token_hash.clone();
-                let expected_session_id = session.session_id;
-                let uid = session.user_id;
+            _ = db_poll.tick(), if session_check.is_none() => {
+                let store = store.clone();
+                let token_hash = token_hash.clone();
+                let session_id = session.session_id;
+                session_check = Some(task::spawn_blocking(move || {
+                    store.poll_session(session_id, &token_hash)
+                }));
+            }
 
-                let check = task::spawn_blocking(move || -> Result<Option<u64>, StoreError> {
-                    let Some(active) = store_clone.authenticate_token_hash(&hash_clone)? else {
-                        return Ok(None);
-                    };
-                    if active.session_id != expected_session_id {
-                        return Ok(None);
-                    }
-                    let rev = store_clone
-                        .get_profile_by_user_id(uid)?
-                        .map(|p| p.revision)
-                        .unwrap_or(0);
-                    Ok(Some(rev))
-                })
-                .await;
-
+            check = async {
+                match session_check.as_mut() {
+                    Some(check) => check.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                session_check = None;
                 match check {
                     Ok(Ok(None)) => {
                         let _ = send_server_event(&mut ws_sink, &ServerEvent::SessionRevoked).await;

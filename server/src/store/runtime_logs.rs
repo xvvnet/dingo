@@ -349,7 +349,9 @@ impl Store {
             }
         }
 
-        let conn = self.lock_conn()?;
+        let mut reader = self.lock_reader()?;
+        // One snapshot, so the total and the page agree.
+        let conn = db(reader.transaction(), "failed to begin runtime log read")?;
         let total: i64 = db(
             conn.query_row(
                 &format!("SELECT COUNT(*){filter}"),
