@@ -2193,6 +2193,10 @@ async fn ws_stays_responsive_while_the_database_is_blocked() {
     srv.store.create_user("alice@example.com", &pw).unwrap();
     let token = srv.login("alice@example.com", "stall-pw-123", "dev-a").await;
     let mut ws = srv.connect_ws(&token).await;
+    // An answered ping means the connection is past its initial profile read.
+    ws.send(WsMessage::Ping(vec![255].into())).await.unwrap();
+    let ready = timeout(Duration::from_secs(5), ws.next()).await.unwrap();
+    assert_eq!(ready.unwrap().unwrap(), WsMessage::Pong(vec![255].into()));
 
     // Another process holds SQLite's write lock, so this write waits on it with the store locked.
     let blocker = rusqlite::Connection::open(srv.store.db_path()).unwrap();
