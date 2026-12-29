@@ -18,6 +18,18 @@ import {
 } from "./format";
 import { t } from "./i18n";
 import {
+  NO_FILTERS,
+  displayRoute,
+  displayRouteLabel,
+  fromLive,
+  fromRecord,
+  groupOf,
+  matchesFilters,
+  mergeRows,
+  parsePort,
+  rangeIncludesNow,
+} from "./connLogic";
+import {
   compareLiveDevices,
   compareLiveFlows,
   flowKey,
@@ -34,7 +46,7 @@ import {
   validateCustomRange,
   windowOf,
 } from "./timeRange";
-import { readLive, type LiveDevice, type LiveFlowWithDevice, type StatsResponse } from "./types";
+import { FLOW_STATUS_TONE, readDetail, readFlow, readLive, type ConnectionRecord, type LiveDevice, type LiveFlowWithDevice, type StatsResponse } from "./types";
 
 describe("traffic format & i18n helpers", () => {
   it("formats bytes and rates with expected precision", () => {
@@ -241,6 +253,7 @@ describe("live parsing & sorting", () => {
       network: "tcp",
       status: "active",
       latency,
+      detail: {},
       device: devB,
     });
     const list = [makeFlow("a", 100, 500, null), makeFlow("b", 200, 100, 40), makeFlow("c", 150, 1000, 200)];
@@ -275,5 +288,109 @@ describe("live parsing & sorting", () => {
         query: "",
       }),
     ).toBe(false);
+  });
+});
+
+describe("connection rows", () => {
+  const record = (over: Partial<ConnectionRecord>): ConnectionRecord => ({
+    email: "a@example.com",
+    deviceId: "d1",
+    startedAt: 100,
+    endedAt: 200,
+    domain: "example.com",
+    route: ["HK-01", "Proxy"],
+    uploaded: 1,
+    downloaded: 2,
+    ...over,
+  });
+  const device = { email: "a@example.com", deviceId: "d1" };
+  const flow = (over: Record<string, unknown>) =>
+    readFlow({ id: "f1", startedAt: 100, endedAt: 0, domain: "example.com", status: "active", ...over });
+
+  it("keeps only known diagnostics and treats 0 ms as not measured", () => {
+    expect(
+      readDetail({
+        stage: "dial",
+        reason: "connectionRefused",
+        port: 443,
+        appProtocol: "https",
+        proxyProtocol: "trojan",
+        routeState: "planned",
+        group: "Proxy",
+        node: "HK-01",
+      }),
+    ).toMatchObject({ stage: "dial", reason: "connectionRefused", port: 443, routeState: "planned" });
+    const bad = readDetail({ stage: "x", reason: "x", port: 0, appProtocol: "ftp", routeState: "x" });
+    expect(Object.values(bad).every((v) => v === undefined)).toBe(true);
+    expect(readDetail(undefined).port).toBeUndefined();
+    expect(flow({ latencyMs: 0 }).latency).toBeNull();
+    expect(fromRecord(record({ latencyMs: 0 })).latency).toBeNull();
+  });
+
+  it("never turns an old closed status into success and gives each status its own tone", () => {
+    expect(fromRecord(record({ status: "closed", detail: { success: true } })).status).toBe("closed");
+    expect(fromRecord(record({ status: "success" })).status).toBe("success");
+    expect(new Set(Object.values(FLOW_STATUS_TONE)).size).toBe(6);
+  });
+
+  it("shows routes group first without touching the raw order", () => {
+    const row = fromRecord(record({}));
+    expect(displayRoute(row.route)).toEqual(["Proxy", "HK-01"]);
+    expect(row.route).toEqual(["HK-01", "Proxy"]);
+    expect(displayRouteLabel("HK-01 → Proxy")).toBe("Proxy → HK-01");
+    expect(groupOf(row)).toBe("Proxy");
+    expect(groupOf(fromRecord(record({ route: ["直连"], policy: "默认" })))).toBe("");
+    const live = fromLive(flow({ rule: "默认", policy: "Proxy", outbound: "HK-01" }), device);
+    expect(live.route).toEqual(["HK-01", "Proxy"]);
+    expect(fromLive(flow({ rule: "默认", policy: "默认", outbound: "直连" }), device).route).toEqual(["直连"]);
+  });
+
+  it("puts active rows first and merges by device and id, preferring the ended record", () => {
+    const live = [
+      fromLive(flow({ id: "f1" }), device),
+      fromLive(flow({ id: "f2", startedAt: 300 }), device),
+      fromLive(flow({ id: "f2", startedAt: 300 }), device),
+      fromLive(flow({ id: "f3", endedAt: 400, status: "closed" }), device),
+      fromLive(flow({ id: "f1" }), { ...device, deviceId: "d2" }),
+    ];
+    const history = [fromRecord(record({ id: "f1", status: "success" }))];
+    const merged = mergeRows(live, history);
+    expect(merged.keys).toEqual(["d1|f2", "d2|f1", "d1|f1"]);
+    expect(merged.active).toBe(2);
+    expect(merged.byKey.get("d1|f1")?.status).toBe("success");
+  });
+
+  it("keeps every record from before ids existed", () => {
+    const same = fromRecord(record({}));
+    expect(mergeRows([], [same, same]).keys).toHaveLength(2);
+  });
+
+  it("filters live rows the way the server filters history", () => {
+    const row = fromLive(
+      flow({
+        network: "udp",
+        rule: "r",
+        policy: "Proxy",
+        outbound: "HK-01",
+        detail: { port: 443, appProtocol: "quic", proxyProtocol: "hysteria2", stage: "relay", reason: "noResponse" },
+      }),
+      device,
+    );
+    const match = (over: Partial<typeof NO_FILTERS>) => matchesFilters(row, { ...NO_FILTERS, ...over });
+    expect(match({})).toBe(true);
+    expect(match({ port: "443", appProtocol: "quic", proxyProtocol: "hysteria2", stage: "relay" })).toBe(true);
+    expect(match({ route: "HK-01 → Proxy", domain: "EXAMPLE", network: "udp", status: "active" })).toBe(true);
+    expect(match({ route: "Proxy → HK-01" })).toBe(false);
+    expect(match({ port: "80" })).toBe(false);
+    expect(match({ reason: "timeout" })).toBe(false);
+    expect(parsePort("65536")).toBeUndefined();
+    expect(parsePort("4a")).toBeUndefined();
+  });
+
+  it("only places active connections in ranges that reach the present", () => {
+    expect(rangeIncludesNow({ preset: "1h" }, 1000)).toBe(true);
+    expect(rangeIncludesNow({ from: 0, to: 2000 }, 1000)).toBe(true);
+    expect(rangeIncludesNow({ from: 0, to: 500 }, 1000)).toBe(false);
+    expect(rangeIncludesNow({ from: 1500, to: 2000 }, 1000)).toBe(false);
   });
 });

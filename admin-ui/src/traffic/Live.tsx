@@ -2,7 +2,9 @@ import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMou
 import { History, Pause, Play, Search, X } from "lucide-solid";
 import type { PageProps } from "../shared";
 import { ApplyBadge, FlowStatusBadge, OnlineBadge, Spinner } from "./components/Badges";
+import { DiagnosticItems, DomainCell } from "./components/FlowInfo";
 import { useVisibleColumns } from "./components/useVisibleColumns";
+import { NO_FILTERS, displayRoute, fromLive } from "./connLogic";
 import {
   ago,
   dateLong,
@@ -12,10 +14,7 @@ import {
   formatBytes,
   formatNum,
   hms,
-  isAbortError,
   latencyText,
-  networkText,
-  qs,
   revText,
   shortId,
   textOrDash,
@@ -32,16 +31,14 @@ import {
   type FlowSort,
 } from "./liveLogic";
 import {
+  APP_PROTOCOLS,
   FLOW_STATUS_KEYS,
   isDeviceVpnState,
-  readLive,
   type LiveDevice,
   type LiveFlowWithDevice,
-  type LiveResponse,
 } from "./types";
+import { useLivePoll } from "./useLivePoll";
 
-const POLL_MS = 2500;
-const TIMEOUT_MS = 8000;
 const MAX_DEV = 200;
 const MAX_FLOWS = 300;
 const LATENCY_THRESHOLDS = [100, 300, 1000] as const;
@@ -64,54 +61,18 @@ export function Live(props: PageProps) {
   const [policy, setPolicy] = createSignal("");
   const [outbound, setOutbound] = createSignal("");
   const [minLatency, setMinLatency] = createSignal("");
+  const [appProtocol, setAppProtocol] = createSignal("");
   const [sort, setSort] = createSignal<FlowSort>("new");
   const [paused, setPaused] = createSignal(false);
   const [openFlows, setOpenFlows] = createSignal<ReadonlySet<string>>(new Set());
 
   const [devices, setDevices] = createSignal<LiveDevice[] | null>(null);
-  const [updatedAt, setUpdatedAt] = createSignal(0);
-  const [error, setError] = createSignal<string | null>(null);
-  const [busy, setBusy] = createSignal(false);
-
   const devCols = useVisibleColumns(9);
   const flowCols = useVisibleColumns(9);
 
   let rootEl: HTMLElement | undefined;
-  let seq = 0;
-  let fails = 0;
-  let ctrl: AbortController | null = null;
-  let pollTimer: ReturnType<typeof setTimeout> | undefined;
-  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
   const query = createMemo(() => queryRaw().trim().toLowerCase());
-
-  const canRun = () => props.active() && !paused() && !document.hidden;
-
-  const clearTimers = () => {
-    if (pollTimer !== undefined) {
-      clearTimeout(pollTimer);
-      pollTimer = undefined;
-    }
-    if (timeoutTimer !== undefined) {
-      clearTimeout(timeoutTimer);
-      timeoutTimer = undefined;
-    }
-  };
-
-  const stop = () => {
-    clearTimers();
-    seq += 1;
-    if (ctrl) {
-      ctrl.abort();
-      ctrl = null;
-    }
-    setBusy(false);
-  };
-
-  const scheduleNext = (ms: number) => {
-    if (pollTimer !== undefined) clearTimeout(pollTimer);
-    pollTimer = canRun() ? setTimeout(poll, ms) : undefined;
-  };
 
   const restoreFocusIfLost = (key: string | null) => {
     if (!key || !rootEl) return;
@@ -124,64 +85,15 @@ export function Live(props: PageProps) {
     });
   };
 
-  const poll = () => {
-    if (pollTimer !== undefined) {
-      clearTimeout(pollTimer);
-      pollTimer = undefined;
-    }
-    if (!canRun()) return;
-    if (ctrl) ctrl.abort();
-    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
-
-    const my = ++seq;
-    const ac = new AbortController();
-    ctrl = ac;
-    let timedOut = false;
-    timeoutTimer = setTimeout(() => {
-      if (my === seq) {
-        timedOut = true;
-        ac.abort();
-      }
-    }, TIMEOUT_MS);
-    setBusy(devices() === null);
-
-    props.api
-      .get<LiveResponse>(`/live${qs({ watch: 1 })}`, ac.signal)
-      .then(
-        (res) => {
-          if (my !== seq) return;
-          if (timeoutTimer !== undefined) {
-            clearTimeout(timeoutTimer);
-            timeoutTimer = undefined;
-          }
-          ctrl = null;
-          setBusy(false);
-          const activeKey =
-            rootEl && document.activeElement && rootEl.contains(document.activeElement)
-              ? document.activeElement.getAttribute("data-k")
-              : null;
-          const nextDevs = readLive(res);
-          setDevices(nextDevs);
-          setUpdatedAt(Date.now());
-          setError(null);
-          fails = 0;
-          restoreFocusIfLost(activeKey);
-          scheduleNext(POLL_MS);
-        },
-        (e: unknown) => {
-          if (my !== seq || (!timedOut && isAbortError(e))) return;
-          if (timeoutTimer !== undefined) {
-            clearTimeout(timeoutTimer);
-            timeoutTimer = undefined;
-          }
-          ctrl = null;
-          setBusy(false);
-          fails += 1;
-          setError(timedOut ? t(props.lang(), "err.net") : errMessage(e, props.lang()));
-          scheduleNext(Math.min(POLL_MS * Math.pow(2, fails), 15_000));
-        },
-      );
-  };
+  const live = useLivePoll(props, () => props.active() && !paused(), (nextDevs) => {
+    const activeKey =
+      rootEl && document.activeElement && rootEl.contains(document.activeElement)
+        ? document.activeElement.getAttribute("data-k")
+        : null;
+    setDevices(nextDevs);
+    restoreFocusIfLost(activeKey);
+  });
+  const { busy, error, updatedAt, retry: poll } = live;
 
   // Apply navigation params (e.g. from Users view -> Live with { email } or { email, deviceId }).
   createEffect(() => {
@@ -190,22 +102,6 @@ export function Live(props: PageProps) {
     if ("email" in p) setEmail(p.email || "");
     if ("deviceId" in p) setSelectedDev(p.deviceId || "");
     else if ("email" in p) setSelectedDev("");
-  });
-
-  // Keep poll's reads (especially devices) out of the effect's dependencies.
-  // A successful response schedules the next tick, never an immediate fetch.
-  const syncPolling = () => {
-    if (canRun()) poll();
-    else stop();
-  };
-  createEffect(on([props.active, paused], syncPolling));
-
-  onMount(() => {
-    document.addEventListener("visibilitychange", syncPolling);
-    onCleanup(() => {
-      document.removeEventListener("visibilitychange", syncPolling);
-      stop();
-    });
   });
 
   const summary = createMemo(() => {
@@ -286,6 +182,7 @@ export function Live(props: PageProps) {
       policy: policy(),
       outbound: outbound(),
       minLatency: minLatency() ? Number(minLatency()) : 0,
+      appProtocol: appProtocol(),
       query: query(),
     };
     const s = sort();
@@ -665,7 +562,7 @@ export function Live(props: PageProps) {
             >
               <option value="">{t(props.lang(), "cx.allStatus")}</option>
               <For each={FLOW_STATUS_KEYS}>
-                {(k) => <option value={k}>{t(props.lang(), `fs.${k}` as MsgKey)}</option>}
+                {(k) => <option value={k}>{t(props.lang(), `fs.${k}`)}</option>}
               </For>
             </select>
 
@@ -678,6 +575,16 @@ export function Live(props: PageProps) {
               <option value="">{t(props.lang(), "cx.allNet")}</option>
               <option value="tcp">TCP</option>
               <option value="udp">UDP</option>
+            </select>
+
+            <select
+              class="tr-sel"
+              aria-label={t(props.lang(), "cx.appAria")}
+              value={appProtocol()}
+              onChange={(e) => setAppProtocol(e.currentTarget.value)}
+            >
+              <option value="">{t(props.lang(), "cx.allApp")}</option>
+              <For each={APP_PROTOCOLS}>{(v) => <option value={v}>{v.toUpperCase()}</option>}</For>
             </select>
 
             <select
@@ -790,6 +697,7 @@ export function Live(props: PageProps) {
                   >
                     {(f, i) => {
                       const k = flowKey(f);
+                      const row = fromLive(f, f.device);
                       const isOpen = () => openFlows().has(k);
                       const detId = () => `tr-lv-d-${i()}`;
                       const span = () =>
@@ -821,8 +729,8 @@ export function Live(props: PageProps) {
                             >
                               {when(f.startedAt, props.lang())}
                             </td>
-                            <td class="tr-mono" title={f.domain}>
-                              {f.domain || "—"}
+                            <td title={f.domain}>
+                              <DomainCell row={row} lang={props.lang} />
                             </td>
                             <td class="tr-hide-sm">
                               <div class="tr-who">
@@ -840,14 +748,16 @@ export function Live(props: PageProps) {
                             </td>
                             <td class="tr-hide-xs">
                               <div class="tr-two">
-                                <span title={f.outbound}>{textOrDash(f.outbound)}</span>
-                                <Show when={f.network}>
-                                  <span class="tr-sm">{networkText(f.network)}</span>
+                                <span title={f.detail.node || f.outbound}>
+                                  {textOrDash(f.detail.node || f.outbound)}
+                                </span>
+                                <Show when={f.detail.routeState === "planned"}>
+                                  <span class="tr-sm">{t(props.lang(), "planned")}</span>
                                 </Show>
                               </div>
                             </td>
                             <td>
-                              <FlowStatusBadge status={f.status} lang={props.lang} xsDot />
+                              <FlowStatusBadge status={f.status} lang={props.lang} />
                             </td>
                             <td
                               class="tr-hide-sm tr-hide-md tr-num"
@@ -868,17 +778,12 @@ export function Live(props: PageProps) {
                                   <dd>{f.device.email || "—"}</dd>
                                   <dt>{t(props.lang(), "kv.device")}</dt>
                                   <dd class="tr-mono">{f.device.deviceId}</dd>
-                                  <dt>{t(props.lang(), "kv.rule")}</dt>
-                                  <dd>{textOrDash(f.rule)}</dd>
-                                  <dt>{t(props.lang(), "kv.policy")}</dt>
-                                  <dd>{textOrDash(f.policy)}</dd>
-                                  <dt>{t(props.lang(), "kv.outbound")}</dt>
-                                  <dd>{textOrDash(f.outbound)}</dd>
-                                  <dt>{t(props.lang(), "kv.network")}</dt>
-                                  <dd>{textOrDash(networkText(f.network))}</dd>
+                                  <dt>{t(props.lang(), "cx.route")}</dt>
+                                  <dd>{displayRoute(row.route).join(" → ") || "—"}</dd>
+                                  <DiagnosticItems row={row} lang={props.lang} />
                                   <dt>{t(props.lang(), "kv.status")}</dt>
                                   <dd>
-                                    {f.status ? t(props.lang(), `fs.${f.status}` as MsgKey) : "—"}
+                                    {f.status ? t(props.lang(), `fs.${f.status}`) : "—"}
                                   </dd>
                                   <dt>{t(props.lang(), "kv.latency")}</dt>
                                   <dd>{latencyText(f.latency, props.lang())}</dd>
@@ -907,13 +812,8 @@ export function Live(props: PageProps) {
                                     class="tr-btn"
                                     onClick={() =>
                                       props.go("connections", {
+                                        ...NO_FILTERS,
                                         domain: f.domain,
-                                        route: "",
-                                        rule: "",
-                                        policy: "",
-                                        outbound: "",
-                                        status: "",
-                                        network: "",
                                         email: f.device.email,
                                         deviceId: f.device.deviceId,
                                         range: "24h",
