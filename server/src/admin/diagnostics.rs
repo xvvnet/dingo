@@ -27,15 +27,22 @@ pub(super) struct DiagnosticsRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DiagnosticsResponse {
+    /// Which sign-in of the device answered; grows with each new one. Not a credential.
+    session_generation: i64,
     id: String,
     results: Vec<ProbeRow>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DiagnosticsError {
     error: &'static str,
     code: &'static str,
+    /// The sign-in the refused or failed diagnostic was addressed to, when still the current one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_generation: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,7 +161,7 @@ impl Failure {
         }
     }
 
-    fn response(self, headers: &HeaderMap) -> Response {
+    fn response(self, headers: &HeaderMap, session_id: Option<i64>) -> Response {
         let (status, code, en, zh) = self.describe();
         let locale = headers
             .get(ACCEPT_LANGUAGE)
@@ -163,7 +170,13 @@ impl Failure {
             Locale::En => en,
             Locale::Zh => zh,
         };
-        let mut response = json_no_store(status, &DiagnosticsError { error, code });
+        let session_generation = session_id.filter(|_| !matches!(self, Self::SessionChanged));
+        let body = DiagnosticsError {
+            error,
+            code,
+            session_generation,
+        };
+        let mut response = json_no_store(status, &body);
         if let Self::RateLimited(secs) = self {
             response
                 .headers_mut()
@@ -264,13 +277,19 @@ async fn target(state: &AppState, email: &str, device_id: &str) -> Result<Target
         .map_err(|_| Failure::Internal)?
 }
 
-async fn run(state: &AppState, req: DiagnosticsRequest) -> Result<DiagnosticsResponse, Failure> {
+/// `session_id` is filled once the request is addressed to a sign-in.
+async fn run(
+    state: &AppState,
+    req: DiagnosticsRequest,
+    session_id: &mut Option<i64>,
+) -> Result<DiagnosticsResponse, Failure> {
     if validate_device_id(&req.device_id).is_err()
         || req.node.is_some() != (req.kind == ProbeKind::Node)
     {
         return Err(Failure::InvalidRequest);
     }
     let before = target(state, &req.email, &req.device_id).await?;
+    *session_id = Some(before.session_id);
     if req
         .node
         .as_deref()
@@ -314,6 +333,7 @@ async fn run(state: &AppState, req: DiagnosticsRequest) -> Result<DiagnosticsRes
         return Err(Failure::Revision);
     }
     Ok(DiagnosticsResponse {
+        session_generation: before.session_id,
         id: ticket.id.clone(),
         results,
     })
@@ -325,8 +345,9 @@ pub(super) async fn post_diagnostics(
     headers: HeaderMap,
     AdminJson(req): AdminJson<DiagnosticsRequest>,
 ) -> Result<Response, ApiError> {
-    Ok(match run(&state, req).await {
+    let mut session_id = None;
+    Ok(match run(&state, req, &mut session_id).await {
         Ok(body) => json_no_store(StatusCode::OK, &body),
-        Err(failure) => failure.response(&headers),
+        Err(failure) => failure.response(&headers, session_id),
     })
 }

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AdminApi } from "../api/client";
 import { isTruncation, measuredAt, readLogs, readResults, untested } from "./data";
-import { codeLabel, moduleLabel, probeReasonLabel, reasonLabel, stageLabel } from "./names";
+import { codeLabel, moduleLabel, probeReasonLabel, reasonLabel, resourceLabel, stageLabel } from "./names";
 import { DEBUG_MS, deviceRuns, timeoutOf } from "./runs";
 
 afterEach(() => {
@@ -201,4 +201,96 @@ it("tells untested rows from failures and offers only real nodes", async () => {
   const runs = deviceRuns(api(), "a@x", "d1");
   await runs.run("health");
   expect(runs.state().nodes).toEqual(["n1", "n2", "n3"]);
+});
+
+/** A server whose replies the test releases one by one. */
+function held() {
+  const replies: Array<(body: unknown, status?: number) => void> = [];
+  vi.stubGlobal("fetch", () => new Promise<Response>((resolve) =>
+    replies.push((body, status = 200) => resolve(Response.json(body, { status })))));
+  return replies;
+}
+const off = (sessionGeneration?: number) => ({ enabled: false, delivered: true, sessionGeneration });
+const ran = (node: string, sessionGeneration?: number) => ({ results: [{ node, ok: true }], sessionGeneration });
+
+it("drops what an earlier sign-in of the same device produced, without seeing a revocation", async () => {
+  const replies = held();
+  const runs = deviceRuns(api(), "a@x", "d1");
+  const first = runs.run("health");
+  replies[0]!(ran("old", 1));
+  await first;
+
+  // The same sign-in again, as after switching pages: everything stays.
+  const same = runs.refreshDebug();
+  replies[1]!(off(1));
+  await same;
+  expect(runs.state()).toMatchObject({ nodes: ["old"], outcome: { kind: "health" }, resets: 0 });
+
+  const late = runs.run("dns");
+  const relogin = runs.refreshDebug();
+  replies[3]!(off(2));
+  await relogin;
+  expect(runs.state()).toMatchObject({ nodes: [], outcome: null, running: "dns", resets: 1 });
+  replies[2]!(ran("late", 1));
+  await late;
+  expect(runs.state()).toMatchObject({ nodes: [], running: "", outcome: { results: [], failure: { apiCode: "session_changed" } } });
+});
+
+it("keeps the new sign-in's own result and notices it from any reply", async () => {
+  const replies = held();
+  const runs = deviceRuns(api(), "a@x", "d1");
+  const first = runs.run("health");
+  replies[0]!(ran("old", 1));
+  await first;
+
+  // Noticed by the test itself.
+  const second = runs.run("current");
+  replies[1]!(ran("new", 2));
+  await second;
+  expect(runs.state()).toMatchObject({ nodes: ["new"], outcome: { kind: "current" }, resets: 1 });
+
+  // Noticed by a refusal: the old candidates go with it.
+  const refused = runs.run("dns");
+  replies[2]!({ error: "offline", code: "device_offline", sessionGeneration: 3 }, 409);
+  await refused;
+  expect(runs.state()).toMatchObject({ nodes: [], outcome: { failure: { apiCode: "device_offline" } }, resets: 2 });
+
+  // Noticed while a test is in flight: its answer from the new sign-in still counts.
+  const running = runs.run("all");
+  const toggle = runs.setDebug(false);
+  replies[4]!(off(4));
+  await toggle;
+  replies[3]!(ran("newest", 4));
+  await running;
+  expect(runs.state()).toMatchObject({ nodes: ["newest"], outcome: { kind: "all" }, debugBusy: false, resets: 3 });
+
+  // A late status reply from before is ignored; a later one that is simply lower is believed.
+  const stale = runs.refreshDebug();
+  const newer = runs.run("health");
+  replies[6]!(ran("five", 5));
+  await newer;
+  replies[5]!({ enabled: true, delivered: true, remainingMs: 1000, sessionGeneration: 4 });
+  await stale;
+  expect(runs.state()).toMatchObject({ nodes: ["five"], debugUntil: 0 });
+  const restored = runs.refreshDebug();
+  replies[7]!(off(1));
+  await restored;
+  expect(runs.state()).toMatchObject({ nodes: [], outcome: null, debugKnown: true });
+});
+
+it("keeps results when the server does not name the sign-in", async () => {
+  const replies = held();
+  const runs = deviceRuns(api(), "a@x", "d1");
+  const first = runs.run("health");
+  replies[0]!(ran("n1"));
+  await first;
+  const query = runs.refreshDebug();
+  replies[1]!(off());
+  await query;
+  expect(runs.state()).toMatchObject({ nodes: ["n1"], outcome: { kind: "health" }, resets: 0 });
+});
+
+it("names known log resources and keeps unknown ones", () => {
+  expect([resourceLabel("ruleProvider", "zh"), resourceLabel("geoData", "en"), resourceLabel("other", "zh")])
+    .toEqual(["规则集", "Geo data", "other"]);
 });

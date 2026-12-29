@@ -386,10 +386,18 @@ struct DebugResponse {
     /// The current setting was sent to a connected, debug-capable client (not acknowledged by
     /// it). `false`: the device is offline or too old, and learns it when it next connects.
     delivered: bool,
+    /// Which sign-in of the device this describes; grows with each new one. Not a credential.
+    session_generation: i64,
 }
 
 impl DebugResponse {
-    fn new(email: String, device_id: String, remaining_ms: u64, delivered: bool) -> Self {
+    fn new(
+        email: String,
+        device_id: String,
+        session_id: i64,
+        remaining_ms: u64,
+        delivered: bool,
+    ) -> Self {
         let enabled = remaining_ms > 0;
         Self {
             email,
@@ -398,6 +406,7 @@ impl DebugResponse {
             expires_at: enabled.then(|| now_ms().saturating_add(remaining_ms as i64)),
             remaining_ms: enabled.then_some(remaining_ms),
             delivered,
+            session_generation: session_id,
         }
     }
 }
@@ -443,7 +452,7 @@ async fn get_debug(
             .log_debug_status(user_id, &query.device_id, session_id);
     Ok(json_no_store(
         StatusCode::OK,
-        &DebugResponse::new(email, query.device_id, remaining_ms, delivered),
+        &DebugResponse::new(email, query.device_id, session_id, remaining_ms, delivered),
     ))
 }
 
@@ -465,7 +474,7 @@ async fn set_debug(
     };
     Ok(json_no_store(
         StatusCode::OK,
-        &DebugResponse::new(email, req.device_id, remaining_ms, delivered),
+        &DebugResponse::new(email, req.device_id, session_id, remaining_ms, delivered),
     ))
 }
 
