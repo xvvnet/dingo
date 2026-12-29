@@ -160,6 +160,17 @@ impl AndroidEngine {
         Self::start_inner(yaml, tun, home, protect, Platform::Android)
     }
 
+    /// [`Self::start`] on a developer host, for tests that hold the other end of `tun`.
+    #[cfg(feature = "host-test")]
+    pub fn start_on_test_host(
+        yaml: &str,
+        tun: OwnedFd,
+        home: &Path,
+        protect: ProtectFn,
+    ) -> Result<Self, String> {
+        Self::start_inner(yaml, tun, home, protect, Platform::Host)
+    }
+
     pub(crate) fn start_inner(
         yaml: &str,
         tun: OwnedFd,
@@ -419,7 +430,7 @@ impl Drop for AndroidEngine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Platform {
     Android,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-test"))]
     Host,
 }
 

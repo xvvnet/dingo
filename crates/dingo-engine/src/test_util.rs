@@ -5,12 +5,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Engines replace meow's process-wide resolver / socket hooks and lwIP's
 /// process-global PCB lists, so every test that starts one serializes here.
-pub(crate) static ENGINE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub static ENGINE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The one meow home directory every test in this binary shares:
 /// `meow_common::set_home_dir` is first-write-wins for the whole process, so
 /// tests cannot each pick their own. Created once, private to this run.
-pub(crate) fn test_home() -> &'static std::path::Path {
+pub fn test_home() -> &'static std::path::Path {
     static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!(
@@ -29,7 +29,7 @@ pub(crate) fn test_home() -> &'static std::path::Path {
     })
 }
 
-pub(crate) fn internet_checksum(data: &[u8]) -> u16 {
+pub fn internet_checksum(data: &[u8]) -> u16 {
     checksum_fold(checksum_add(0, data))
 }
 
@@ -102,7 +102,7 @@ fn ip_header(src: IpAddr, dst: IpAddr, proto: u8, l4_len: usize) -> Vec<u8> {
 }
 
 /// Build a complete IPv4 or IPv6 UDP packet.
-pub(crate) fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+pub fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
     let udp_len = 8 + payload.len();
     let mut udp = vec![0u8; udp_len];
     udp[0..2].copy_from_slice(&src.port().to_be_bytes());
@@ -120,7 +120,7 @@ pub(crate) fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8])
     pkt
 }
 
-pub(crate) fn build_ipv4_udp_packet(
+pub fn build_ipv4_udp_packet(
     src_ip: [u8; 4],
     src_port: u16,
     dst_ip: [u8; 4],
@@ -134,7 +134,7 @@ pub(crate) fn build_ipv4_udp_packet(
     )
 }
 
-pub(crate) fn build_ipv6_udp_packet(
+pub fn build_ipv6_udp_packet(
     src_ip: [u8; 16],
     src_port: u16,
     dst_ip: [u8; 16],
@@ -148,14 +148,14 @@ pub(crate) fn build_ipv6_udp_packet(
     )
 }
 
-pub(crate) const TCP_FIN: u8 = 0x01;
-pub(crate) const TCP_SYN: u8 = 0x02;
-pub(crate) const TCP_RST: u8 = 0x04;
-pub(crate) const TCP_PSH: u8 = 0x08;
-pub(crate) const TCP_ACK: u8 = 0x10;
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
 
 /// Build a complete IPv4 or IPv6 TCP segment (no options, window 65535).
-pub(crate) fn build_tcp_packet(
+pub fn build_tcp_packet(
     src: SocketAddr,
     dst: SocketAddr,
     seq: u32,
@@ -183,7 +183,7 @@ pub(crate) fn build_tcp_packet(
 
 /// A parsed transport segment extracted from a raw IP packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedPacket {
+pub struct ParsedPacket {
     pub src: SocketAddr,
     pub dst: SocketAddr,
     pub proto: u8,
@@ -195,7 +195,7 @@ pub(crate) struct ParsedPacket {
 }
 
 /// Parse an IPv4/IPv6 TCP or UDP packet (no extension headers).
-pub(crate) fn parse_packet(pkt: &[u8]) -> Option<ParsedPacket> {
+pub fn parse_packet(pkt: &[u8]) -> Option<ParsedPacket> {
     let (src_ip, dst_ip, proto, l4) = match pkt.first()? >> 4 {
         4 => {
             let ihl = usize::from(pkt[0] & 0x0f) * 4;
@@ -251,6 +251,6 @@ pub(crate) fn parse_packet(pkt: &[u8]) -> Option<ParsedPacket> {
 
 /// lwIP solicits IPv6 routers on its own process-wide timer, so this packet can turn
 /// up in any test's TUN at any time.
-pub(crate) fn is_router_solicitation(packet: &[u8]) -> bool {
+pub fn is_router_solicitation(packet: &[u8]) -> bool {
     packet.len() > 40 && packet[0] >> 4 == 6 && packet[6] == 58 && packet[40] == 133
 }
