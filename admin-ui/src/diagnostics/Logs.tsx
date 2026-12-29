@@ -264,7 +264,13 @@ export function Logs(props: PageProps) {
                               </div>
                             </td>
                             <td class="tr-hide-sm">{row.module || "—"}</td>
-                            <td class="tr-mono" title={row.code}>{row.code || "—"}</td>
+                            <td>
+                              <span class="tr-mono" title={row.code}>{row.code || "—"}</span>
+                              <div class="tr-who tr-alt-sm">
+                                <span>{row.email || "—"}</span>
+                                <DeviceIdentity api={props.api} lang={props.lang} email={row.email} deviceId={row.deviceId} />
+                              </div>
+                            </td>
                           </tr>
                           <Show when={expanded()}>
                             <tr class="tr-det">

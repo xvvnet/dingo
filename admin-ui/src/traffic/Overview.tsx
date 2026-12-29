@@ -388,7 +388,7 @@ export function Overview(props: PageProps) {
             <option value="">{t(props.lang(), "all.users")}</option>
             <For each={props.users()}>
               {(u) => (
-                <option value={u.email}>
+                <option value={u.email} selected={u.email === email()}>
                   {u.email}
                   {u.disabled ? t(props.lang(), "sfx.disabled") : ""}
                 </option>

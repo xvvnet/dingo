@@ -1074,6 +1074,17 @@
   color: var(--tr-faint);
 }
 
+/* The user and device, under the row's main text, wherever their own column is hidden. */
+.tr-who.tr-alt-sm,
+.tr-who.tr-alt-m2 {
+  display: none;
+  margin-top: 2px;
+  font-family: inherit;
+  font-size: 11.5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .tr-two {
   display: flex;
   flex-direction: column;
@@ -1192,6 +1203,9 @@
   .tr-hide-m2 {
     display: none;
   }
+  .tr-who.tr-alt-m2 {
+    display: flex;
+  }
 }
 
 @media (max-width: 760px) {
@@ -1216,6 +1230,10 @@
   }
   .tr-hide-sm {
     display: none;
+  }
+  .tr-who.tr-alt-sm,
+  .tr-who.tr-alt-m2 {
+    display: flex;
   }
   .tr-filters .tr-search {
     max-width: none;

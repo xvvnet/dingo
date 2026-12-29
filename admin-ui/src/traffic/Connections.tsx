@@ -531,7 +531,7 @@ export function Connections(props: PageProps) {
           <option value="">{t(props.lang(), "all.users")}</option>
           <For each={props.users()}>
             {(u) => (
-              <option value={u.email}>
+              <option value={u.email} selected={u.email === email()}>
                 {u.email}
                 {u.disabled ? t(props.lang(), "sfx.disabled") : ""}
               </option>
@@ -864,6 +864,10 @@ export function Connections(props: PageProps) {
                             </td>
                             <td title={c().domain}>
                               <DomainCell row={c()} lang={props.lang} />
+                              <div class="tr-who tr-alt-m2">
+                                <span>{c().email || "—"}</span>
+                                <DeviceIdentity api={props.api} lang={props.lang} email={c().email} deviceId={c().deviceId} />
+                              </div>
                             </td>
                             <td class="tr-hide-sm">
                               <RouteView route={displayRoute(c().route)} />
