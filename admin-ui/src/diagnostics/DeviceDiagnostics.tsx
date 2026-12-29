@@ -14,7 +14,7 @@ export interface DeviceDiagnosticsProps {
   lang: Language;
   email: string;
   deviceId: string;
-  /** False while the hosting page is hidden; pauses the countdown. */
+  /** False while the hosting page is hidden; pauses the countdown and the DEBUG status reads. */
   active?: boolean;
   /** Shown in the heading. Pass a name or model, never the raw ID. */
   deviceName?: string;
@@ -60,9 +60,15 @@ export function DeviceDiagnostics(props: DeviceDiagnosticsProps) {
   // The server noticed first: bring the names and sign-in states up to date.
   createEffect(on(() => state().gone, (gone) => { if (gone) void deviceDirectory(props.api).refresh(); }, { defer: true }));
 
-  // Restore the server's DEBUG setting, then follow it while a window is open.
-  createEffect(on([runs, () => props.active !== false, () => props.revoked === true], ([device, active, revoked]) => {
-    if (!active || revoked) return;
+  const [shown, setShown] = createSignal(!document.hidden);
+  const watchVisibility = () => setShown(!document.hidden);
+  document.addEventListener("visibilitychange", watchVisibility);
+  onCleanup(() => document.removeEventListener("visibilitychange", watchVisibility));
+
+  // Restore the server's DEBUG setting, then follow it while a window is open. Nothing is read while
+  // the tab is hidden; coming back reads once, as the setting may have changed meanwhile.
+  createEffect(on([runs, () => props.active !== false, () => props.revoked === true, shown], ([device, active, revoked, visible]) => {
+    if (!active || revoked || !visible) return;
     void device.refreshDebug();
     const timer = setInterval(() => {
       if (device.state().debugUntil > Date.now()) void device.refreshDebug();

@@ -186,17 +186,23 @@ async function run() {
     await panel.waitFor();
   };
   const shot = (name, target = page) => (shots ? target.screenshot({ path: join(shots, `${name}.png`) }) : undefined);
-  // The server allows one probe per device every three seconds.
-  const last = new Map();
+  // The server allows one probe per device every three seconds, counted from when it accepts one. Under
+  // load that can be long after the click, so wait from the answer, which never precedes acceptance.
+  const answered = new Map(); // Device ID -> when the server answered its latest probe.
   let current;
-  const pace = async () => {
-    await delay(Math.max(0, 3100 - (Date.now() - (last.get(current) ?? 0))));
-    last.set(current, Date.now());
+  const paced = async (button) => {
+    const deviceId = current;
+    const previous = answered.get(deviceId);
+    if (previous) await delay(Math.max(0, 3100 - (Date.now() - (await previous))));
+    const answer = page
+      .waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/admin/api/diagnostics")
+        && r.request().postDataJSON().deviceId === deviceId, { timeout: 150_000 })
+      .then(() => Date.now());
+    answer.catch(() => {}); // Reported by whoever awaits it; a run may end before the answer.
+    answered.set(deviceId, answer);
+    await button.click();
   };
-  const click = async (kind) => {
-    await pace();
-    await panel.locator(`button[data-kind=${kind}]`).click();
-  };
+  const click = (kind) => paced(panel.locator(`button[data-kind=${kind}]`));
   const settled = async (timeout = 10_000) => {
     await panel.locator(".dg-running").waitFor({ state: "detached", timeout });
     const text = (await panel.locator("[aria-live]").innerText()).replace(/\s+/g, " ").trim();
@@ -254,6 +260,9 @@ async function run() {
   main.answer = (command) => new Promise((done) => (release = () => done({ results: rowsFor(command) })));
   await click("dns");
   await panel.locator(".dg-running").waitFor();
+  // The panel shows the run before the device has necessarily been asked.
+  for (let i = 0; i < 500 && !release; i++) await delay(20);
+  assert.ok(release, "the device was not asked to run the probe");
   await panel.locator("[data-debug=on]").click();
   await panel.locator("[data-debug-state]", { hasText: "已下发" }).waitFor();
   assert.ok(main.debug.at(-1) > 0, "the device was not told to debug");
@@ -274,6 +283,31 @@ async function run() {
   await logs.locator(".tr-head button.tr-btn-icon").click();
   await panel.locator("[data-debug-state]", { hasText: "已下发" }).waitFor();
   check("DEBUG 状态刷新");
+
+  let reads = 0;
+  const countReads = (r) => { if (r.method() === "GET" && r.url().includes("/admin/api/logs/debug?")) reads++; };
+  const setHidden = (hidden) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await setHidden(true);
+  await delay(300);
+  page.on("request", countReads);
+  await admin("/logs/debug", { email: ALICE, deviceId: main.deviceId, enabled: false });
+  await delay(11_000); // Two polling intervals.
+  assert.equal(reads, 0, "DEBUG was polled while the tab was hidden");
+  await setHidden(false);
+  await panel.locator("[data-debug-state]", { hasText: "未开启" }).waitFor({ timeout: 3000 });
+  await delay(300);
+  assert.equal(reads, 1, "coming back reads the setting once");
+  await panel.locator("[data-debug=on]").click();
+  await panel.locator("[data-debug-state]", { hasText: "已下发" }).waitFor();
+  for (let i = 0; i < 3; i++) { await setHidden(true); await setHidden(false); await delay(100); }
+  reads = 0;
+  await delay(11_000);
+  assert.ok(reads >= 1 && reads <= 3, `expected one poller after hiding repeatedly, saw ${reads} reads in 11 s`);
+  page.off("request", countReads);
+  check("标签页隐藏时不轮询 DEBUG，恢复后刷新一次且只有一个定时器");
 
   /* Device errors and timeout. */
   for (const [error, expected] of [["failed", "设备未能执行诊断"], ["busy", "正在执行另一项诊断"], ["inactive", "隧道未连接"], ["revision", "不是当前发布的配置版本"], ["unsupported", "不支持远程诊断"]]) {
@@ -466,18 +500,39 @@ async function run() {
   await shot("en-panel-390", panel);
   check("英文与小屏");
 
-  /* The same panel inside a Users device row, then revoked from there. */
+  /* Users found by their devices. Both accounts hold the same device ID under different names. */
+  const shared = [await device(ALICE, "dev-shared-09", "客厅电视盒"), await device(BOB, "dev-shared-09", "书房笔记本")];
+  for (const d of shared) await d.connect();
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.locator('nav a[href="#/users"]').click();
   const users = page.locator("[data-page=users]");
+  const search = users.locator(".mg-search input");
+  const listed = () => users.locator(".mg-uitem b").allInnerTexts();
+  for (const [query, expected] of [["客厅电视", [ALICE]], ["书房", [BOB]], ["android 16", [ALICE, BOB]], ["GALAXY", [ALICE]], ["bob@", [BOB]], ["没有这台", []]]) {
+    await search.fill(query);
+    await users.locator(".mg-uitem b").nth(expected.length).waitFor({ state: "detached" });
+    if (expected.length) await users.locator(".mg-uitem", { hasText: expected[0] }).waitFor();
+    assert.deepEqual(await listed(), expected, `search "${query}"`);
+  }
+  for (const [query, email, own, other] of [["书房", BOB, "书房笔记本", "客厅电视盒"], ["客厅电视", ALICE, "客厅电视盒", "书房笔记本"]]) {
+    await search.fill(query);
+    await users.locator(".mg-uitem", { hasText: email }).click();
+    await users.locator(".mg-uhead h2", { hasText: email }).waitFor();
+    await users.locator(".mg-dev-name", { hasText: own }).waitFor();
+    assert.equal(await users.locator(".mg-dev-name", { hasText: other }).count(), 0, "another account's device is listed");
+    await shot(`en-users-search-${email.split("@")[0]}`);
+  }
+  await search.fill("");
+  check("Users 按设备名与系统搜索，同设备 ID 的账号不串");
+
+  /* The same panel inside a Users device row, then revoked from there. */
   await users.locator(".mg-uitem", { hasText: ALICE }).click();
   const tableRow = users.locator(".mg-table tbody tr", { hasText: "Galaxy" }).first();
   await tableRow.locator("button.mg-link").click();
   const embedded = users.locator(".mg-diag .dg");
   await embedded.waitFor();
   current = third.deviceId;
-  await pace();
-  await embedded.locator("button[data-kind=health]").click();
+  await paced(embedded.locator("button[data-kind=health]"));
   await embedded.locator(".dg-table").waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   await delay(300);
