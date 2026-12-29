@@ -1258,6 +1258,10 @@
   .tr-wr .tr-col-state { width: 84px; }
   .tr-history .tr-col-bytes,
   .tr-wr .tr-col-bytes { width: 70px; }
+  /* Headers take the cells' padding and wrap, so "↓ Download" is never cut off. */
+  .tr-tbl.tr-history th { padding-left: 4px; padding-right: 4px; white-space: normal; }
+  .tr-tbl.tr-history th:first-child { padding-left: 12px; }
+  .tr-tbl.tr-history th:last-child { padding-right: 8px; }
   .tr-tbl.tr-history .tr-row td,
   .tr-tbl.tr-wr .tr-row td { padding-left: 4px; padding-right: 4px; }
   .tr-tbl.tr-history .tr-row td:first-child,

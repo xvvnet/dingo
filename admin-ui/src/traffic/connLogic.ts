@@ -124,6 +124,8 @@ export function parsePort(raw: string): number | undefined {
 export interface ConnectionFilters {
   email: string;
   deviceId: string;
+  /** Exact connection, set only by navigation from a log entry. */
+  connectionId: string;
   domain: string;
   route: string;
   rule: string;
@@ -142,6 +144,7 @@ export interface ConnectionFilters {
 export const NO_FILTERS: Readonly<ConnectionFilters> = {
   email: "",
   deviceId: "",
+  connectionId: "",
   domain: "",
   route: "",
   rule: "",
@@ -161,6 +164,7 @@ export function matchesFilters(r: Row, f: ConnectionFilters): boolean {
   const exact: [string, string | number | undefined][] = [
     [f.email, r.email],
     [f.deviceId, r.deviceId],
+    [f.connectionId, r.id],
     [f.rule, r.rule],
     [f.policy, r.policy],
     [f.outbound, r.outbound],
@@ -191,15 +195,16 @@ export interface MergedRows {
 
 /**
  * Active connections first (newest start first), then history in the server's order.
- * A connection is identified by device and id; once history has it, its live entry is stale.
+ * A connection is identified by user, device and id; once history has it, its live entry is stale.
  * Rows without an id (older data) are never merged.
  */
 export function mergeRows(live: readonly Row[], history: readonly Row[]): MergedRows {
   const byKey = new Map<string, Row>();
   const seen = new Map<string, number>();
   const keyOf = (r: Row) => {
-    if (r.id) return `${r.deviceId}|${r.id}`;
-    const base = `${r.deviceId}|${r.startedAt}|${r.endedAt}|${r.domain}|${r.route.join(">")}`;
+    // JSON keeps the parts apart whatever characters they hold.
+    if (r.id) return JSON.stringify([r.email, r.deviceId, r.id]);
+    const base = JSON.stringify([r.email, r.deviceId, r.startedAt, r.endedAt, r.domain, r.route]);
     const n = seen.get(base) ?? 0;
     seen.set(base, n + 1);
     return `${base}|#${n}`;
